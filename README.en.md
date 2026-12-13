@@ -1,0 +1,133 @@
+<div align="center">
+  <img src="./client/public/logo.svg" width="72" height="72" alt="JustForward" />
+  <h1>JustForward</h1>
+  <p>Linux port forwarding and encrypted tunnel management panel (GOST / Realm / iptables / nftables / socat)</p>
+  <p>
+    <a href="https://github.com/retvyn/JustForward/releases"><img src="https://img.shields.io/github/v/release/retvyn/JustForward?include_prereleases&label=Release&color=0ea5e9" alt="Release" /></a>
+    <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT" /></a>
+    <a href="./Dockerfile"><img src="https://img.shields.io/badge/Docker-amd64%20%7C%20arm64-2496ED?logo=docker&logoColor=white" alt="Docker" /></a>
+  </p>
+  <p><a href="./README.md">简体中文</a> · <strong>English</strong> · <a href="./docs/guide/index.md">Docs</a> · <a href="https://github.com/retvyn/JustForward/releases">Releases</a></p>
+</div>
+
+## Panel Deployment (Docker Compose)
+
+The JustForward panel is deployed purely via **Docker Compose** — no `.env` file and no panel installer script needed. Container-internal defaults are baked directly into the image with **dual-port listening enabled by default** (`NODE_ENV=production`, Web admin port `54321`, Agent API port `54322`, data directory `/data`, and SQLite `/data/justforward.db`), making it straightforward to apply separate WAF, firewall, and security-group policies to Web management vs. Agent node traffic.
+
+### 1. Quick Start
+
+Make sure Docker and the Docker Compose plugin are installed, then run:
+
+```bash
+mkdir -p justforward && cd justforward
+curl -fsSLO https://raw.githubusercontent.com/retvyn/JustForward/main/docker-compose.yml
+docker compose up -d
+```
+
+Or create `docker-compose.yml` directly with the following contents and run `docker compose up -d`:
+
+```yaml
+name: justforward
+
+services:
+  justforward:
+    image: ghcr.io/retvyn/justforward:latest
+    container_name: justforward-panel
+    restart: unless-stopped
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "54321:54321"  # Web panel UI & admin API (Agent endpoints return 404)
+      - "54322:54322"  # Dedicated Agent communication API (Web UI & admin API return 404)
+    volumes:
+      - ./data:/data
+    logging:
+      driver: local
+      options:
+        max-size: "20m"
+        max-file: "3"
+```
+
+### 2. Dual-Port Isolation & Persistence
+
+- **Default dual-port separation (WAF & firewall friendly)**:
+  - **`54321` (Web admin port)**: Serves ONLY the Web UI and `/api/trpc` admin API (returns `404` on `/api/agent/*`), so you can enforce strict WAF bot challenges, admin IP allowlists, or VPN-only rules without disrupting Agents.
+  - **`54322` (Agent communication port)**: Serves ONLY the encrypted `/api/agent/*` protocol and health probe (returns `404` on Web UI and `/api/trpc`), so you can restrict firewall access to forwarding nodes or apply API-specific WAF policies without exposing the login surface.
+- **Custom host ports**: Edit only the left-hand host port under `ports` (e.g. `"8080:54321"` / `"8081:54322"`), keep `:54321` and `:54322` unchanged, and re-run `docker compose up -d`. If you remap host port `54322` or terminate HTTPS on a reverse proxy, set **Settings → System → Panel Backend URL** to the reachable Agent URL (e.g. `http://SERVER_IP:8081` or `https://agent.example.com`).
+- **Persistence & external databases**: All panel state is persisted in `./data` alongside `docker-compose.yml` (SQLite at `./data/justforward.db`, logs in `./data/logs/`, auto-generated session secret at `./data/jwt.secret`). To use external MySQL (8.0.13+) or PostgreSQL (12+), open **Settings → Backup & Restore → Database Online Switch** after login to test and migrate online (saved automatically to `./data/database.json`).
+- **UI language**: Automatically matches your browser locale (English / Simplified Chinese) and can be switched anytime from the top bar.
+
+### 3. Common Panel Operations
+
+Run inside the directory containing `docker-compose.yml`:
+
+```bash
+# Check status and logs
+docker compose ps
+docker compose logs -f --tail 100
+
+# Upgrade panel (or click Check for updates -> Upgrade directly in System Settings; back up ./data first: cp -a ./data ./data.bak)
+docker compose pull && docker compose up -d
+
+# Reset admin password / re-enable a disabled admin account
+docker exec -u justforward:justforward -it justforward-panel node dist/reset-admin-password.js --enable-account
+
+# Uninstall panel (ensure backups are saved first)
+docker compose down && rm -rf ./data docker-compose.yml
+```
+
+> Panel images are published to `ghcr.io/retvyn/justforward` (`linux/amd64` and `linux/arm64`); Agent, hardened GOST (`gost-amd64` / `gost-arm64`), and hardened Realm (`realm-amd64` / `realm-arm64`) runtime binaries plus `SHA256SUMS` (7 release assets) are published on [GitHub Releases](https://github.com/retvyn/JustForward/releases). If hosts have slow or restricted access to GitHub, configure a proxy URL in **Settings → System → GitHub Download Accelerator** (or pass `--github-accelerator` to `install-agent.sh`); downloads automatically fall back to direct GitHub on failure.
+
+## First Login & Agent Setup
+
+Managed hosts require Linux (`linux/amd64` / `linux/arm64`) with root privileges:
+
+1. Open `http://<SERVER_IP>:54321` and sign in with the default credentials **`JustForward`** / **`JustForward`**.
+2. On first login, the panel **requires changing the default password** before accessing any feature (keeping the username `JustForward` is optional).
+3. Configure the reachable panel backend URL under **Settings → System** (HTTPS reverse proxy via Nginx / Caddy / 1Panel recommended in production), and optionally configure **GitHub Download Accelerator** if managed hosts cannot access GitHub directly.
+4. Run the zero-argument interactive management menu on the target host (guided install, multi-instance numbered selection for upgrade, forwarding runtime installation, start/stop/restart, status/logs, and uninstall):
+
+```bash
+curl -fsSL 'https://raw.githubusercontent.com/retvyn/JustForward/main/scripts/install-agent.sh' | sh
+```
+
+Non-interactive CLI flags (or copy the host-specific install command from **Host Monitoring → Add Host**; proxy config is saved as `proxyUrl` in `/etc/justforward/agent/config.json` for panel control traffic and binary downloads only — see [Agent Proxy Guide](docs/guide/agent-proxy-manager.md)):
+
+```bash
+# Direct install (add --version vX.Y.Z to pin a release)
+curl -fsSL 'https://raw.githubusercontent.com/retvyn/JustForward/main/scripts/install-agent.sh' | \
+  sh -s -- --panel 'https://panel.example.com' --token 'YOUR_AGENT_TOKEN'
+
+# Install via GitHub accelerator mirror (falls back to direct GitHub on failure)
+curl -fsSL 'https://mirror.example.com/https://raw.githubusercontent.com/retvyn/JustForward/main/scripts/install-agent.sh' | \
+  sh -s -- --panel 'https://panel.example.com' --token 'YOUR_AGENT_TOKEN' --github-accelerator 'https://mirror.example.com'
+
+# Install via proxy
+curl --proxy 'socks5h://127.0.0.1:1080' -fsSL 'https://raw.githubusercontent.com/retvyn/JustForward/main/scripts/install-agent.sh' | \
+  sh -s -- --panel 'https://panel.example.com' --token 'YOUR_AGENT_TOKEN' --proxy 'socks5h://127.0.0.1:1080'
+
+# Upgrade / Install forwarding runtime (iptables|nftables|realm|socat|gost) / Uninstall (add --panel URL or --all on multi-panel hosts)
+curl -fsSL 'https://raw.githubusercontent.com/retvyn/JustForward/main/scripts/install-agent.sh' | sh -s -- --upgrade
+curl -fsSL 'https://raw.githubusercontent.com/retvyn/JustForward/main/scripts/install-agent.sh' | sh -s -- --install-tool gost
+curl -fsSL 'https://raw.githubusercontent.com/retvyn/JustForward/main/scripts/install-agent.sh' | sh -s -- --uninstall
+```
+
+> Deleting a host from the panel can also trigger remote Agent self-uninstall, removing only that panel's slot without disturbing sibling panel instances on the same host.
+
+## Configuration & Paths Reference
+
+| Item | Default / Path | Notes |
+| --- | --- | --- |
+| Default admin login | `JustForward` / `JustForward` | Auto-seeded on fresh boot; forced password change on first login (username change optional) |
+| Host data directory | `./data` (alongside `docker-compose.yml`) | Mounted to `/data`; stores SQLite (`./data/justforward.db`), external DB config (`./data/database.json`), logs (`./data/logs/`), and internal session secret (`./data/jwt.secret`) |
+| Web admin port | `54321:54321` (container fixed `54321`) | Web UI & admin API only (`/api/agent/*` returns `404`); change only the left-hand host port |
+| Agent API port | `54322:54322` (container fixed `54322`) | Enabled by default; encrypted Agent API only (Web UI returns `404`); direct HTTP auto-targets `:54322` |
+| Database | `sqlite` (`./data/justforward.db`) | Supports `sqlite`, `mysql` (8.0.13+), `postgresql` (12+); migrate online in Settings → Backup & Restore → Database Online Switch |
+| Agent config | `/etc/justforward/agent/config.json` (named slots: `/etc/justforward/instances/<key>/agent/config.json`) | Panel URL, node token, and optional `proxyUrl` |
+| Backup & Restore | Settings → Backup & Restore | Passwordless export or AES-256-GCM encrypted backup |
+
+See the [Documentation](docs/guide/index.md) and [Environment Variables Reference](docs/guide/env-vars.md) for advanced options.
+
+## License
+
+Released under the [MIT](./LICENSE) License.

@@ -1,0 +1,3580 @@
+diff --git a/dialer/mtcp/conn.go b/dialer/mtcp/conn.go
+index f356dce..11d2bed 100644
+--- a/dialer/mtcp/conn.go
++++ b/dialer/mtcp/conn.go
+@@ -1,6 +1,7 @@
+ package mtcp
+ 
+ import (
++	"context"
+ 	"net"
+ 	"sync"
+ 
+@@ -27,15 +28,29 @@ func unwrapSharedMuxConn(conn net.Conn) (net.Conn, bool) {
+ 
+ type muxSession struct {
+ 	mu      sync.Mutex
++	closed  bool
+ 	conn    net.Conn
+ 	session mux.Session
+ }
+ 
+ func (session *muxSession) GetConn() (net.Conn, error) {
++	if session == nil || session.session == nil {
++		return nil, net.ErrClosed
++	}
+ 	return session.session.GetConn()
+ }
+ 
++func (session *muxSession) GetConnContext(ctx context.Context) (net.Conn, error) {
++	if session == nil || session.session == nil {
++		return nil, net.ErrClosed
++	}
++	return session.session.GetConnContext(ctx)
++}
++
+ func (session *muxSession) Accept() (net.Conn, error) {
++	if session == nil || session.session == nil {
++		return nil, net.ErrClosed
++	}
+ 	return session.session.Accept()
+ }
+ 
+@@ -43,43 +58,33 @@ func (session *muxSession) Close() error {
+ 	if session == nil {
+ 		return nil
+ 	}
+-	session.mu.Lock()
+-	s := session.session
+-	if s == nil {
++	if session.session == nil {
++		session.mu.Lock()
++		if session.closed {
++			session.mu.Unlock()
++			return nil
++		}
++		session.closed = true
+ 		conn := session.conn
+-		session.conn = nil
+ 		session.mu.Unlock()
+ 		if conn != nil {
+ 			return conn.Close()
+ 		}
+ 		return nil
+ 	}
+-	session.mu.Unlock()
+-	return s.Close()
++	return session.session.Close()
+ }
+ 
+ func (session *muxSession) IsClosed() bool {
+-	if session == nil {
+-		return true
+-	}
+-	session.mu.Lock()
+-	s := session.session
+-	session.mu.Unlock()
+-	if s == nil {
++	if session == nil || session.session == nil {
+ 		return true
+ 	}
+-	return s.IsClosed()
++	return session.session.IsClosed()
+ }
+ 
+ func (session *muxSession) NumStreams() int {
+-	if session == nil {
+-		return 0
+-	}
+-	session.mu.Lock()
+-	s := session.session
+-	session.mu.Unlock()
+-	if s == nil {
++	if session == nil || session.session == nil {
+ 		return 0
+ 	}
+-	return s.NumStreams()
++	return session.session.NumStreams()
+ }
+diff --git a/dialer/mtcp/dialer.go b/dialer/mtcp/dialer.go
+index 54a2a06..527984d 100644
+--- a/dialer/mtcp/dialer.go
++++ b/dialer/mtcp/dialer.go
+@@ -24,13 +24,22 @@ func init() {
+ 
+ type mtcpDialer struct {
+ 	sessions     map[string]*muxSession
+-	sessionMutex sync.Mutex
++	sessionMutex sync.Mutex // guards sessions, builders, and retired
++	builders     map[string]*sessionBuilder
+ 	retired      bool
+ 	logger       logger.Logger
+ 	md           metadata
+ 	options      dialer.Options
+ }
+ 
++// sessionBuilder serializes session creation for one address, so concurrent
++// handshakes converge on one session without holding up dials to any other
++// address or the reuse fast path.
++type sessionBuilder struct {
++	mu   sync.Mutex
++	refs int
++}
++
+ func NewDialer(opts ...dialer.Option) dialer.Dialer {
+ 	options := dialer.Options{}
+ 	for _, opt := range opts {
+@@ -39,6 +48,7 @@ func NewDialer(opts ...dialer.Option) dialer.Dialer {
+ 
+ 	return &mtcpDialer{
+ 		sessions: make(map[string]*muxSession),
++		builders: make(map[string]*sessionBuilder),
+ 		logger:   options.Logger,
+ 		options:  options,
+ 	}
+@@ -58,61 +68,96 @@ func (d *mtcpDialer) Multiplex() bool {
+ }
+ 
+ func (d *mtcpDialer) Dial(ctx context.Context, addr string, opts ...dialer.DialOption) (conn net.Conn, err error) {
++	var options dialer.DialOptions
++	for _, opt := range opts {
++		opt(&options)
++	}
++
++	sessionKey := options.Host
++	if sessionKey == "" {
++		sessionKey = addr
++	}
++
++	// Fast path: hand back the live session's conn. Only the map is touched
++	// here, so a dial that is still connecting can not hold this one up.
++	if conn, err = d.sessionConn(sessionKey); err != nil || conn != nil {
++		return conn, err
++	}
++
++	// The dial runs outside sessionMutex: an unreachable node must not stall
++	// dials to other addresses.
++	conn, err = options.Dialer.Dial(ctx, "tcp", addr)
++	if err != nil {
++		return
++	}
++
++	if d.md.keepalive {
++		xnet.ApplyKeepalive(conn, net.KeepAliveConfig{
++			Enable:   true,
++			Idle:     d.md.keepaliveIdle,
++			Interval: d.md.keepaliveInterval,
++			Count:    d.md.keepaliveCount,
++		})
++	}
++
++	conn = proxyproto.WrapClientConn(
++		d.options.ProxyProtocol,
++		xctx.SrcAddrFromContext(ctx),
++		xctx.DstAddrFromContext(ctx),
++		conn)
++
++	// Register the conn as a session still waiting for its handshake. A racing
++	// Dial may have registered one meanwhile; that one wins and this conn is
++	// dropped. If the dialer was retired while the dial was in flight, release
++	// conn immediately.
+ 	d.sessionMutex.Lock()
+ 	defer d.sessionMutex.Unlock()
+ 	if d.retired {
++		conn.Close()
+ 		return nil, net.ErrClosed
+ 	}
++	if session, ok := d.sessions[sessionKey]; ok && !session.IsClosed() {
++		conn.Close()
++		return sharedMuxConn{Conn: session.conn}, nil
++	}
++	d.sessions[sessionKey] = &muxSession{conn: conn}
++	return conn, nil
++}
+ 
++// sessionConn returns the conn of a usable session for addr, dropping one that
++// has closed. A placeholder (a conn whose handshake has not run yet) reports
++// closed by design: its conn belongs to the request that dialed it, whose
++// Handshake either builds the session on it or closes it, so only an
++// established session's base conn is closed here. Closing happens outside the
++// mutex because a backend's Close may wait for its own send loop.
++func (d *mtcpDialer) sessionConn(addr string) (net.Conn, error) {
++	d.sessionMutex.Lock()
++	if d.retired {
++		d.sessionMutex.Unlock()
++		return nil, net.ErrClosed
++	}
+ 	session, ok := d.sessions[addr]
+-	if session != nil && session.IsClosed() {
+-		// A session still waiting for its handshake is not dead: its conn
+-		// belongs to the request that dialed it, whose Handshake either
+-		// builds the session on it or closes it. Only an established
+-		// session's base conn is closed here.
++	if ok && session.IsClosed() {
++		delete(d.sessions, addr)
++	}
++	d.sessionMutex.Unlock()
++
++	if !ok {
++		return nil, nil
++	}
++	if session.IsClosed() {
+ 		if session.session != nil {
++			if d.logger != nil {
++				d.logger.Debugf("mux session %s closed, reconnecting", addr)
++			}
+ 			session.Close()
+ 			if session.conn != nil {
+ 				session.conn.Close() // base conn would otherwise leak (and hold a p2p tunnel open)
+ 			}
+ 		}
+-		delete(d.sessions, addr)
+-		ok = false
+-	}
+-	if !ok {
+-		var options dialer.DialOptions
+-		for _, opt := range opts {
+-			opt(&options)
+-		}
+-
+-		conn, err = options.Dialer.Dial(ctx, "tcp", addr)
+-		if err != nil {
+-			return
+-		}
+-
+-		if d.md.keepalive {
+-			xnet.ApplyKeepalive(conn, net.KeepAliveConfig{
+-				Enable:   true,
+-				Idle:     d.md.keepaliveIdle,
+-				Interval: d.md.keepaliveInterval,
+-				Count:    d.md.keepaliveCount,
+-			})
+-		}
+-
+-		conn = proxyproto.WrapClientConn(
+-			d.options.ProxyProtocol,
+-			xctx.SrcAddrFromContext(ctx),
+-			xctx.DstAddrFromContext(ctx),
+-			conn)
+-
+-		session = &muxSession{conn: conn}
+-		d.sessions[addr] = session
+-	}
+-
+-	if session.session != nil {
+-		return sharedMuxConn{Conn: session.conn}, err
++		return nil, nil
+ 	}
+-	return session.conn, err
++	return sharedMuxConn{Conn: session.conn}, nil
+ }
+ 
+ // Handshake implements dialer.Handshaker
+@@ -123,27 +168,90 @@ func (d *mtcpDialer) Handshake(ctx context.Context, conn net.Conn, options ...di
+ 	}
+ 
+ 	baseConn, isShared := unwrapSharedMuxConn(conn)
+-
+-	d.sessionMutex.Lock()
+-	defer d.sessionMutex.Unlock()
+-	if d.retired {
++	if err := ctx.Err(); err != nil {
+ 		if !isShared && baseConn != nil {
++			d.forgetPlaceholder(opts.Addr, baseConn)
+ 			baseConn.Close()
+ 		}
+-		return nil, net.ErrClosed
++		return nil, err
++	}
++
++	session, built, err := d.sessionForHandshake(ctx, opts.Addr, baseConn, isShared)
++	if err != nil {
++		return nil, err
+ 	}
+ 
+-	if !isShared && d.md.handshakeTimeout > 0 {
+-		baseConn.SetDeadline(time.Now().Add(d.md.handshakeTimeout))
+-		defer baseConn.SetDeadline(time.Time{})
++	if err := ctx.Err(); err != nil {
++		if built {
++			d.dropSession(opts.Addr, session)
++		}
++		return nil, err
++	}
++
++	// The open runs outside the lock and is bounded by ctx: a stalled session
++	// must not serialize the dials of every other service.
++	cc, err := session.GetConnContext(ctx)
++	if err != nil {
++		if (!errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded)) || built {
++			d.dropSession(opts.Addr, session)
++		}
++		return nil, err
+ 	}
+ 
+-	session, ok := d.sessions[opts.Addr]
++	return cc, nil
++}
++
++// sessionForHandshake returns the session to open a stream on and whether this
++// call built and installed it on baseConn. Building runs under a per-address
++// builder, so concurrent handshakes for that address converge on one session
++// while dials to other addresses keep going. The handshake deadline is applied
++// here, on a conn this caller owns: the reuse path shares the session's base
++// conn, and a deadline there would interrupt every stream multiplexed on it.
++func (d *mtcpDialer) sessionForHandshake(ctx context.Context, addr string, baseConn net.Conn, isShared bool) (*muxSession, bool, error) {
+ 	if isShared {
+-		if !ok || session == nil || session.session == nil || session.conn != baseConn {
+-			return nil, net.ErrClosed
++		d.sessionMutex.Lock()
++		if d.retired {
++			d.sessionMutex.Unlock()
++			return nil, false, net.ErrClosed
++		}
++		session, ok := d.sessions[addr]
++		d.sessionMutex.Unlock()
++		if !ok || session == nil || session.session == nil || session.IsClosed() {
++			return nil, false, net.ErrClosed
+ 		}
+-	} else if session != nil && session.conn != baseConn {
++		return session, false, nil
++	}
++
++	b, err := d.builderFor(addr)
++	if err != nil {
++		if baseConn != nil {
++			baseConn.Close()
++		}
++		return nil, false, err
++	}
++	b.mu.Lock()
++	defer d.releaseBuilder(addr, b)
++
++	if err := ctx.Err(); err != nil {
++		d.forgetPlaceholder(addr, baseConn)
++		if baseConn != nil {
++			baseConn.Close()
++		}
++		return nil, false, err
++	}
++
++	d.sessionMutex.Lock()
++	if d.retired {
++		d.sessionMutex.Unlock()
++		if baseConn != nil {
++			baseConn.Close()
++		}
++		return nil, false, net.ErrClosed
++	}
++	session, ok := d.sessions[addr]
++	d.sessionMutex.Unlock()
++
++	if session != nil && session.conn != baseConn {
+ 		// Another Dial registered a conn of its own while this one waited
+ 		// for the lock. If it has become a live session, use that and drop
+ 		// this conn; otherwise build the session on this conn, and the other
+@@ -156,24 +264,119 @@ func (d *mtcpDialer) Handshake(ctx context.Context, conn net.Conn, options ...di
+ 	}
+ 
+ 	if !ok || session.session == nil {
++		if d.md.handshakeTimeout > 0 {
++			baseConn.SetDeadline(time.Now().Add(d.md.handshakeTimeout))
++			defer baseConn.SetDeadline(time.Time{})
++		}
+ 		s, err := d.initSession(ctx, baseConn)
+ 		if err != nil {
+-			d.logger.Error(err)
++			if d.logger != nil {
++				d.logger.Error(err)
++			}
+ 			baseConn.Close()
+-			delete(d.sessions, opts.Addr)
+-			return nil, err
++			d.forgetSession(addr, session)
++			return nil, false, err
+ 		}
+-		session = s
+-		d.sessions[opts.Addr] = session
++		if err := ctx.Err(); err != nil {
++			s.Close()
++			if s.conn != nil {
++				s.conn.Close()
++			}
++			baseConn.Close()
++			d.forgetPlaceholder(addr, baseConn)
++			return nil, false, err
++		}
++		d.sessionMutex.Lock()
++		if d.retired {
++			d.sessionMutex.Unlock()
++			s.Close()
++			if s.conn != nil {
++				s.conn.Close()
++			}
++			return nil, false, net.ErrClosed
++		}
++		d.sessions[addr] = s
++		d.sessionMutex.Unlock()
++		return s, true, nil
+ 	}
+-	cc, err := session.GetConn()
+-	if err != nil {
+-		session.Close()
+-		delete(d.sessions, opts.Addr)
+-		return nil, err
++
++	return session, false, nil
++}
++
++// builderFor returns the builder for addr with a reference held.
++func (d *mtcpDialer) builderFor(addr string) (*sessionBuilder, error) {
++	d.sessionMutex.Lock()
++	defer d.sessionMutex.Unlock()
++
++	if d.retired {
++		return nil, net.ErrClosed
++	}
++	b, ok := d.builders[addr]
++	if !ok {
++		b = &sessionBuilder{}
++		d.builders[addr] = b
+ 	}
++	b.refs++
+ 
+-	return cc, nil
++	return b, nil
++}
++
++// releaseBuilder unlocks b and drops it once no caller holds it.
++func (d *mtcpDialer) releaseBuilder(addr string, b *sessionBuilder) {
++	b.mu.Unlock()
++
++	d.sessionMutex.Lock()
++	defer d.sessionMutex.Unlock()
++
++	if b.refs--; b.refs == 0 {
++		delete(d.builders, addr)
++	}
++}
++
++// forgetSession drops the cache entry for addr while it is still session.
++func (d *mtcpDialer) forgetSession(addr string, session *muxSession) {
++	d.sessionMutex.Lock()
++	defer d.sessionMutex.Unlock()
++
++	if cur, ok := d.sessions[addr]; ok && cur == session {
++		delete(d.sessions, addr)
++	}
++}
++
++func (d *mtcpDialer) forgetPlaceholder(addr string, baseConn net.Conn) {
++	d.sessionMutex.Lock()
++	defer d.sessionMutex.Unlock()
++
++	if cur, ok := d.sessions[addr]; ok && cur != nil && cur.session == nil && cur.conn == baseConn {
++		delete(d.sessions, addr)
++	}
++}
++
++// dropSession retires session after a failed open: the cache entry goes if it
++// is still that session, and the session itself is closed outside the mutex
++// because a backend's Close may wait for its own send loop. If the dialer has
++// already retired and detached session for graceful draining, leave its
++// lifecycle to sessionretire.
++func (d *mtcpDialer) dropSession(addr string, session *muxSession) {
++	d.sessionMutex.Lock()
++	owned := false
++	if cur, ok := d.sessions[addr]; ok && cur == session {
++		delete(d.sessions, addr)
++		owned = true
++	}
++	retired := d.retired
++	d.sessionMutex.Unlock()
++
++	if retired && !owned {
++		return
++	}
++	if d.logger != nil {
++		d.logger.Warnf("mux session %s unusable, reconnecting", addr)
++	}
++	session.Close()
++	if session.conn != nil {
++		session.conn.Close()
++	}
+ }
+ 
+ func (d *mtcpDialer) initSession(ctx context.Context, conn net.Conn) (*muxSession, error) {
+diff --git a/dialer/mtcp/dialer_test.go b/dialer/mtcp/dialer_test.go
+index 30869c6..162f1e9 100644
+--- a/dialer/mtcp/dialer_test.go
++++ b/dialer/mtcp/dialer_test.go
+@@ -4,7 +4,9 @@ import (
+ 	"context"
+ 	"io"
+ 	"net"
++	"sync"
+ 	"testing"
++	"time"
+ 
+ 	"github.com/go-gost/core/dialer"
+ 	"github.com/go-gost/core/listener"
+@@ -91,3 +93,369 @@ func TestHandshakeAfterAnotherDial(t *testing.T) {
+ 		})
+ 	}
+ }
++
++// blockingDialer blocks Dial for one address so a test can hold a dial open.
++type blockingDialer struct {
++	started chan struct{}
++	release chan struct{}
++	blocked string
++}
++
++func (d *blockingDialer) Dial(ctx context.Context, network, addr string) (net.Conn, error) {
++	if addr == d.blocked {
++		close(d.started)
++		select {
++		case <-d.release:
++		case <-ctx.Done():
++			return nil, ctx.Err()
++		}
++	}
++	c1, c2 := net.Pipe()
++	c2.Close()
++	return c1, nil
++}
++
++// A dial to one address must not wait for a slow dial to another: the TCP dial
++// used to run under sessionMutex, so one unreachable node stalled every
++// service sharing the chain.
++func TestDialDoesNotWaitForAnotherAddress(t *testing.T) {
++	d := NewDialer(dialer.LoggerOption(xlogger.Nop()))
++	if err := d.Init(xmd.NewMetadata(nil)); err != nil {
++		t.Fatal(err)
++	}
++
++	bd := &blockingDialer{
++		started: make(chan struct{}),
++		release: make(chan struct{}),
++		blocked: "10.0.0.1:1",
++	}
++	defer close(bd.release)
++
++	ctx := context.Background()
++	go d.Dial(ctx, bd.blocked, dialer.NetDialerDialOption(bd))
++	<-bd.started
++
++	done := make(chan struct{})
++	go func() {
++		defer close(done)
++		if _, err := d.Dial(ctx, "10.0.0.2:2", dialer.NetDialerDialOption(bd)); err != nil {
++			return
++		}
++	}()
++
++	select {
++	case <-done:
++	case <-time.After(300 * time.Millisecond):
++		t.Fatal("a dial to another address waited for the blocked one")
++	}
++}
++
++// A session dropped by the stall guard must not poison the dialer: the next
++// handshake builds a new one and carries traffic again.
++func TestHandshakeRebuildsAfterSessionClosed(t *testing.T) {
++	addr := echoServer(t)
++	d := NewDialer(dialer.LoggerOption(xlogger.Nop()))
++	if err := d.Init(xmd.NewMetadata(nil)); err != nil {
++		t.Fatal(err)
++	}
++	ctx := context.Background()
++
++	roundTrip := func() {
++		t.Helper()
++		conn, err := d.Dial(ctx, addr, dialer.NetDialerDialOption(netDialer{}))
++		if err != nil {
++			t.Fatal("dial: ", err)
++		}
++		cc, err := d.(dialer.Handshaker).Handshake(ctx, conn, dialer.AddrHandshakeOption(addr))
++		if err != nil {
++			t.Fatal("handshake: ", err)
++		}
++		defer cc.Close()
++		if _, err := cc.Write([]byte("ping")); err != nil {
++			t.Fatal("write: ", err)
++		}
++		if _, err := io.ReadFull(cc, make([]byte, 4)); err != nil {
++			t.Fatal("read: ", err)
++		}
++	}
++
++	roundTrip()
++
++	md := d.(*mtcpDialer)
++	md.sessionMutex.Lock()
++	session := md.sessions[addr]
++	md.sessionMutex.Unlock()
++	if session == nil {
++		t.Fatal("no session cached after the first round trip")
++	}
++	session.Close()
++
++	roundTrip()
++}
++
++// Dials and handshakes now run their network I/O outside sessionMutex, so they
++// can overlap freely. However they interleave, they must still converge on a
++// single session and every caller must get a working stream.
++func TestConcurrentDialHandshakeConvergesOnOneSession(t *testing.T) {
++	addr := echoServer(t)
++	d := NewDialer(dialer.LoggerOption(xlogger.Nop()))
++	if err := d.Init(xmd.NewMetadata(nil)); err != nil {
++		t.Fatal(err)
++	}
++	ctx := context.Background()
++
++	const n = 8
++	errs := make(chan error, n)
++	for i := 0; i < n; i++ {
++		go func() {
++			conn, err := d.Dial(ctx, addr, dialer.NetDialerDialOption(netDialer{}))
++			if err != nil {
++				errs <- err
++				return
++			}
++			cc, err := d.(dialer.Handshaker).Handshake(ctx, conn, dialer.AddrHandshakeOption(addr))
++			if err != nil {
++				errs <- err
++				return
++			}
++			defer cc.Close()
++			if _, err := cc.Write([]byte("ping")); err != nil {
++				errs <- err
++				return
++			}
++			if _, err := io.ReadFull(cc, make([]byte, 4)); err != nil {
++				errs <- err
++				return
++			}
++			errs <- nil
++		}()
++	}
++	for i := 0; i < n; i++ {
++		if err := <-errs; err != nil {
++			t.Fatal(err)
++		}
++	}
++
++	md := d.(*mtcpDialer)
++	md.sessionMutex.Lock()
++	defer md.sessionMutex.Unlock()
++	if len(md.sessions) != 1 {
++		t.Fatalf("sessions = %d, want 1", len(md.sessions))
++	}
++	for _, session := range md.sessions {
++		if session.session == nil {
++			t.Fatal("cached session was never established")
++		}
++	}
++}
++
++// stallingListener accepts TCP conns and never answers, so a TLS handshake
++// through it hangs until the caller's context expires.
++func stallingListener(t *testing.T) (string, <-chan struct{}) {
++	t.Helper()
++
++	ln, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { ln.Close() })
++
++	accepted := make(chan struct{}, 1)
++	go func() {
++		for {
++			conn, err := ln.Accept()
++			if err != nil {
++				return
++			}
++			select {
++			case accepted <- struct{}{}:
++			default:
++			}
++			// Hold the conn open, unread and unanswered.
++			_ = conn
++		}
++	}()
++
++	return ln.Addr().String(), accepted
++}
++
++// A node that accepts TCP and then stalls its TLS handshake must not hold up
++// dials to other addresses: session building is serialized per address, not
++// across the whole dialer.
++func TestHandshakeStallDoesNotBlockOtherAddresses(t *testing.T) {
++	echoAddr := echoServer(t)
++	stallAddr, accepted := stallingListener(t)
++
++	d := NewDialer(
++		dialer.LoggerOption(xlogger.Nop()),
++	)
++	if err := d.Init(xmd.NewMetadata(nil)); err != nil {
++		t.Fatal(err)
++	}
++	ctx := context.Background()
++
++	dialHandshake := func(ctx context.Context, addr string) (net.Conn, error) {
++		conn, err := d.Dial(ctx, addr, dialer.NetDialerDialOption(netDialer{}))
++		if err != nil {
++			return nil, err
++		}
++		return d.(dialer.Handshaker).Handshake(ctx, conn, dialer.AddrHandshakeOption(addr))
++	}
++
++	if _, err := dialHandshake(ctx, echoAddr); err != nil {
++		t.Fatal("warm up: ", err)
++	}
++
++	stallCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
++	defer cancel()
++	go func() {
++		if cc, err := dialHandshake(stallCtx, stallAddr); err == nil {
++			cc.Close()
++		}
++	}()
++	<-accepted
++	time.Sleep(20 * time.Millisecond) // let the stalled handshake start
++
++	start := time.Now()
++	cc, err := dialHandshake(ctx, echoAddr)
++	if err != nil {
++		t.Fatal("dial while another address stalls: ", err)
++	}
++	defer cc.Close()
++	if d := time.Since(start); d > 500*time.Millisecond {
++		t.Fatalf("healthy address delayed %v behind a stalled handshake", d)
++	}
++	if _, err := cc.Write([]byte("ping")); err != nil {
++		t.Fatal("write: ", err)
++	}
++	if _, err := io.ReadFull(cc, make([]byte, 4)); err != nil {
++		t.Fatal("read: ", err)
++	}
++}
++
++// gatedDialer hands out conns whose writes can be frozen, which stalls the mux
++// send path of a real session.
++type gatedDialer struct {
++	mu   sync.Mutex
++	gate chan struct{}
++}
++
++func (d *gatedDialer) Dial(ctx context.Context, network, addr string) (net.Conn, error) {
++	var nd netDialer
++	conn, err := nd.Dial(ctx, network, addr)
++	if err != nil {
++		return nil, err
++	}
++	return &gatedConn{Conn: conn, d: d}, nil
++}
++
++func (d *gatedDialer) block(v bool) {
++	d.mu.Lock()
++	defer d.mu.Unlock()
++
++	if v {
++		if d.gate == nil {
++			d.gate = make(chan struct{})
++		}
++		return
++	}
++	if d.gate != nil {
++		close(d.gate)
++		d.gate = nil
++	}
++}
++
++type gatedConn struct {
++	net.Conn
++	d *gatedDialer
++}
++
++func (c *gatedConn) Write(b []byte) (int, error) {
++	c.d.mu.Lock()
++	gate := c.d.gate
++	c.d.mu.Unlock()
++	if gate != nil {
++		<-gate
++	}
++	return c.Conn.Write(b)
++}
++
++// The behaviour #925 is named after, end to end: a stalled send path makes
++// stream writes time out, the guard retires the dialer's session, and the next
++// dial builds a new tunnel that works.
++func TestStalledWritesRetireTheSession(t *testing.T) {
++	addr := echoServer(t)
++	d := NewDialer(
++		dialer.LoggerOption(xlogger.Nop()),
++	)
++	// A short stall window keeps the test quick; production waits 10s.
++	if err := d.Init(xmd.NewMetadata(map[string]any{"mux.stallWindow": "10ms"})); err != nil {
++		t.Fatal(err)
++	}
++	gd := &gatedDialer{}
++	ctx := context.Background()
++
++	roundTrip := func(deadline time.Duration) error {
++		conn, err := d.Dial(ctx, addr, dialer.NetDialerDialOption(gd))
++		if err != nil {
++			return err
++		}
++		cc, err := d.(dialer.Handshaker).Handshake(ctx, conn, dialer.AddrHandshakeOption(addr))
++		if err != nil {
++			return err
++		}
++		defer cc.Close()
++		if deadline > 0 {
++			cc.SetWriteDeadline(time.Now().Add(deadline))
++		}
++		if _, err := cc.Write([]byte("ping")); err != nil {
++			return err
++		}
++		_, err = io.ReadFull(cc, make([]byte, 4))
++		return err
++	}
++
++	if err := roundTrip(0); err != nil {
++		t.Fatal("first round trip: ", err)
++	}
++
++	conn, err := d.Dial(ctx, addr, dialer.NetDialerDialOption(gd))
++	if err != nil {
++		t.Fatal(err)
++	}
++	cc, err := d.(dialer.Handshaker).Handshake(ctx, conn, dialer.AddrHandshakeOption(addr))
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer cc.Close()
++
++	gd.block(true)
++	defer gd.block(false)
++	for i := 1; i <= 2; i++ {
++		cc.SetWriteDeadline(time.Now().Add(200 * time.Millisecond))
++		if _, err := cc.Write([]byte("ping")); err == nil {
++			t.Fatalf("write %d: expected a timeout", i)
++		}
++		time.Sleep(20 * time.Millisecond) // a window with no completed write
++	}
++
++	md := d.(*mtcpDialer)
++	deadline := time.Now().Add(2 * time.Second)
++	for {
++		md.sessionMutex.Lock()
++		session := md.sessions[addr]
++		md.sessionMutex.Unlock()
++		if session == nil || session.IsClosed() {
++			break
++		}
++		if time.Now().After(deadline) {
++			t.Fatal("stalled session was not retired")
++		}
++		time.Sleep(10 * time.Millisecond)
++	}
++
++	gd.block(false)
++	if err := roundTrip(0); err != nil {
++		t.Fatal("round trip after recovery: ", err)
++	}
++}
+diff --git a/dialer/mtcp/metadata.go b/dialer/mtcp/metadata.go
+index 2b876ab..72a1b49 100644
+--- a/dialer/mtcp/metadata.go
++++ b/dialer/mtcp/metadata.go
+@@ -36,6 +36,8 @@ func (d *mtcpDialer) parseMetadata(md mdata.Metadata) (err error) {
+ 		MaxStreamBuffer:   mdutil.GetInt(md, "mux.maxStreamBuffer"),
+ 		Type:              mdutil.GetString(md, "mux.type"),
+ 		MaxStreamWindow:   mdutil.GetInt(md, "mux.maxStreamWindow"),
++		OpenTimeout:       mdutil.GetDuration(md, "mux.openTimeout"),
++		StallWindow:       mdutil.GetDuration(md, "mux.stallWindow"),
+ 	}
+ 	if d.md.muxCfg.Version == 0 {
+ 		d.md.muxCfg.Version = 2
+diff --git a/dialer/mtls/conn.go b/dialer/mtls/conn.go
+index ff1b88c..e46452a 100644
+--- a/dialer/mtls/conn.go
++++ b/dialer/mtls/conn.go
+@@ -1,6 +1,7 @@
+ package mtls
+ 
+ import (
++	"context"
+ 	"net"
+ 	"sync"
+ 
+@@ -27,15 +28,29 @@ func unwrapSharedMuxConn(conn net.Conn) (net.Conn, bool) {
+ 
+ type muxSession struct {
+ 	mu      sync.Mutex
++	closed  bool
+ 	conn    net.Conn
+ 	session mux.Session
+ }
+ 
+ func (session *muxSession) GetConn() (net.Conn, error) {
++	if session == nil || session.session == nil {
++		return nil, net.ErrClosed
++	}
+ 	return session.session.GetConn()
+ }
+ 
++func (session *muxSession) GetConnContext(ctx context.Context) (net.Conn, error) {
++	if session == nil || session.session == nil {
++		return nil, net.ErrClosed
++	}
++	return session.session.GetConnContext(ctx)
++}
++
+ func (session *muxSession) Accept() (net.Conn, error) {
++	if session == nil || session.session == nil {
++		return nil, net.ErrClosed
++	}
+ 	return session.session.Accept()
+ }
+ 
+@@ -43,43 +58,33 @@ func (session *muxSession) Close() error {
+ 	if session == nil {
+ 		return nil
+ 	}
+-	session.mu.Lock()
+-	s := session.session
+-	if s == nil {
++	if session.session == nil {
++		session.mu.Lock()
++		if session.closed {
++			session.mu.Unlock()
++			return nil
++		}
++		session.closed = true
+ 		conn := session.conn
+-		session.conn = nil
+ 		session.mu.Unlock()
+ 		if conn != nil {
+ 			return conn.Close()
+ 		}
+ 		return nil
+ 	}
+-	session.mu.Unlock()
+-	return s.Close()
++	return session.session.Close()
+ }
+ 
+ func (session *muxSession) IsClosed() bool {
+-	if session == nil {
+-		return true
+-	}
+-	session.mu.Lock()
+-	s := session.session
+-	session.mu.Unlock()
+-	if s == nil {
++	if session == nil || session.session == nil {
+ 		return true
+ 	}
+-	return s.IsClosed()
++	return session.session.IsClosed()
+ }
+ 
+ func (session *muxSession) NumStreams() int {
+-	if session == nil {
+-		return 0
+-	}
+-	session.mu.Lock()
+-	s := session.session
+-	session.mu.Unlock()
+-	if s == nil {
++	if session == nil || session.session == nil {
+ 		return 0
+ 	}
+-	return s.NumStreams()
++	return session.session.NumStreams()
+ }
+diff --git a/dialer/mtls/dialer.go b/dialer/mtls/dialer.go
+index b4fa815..ffaa614 100644
+--- a/dialer/mtls/dialer.go
++++ b/dialer/mtls/dialer.go
+@@ -25,13 +25,22 @@ func init() {
+ 
+ type mtlsDialer struct {
+ 	sessions     map[string]*muxSession
+-	sessionMutex sync.Mutex
++	sessionMutex sync.Mutex // guards sessions, builders, and retired
++	builders     map[string]*sessionBuilder
+ 	retired      bool
+ 	logger       logger.Logger
+ 	md           metadata
+ 	options      dialer.Options
+ }
+ 
++// sessionBuilder serializes session creation for one address, so concurrent
++// handshakes converge on one session without holding up dials to any other
++// address or the reuse fast path.
++type sessionBuilder struct {
++	mu   sync.Mutex
++	refs int
++}
++
+ func NewDialer(opts ...dialer.Option) dialer.Dialer {
+ 	options := dialer.Options{}
+ 	for _, opt := range opts {
+@@ -40,6 +49,7 @@ func NewDialer(opts ...dialer.Option) dialer.Dialer {
+ 
+ 	return &mtlsDialer{
+ 		sessions: make(map[string]*muxSession),
++		builders: make(map[string]*sessionBuilder),
+ 		logger:   options.Logger,
+ 		options:  options,
+ 	}
+@@ -59,61 +69,96 @@ func (d *mtlsDialer) Multiplex() bool {
+ }
+ 
+ func (d *mtlsDialer) Dial(ctx context.Context, addr string, opts ...dialer.DialOption) (conn net.Conn, err error) {
++	var options dialer.DialOptions
++	for _, opt := range opts {
++		opt(&options)
++	}
++
++	sessionKey := options.Host
++	if sessionKey == "" {
++		sessionKey = addr
++	}
++
++	// Fast path: hand back the live session's conn. Only the map is touched
++	// here, so a dial that is still connecting can not hold this one up.
++	if conn, err = d.sessionConn(sessionKey); err != nil || conn != nil {
++		return conn, err
++	}
++
++	// The dial runs outside sessionMutex: an unreachable node must not stall
++	// dials to other addresses.
++	conn, err = options.Dialer.Dial(ctx, "tcp", addr)
++	if err != nil {
++		return
++	}
++
++	if d.md.keepalive {
++		xnet.ApplyKeepalive(conn, net.KeepAliveConfig{
++			Enable:   true,
++			Idle:     d.md.keepaliveIdle,
++			Interval: d.md.keepaliveInterval,
++			Count:    d.md.keepaliveCount,
++		})
++	}
++
++	conn = proxyproto.WrapClientConn(
++		d.options.ProxyProtocol,
++		xctx.SrcAddrFromContext(ctx),
++		xctx.DstAddrFromContext(ctx),
++		conn)
++
++	// Register the conn as a session still waiting for its handshake. A racing
++	// Dial may have registered one meanwhile; that one wins and this conn is
++	// dropped. If the dialer was retired while the dial was in flight, release
++	// conn immediately.
+ 	d.sessionMutex.Lock()
+ 	defer d.sessionMutex.Unlock()
+ 	if d.retired {
++		conn.Close()
+ 		return nil, net.ErrClosed
+ 	}
++	if session, ok := d.sessions[sessionKey]; ok && !session.IsClosed() {
++		conn.Close()
++		return sharedMuxConn{Conn: session.conn}, nil
++	}
++	d.sessions[sessionKey] = &muxSession{conn: conn}
++	return conn, nil
++}
+ 
++// sessionConn returns the conn of a usable session for addr, dropping one that
++// has closed. A placeholder (a conn whose handshake has not run yet) reports
++// closed by design: its conn belongs to the request that dialed it, whose
++// Handshake either builds the session on it or closes it, so only an
++// established session's base conn is closed here. Closing happens outside the
++// mutex because a backend's Close may wait for its own send loop.
++func (d *mtlsDialer) sessionConn(addr string) (net.Conn, error) {
++	d.sessionMutex.Lock()
++	if d.retired {
++		d.sessionMutex.Unlock()
++		return nil, net.ErrClosed
++	}
+ 	session, ok := d.sessions[addr]
+-	if session != nil && session.IsClosed() {
+-		// A session still waiting for its handshake is not dead: its conn
+-		// belongs to the request that dialed it, whose Handshake either
+-		// builds the session on it or closes it. Only an established
+-		// session's base conn is closed here.
++	if ok && session.IsClosed() {
++		delete(d.sessions, addr)
++	}
++	d.sessionMutex.Unlock()
++
++	if !ok {
++		return nil, nil
++	}
++	if session.IsClosed() {
+ 		if session.session != nil {
++			if d.logger != nil {
++				d.logger.Debugf("mux session %s closed, reconnecting", addr)
++			}
+ 			session.Close()
+ 			if session.conn != nil {
+ 				session.conn.Close() // base conn would otherwise leak (and hold a p2p tunnel open)
+ 			}
+ 		}
+-		delete(d.sessions, addr)
+-		ok = false
+-	}
+-	if !ok {
+-		var options dialer.DialOptions
+-		for _, opt := range opts {
+-			opt(&options)
+-		}
+-
+-		conn, err = options.Dialer.Dial(ctx, "tcp", addr)
+-		if err != nil {
+-			return
+-		}
+-
+-		if d.md.keepalive {
+-			xnet.ApplyKeepalive(conn, net.KeepAliveConfig{
+-				Enable:   true,
+-				Idle:     d.md.keepaliveIdle,
+-				Interval: d.md.keepaliveInterval,
+-				Count:    d.md.keepaliveCount,
+-			})
+-		}
+-
+-		conn = proxyproto.WrapClientConn(
+-			d.options.ProxyProtocol,
+-			xctx.SrcAddrFromContext(ctx),
+-			xctx.DstAddrFromContext(ctx),
+-			conn)
+-
+-		session = &muxSession{conn: conn}
+-		d.sessions[addr] = session
+-	}
+-
+-	if session.session != nil {
+-		return sharedMuxConn{Conn: session.conn}, err
++		return nil, nil
+ 	}
+-	return session.conn, err
++	return sharedMuxConn{Conn: session.conn}, nil
+ }
+ 
+ // Handshake implements dialer.Handshaker
+@@ -124,27 +169,90 @@ func (d *mtlsDialer) Handshake(ctx context.Context, conn net.Conn, options ...di
+ 	}
+ 
+ 	baseConn, isShared := unwrapSharedMuxConn(conn)
+-
+-	d.sessionMutex.Lock()
+-	defer d.sessionMutex.Unlock()
+-	if d.retired {
++	if err := ctx.Err(); err != nil {
+ 		if !isShared && baseConn != nil {
++			d.forgetPlaceholder(opts.Addr, baseConn)
+ 			baseConn.Close()
+ 		}
+-		return nil, net.ErrClosed
++		return nil, err
++	}
++
++	session, built, err := d.sessionForHandshake(ctx, opts.Addr, baseConn, isShared)
++	if err != nil {
++		return nil, err
+ 	}
+ 
+-	if !isShared && d.md.handshakeTimeout > 0 {
+-		baseConn.SetDeadline(time.Now().Add(d.md.handshakeTimeout))
+-		defer baseConn.SetDeadline(time.Time{})
++	if err := ctx.Err(); err != nil {
++		if built {
++			d.dropSession(opts.Addr, session)
++		}
++		return nil, err
++	}
++
++	// The open runs outside the lock and is bounded by ctx: a stalled session
++	// must not serialize the dials of every other service.
++	cc, err := session.GetConnContext(ctx)
++	if err != nil {
++		if (!errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded)) || built {
++			d.dropSession(opts.Addr, session)
++		}
++		return nil, err
+ 	}
+ 
+-	session, ok := d.sessions[opts.Addr]
++	return cc, nil
++}
++
++// sessionForHandshake returns the session to open a stream on and whether this
++// call built and installed it on baseConn. Building runs under a per-address
++// builder, so concurrent handshakes for that address converge on one session
++// while dials to other addresses keep going. The handshake deadline is applied
++// here, on a conn this caller owns: the reuse path shares the session's base
++// conn, and a deadline there would interrupt every stream multiplexed on it.
++func (d *mtlsDialer) sessionForHandshake(ctx context.Context, addr string, baseConn net.Conn, isShared bool) (*muxSession, bool, error) {
+ 	if isShared {
+-		if !ok || session == nil || session.session == nil || session.conn != baseConn {
+-			return nil, net.ErrClosed
++		d.sessionMutex.Lock()
++		if d.retired {
++			d.sessionMutex.Unlock()
++			return nil, false, net.ErrClosed
++		}
++		session, ok := d.sessions[addr]
++		d.sessionMutex.Unlock()
++		if !ok || session == nil || session.session == nil || session.IsClosed() {
++			return nil, false, net.ErrClosed
+ 		}
+-	} else if session != nil && session.conn != baseConn {
++		return session, false, nil
++	}
++
++	b, err := d.builderFor(addr)
++	if err != nil {
++		if baseConn != nil {
++			baseConn.Close()
++		}
++		return nil, false, err
++	}
++	b.mu.Lock()
++	defer d.releaseBuilder(addr, b)
++
++	if err := ctx.Err(); err != nil {
++		d.forgetPlaceholder(addr, baseConn)
++		if baseConn != nil {
++			baseConn.Close()
++		}
++		return nil, false, err
++	}
++
++	d.sessionMutex.Lock()
++	if d.retired {
++		d.sessionMutex.Unlock()
++		if baseConn != nil {
++			baseConn.Close()
++		}
++		return nil, false, net.ErrClosed
++	}
++	session, ok := d.sessions[addr]
++	d.sessionMutex.Unlock()
++
++	if session != nil && session.conn != baseConn {
+ 		// Another Dial registered a conn of its own while this one waited
+ 		// for the lock. If it has become a live session, use that and drop
+ 		// this conn; otherwise build the session on this conn, and the other
+@@ -157,24 +265,119 @@ func (d *mtlsDialer) Handshake(ctx context.Context, conn net.Conn, options ...di
+ 	}
+ 
+ 	if !ok || session.session == nil {
++		if d.md.handshakeTimeout > 0 {
++			baseConn.SetDeadline(time.Now().Add(d.md.handshakeTimeout))
++			defer baseConn.SetDeadline(time.Time{})
++		}
+ 		s, err := d.initSession(ctx, baseConn)
+ 		if err != nil {
+-			d.logger.Error(err)
++			if d.logger != nil {
++				d.logger.Error(err)
++			}
+ 			baseConn.Close()
+-			delete(d.sessions, opts.Addr)
+-			return nil, err
++			d.forgetSession(addr, session)
++			return nil, false, err
+ 		}
+-		session = s
+-		d.sessions[opts.Addr] = session
++		if err := ctx.Err(); err != nil {
++			s.Close()
++			if s.conn != nil {
++				s.conn.Close()
++			}
++			baseConn.Close()
++			d.forgetPlaceholder(addr, baseConn)
++			return nil, false, err
++		}
++		d.sessionMutex.Lock()
++		if d.retired {
++			d.sessionMutex.Unlock()
++			s.Close()
++			if s.conn != nil {
++				s.conn.Close()
++			}
++			return nil, false, net.ErrClosed
++		}
++		d.sessions[addr] = s
++		d.sessionMutex.Unlock()
++		return s, true, nil
+ 	}
+-	cc, err := session.GetConn()
+-	if err != nil {
+-		session.Close()
+-		delete(d.sessions, opts.Addr)
+-		return nil, err
++
++	return session, false, nil
++}
++
++// builderFor returns the builder for addr with a reference held.
++func (d *mtlsDialer) builderFor(addr string) (*sessionBuilder, error) {
++	d.sessionMutex.Lock()
++	defer d.sessionMutex.Unlock()
++
++	if d.retired {
++		return nil, net.ErrClosed
++	}
++	b, ok := d.builders[addr]
++	if !ok {
++		b = &sessionBuilder{}
++		d.builders[addr] = b
+ 	}
++	b.refs++
+ 
+-	return cc, nil
++	return b, nil
++}
++
++// releaseBuilder unlocks b and drops it once no caller holds it.
++func (d *mtlsDialer) releaseBuilder(addr string, b *sessionBuilder) {
++	b.mu.Unlock()
++
++	d.sessionMutex.Lock()
++	defer d.sessionMutex.Unlock()
++
++	if b.refs--; b.refs == 0 {
++		delete(d.builders, addr)
++	}
++}
++
++// forgetSession drops the cache entry for addr while it is still session.
++func (d *mtlsDialer) forgetSession(addr string, session *muxSession) {
++	d.sessionMutex.Lock()
++	defer d.sessionMutex.Unlock()
++
++	if cur, ok := d.sessions[addr]; ok && cur == session {
++		delete(d.sessions, addr)
++	}
++}
++
++func (d *mtlsDialer) forgetPlaceholder(addr string, baseConn net.Conn) {
++	d.sessionMutex.Lock()
++	defer d.sessionMutex.Unlock()
++
++	if cur, ok := d.sessions[addr]; ok && cur != nil && cur.session == nil && cur.conn == baseConn {
++		delete(d.sessions, addr)
++	}
++}
++
++// dropSession retires session after a failed open: the cache entry goes if it
++// is still that session, and the session itself is closed outside the mutex
++// because a backend's Close may wait for its own send loop. If the dialer has
++// already retired and detached session for graceful draining, leave its
++// lifecycle to sessionretire.
++func (d *mtlsDialer) dropSession(addr string, session *muxSession) {
++	d.sessionMutex.Lock()
++	owned := false
++	if cur, ok := d.sessions[addr]; ok && cur == session {
++		delete(d.sessions, addr)
++		owned = true
++	}
++	retired := d.retired
++	d.sessionMutex.Unlock()
++
++	if retired && !owned {
++		return
++	}
++	if d.logger != nil {
++		d.logger.Warnf("mux session %s unusable, reconnecting", addr)
++	}
++	session.Close()
++	if session.conn != nil {
++		session.conn.Close()
++	}
+ }
+ 
+ func (d *mtlsDialer) initSession(ctx context.Context, conn net.Conn) (*muxSession, error) {
+diff --git a/dialer/mtls/dialer_test.go b/dialer/mtls/dialer_test.go
+index 34f906f..ee128e2 100644
+--- a/dialer/mtls/dialer_test.go
++++ b/dialer/mtls/dialer_test.go
+@@ -11,6 +11,7 @@ import (
+ 	"io"
+ 	"math/big"
+ 	"net"
++	"sync"
+ 	"testing"
+ 	"time"
+ 
+@@ -121,3 +122,376 @@ func TestHandshakeAfterAnotherDial(t *testing.T) {
+ 		})
+ 	}
+ }
++
++// blockingDialer blocks Dial for one address so a test can hold a dial open.
++type blockingDialer struct {
++	started chan struct{}
++	release chan struct{}
++	blocked string
++}
++
++func (d *blockingDialer) Dial(ctx context.Context, network, addr string) (net.Conn, error) {
++	if addr == d.blocked {
++		close(d.started)
++		select {
++		case <-d.release:
++		case <-ctx.Done():
++			return nil, ctx.Err()
++		}
++	}
++	c1, c2 := net.Pipe()
++	c2.Close()
++	return c1, nil
++}
++
++// A dial to one address must not wait for a slow dial to another: the TCP dial
++// used to run under sessionMutex, so one unreachable node stalled every
++// service sharing the chain.
++func TestDialDoesNotWaitForAnotherAddress(t *testing.T) {
++	d := NewDialer(dialer.LoggerOption(xlogger.Nop()))
++	if err := d.Init(xmd.NewMetadata(nil)); err != nil {
++		t.Fatal(err)
++	}
++
++	bd := &blockingDialer{
++		started: make(chan struct{}),
++		release: make(chan struct{}),
++		blocked: "10.0.0.1:1",
++	}
++	defer close(bd.release)
++
++	ctx := context.Background()
++	go d.Dial(ctx, bd.blocked, dialer.NetDialerDialOption(bd))
++	<-bd.started
++
++	done := make(chan struct{})
++	go func() {
++		defer close(done)
++		if _, err := d.Dial(ctx, "10.0.0.2:2", dialer.NetDialerDialOption(bd)); err != nil {
++			return
++		}
++	}()
++
++	select {
++	case <-done:
++	case <-time.After(300 * time.Millisecond):
++		t.Fatal("a dial to another address waited for the blocked one")
++	}
++}
++
++// A session dropped by the stall guard must not poison the dialer: the next
++// handshake builds a new one and carries traffic again.
++func TestHandshakeRebuildsAfterSessionClosed(t *testing.T) {
++	addr := echoServer(t)
++	d := NewDialer(
++		dialer.TLSConfigOption(&tls.Config{InsecureSkipVerify: true}),
++		dialer.LoggerOption(xlogger.Nop()),
++	)
++	if err := d.Init(xmd.NewMetadata(nil)); err != nil {
++		t.Fatal(err)
++	}
++	ctx := context.Background()
++
++	roundTrip := func() {
++		t.Helper()
++		conn, err := d.Dial(ctx, addr, dialer.NetDialerDialOption(netDialer{}))
++		if err != nil {
++			t.Fatal("dial: ", err)
++		}
++		cc, err := d.(dialer.Handshaker).Handshake(ctx, conn, dialer.AddrHandshakeOption(addr))
++		if err != nil {
++			t.Fatal("handshake: ", err)
++		}
++		defer cc.Close()
++		if _, err := cc.Write([]byte("ping")); err != nil {
++			t.Fatal("write: ", err)
++		}
++		if _, err := io.ReadFull(cc, make([]byte, 4)); err != nil {
++			t.Fatal("read: ", err)
++		}
++	}
++
++	roundTrip()
++
++	d.(*mtlsDialer).sessionMutex.Lock()
++	session := d.(*mtlsDialer).sessions[addr]
++	d.(*mtlsDialer).sessionMutex.Unlock()
++	if session == nil {
++		t.Fatal("no session cached after the first round trip")
++	}
++	session.Close()
++
++	roundTrip()
++}
++
++// Dials and handshakes now run their network I/O outside sessionMutex, so they
++// can overlap freely. However they interleave, they must still converge on a
++// single session and every caller must get a working stream.
++func TestConcurrentDialHandshakeConvergesOnOneSession(t *testing.T) {
++	addr := echoServer(t)
++	d := NewDialer(
++		dialer.TLSConfigOption(&tls.Config{InsecureSkipVerify: true}),
++		dialer.LoggerOption(xlogger.Nop()),
++	)
++	if err := d.Init(xmd.NewMetadata(nil)); err != nil {
++		t.Fatal(err)
++	}
++	ctx := context.Background()
++
++	const n = 8
++	errs := make(chan error, n)
++	for i := 0; i < n; i++ {
++		go func() {
++			conn, err := d.Dial(ctx, addr, dialer.NetDialerDialOption(netDialer{}))
++			if err != nil {
++				errs <- err
++				return
++			}
++			cc, err := d.(dialer.Handshaker).Handshake(ctx, conn, dialer.AddrHandshakeOption(addr))
++			if err != nil {
++				errs <- err
++				return
++			}
++			defer cc.Close()
++			if _, err := cc.Write([]byte("ping")); err != nil {
++				errs <- err
++				return
++			}
++			if _, err := io.ReadFull(cc, make([]byte, 4)); err != nil {
++				errs <- err
++				return
++			}
++			errs <- nil
++		}()
++	}
++	for i := 0; i < n; i++ {
++		if err := <-errs; err != nil {
++			t.Fatal(err)
++		}
++	}
++
++	md := d.(*mtlsDialer)
++	md.sessionMutex.Lock()
++	defer md.sessionMutex.Unlock()
++	if len(md.sessions) != 1 {
++		t.Fatalf("sessions = %d, want 1", len(md.sessions))
++	}
++	for _, session := range md.sessions {
++		if session.session == nil {
++			t.Fatal("cached session was never established")
++		}
++	}
++}
++
++// stallingListener accepts TCP conns and never answers, so a TLS handshake
++// through it hangs until the caller's context expires.
++func stallingListener(t *testing.T) (string, <-chan struct{}) {
++	t.Helper()
++
++	ln, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { ln.Close() })
++
++	accepted := make(chan struct{}, 1)
++	go func() {
++		for {
++			conn, err := ln.Accept()
++			if err != nil {
++				return
++			}
++			select {
++			case accepted <- struct{}{}:
++			default:
++			}
++			// Hold the conn open, unread and unanswered.
++			_ = conn
++		}
++	}()
++
++	return ln.Addr().String(), accepted
++}
++
++// A node that accepts TCP and then stalls its TLS handshake must not hold up
++// dials to other addresses: session building is serialized per address, not
++// across the whole dialer.
++func TestHandshakeStallDoesNotBlockOtherAddresses(t *testing.T) {
++	echoAddr := echoServer(t)
++	stallAddr, accepted := stallingListener(t)
++
++	d := NewDialer(
++		dialer.TLSConfigOption(&tls.Config{InsecureSkipVerify: true}),
++		dialer.LoggerOption(xlogger.Nop()),
++	)
++	if err := d.Init(xmd.NewMetadata(nil)); err != nil {
++		t.Fatal(err)
++	}
++	ctx := context.Background()
++
++	dialHandshake := func(ctx context.Context, addr string) (net.Conn, error) {
++		conn, err := d.Dial(ctx, addr, dialer.NetDialerDialOption(netDialer{}))
++		if err != nil {
++			return nil, err
++		}
++		return d.(dialer.Handshaker).Handshake(ctx, conn, dialer.AddrHandshakeOption(addr))
++	}
++
++	if _, err := dialHandshake(ctx, echoAddr); err != nil {
++		t.Fatal("warm up: ", err)
++	}
++
++	stallCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
++	defer cancel()
++	go func() {
++		if cc, err := dialHandshake(stallCtx, stallAddr); err == nil {
++			cc.Close()
++		}
++	}()
++	<-accepted
++	time.Sleep(20 * time.Millisecond) // let the stalled handshake start
++
++	start := time.Now()
++	cc, err := dialHandshake(ctx, echoAddr)
++	if err != nil {
++		t.Fatal("dial while another address stalls: ", err)
++	}
++	defer cc.Close()
++	if d := time.Since(start); d > 500*time.Millisecond {
++		t.Fatalf("healthy address delayed %v behind a stalled handshake", d)
++	}
++	if _, err := cc.Write([]byte("ping")); err != nil {
++		t.Fatal("write: ", err)
++	}
++	if _, err := io.ReadFull(cc, make([]byte, 4)); err != nil {
++		t.Fatal("read: ", err)
++	}
++}
++
++// gatedDialer hands out conns whose writes can be frozen, which stalls the mux
++// send path of a real session.
++type gatedDialer struct {
++	mu   sync.Mutex
++	gate chan struct{}
++}
++
++func (d *gatedDialer) Dial(ctx context.Context, network, addr string) (net.Conn, error) {
++	var nd netDialer
++	conn, err := nd.Dial(ctx, network, addr)
++	if err != nil {
++		return nil, err
++	}
++	return &gatedConn{Conn: conn, d: d}, nil
++}
++
++func (d *gatedDialer) block(v bool) {
++	d.mu.Lock()
++	defer d.mu.Unlock()
++
++	if v {
++		if d.gate == nil {
++			d.gate = make(chan struct{})
++		}
++		return
++	}
++	if d.gate != nil {
++		close(d.gate)
++		d.gate = nil
++	}
++}
++
++type gatedConn struct {
++	net.Conn
++	d *gatedDialer
++}
++
++func (c *gatedConn) Write(b []byte) (int, error) {
++	c.d.mu.Lock()
++	gate := c.d.gate
++	c.d.mu.Unlock()
++	if gate != nil {
++		<-gate
++	}
++	return c.Conn.Write(b)
++}
++
++// The behaviour #925 is named after, end to end: a stalled send path makes
++// stream writes time out, the guard retires the dialer's session, and the next
++// dial builds a new tunnel that works.
++func TestStalledWritesRetireTheSession(t *testing.T) {
++	addr := echoServer(t)
++	d := NewDialer(
++		dialer.TLSConfigOption(&tls.Config{InsecureSkipVerify: true}),
++		dialer.LoggerOption(xlogger.Nop()),
++	)
++	// A short stall window keeps the test quick; production waits 10s.
++	if err := d.Init(xmd.NewMetadata(map[string]any{"mux.stallWindow": "10ms"})); err != nil {
++		t.Fatal(err)
++	}
++	gd := &gatedDialer{}
++	ctx := context.Background()
++
++	roundTrip := func(deadline time.Duration) error {
++		conn, err := d.Dial(ctx, addr, dialer.NetDialerDialOption(gd))
++		if err != nil {
++			return err
++		}
++		cc, err := d.(dialer.Handshaker).Handshake(ctx, conn, dialer.AddrHandshakeOption(addr))
++		if err != nil {
++			return err
++		}
++		defer cc.Close()
++		if deadline > 0 {
++			cc.SetWriteDeadline(time.Now().Add(deadline))
++		}
++		if _, err := cc.Write([]byte("ping")); err != nil {
++			return err
++		}
++		_, err = io.ReadFull(cc, make([]byte, 4))
++		return err
++	}
++
++	if err := roundTrip(0); err != nil {
++		t.Fatal("first round trip: ", err)
++	}
++
++	conn, err := d.Dial(ctx, addr, dialer.NetDialerDialOption(gd))
++	if err != nil {
++		t.Fatal(err)
++	}
++	cc, err := d.(dialer.Handshaker).Handshake(ctx, conn, dialer.AddrHandshakeOption(addr))
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer cc.Close()
++
++	gd.block(true)
++	defer gd.block(false)
++	for i := 1; i <= 2; i++ {
++		cc.SetWriteDeadline(time.Now().Add(200 * time.Millisecond))
++		if _, err := cc.Write([]byte("ping")); err == nil {
++			t.Fatalf("write %d: expected a timeout", i)
++		}
++		time.Sleep(20 * time.Millisecond) // a window with no completed write
++	}
++
++	md := d.(*mtlsDialer)
++	deadline := time.Now().Add(2 * time.Second)
++	for {
++		md.sessionMutex.Lock()
++		session := md.sessions[addr]
++		md.sessionMutex.Unlock()
++		if session == nil || session.IsClosed() {
++			break
++		}
++		if time.Now().After(deadline) {
++			t.Fatal("stalled session was not retired")
++		}
++		time.Sleep(10 * time.Millisecond)
++	}
++
++	gd.block(false)
++	if err := roundTrip(0); err != nil {
++		t.Fatal("round trip after recovery: ", err)
++	}
++}
+diff --git a/dialer/mtls/metadata.go b/dialer/mtls/metadata.go
+index bf7a60a..e576c58 100644
+--- a/dialer/mtls/metadata.go
++++ b/dialer/mtls/metadata.go
+@@ -39,6 +39,8 @@ func (d *mtlsDialer) parseMetadata(md mdata.Metadata) (err error) {
+ 		MaxStreamBuffer:   mdutil.GetInt(md, "mux.maxStreamBuffer"),
+ 		Type:              mdutil.GetString(md, "mux.type"),
+ 		MaxStreamWindow:   mdutil.GetInt(md, "mux.maxStreamWindow"),
++		OpenTimeout:       mdutil.GetDuration(md, "mux.openTimeout"),
++		StallWindow:       mdutil.GetDuration(md, "mux.stallWindow"),
+ 	}
+ 
+ 	d.md.ech = ech.FromMetadata(md)
+diff --git a/dialer/mws/conn.go b/dialer/mws/conn.go
+index 444cd57..49f2747 100644
+--- a/dialer/mws/conn.go
++++ b/dialer/mws/conn.go
+@@ -1,6 +1,7 @@
+ package mws
+ 
+ import (
++	"context"
+ 	"net"
+ 	"sync"
+ 
+@@ -27,15 +28,29 @@ func unwrapSharedMuxConn(conn net.Conn) (net.Conn, bool) {
+ 
+ type muxSession struct {
+ 	mu      sync.Mutex
++	closed  bool
+ 	conn    net.Conn
+ 	session mux.Session
+ }
+ 
+ func (session *muxSession) GetConn() (net.Conn, error) {
++	if session == nil || session.session == nil {
++		return nil, net.ErrClosed
++	}
+ 	return session.session.GetConn()
+ }
+ 
++func (session *muxSession) GetConnContext(ctx context.Context) (net.Conn, error) {
++	if session == nil || session.session == nil {
++		return nil, net.ErrClosed
++	}
++	return session.session.GetConnContext(ctx)
++}
++
+ func (session *muxSession) Accept() (net.Conn, error) {
++	if session == nil || session.session == nil {
++		return nil, net.ErrClosed
++	}
+ 	return session.session.Accept()
+ }
+ 
+@@ -43,43 +58,33 @@ func (session *muxSession) Close() error {
+ 	if session == nil {
+ 		return nil
+ 	}
+-	session.mu.Lock()
+-	s := session.session
+-	if s == nil {
++	if session.session == nil {
++		session.mu.Lock()
++		if session.closed {
++			session.mu.Unlock()
++			return nil
++		}
++		session.closed = true
+ 		conn := session.conn
+-		session.conn = nil
+ 		session.mu.Unlock()
+ 		if conn != nil {
+ 			return conn.Close()
+ 		}
+ 		return nil
+ 	}
+-	session.mu.Unlock()
+-	return s.Close()
++	return session.session.Close()
+ }
+ 
+ func (session *muxSession) IsClosed() bool {
+-	if session == nil {
+-		return true
+-	}
+-	session.mu.Lock()
+-	s := session.session
+-	session.mu.Unlock()
+-	if s == nil {
++	if session == nil || session.session == nil {
+ 		return true
+ 	}
+-	return s.IsClosed()
++	return session.session.IsClosed()
+ }
+ 
+ func (session *muxSession) NumStreams() int {
+-	if session == nil {
+-		return 0
+-	}
+-	session.mu.Lock()
+-	s := session.session
+-	session.mu.Unlock()
+-	if s == nil {
++	if session == nil || session.session == nil {
+ 		return 0
+ 	}
+-	return s.NumStreams()
++	return session.session.NumStreams()
+ }
+diff --git a/dialer/mws/dialer.go b/dialer/mws/dialer.go
+index 1e549fa..4669adb 100644
+--- a/dialer/mws/dialer.go
++++ b/dialer/mws/dialer.go
+@@ -28,13 +28,22 @@ func init() {
+ 
+ type mwsDialer struct {
+ 	sessions     map[string]*muxSession
+-	sessionMutex sync.Mutex
++	sessionMutex sync.Mutex // guards sessions, builders, and retired
++	builders     map[string]*sessionBuilder
+ 	retired      bool
+ 	tlsEnabled   bool
+ 	md           metadata
+ 	options      dialer.Options
+ }
+ 
++// sessionBuilder serializes session creation for one address, so concurrent
++// handshakes converge on one session without holding up dials to any other
++// address or the reuse fast path.
++type sessionBuilder struct {
++	mu   sync.Mutex
++	refs int
++}
++
+ func NewDialer(opts ...dialer.Option) dialer.Dialer {
+ 	options := dialer.Options{}
+ 	for _, opt := range opts {
+@@ -43,6 +52,7 @@ func NewDialer(opts ...dialer.Option) dialer.Dialer {
+ 
+ 	return &mwsDialer{
+ 		sessions: make(map[string]*muxSession),
++		builders: make(map[string]*sessionBuilder),
+ 		options:  options,
+ 	}
+ }
+@@ -56,9 +66,11 @@ func NewTLSDialer(opts ...dialer.Option) dialer.Dialer {
+ 	return &mwsDialer{
+ 		tlsEnabled: true,
+ 		sessions:   make(map[string]*muxSession),
++		builders:   make(map[string]*sessionBuilder),
+ 		options:    options,
+ 	}
+ }
++
+ func (d *mwsDialer) Init(md md.Metadata) (err error) {
+ 	if err = d.parseMetadata(md); err != nil {
+ 		return
+@@ -76,92 +88,198 @@ func (d *mwsDialer) Multiplex() bool {
+ }
+ 
+ func (d *mwsDialer) Dial(ctx context.Context, addr string, opts ...dialer.DialOption) (conn net.Conn, err error) {
++	var options dialer.DialOptions
++	for _, opt := range opts {
++		opt(&options)
++	}
++
++	sessionKey := options.Host
++	if sessionKey == "" {
++		sessionKey = addr
++	}
++
++	// Fast path: hand back the live session's conn. Only the map is touched
++	// here, so a dial that is still connecting can not hold this one up.
++	if conn, err = d.sessionConn(sessionKey); err != nil || conn != nil {
++		return conn, err
++	}
++
++	// The dial runs outside sessionMutex: an unreachable node must not stall
++	// dials to other addresses.
++	conn, err = options.Dialer.Dial(ctx, "tcp", addr)
++	if err != nil {
++		return
++	}
++
++	if d.md.tcpKeepalive {
++		xnet.ApplyKeepalive(conn, net.KeepAliveConfig{
++			Enable:   true,
++			Idle:     d.md.tcpKeepaliveIdle,
++			Interval: d.md.tcpKeepaliveInterval,
++			Count:    d.md.tcpKeepaliveCount,
++		})
++	}
++
++	conn = proxyproto.WrapClientConn(
++		d.options.ProxyProtocol,
++		xctx.SrcAddrFromContext(ctx),
++		xctx.DstAddrFromContext(ctx),
++		conn)
++
++	// Register the conn as a session still waiting for its handshake. A racing
++	// Dial may have registered one meanwhile; that one wins and this conn is
++	// dropped. If the dialer was retired while the dial was in flight, release
++	// conn immediately.
+ 	d.sessionMutex.Lock()
+ 	defer d.sessionMutex.Unlock()
+ 	if d.retired {
++		conn.Close()
+ 		return nil, net.ErrClosed
+ 	}
++	if session, ok := d.sessions[sessionKey]; ok && !session.IsClosed() {
++		conn.Close()
++		return sharedMuxConn{Conn: session.conn}, nil
++	}
++	d.sessions[sessionKey] = &muxSession{conn: conn}
++	return conn, nil
++}
+ 
++// sessionConn returns the conn of a usable session for addr, dropping one that
++// has closed. A placeholder (a conn whose handshake has not run yet) reports
++// closed by design: its conn belongs to the request that dialed it, whose
++// Handshake either builds the session on it or closes it, so only an
++// established session's base conn is closed here. Closing happens outside the
++// mutex because a backend's Close may wait for its own send loop.
++func (d *mwsDialer) sessionConn(addr string) (net.Conn, error) {
++	d.sessionMutex.Lock()
++	if d.retired {
++		d.sessionMutex.Unlock()
++		return nil, net.ErrClosed
++	}
+ 	session, ok := d.sessions[addr]
+-	if session != nil && session.IsClosed() {
+-		// A session still waiting for its handshake is not dead: its conn
+-		// belongs to the request that dialed it, whose Handshake either
+-		// builds the session on it or closes it. Only an established
+-		// session's base conn is closed here.
++	if ok && session.IsClosed() {
++		delete(d.sessions, addr)
++	}
++	d.sessionMutex.Unlock()
++
++	if !ok {
++		return nil, nil
++	}
++	if session.IsClosed() {
+ 		if session.session != nil {
++			if d.options.Logger != nil {
++				d.options.Logger.Debugf("mux session %s closed, reconnecting", addr)
++			}
+ 			session.Close()
+ 			if session.conn != nil {
+ 				session.conn.Close() // base conn would otherwise leak (and hold a p2p tunnel open)
+ 			}
+ 		}
+-		delete(d.sessions, addr)
+-		ok = false
++		return nil, nil
+ 	}
+-	if !ok {
+-		var options dialer.DialOptions
+-		for _, opt := range opts {
+-			opt(&options)
+-		}
++	return sharedMuxConn{Conn: session.conn}, nil
++}
+ 
+-		conn, err = options.Dialer.Dial(ctx, "tcp", addr)
+-		if err != nil {
+-			return
+-		}
++// Handshake implements dialer.Handshaker
++func (d *mwsDialer) Handshake(ctx context.Context, conn net.Conn, options ...dialer.HandshakeOption) (net.Conn, error) {
++	opts := &dialer.HandshakeOptions{}
++	for _, option := range options {
++		option(opts)
++	}
+ 
+-		if d.md.tcpKeepalive {
+-			xnet.ApplyKeepalive(conn, net.KeepAliveConfig{
+-				Enable:   true,
+-				Idle:     d.md.tcpKeepaliveIdle,
+-				Interval: d.md.tcpKeepaliveInterval,
+-				Count:    d.md.tcpKeepaliveCount,
+-			})
++	var log logger.Logger
++	if d.options.Logger != nil {
++		log = d.options.Logger.WithFields(map[string]any{
++			"local":  conn.LocalAddr().String(),
++			"remote": conn.RemoteAddr().String(),
++		})
++	}
++
++	baseConn, isShared := unwrapSharedMuxConn(conn)
++	if err := ctx.Err(); err != nil {
++		if !isShared && baseConn != nil {
++			d.forgetPlaceholder(opts.Addr, baseConn)
++			baseConn.Close()
+ 		}
++		return nil, err
++	}
+ 
+-		conn = proxyproto.WrapClientConn(
+-			d.options.ProxyProtocol,
+-			xctx.SrcAddrFromContext(ctx),
+-			xctx.DstAddrFromContext(ctx),
+-			conn)
++	session, built, err := d.sessionForHandshake(ctx, opts.Addr, baseConn, isShared, log)
++	if err != nil {
++		return nil, err
++	}
+ 
+-		session = &muxSession{conn: conn}
+-		d.sessions[addr] = session
++	if err := ctx.Err(); err != nil {
++		if built {
++			d.dropSession(opts.Addr, session)
++		}
++		return nil, err
+ 	}
+ 
+-	if session.session != nil {
+-		return sharedMuxConn{Conn: session.conn}, err
++	// The open runs outside the lock and is bounded by ctx: a stalled session
++	// must not serialize the dials of every other service.
++	cc, err := session.GetConnContext(ctx)
++	if err != nil {
++		if (!errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded)) || built {
++			d.dropSession(opts.Addr, session)
++		}
++		return nil, err
+ 	}
+-	return session.conn, err
++
++	return cc, nil
+ }
+ 
+-// Handshake implements dialer.Handshaker
+-func (d *mwsDialer) Handshake(ctx context.Context, conn net.Conn, options ...dialer.HandshakeOption) (net.Conn, error) {
+-	opts := &dialer.HandshakeOptions{}
+-	for _, option := range options {
+-		option(opts)
++// sessionForHandshake returns the session to open a stream on and whether this
++// call built and installed it on baseConn. Building runs under a per-address
++// builder, so concurrent handshakes for that address converge on one session
++// while dials to other addresses keep going. The handshake deadline is applied
++// here, on a conn this caller owns: the reuse path shares the session's base
++// conn, and a deadline there would interrupt every stream multiplexed on it.
++func (d *mwsDialer) sessionForHandshake(ctx context.Context, addr string, baseConn net.Conn, isShared bool, log logger.Logger) (*muxSession, bool, error) {
++	if isShared {
++		d.sessionMutex.Lock()
++		if d.retired {
++			d.sessionMutex.Unlock()
++			return nil, false, net.ErrClosed
++		}
++		session, ok := d.sessions[addr]
++		d.sessionMutex.Unlock()
++		if !ok || session == nil || session.session == nil || session.IsClosed() {
++			return nil, false, net.ErrClosed
++		}
++		return session, false, nil
+ 	}
+ 
+-	log := d.options.Logger.WithFields(map[string]any{
+-		"local":  conn.LocalAddr().String(),
+-		"remote": conn.RemoteAddr().String(),
+-	})
++	b, err := d.builderFor(addr)
++	if err != nil {
++		if baseConn != nil {
++			baseConn.Close()
++		}
++		return nil, false, err
++	}
++	b.mu.Lock()
++	defer d.releaseBuilder(addr, b)
+ 
+-	baseConn, isShared := unwrapSharedMuxConn(conn)
++	if err := ctx.Err(); err != nil {
++		d.forgetPlaceholder(addr, baseConn)
++		if baseConn != nil {
++			baseConn.Close()
++		}
++		return nil, false, err
++	}
+ 
+ 	d.sessionMutex.Lock()
+-	defer d.sessionMutex.Unlock()
+ 	if d.retired {
+-		if !isShared && baseConn != nil {
++		d.sessionMutex.Unlock()
++		if baseConn != nil {
+ 			baseConn.Close()
+ 		}
+-		return nil, net.ErrClosed
++		return nil, false, net.ErrClosed
+ 	}
++	session, ok := d.sessions[addr]
++	d.sessionMutex.Unlock()
+ 
+-	session, ok := d.sessions[opts.Addr]
+-	if isShared {
+-		if !ok || session == nil || session.session == nil || session.conn != baseConn {
+-			return nil, net.ErrClosed
+-		}
+-	} else if session != nil && session.conn != baseConn {
++	if session != nil && session.conn != baseConn {
+ 		// Another Dial registered a conn of its own while this one waited
+ 		// for the lock. If it has become a live session, use that and drop
+ 		// this conn; otherwise build the session on this conn, and the other
+@@ -174,29 +292,121 @@ func (d *mwsDialer) Handshake(ctx context.Context, conn net.Conn, options ...dia
+ 	}
+ 
+ 	if !ok || session.session == nil {
++		// initSession bounds its own websocket handshake, so no deadline is
++		// set on conn here.
+ 		host := d.md.host
+ 		if host == "" {
+-			host = opts.Addr
++			host = addr
+ 		}
+-		s, err := d.initSession(ctx, host, baseConn, log, opts.Addr)
++		s, err := d.initSession(ctx, host, baseConn, log, addr)
+ 		if err != nil {
+-			log.Error(err)
++			if log != nil {
++				log.Error(err)
++			}
+ 			baseConn.Close()
+-			delete(d.sessions, opts.Addr)
+-			return nil, err
++			d.forgetSession(addr, session)
++			return nil, false, err
++		}
++		if err := ctx.Err(); err != nil {
++			s.Close()
++			if s.conn != nil {
++				s.conn.Close()
++			}
++			baseConn.Close()
++			d.forgetPlaceholder(addr, baseConn)
++			return nil, false, err
+ 		}
+-		session = s
+-		d.sessions[opts.Addr] = session
++		d.sessionMutex.Lock()
++		if d.retired {
++			d.sessionMutex.Unlock()
++			s.Close()
++			if s.conn != nil {
++				s.conn.Close()
++			}
++			return nil, false, net.ErrClosed
++		}
++		d.sessions[addr] = s
++		d.sessionMutex.Unlock()
++		return s, true, nil
+ 	}
+-	cc, err := session.GetConn()
+-	if err != nil {
+-		log.Error(err)
+-		session.Close()
+-		delete(d.sessions, opts.Addr)
+-		return nil, err
++
++	return session, false, nil
++}
++
++// builderFor returns the builder for addr with a reference held.
++func (d *mwsDialer) builderFor(addr string) (*sessionBuilder, error) {
++	d.sessionMutex.Lock()
++	defer d.sessionMutex.Unlock()
++
++	if d.retired {
++		return nil, net.ErrClosed
+ 	}
++	b, ok := d.builders[addr]
++	if !ok {
++		b = &sessionBuilder{}
++		d.builders[addr] = b
++	}
++	b.refs++
+ 
+-	return cc, nil
++	return b, nil
++}
++
++// releaseBuilder unlocks b and drops it once no caller holds it.
++func (d *mwsDialer) releaseBuilder(addr string, b *sessionBuilder) {
++	b.mu.Unlock()
++
++	d.sessionMutex.Lock()
++	defer d.sessionMutex.Unlock()
++
++	if b.refs--; b.refs == 0 {
++		delete(d.builders, addr)
++	}
++}
++
++// forgetSession drops the cache entry for addr while it is still session.
++func (d *mwsDialer) forgetSession(addr string, session *muxSession) {
++	d.sessionMutex.Lock()
++	defer d.sessionMutex.Unlock()
++
++	if cur, ok := d.sessions[addr]; ok && cur == session {
++		delete(d.sessions, addr)
++	}
++}
++
++func (d *mwsDialer) forgetPlaceholder(addr string, baseConn net.Conn) {
++	d.sessionMutex.Lock()
++	defer d.sessionMutex.Unlock()
++
++	if cur, ok := d.sessions[addr]; ok && cur != nil && cur.session == nil && cur.conn == baseConn {
++		delete(d.sessions, addr)
++	}
++}
++
++// dropSession retires session after a failed open: the cache entry goes if it
++// is still that session, and the session itself is closed outside the mutex
++// because a backend's Close may wait for its own send loop. If the dialer has
++// already retired and detached session for graceful draining, leave its
++// lifecycle to sessionretire.
++func (d *mwsDialer) dropSession(addr string, session *muxSession) {
++	d.sessionMutex.Lock()
++	owned := false
++	if cur, ok := d.sessions[addr]; ok && cur == session {
++		delete(d.sessions, addr)
++		owned = true
++	}
++	retired := d.retired
++	d.sessionMutex.Unlock()
++
++	if retired && !owned {
++		return
++	}
++	if d.options.Logger != nil {
++		d.options.Logger.Warnf("mux session %s unusable, reconnecting", addr)
++	}
++	session.Close()
++	if session.conn != nil {
++		session.conn.Close()
++	}
+ }
+ 
+ func (d *mwsDialer) initSession(ctx context.Context, host string, conn net.Conn, log logger.Logger, optAddr string) (*muxSession, error) {
+@@ -250,7 +460,9 @@ func (d *mwsDialer) initSession(ctx context.Context, host string, conn net.Conn,
+ 	cc := ws_util.Conn(c)
+ 
+ 	if d.md.keepaliveInterval > 0 {
+-		log.Debugf("keepalive is enabled, ttl: %v", d.md.keepaliveInterval)
++		if log != nil {
++			log.Debugf("keepalive is enabled, ttl: %v", d.md.keepaliveInterval)
++		}
+ 		c.SetReadDeadline(time.Now().Add(d.md.keepaliveInterval * 2))
+ 		c.SetPongHandler(func(string) error {
+ 			c.SetReadDeadline(time.Now().Add(d.md.keepaliveInterval * 2))
+@@ -262,7 +474,9 @@ func (d *mwsDialer) initSession(ctx context.Context, host string, conn net.Conn,
+ 	// stream multiplex
+ 	session, err := mux.ClientSession(cc, d.md.muxCfg)
+ 	if err != nil {
+-		log.Error(err)
++		if log != nil {
++			log.Error(err)
++		}
+ 		return nil, err
+ 	}
+ 	return &muxSession{conn: cc, session: session}, nil
+@@ -273,12 +487,17 @@ func (d *mwsDialer) keepAlive(conn ws_util.WebsocketConn, optAddr string) {
+ 	defer ticker.Stop()
+ 
+ 	for range ticker.C {
+-		d.options.Logger.Debug("send ping")
++		if d.options.Logger != nil {
++			d.options.Logger.Debug("send ping")
++		}
+ 		conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+ 		if err := conn.WriteMessage(websocket.PingMessage, nil); err != nil {
+-
++			// Drop the cached session only while it is still this conn's: a
++			// newer session may have replaced it meanwhile.
+ 			d.sessionMutex.Lock()
+-			delete(d.sessions, optAddr)
++			if session, ok := d.sessions[optAddr]; ok && session.conn == net.Conn(conn) {
++				delete(d.sessions, optAddr)
++			}
+ 			d.sessionMutex.Unlock()
+ 			conn.Close()
+ 			return
+diff --git a/dialer/mws/dialer_test.go b/dialer/mws/dialer_test.go
+index be9a626..50db6a6 100644
+--- a/dialer/mws/dialer_test.go
++++ b/dialer/mws/dialer_test.go
+@@ -4,7 +4,9 @@ import (
+ 	"context"
+ 	"io"
+ 	"net"
++	"sync"
+ 	"testing"
++	"time"
+ 
+ 	"github.com/go-gost/core/dialer"
+ 	"github.com/go-gost/core/listener"
+@@ -91,3 +93,369 @@ func TestHandshakeAfterAnotherDial(t *testing.T) {
+ 		})
+ 	}
+ }
++
++// blockingDialer blocks Dial for one address so a test can hold a dial open.
++type blockingDialer struct {
++	started chan struct{}
++	release chan struct{}
++	blocked string
++}
++
++func (d *blockingDialer) Dial(ctx context.Context, network, addr string) (net.Conn, error) {
++	if addr == d.blocked {
++		close(d.started)
++		select {
++		case <-d.release:
++		case <-ctx.Done():
++			return nil, ctx.Err()
++		}
++	}
++	c1, c2 := net.Pipe()
++	c2.Close()
++	return c1, nil
++}
++
++// A dial to one address must not wait for a slow dial to another: the TCP dial
++// used to run under sessionMutex, so one unreachable node stalled every
++// service sharing the chain.
++func TestDialDoesNotWaitForAnotherAddress(t *testing.T) {
++	d := NewDialer(dialer.LoggerOption(xlogger.Nop()))
++	if err := d.Init(xmd.NewMetadata(nil)); err != nil {
++		t.Fatal(err)
++	}
++
++	bd := &blockingDialer{
++		started: make(chan struct{}),
++		release: make(chan struct{}),
++		blocked: "10.0.0.1:1",
++	}
++	defer close(bd.release)
++
++	ctx := context.Background()
++	go d.Dial(ctx, bd.blocked, dialer.NetDialerDialOption(bd))
++	<-bd.started
++
++	done := make(chan struct{})
++	go func() {
++		defer close(done)
++		if _, err := d.Dial(ctx, "10.0.0.2:2", dialer.NetDialerDialOption(bd)); err != nil {
++			return
++		}
++	}()
++
++	select {
++	case <-done:
++	case <-time.After(300 * time.Millisecond):
++		t.Fatal("a dial to another address waited for the blocked one")
++	}
++}
++
++// A session dropped by the stall guard must not poison the dialer: the next
++// handshake builds a new one and carries traffic again.
++func TestHandshakeRebuildsAfterSessionClosed(t *testing.T) {
++	addr := echoServer(t)
++	d := NewDialer(dialer.LoggerOption(xlogger.Nop()))
++	if err := d.Init(xmd.NewMetadata(nil)); err != nil {
++		t.Fatal(err)
++	}
++	ctx := context.Background()
++
++	roundTrip := func() {
++		t.Helper()
++		conn, err := d.Dial(ctx, addr, dialer.NetDialerDialOption(netDialer{}))
++		if err != nil {
++			t.Fatal("dial: ", err)
++		}
++		cc, err := d.(dialer.Handshaker).Handshake(ctx, conn, dialer.AddrHandshakeOption(addr))
++		if err != nil {
++			t.Fatal("handshake: ", err)
++		}
++		defer cc.Close()
++		if _, err := cc.Write([]byte("ping")); err != nil {
++			t.Fatal("write: ", err)
++		}
++		if _, err := io.ReadFull(cc, make([]byte, 4)); err != nil {
++			t.Fatal("read: ", err)
++		}
++	}
++
++	roundTrip()
++
++	md := d.(*mwsDialer)
++	md.sessionMutex.Lock()
++	session := md.sessions[addr]
++	md.sessionMutex.Unlock()
++	if session == nil {
++		t.Fatal("no session cached after the first round trip")
++	}
++	session.Close()
++
++	roundTrip()
++}
++
++// Dials and handshakes now run their network I/O outside sessionMutex, so they
++// can overlap freely. However they interleave, they must still converge on a
++// single session and every caller must get a working stream.
++func TestConcurrentDialHandshakeConvergesOnOneSession(t *testing.T) {
++	addr := echoServer(t)
++	d := NewDialer(dialer.LoggerOption(xlogger.Nop()))
++	if err := d.Init(xmd.NewMetadata(nil)); err != nil {
++		t.Fatal(err)
++	}
++	ctx := context.Background()
++
++	const n = 8
++	errs := make(chan error, n)
++	for i := 0; i < n; i++ {
++		go func() {
++			conn, err := d.Dial(ctx, addr, dialer.NetDialerDialOption(netDialer{}))
++			if err != nil {
++				errs <- err
++				return
++			}
++			cc, err := d.(dialer.Handshaker).Handshake(ctx, conn, dialer.AddrHandshakeOption(addr))
++			if err != nil {
++				errs <- err
++				return
++			}
++			defer cc.Close()
++			if _, err := cc.Write([]byte("ping")); err != nil {
++				errs <- err
++				return
++			}
++			if _, err := io.ReadFull(cc, make([]byte, 4)); err != nil {
++				errs <- err
++				return
++			}
++			errs <- nil
++		}()
++	}
++	for i := 0; i < n; i++ {
++		if err := <-errs; err != nil {
++			t.Fatal(err)
++		}
++	}
++
++	md := d.(*mwsDialer)
++	md.sessionMutex.Lock()
++	defer md.sessionMutex.Unlock()
++	if len(md.sessions) != 1 {
++		t.Fatalf("sessions = %d, want 1", len(md.sessions))
++	}
++	for _, session := range md.sessions {
++		if session.session == nil {
++			t.Fatal("cached session was never established")
++		}
++	}
++}
++
++// stallingListener accepts TCP conns and never answers, so a TLS handshake
++// through it hangs until the caller's context expires.
++func stallingListener(t *testing.T) (string, <-chan struct{}) {
++	t.Helper()
++
++	ln, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { ln.Close() })
++
++	accepted := make(chan struct{}, 1)
++	go func() {
++		for {
++			conn, err := ln.Accept()
++			if err != nil {
++				return
++			}
++			select {
++			case accepted <- struct{}{}:
++			default:
++			}
++			// Hold the conn open, unread and unanswered.
++			_ = conn
++		}
++	}()
++
++	return ln.Addr().String(), accepted
++}
++
++// A node that accepts TCP and then stalls its TLS handshake must not hold up
++// dials to other addresses: session building is serialized per address, not
++// across the whole dialer.
++func TestHandshakeStallDoesNotBlockOtherAddresses(t *testing.T) {
++	echoAddr := echoServer(t)
++	stallAddr, accepted := stallingListener(t)
++
++	d := NewDialer(
++		dialer.LoggerOption(xlogger.Nop()),
++	)
++	if err := d.Init(xmd.NewMetadata(nil)); err != nil {
++		t.Fatal(err)
++	}
++	ctx := context.Background()
++
++	dialHandshake := func(ctx context.Context, addr string) (net.Conn, error) {
++		conn, err := d.Dial(ctx, addr, dialer.NetDialerDialOption(netDialer{}))
++		if err != nil {
++			return nil, err
++		}
++		return d.(dialer.Handshaker).Handshake(ctx, conn, dialer.AddrHandshakeOption(addr))
++	}
++
++	if _, err := dialHandshake(ctx, echoAddr); err != nil {
++		t.Fatal("warm up: ", err)
++	}
++
++	stallCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
++	defer cancel()
++	go func() {
++		if cc, err := dialHandshake(stallCtx, stallAddr); err == nil {
++			cc.Close()
++		}
++	}()
++	<-accepted
++	time.Sleep(20 * time.Millisecond) // let the stalled handshake start
++
++	start := time.Now()
++	cc, err := dialHandshake(ctx, echoAddr)
++	if err != nil {
++		t.Fatal("dial while another address stalls: ", err)
++	}
++	defer cc.Close()
++	if d := time.Since(start); d > 500*time.Millisecond {
++		t.Fatalf("healthy address delayed %v behind a stalled handshake", d)
++	}
++	if _, err := cc.Write([]byte("ping")); err != nil {
++		t.Fatal("write: ", err)
++	}
++	if _, err := io.ReadFull(cc, make([]byte, 4)); err != nil {
++		t.Fatal("read: ", err)
++	}
++}
++
++// gatedDialer hands out conns whose writes can be frozen, which stalls the mux
++// send path of a real session.
++type gatedDialer struct {
++	mu   sync.Mutex
++	gate chan struct{}
++}
++
++func (d *gatedDialer) Dial(ctx context.Context, network, addr string) (net.Conn, error) {
++	var nd netDialer
++	conn, err := nd.Dial(ctx, network, addr)
++	if err != nil {
++		return nil, err
++	}
++	return &gatedConn{Conn: conn, d: d}, nil
++}
++
++func (d *gatedDialer) block(v bool) {
++	d.mu.Lock()
++	defer d.mu.Unlock()
++
++	if v {
++		if d.gate == nil {
++			d.gate = make(chan struct{})
++		}
++		return
++	}
++	if d.gate != nil {
++		close(d.gate)
++		d.gate = nil
++	}
++}
++
++type gatedConn struct {
++	net.Conn
++	d *gatedDialer
++}
++
++func (c *gatedConn) Write(b []byte) (int, error) {
++	c.d.mu.Lock()
++	gate := c.d.gate
++	c.d.mu.Unlock()
++	if gate != nil {
++		<-gate
++	}
++	return c.Conn.Write(b)
++}
++
++// The behaviour #925 is named after, end to end: a stalled send path makes
++// stream writes time out, the guard retires the dialer's session, and the next
++// dial builds a new tunnel that works.
++func TestStalledWritesRetireTheSession(t *testing.T) {
++	addr := echoServer(t)
++	d := NewDialer(
++		dialer.LoggerOption(xlogger.Nop()),
++	)
++	// A short stall window keeps the test quick; production waits 10s.
++	if err := d.Init(xmd.NewMetadata(map[string]any{"mux.stallWindow": "10ms"})); err != nil {
++		t.Fatal(err)
++	}
++	gd := &gatedDialer{}
++	ctx := context.Background()
++
++	roundTrip := func(deadline time.Duration) error {
++		conn, err := d.Dial(ctx, addr, dialer.NetDialerDialOption(gd))
++		if err != nil {
++			return err
++		}
++		cc, err := d.(dialer.Handshaker).Handshake(ctx, conn, dialer.AddrHandshakeOption(addr))
++		if err != nil {
++			return err
++		}
++		defer cc.Close()
++		if deadline > 0 {
++			cc.SetWriteDeadline(time.Now().Add(deadline))
++		}
++		if _, err := cc.Write([]byte("ping")); err != nil {
++			return err
++		}
++		_, err = io.ReadFull(cc, make([]byte, 4))
++		return err
++	}
++
++	if err := roundTrip(0); err != nil {
++		t.Fatal("first round trip: ", err)
++	}
++
++	conn, err := d.Dial(ctx, addr, dialer.NetDialerDialOption(gd))
++	if err != nil {
++		t.Fatal(err)
++	}
++	cc, err := d.(dialer.Handshaker).Handshake(ctx, conn, dialer.AddrHandshakeOption(addr))
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer cc.Close()
++
++	gd.block(true)
++	defer gd.block(false)
++	for i := 1; i <= 2; i++ {
++		cc.SetWriteDeadline(time.Now().Add(200 * time.Millisecond))
++		if _, err := cc.Write([]byte("ping")); err == nil {
++			t.Fatalf("write %d: expected a timeout", i)
++		}
++		time.Sleep(20 * time.Millisecond) // a window with no completed write
++	}
++
++	md := d.(*mwsDialer)
++	deadline := time.Now().Add(2 * time.Second)
++	for {
++		md.sessionMutex.Lock()
++		session := md.sessions[addr]
++		md.sessionMutex.Unlock()
++		if session == nil || session.IsClosed() {
++			break
++		}
++		if time.Now().After(deadline) {
++			t.Fatal("stalled session was not retired")
++		}
++		time.Sleep(10 * time.Millisecond)
++	}
++
++	gd.block(false)
++	if err := roundTrip(0); err != nil {
++		t.Fatal("round trip after recovery: ", err)
++	}
++}
+diff --git a/dialer/mws/metadata.go b/dialer/mws/metadata.go
+index f8c8056..940a697 100644
+--- a/dialer/mws/metadata.go
++++ b/dialer/mws/metadata.go
+@@ -54,6 +54,8 @@ func (d *mwsDialer) parseMetadata(md mdata.Metadata) (err error) {
+ 		MaxStreamBuffer:   mdutil.GetInt(md, "mux.maxStreamBuffer"),
+ 		Type:              mdutil.GetString(md, "mux.type"),
+ 		MaxStreamWindow:   mdutil.GetInt(md, "mux.maxStreamWindow"),
++		OpenTimeout:       mdutil.GetDuration(md, "mux.openTimeout"),
++		StallWindow:       mdutil.GetDuration(md, "mux.stallWindow"),
+ 	}
+ 
+ 	d.md.handshakeTimeout = mdutil.GetDuration(md, "ws.handshakeTimeout", "handshakeTimeout")
+diff --git a/internal/util/mux/mux.go b/internal/util/mux/mux.go
+index 63c6c9b..171d3c5 100644
+--- a/internal/util/mux/mux.go
++++ b/internal/util/mux/mux.go
+@@ -2,18 +2,34 @@ package mux
+ 
+ import (
+ 	"context"
++	"errors"
+ 	"net"
++	"sync"
++	"sync/atomic"
+ 	"time"
+ 
+-	"github.com/go-gost/x/ctx"
++	xctx "github.com/go-gost/x/ctx"
+ 	"github.com/hashicorp/yamux"
+ 	smux "github.com/xtaci/smux"
+ )
+ 
+ const (
+ 	defaultVersion = 1
++
++	// defaultOpenTimeout bounds a stream open whose caller cannot say how long
++	// it may take.
++	defaultOpenTimeout = 15 * time.Second
++
++	// defaultStallWindow is how long a session must have gone without a
++	// completed write before repeated write timeouts are taken as proof that
++	// its send path is gone rather than merely slow.
++	defaultStallWindow = 30 * time.Second
+ )
+ 
++// ErrOpenTimeout reports that a stream open exceeded its bound. The session is
++// left open: closing it is the caller's decision.
++var ErrOpenTimeout = errors.New("mux: open stream timeout")
++
+ type Config struct {
+ 	// Type selects the mux backend: "smux" (default) or "yamux".
+ 	Type string
+@@ -45,17 +61,99 @@ type Config struct {
+ 
+ 	// MaxStreamWindow is the yamux MaxStreamWindowSize in bytes.
+ 	MaxStreamWindow int
++
++	// OpenTimeout bounds a stream open. Zero selects defaultOpenTimeout.
++	OpenTimeout time.Duration
++
++	// StallWindow is how long a session must have gone without a completed
++	// write before a pair of timed-out writes is taken as proof that its send
++	// path is gone rather than merely slow. Zero selects defaultStallWindow.
++	StallWindow time.Duration
+ }
+ 
+ // Session multiplexes streams over a single underlying connection.
+ type Session interface {
++	// GetConn opens a stream, bounded by defaultOpenTimeout.
+ 	GetConn() (net.Conn, error)
++	// GetConnContext opens a stream bounded by ctx as well.
++	GetConnContext(ctx context.Context) (net.Conn, error)
+ 	Accept() (net.Conn, error)
+ 	Close() error
+ 	IsClosed() bool
+ 	NumStreams() int
+ }
+ 
++// stallWindow returns the configured stall window, or zero for the default.
++func stallWindow(cfg *Config) time.Duration {
++	if cfg == nil {
++		return 0
++	}
++	return cfg.StallWindow
++}
++
++// openBound returns how long an open may take, and whether the caller's
++// context is the tighter of the two bounds.
++func openBound(ctx context.Context, timeout time.Duration) (time.Duration, bool) {
++	if timeout <= 0 {
++		timeout = defaultOpenTimeout
++	}
++	if deadline, ok := ctx.Deadline(); ok {
++		if left := time.Until(deadline); left < timeout {
++			return left, true
++		}
++	}
++	return timeout, false
++}
++
++// openAwaited runs open aside and waits for it, bounded by ctx and timeout.
++// Both backends have their own fixed open timeout (smux 30s, yamux 75s) that
++// ignores ctx, hence the race. Whichever bound is tighter decides the error
++// that is reported, so a caller's deadline is never disguised as a mux timeout.
++func openAwaited[T net.Conn](ctx context.Context, timeout time.Duration, open func() (T, error)) (T, error) {
++	type result struct {
++		v   T
++		err error
++	}
++
++	var zero T
++	if err := ctx.Err(); err != nil {
++		return zero, err
++	}
++
++	ch := make(chan result, 1)
++	go func() {
++		v, err := open()
++		ch <- result{v: v, err: err}
++	}()
++
++	bound, ctxBound := openBound(ctx, timeout)
++	var expired <-chan time.Time
++	if !ctxBound {
++		timer := time.NewTimer(bound)
++		defer timer.Stop()
++		expired = timer.C
++	}
++
++	select {
++	case r := <-ch:
++		return r.v, r.err
++	case <-expired:
++	case <-ctx.Done():
++	}
++
++	// The open may still succeed later; that stream has no owner left.
++	go func() {
++		if r := <-ch; r.err == nil {
++			r.v.Close()
++		}
++	}()
++
++	if err := ctx.Err(); err != nil {
++		return zero, err
++	}
++	return zero, ErrOpenTimeout
++}
++
+ func muxType(cfg *Config) string {
+ 	if cfg == nil {
+ 		return "smux"
+@@ -82,6 +180,77 @@ func ServerSession(conn net.Conn, cfg *Config) (Session, error) {
+ 	return newSMUXServerSession(conn, cfg)
+ }
+ 
++// sessionStall watches a session's send path. A stream write that times out
++// means its frame was not confirmed within the deadline, which on its own can
++// be back-pressure from a slow peer rather than a dead tunnel. What nothing
++// else notices is the combination: a peer that keeps sending (so the session's
++// own keepalive, which only tracks received frames, stays happy) while it stops
++// reading, so every write times out and every new stream stalls. A session that
++// goes silent like that is closed — the only signal its owner can act on — and
++// the owner dials a new tunnel.
++type sessionStall struct {
++	suspect   atomic.Bool
++	lastGood  atomic.Int64 // unix nanoseconds of the last completed write
++	window    time.Duration
++	closeOnce sync.Once
++	close     func() error
++}
++
++func (s *sessionStall) triggerClose() {
++	s.closeOnce.Do(func() {
++		go s.close()
++	})
++}
++
++func newSessionStall(window time.Duration, close func() error) *sessionStall {
++	if window <= 0 {
++		window = defaultStallWindow
++	}
++	s := &sessionStall{
++		window: window,
++		close:  close,
++	}
++	s.lastGood.Store(time.Now().UnixNano())
++	return s
++}
++
++// observe records the outcome of one stream write. A successful write clears
++// the pending strike; two timed-out writes without one in between close the
++// session when it has also been silent for a whole window. A busy session is
++// never condemned: another stream completing a write means the send path still
++// drains, and the stalling stream is back-pressure. A yamux connection write
++// timeout is final on its own, since yamux blocks the next write of that stream
++// indefinitely.
++//
++// The close runs on its own goroutine: yamux's Close waits for the send loop,
++// and the send loop is the goroutine this write path is blocked behind.
++func (s *sessionStall) observe(err error) {
++	if s == nil {
++		return
++	}
++	now := time.Now()
++	if err == nil {
++		s.suspect.Store(false)
++		s.lastGood.Store(now.UnixNano())
++		return
++	}
++	if errors.Is(err, yamux.ErrConnectionWriteTimeout) {
++		s.triggerClose()
++		return
++	}
++	var ne net.Error
++	if !errors.As(err, &ne) || !ne.Timeout() {
++		return
++	}
++	if !s.suspect.Swap(true) {
++		return
++	}
++	if now.Sub(time.Unix(0, s.lastGood.Load())) < s.window {
++		return
++	}
++	s.triggerClose()
++}
++
+ // --- SMUX backend ---
+ 
+ func convertConfig(cfg *Config) *smux.Config {
+@@ -116,8 +285,10 @@ func convertConfig(cfg *Config) *smux.Config {
+ }
+ 
+ type smuxSession struct {
+-	conn    net.Conn
+-	session *smux.Session
++	conn        net.Conn
++	session     *smux.Session
++	stall       *sessionStall
++	openTimeout time.Duration
+ }
+ 
+ func newSMUXClientSession(conn net.Conn, cfg *Config) (Session, error) {
+@@ -125,10 +296,12 @@ func newSMUXClientSession(conn net.Conn, cfg *Config) (Session, error) {
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	return &smuxSession{
++	ss := &smuxSession{
+ 		conn:    conn,
+ 		session: s,
+-	}, nil
++	}
++	ss.init(cfg)
++	return ss, nil
+ }
+ 
+ func newSMUXServerSession(conn net.Conn, cfg *Config) (Session, error) {
+@@ -136,18 +309,31 @@ func newSMUXServerSession(conn net.Conn, cfg *Config) (Session, error) {
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	return &smuxSession{
++	ss := &smuxSession{
+ 		conn:    conn,
+ 		session: s,
+-	}, nil
++	}
++	ss.init(cfg)
++	return ss, nil
++}
++
++func (session *smuxSession) init(cfg *Config) {
++	if cfg != nil {
++		session.openTimeout = cfg.OpenTimeout
++	}
++	session.stall = newSessionStall(stallWindow(cfg), session.Close)
+ }
+ 
+ func (session *smuxSession) GetConn() (net.Conn, error) {
+-	stream, err := session.session.OpenStream()
++	return session.GetConnContext(context.Background())
++}
++
++func (session *smuxSession) GetConnContext(ctx context.Context) (net.Conn, error) {
++	stream, err := openAwaited(ctx, session.openTimeout, session.session.OpenStream)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	return &streamConn{Conn: session.conn, stream: stream}, nil
++	return &streamConn{Conn: session.conn, stream: stream, stall: session.stall}, nil
+ }
+ 
+ func (session *smuxSession) Accept() (net.Conn, error) {
+@@ -155,7 +341,7 @@ func (session *smuxSession) Accept() (net.Conn, error) {
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	return &streamConn{Conn: session.conn, stream: stream}, nil
++	return &streamConn{Conn: session.conn, stream: stream, stall: session.stall}, nil
+ }
+ 
+ func (session *smuxSession) Close() error {
+@@ -182,6 +368,7 @@ func (session *smuxSession) NumStreams() int {
+ type streamConn struct {
+ 	net.Conn
+ 	stream *smux.Stream
++	stall  *sessionStall
+ }
+ 
+ func (c *streamConn) Read(b []byte) (n int, err error) {
+@@ -189,7 +376,9 @@ func (c *streamConn) Read(b []byte) (n int, err error) {
+ }
+ 
+ func (c *streamConn) Write(b []byte) (n int, err error) {
+-	return c.stream.Write(b)
++	n, err = c.stream.Write(b)
++	c.stall.observe(err)
++	return
+ }
+ 
+ func (c *streamConn) Close() error {
+@@ -219,7 +408,7 @@ func (c *streamConn) SetDeadline(t time.Time) error {
+ }
+ 
+ func (c *streamConn) Context() context.Context {
+-	if sc, ok := c.Conn.(ctx.Context); ok {
++	if sc, ok := c.Conn.(xctx.Context); ok {
+ 		return sc.Context()
+ 	}
+ 	return nil
+@@ -248,8 +437,10 @@ func convertYamuxConfig(cfg *Config) *yamux.Config {
+ }
+ 
+ type yamuxSession struct {
+-	conn    net.Conn
+-	session *yamux.Session
++	conn        net.Conn
++	session     *yamux.Session
++	stall       *sessionStall
++	openTimeout time.Duration
+ }
+ 
+ func newYamuxClientSession(conn net.Conn, cfg *Config) (Session, error) {
+@@ -257,10 +448,12 @@ func newYamuxClientSession(conn net.Conn, cfg *Config) (Session, error) {
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	return &yamuxSession{
++	ys := &yamuxSession{
+ 		conn:    conn,
+ 		session: s,
+-	}, nil
++	}
++	ys.init(cfg)
++	return ys, nil
+ }
+ 
+ func newYamuxServerSession(conn net.Conn, cfg *Config) (Session, error) {
+@@ -268,18 +461,31 @@ func newYamuxServerSession(conn net.Conn, cfg *Config) (Session, error) {
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	return &yamuxSession{
++	ys := &yamuxSession{
+ 		conn:    conn,
+ 		session: s,
+-	}, nil
++	}
++	ys.init(cfg)
++	return ys, nil
++}
++
++func (session *yamuxSession) init(cfg *Config) {
++	if cfg != nil {
++		session.openTimeout = cfg.OpenTimeout
++	}
++	session.stall = newSessionStall(stallWindow(cfg), session.Close)
+ }
+ 
+ func (session *yamuxSession) GetConn() (net.Conn, error) {
+-	stream, err := session.session.Open()
++	return session.GetConnContext(context.Background())
++}
++
++func (session *yamuxSession) GetConnContext(ctx context.Context) (net.Conn, error) {
++	stream, err := openAwaited(ctx, session.openTimeout, session.session.Open)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	return &yamuxStreamConn{Conn: session.conn, stream: stream}, nil
++	return &yamuxStreamConn{Conn: session.conn, stream: stream, stall: session.stall}, nil
+ }
+ 
+ func (session *yamuxSession) Accept() (net.Conn, error) {
+@@ -287,7 +493,7 @@ func (session *yamuxSession) Accept() (net.Conn, error) {
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	return &yamuxStreamConn{Conn: session.conn, stream: stream}, nil
++	return &yamuxStreamConn{Conn: session.conn, stream: stream, stall: session.stall}, nil
+ }
+ 
+ func (session *yamuxSession) Close() error {
+@@ -314,6 +520,7 @@ func (session *yamuxSession) NumStreams() int {
+ type yamuxStreamConn struct {
+ 	net.Conn
+ 	stream net.Conn
++	stall  *sessionStall
+ }
+ 
+ func (c *yamuxStreamConn) Read(b []byte) (n int, err error) {
+@@ -321,7 +528,9 @@ func (c *yamuxStreamConn) Read(b []byte) (n int, err error) {
+ }
+ 
+ func (c *yamuxStreamConn) Write(b []byte) (n int, err error) {
+-	return c.stream.Write(b)
++	n, err = c.stream.Write(b)
++	c.stall.observe(err)
++	return
+ }
+ 
+ func (c *yamuxStreamConn) Close() error {
+@@ -348,7 +557,7 @@ func (c *yamuxStreamConn) SetDeadline(t time.Time) error {
+ }
+ 
+ func (c *yamuxStreamConn) Context() context.Context {
+-	if sc, ok := c.Conn.(ctx.Context); ok {
++	if sc, ok := c.Conn.(xctx.Context); ok {
+ 		return sc.Context()
+ 	}
+ 	return nil
+diff --git a/internal/util/mux/mux_test.go b/internal/util/mux/mux_test.go
+index d919fe8..384ed34 100644
+--- a/internal/util/mux/mux_test.go
++++ b/internal/util/mux/mux_test.go
+@@ -2,11 +2,15 @@ package mux
+ 
+ import (
+ 	"context"
++	"errors"
+ 	"io"
+ 	"net"
+ 	"net/http"
++	"sync"
+ 	"testing"
+ 	"time"
++
++	"github.com/hashicorp/yamux"
+ )
+ 
+ // A per-stream deadline must never reach the session conn underneath: the
+@@ -101,4 +105,353 @@ func TestStreamDeadlineStaysOnTheStream(t *testing.T) {
+ 			}
+ 		})
+ 	}
+-}
+\ No newline at end of file
++}
++
++// clientFor and serverFor bind a config to a backend constructor.
++func clientFor(cfg *Config) func(net.Conn) (Session, error) {
++	return func(c net.Conn) (Session, error) { return ClientSession(c, cfg) }
++}
++
++func serverFor(cfg *Config) func(net.Conn) (Session, error) {
++	return func(c net.Conn) (Session, error) { return ServerSession(c, cfg) }
++}
++
++func smuxConfig() *Config  { return &Config{Version: 2} }
++func yamuxConfig() *Config { return &Config{Type: "yamux"} }
++
++// stallConn is a session conn whose Write can be frozen, so frames handed to it
++// never reach the peer. That is the only externally visible difference between
++// a healthy send path and one the peer has stopped draining: the socket stays
++// open, the peer keeps sending, and only the writes stop completing.
++type stallConn struct {
++	net.Conn
++	mu   sync.Mutex
++	gate chan struct{}
++}
++
++func newStallConn(c net.Conn) *stallConn {
++	return &stallConn{Conn: c}
++}
++
++// block freezes further writes; unblock releases the ones already frozen.
++func (c *stallConn) block(v bool) {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++
++	if v {
++		if c.gate == nil {
++			c.gate = make(chan struct{})
++		}
++		return
++	}
++	if c.gate != nil {
++		close(c.gate)
++		c.gate = nil
++	}
++}
++
++func (c *stallConn) Write(b []byte) (int, error) {
++	c.mu.Lock()
++	gate := c.gate
++	c.mu.Unlock()
++	if gate != nil {
++		<-gate
++	}
++	return c.Conn.Write(b)
++}
++
++// stalledSession pairs a client and a server session over a stallable conn and
++// returns the client session, one open stream, and the stall switch.
++func stalledSession(t *testing.T, client, server func(net.Conn) (Session, error)) (Session, net.Conn, *stallConn) {
++	t.Helper()
++
++	p1, p2 := net.Pipe()
++	sc := newStallConn(p1)
++	srv, err := server(p2)
++	if err != nil {
++		t.Fatal("server session: ", err)
++	}
++	cli, err := client(sc)
++	if err != nil {
++		t.Fatal("client session: ", err)
++	}
++
++	stream, err := cli.GetConn()
++	if err != nil {
++		t.Fatal("open stream: ", err)
++	}
++
++	go func() {
++		for {
++			conn, err := srv.Accept()
++			if err != nil {
++				return
++			}
++			go io.Copy(io.Discard, conn)
++		}
++	}()
++
++	// Cleanups run last registered first: release the conn before closing the
++	// stream (whose FIN would otherwise wait out smux's open-close timeout on a
++	// frozen conn), and close the sessions last.
++	t.Cleanup(func() {
++		cli.Close()
++		srv.Close()
++		p2.Close()
++	})
++	t.Cleanup(func() { stream.Close() })
++	t.Cleanup(sc.unblock)
++
++	return cli, stream, sc
++}
++
++func (c *stallConn) unblock() { c.block(false) }
++
++func waitSessionClosed(t *testing.T, s Session) {
++	t.Helper()
++
++	deadline := time.Now().Add(time.Second)
++	for time.Now().Before(deadline) {
++		if s.IsClosed() {
++			return
++		}
++		time.Sleep(10 * time.Millisecond)
++	}
++	t.Fatal("session stayed open")
++}
++
++// stallConfig shortens the stall window so the tests do not have to wait out
++// the production ten seconds of silence.
++func stallConfig() *Config {
++	return &Config{Version: 2, StallWindow: 10 * time.Millisecond}
++}
++
++// A stream write that times out is the only signal a stalled send path gives:
++// the session stays open (its keepalive tracks received frames only) and every
++// later stream stalls on it. Two in a row, with no successful write in
++// between, must close the session so its owner rebuilds the tunnel.
++func TestSessionClosesAfterRepeatedWriteTimeouts(t *testing.T) {
++	cli, stream, sc := stalledSession(t, clientFor(stallConfig()), serverFor(smuxConfig()))
++	sc.block(true)
++	defer sc.block(false)
++
++	for i := 1; i <= 2; i++ {
++		if err := stream.SetWriteDeadline(time.Now().Add(100 * time.Millisecond)); err != nil {
++			t.Fatal(err)
++		}
++		_, err := stream.Write(make([]byte, 1024))
++		if err == nil {
++			t.Fatalf("write %d: expected a timeout", i)
++		}
++		if ne, ok := err.(net.Error); !ok || !ne.Timeout() {
++			t.Fatalf("write %d: err = %v, want a timeout", i, err)
++		}
++		// A session is condemned only after a window with no completed write.
++		time.Sleep(2 * stallConfig().StallWindow)
++	}
++
++	waitSessionClosed(t, cli)
++}
++
++// One timeout proves nothing on its own: a successful write in between clears
++// the strike, so only a second consecutive one condemns the session.
++func TestSessionSurvivesSingleWriteTimeout(t *testing.T) {
++	cli, stream, sc := stalledSession(t, clientFor(stallConfig()), serverFor(smuxConfig()))
++
++	sc.block(true)
++	if err := stream.SetWriteDeadline(time.Now().Add(300 * time.Millisecond)); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := stream.Write(make([]byte, 1024)); err == nil {
++		t.Fatal("expected a timeout")
++	}
++
++	sc.block(false)
++	if err := stream.SetWriteDeadline(time.Time{}); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := stream.Write([]byte("ping")); err != nil {
++		t.Fatal("write after release: ", err)
++	}
++
++	sc.block(true)
++	defer sc.block(false)
++	if err := stream.SetWriteDeadline(time.Now().Add(300 * time.Millisecond)); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := stream.Write(make([]byte, 1024)); err == nil {
++		t.Fatal("expected a second timeout")
++	}
++
++	if cli.IsClosed() {
++		t.Fatal("session closed on a single new strike")
++	}
++}
++
++// yamux reports a stalled conn as ErrConnectionWriteTimeout, and then blocks
++// the next write of that stream forever, so the error is final on its own. It
++// surfaces after yamux's own 10s connection write timeout, so this asserts the
++// reaction rather than driving a real session into it.
++func TestYamuxConnectionWriteTimeoutClosesSession(t *testing.T) {
++	closed := make(chan struct{})
++	stall := &sessionStall{close: func() error {
++		close(closed)
++		return nil
++	}}
++
++	stall.observe(yamux.ErrConnectionWriteTimeout)
++
++	select {
++	case <-closed:
++	case <-time.After(time.Second):
++		t.Fatal("session left open after a connection write timeout")
++	}
++}
++
++// A session that has one strike is not closed until the next timed-out write.
++func TestSessionStallIgnoresNonTimeoutErrors(t *testing.T) {
++	stall := &sessionStall{close: func() error {
++		t.Error("session closed on a non-timeout error")
++		return nil
++	}}
++
++	stall.observe(io.ErrClosedPipe)
++	stall.observe(errors.New("boom"))
++}
++
++// openBlockedSession returns a client session whose peer never reads, so a SYN
++// frame cannot be written and the open hangs exactly like a stalled tunnel.
++func openBlockedSession(t *testing.T, cfg *Config) Session {
++	t.Helper()
++
++	p1, p2 := net.Pipe()
++	cli, err := ClientSession(p1, cfg)
++	if err != nil {
++		t.Fatal("client session: ", err)
++	}
++	t.Cleanup(func() {
++		cli.Close()
++		p2.Close()
++	})
++	return cli
++}
++
++// A stalled open must return when the caller's context expires instead of
++// waiting out the backend's own SYN timer (smux 30s, yamux 75s).
++func TestGetConnContextHonoursContextDeadline(t *testing.T) {
++	for _, tc := range []struct {
++		name   string
++		config *Config
++	}{
++		{"smux", smuxConfig()},
++		{"yamux", yamuxConfig()},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			cli := openBlockedSession(t, tc.config)
++
++			ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
++			defer cancel()
++
++			start := time.Now()
++			_, err := cli.GetConnContext(ctx)
++			if !errors.Is(err, context.DeadlineExceeded) {
++				t.Fatalf("err = %v, want context.DeadlineExceeded", err)
++			}
++			if d := time.Since(start); d > 2*time.Second {
++				t.Fatalf("open returned after %v, want the context deadline", d)
++			}
++		})
++	}
++}
++
++// With no context deadline the configured open timeout is the backstop.
++func TestGetConnContextUsesOpenTimeout(t *testing.T) {
++	for _, tc := range []struct {
++		name   string
++		config *Config
++	}{
++		{"smux", &Config{Version: 2, OpenTimeout: 300 * time.Millisecond}},
++		{"yamux", &Config{Type: "yamux", OpenTimeout: 300 * time.Millisecond}},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			cli := openBlockedSession(t, tc.config)
++
++			start := time.Now()
++			_, err := cli.GetConnContext(context.Background())
++			if !errors.Is(err, ErrOpenTimeout) {
++				t.Fatalf("err = %v, want ErrOpenTimeout", err)
++			}
++			if d := time.Since(start); d > 2*time.Second {
++				t.Fatalf("open returned after %v, want the open timeout", d)
++			}
++		})
++	}
++}
++
++// A healthy session still opens a usable stream.
++func TestGetConnStillOpensOnHealthySession(t *testing.T) {
++	for _, tc := range []struct {
++		name   string
++		config *Config
++	}{
++		{"smux", smuxConfig()},
++		{"yamux", yamuxConfig()},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			cli, _, _ := stalledSession(t, clientFor(tc.config), serverFor(tc.config))
++
++			conn, err := cli.GetConnContext(context.Background())
++			if err != nil {
++				t.Fatal("open: ", err)
++			}
++			defer conn.Close()
++
++			if _, err := conn.Write([]byte("ping")); err != nil {
++				t.Fatal("write: ", err)
++			}
++		})
++	}
++}
++
++// Two strikes are not enough while the session is still busy: a peer that
++// consumes slowly produces write timeouts on one stream while others complete,
++// and closing the session there would reset every stream multiplexed on it.
++func TestSessionStallRequiresSilence(t *testing.T) {
++	closed := make(chan struct{})
++	stall := newSessionStall(time.Hour, func() error {
++		close(closed)
++		return nil
++	})
++
++	stall.observe(timeoutErr{})
++	stall.observe(timeoutErr{})
++
++	select {
++	case <-closed:
++		t.Fatal("busy session closed")
++	case <-time.After(50 * time.Millisecond):
++	}
++
++	// The same strikes do condemn a session that has been silent for the
++	// whole window.
++	stall = newSessionStall(time.Nanosecond, func() error {
++		close(closed)
++		return nil
++	})
++	stall.observe(timeoutErr{})
++	stall.observe(timeoutErr{})
++
++	select {
++	case <-closed:
++	case <-time.After(time.Second):
++		t.Fatal("silent session not closed")
++	}
++}
++
++// timeoutErr is a net.Error with Timeout() true, as the backends report a
++// stream write that missed its deadline.
++type timeoutErr struct{}
++
++func (timeoutErr) Error() string   { return "timeout" }
++func (timeoutErr) Timeout() bool   { return true }
++func (timeoutErr) Temporary() bool { return true }

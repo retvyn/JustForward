@@ -1,0 +1,205 @@
+diff --git a/internal/util/relay/conn.go b/internal/util/relay/conn.go
+index 224e22c..254a61b 100644
+--- a/internal/util/relay/conn.go
++++ b/internal/util/relay/conn.go
+@@ -1,10 +1,15 @@
+ package relay
+ 
+ import (
++	"encoding/binary"
++	"fmt"
++	"io"
++	"math"
+ 	"net"
+ 	"strconv"
+ 	"sync"
+ 
++	"github.com/go-gost/core/common/bufpool"
+ 	"github.com/go-gost/gosocks5"
+ 	"github.com/go-gost/relay"
+ )
+@@ -36,12 +41,10 @@ func StatusText(code uint8) string {
+ // datagrams. One such conn is shared by every endpoint multiplexed over a
+ // reverse tunnel, so several handlers write to the same stream concurrently.
+ //
+-// A frame is not written atomically: UDPDatagram.WriteTo issues three separate
+-// Write calls (RSV/FRAG, address, payload). Each Write is concurrency-safe on
+-// its own, but without serialization the frames interleave between those calls,
+-// corrupting datagrams and leaving half a header in the stream — which the far
+-// end reads as io.ErrUnexpectedEOF and answers by tearing down and rebinding
+-// the whole tunnel. wmu makes one whole frame exclusive.
++// Each datagram frame (RSV/FRAG, SOCKS5 address, payload) is assembled in a
++// pooled buffer and written in a single Write call under wmu (looping only on
++// partial writes), preventing concurrent interleaving (gost#911) and avoiding
++// 3 separate TLS records / WS frames / mux frames per UDP packet (gost#858).
+ type udpTunConn struct {
+ 	net.Conn
+ 	taddr net.Addr
+@@ -113,29 +116,54 @@ func (c *udpTunConn) Read(b []byte) (n int, err error) {
+ }
+ 
+ func (c *udpTunConn) WriteTo(b []byte, addr net.Addr) (n int, err error) {
++	if len(b) > math.MaxUint16 {
++		return 0, fmt.Errorf("udp datagram too large: %d", len(b))
++	}
+ 	socksAddr := gosocks5.Addr{}
+ 	if err = socksAddr.ParseFrom(addr.String()); err != nil {
+-		return
++		return 0, err
+ 	}
+ 
+-	header := gosocks5.UDPHeader{
+-		Addr: &socksAddr,
++	addrLen := socksAddr.Length()
++	if socksAddr.Type == gosocks5.AddrDomain && len(socksAddr.Host) > 255 {
++		return 0, fmt.Errorf("udp target domain too long: %d", len(socksAddr.Host))
+ 	}
+-	dgram := gosocks5.UDPDatagram{
+-		Header: &header,
+-		Data:   b,
++	frameLen := 3 + addrLen + len(b)
++	buf := bufpool.Get(frameLen)
++	defer bufpool.Put(buf)
++
++	binary.BigEndian.PutUint16(buf[:2], uint16(len(b)))
++	buf[2] = 0xff // UDP tun relay flag, used by shadowsocks
++	encodedLen, err := socksAddr.Encode(buf[3:])
++	if err != nil {
++		return 0, err
+ 	}
+-	dgram.Header.Rsv = uint16(len(dgram.Data))
+-	dgram.Header.Frag = 0xff // UDP tun relay flag, used by shadowsocks
++	total := 3 + encodedLen + copy(buf[3+encodedLen:], b)
+ 
+-	// Hold the write lock for the whole frame, not just for the writes the
+-	// datagram happens to make.
++	// Hold the write lock for the whole frame and emit it in a single Write
++	// (looping only on partial writes) so TLS/WS/mux transports emit one
++	// record/frame per UDP datagram instead of three.
+ 	c.wmu.Lock()
+-	_, err = dgram.WriteTo(c.Conn)
++	err = writeFull(c.Conn, buf[:total])
+ 	c.wmu.Unlock()
+-	n = len(b)
++	if err != nil {
++		return 0, err
++	}
++	return len(b), nil
++}
+ 
+-	return
++func writeFull(w io.Writer, b []byte) error {
++	for len(b) > 0 {
++		n, err := w.Write(b)
++		if err != nil {
++			return err
++		}
++		if n <= 0 {
++			return io.ErrShortWrite
++		}
++		b = b[n:]
++	}
++	return nil
+ }
+ 
+ func (c *udpTunConn) Write(b []byte) (n int, err error) {
+diff --git a/internal/util/socks/conn.go b/internal/util/socks/conn.go
+index 40b42d3..80f6a65 100644
+--- a/internal/util/socks/conn.go
++++ b/internal/util/socks/conn.go
+@@ -2,6 +2,10 @@ package socks
+ 
+ import (
+ 	"bytes"
++	"encoding/binary"
++	"fmt"
++	"io"
++	"math"
+ 	"net"
+ 	"strconv"
+ 	"sync"
+@@ -14,12 +18,10 @@ import (
+ // datagrams. One such conn is shared by every endpoint multiplexed over a
+ // reverse tunnel, so several handlers write to the same stream concurrently.
+ //
+-// A frame is not written atomically: UDPDatagram.WriteTo issues three separate
+-// Write calls (RSV/FRAG, address, payload). Each Write is concurrency-safe on
+-// its own, but without serialization the frames interleave between those calls,
+-// corrupting datagrams and leaving half a header in the stream — which the far
+-// end reads as io.ErrUnexpectedEOF and answers by tearing down and rebinding
+-// the whole tunnel. wmu makes one whole frame exclusive.
++// Each datagram frame (RSV/FRAG, SOCKS5 address, payload) is assembled in a
++// pooled buffer and written in a single Write call under wmu (looping only on
++// partial writes), preventing concurrent interleaving (gost#911) and avoiding
++// 3 separate TLS records / WS frames / mux frames per UDP packet (gost#858).
+ type udpTunConn struct {
+ 	net.Conn
+ 	taddr net.Addr
+@@ -78,29 +80,54 @@ func (c *udpTunConn) Read(b []byte) (n int, err error) {
+ }
+ 
+ func (c *udpTunConn) WriteTo(b []byte, addr net.Addr) (n int, err error) {
++	if len(b) > math.MaxUint16 {
++		return 0, fmt.Errorf("udp datagram too large: %d", len(b))
++	}
+ 	socksAddr := gosocks5.Addr{}
+ 	if err = socksAddr.ParseFrom(addr.String()); err != nil {
+-		return
++		return 0, err
+ 	}
+ 
+-	header := gosocks5.UDPHeader{
+-		Addr: &socksAddr,
++	addrLen := socksAddr.Length()
++	if socksAddr.Type == gosocks5.AddrDomain && len(socksAddr.Host) > 255 {
++		return 0, fmt.Errorf("udp target domain too long: %d", len(socksAddr.Host))
+ 	}
+-	dgram := gosocks5.UDPDatagram{
+-		Header: &header,
+-		Data:   b,
++	frameLen := 3 + addrLen + len(b)
++	buf := bufpool.Get(frameLen)
++	defer bufpool.Put(buf)
++
++	binary.BigEndian.PutUint16(buf[:2], uint16(len(b)))
++	buf[2] = 0xff // UDP tun relay flag, used by shadowsocks
++	encodedLen, err := socksAddr.Encode(buf[3:])
++	if err != nil {
++		return 0, err
+ 	}
+-	dgram.Header.Rsv = uint16(len(dgram.Data))
+-	dgram.Header.Frag = 0xff // UDP tun relay flag, used by shadowsocks
++	total := 3 + encodedLen + copy(buf[3+encodedLen:], b)
+ 
+-	// Hold the write lock for the whole frame, not just for the writes the
+-	// datagram happens to make.
++	// Hold the write lock for the whole frame and emit it in a single Write
++	// (looping only on partial writes) so TLS/WS/mux transports emit one
++	// record/frame per UDP datagram instead of three.
+ 	c.wmu.Lock()
+-	_, err = dgram.WriteTo(c.Conn)
++	err = writeFull(c.Conn, buf[:total])
+ 	c.wmu.Unlock()
+-	n = len(b)
++	if err != nil {
++		return 0, err
++	}
++	return len(b), nil
++}
+ 
+-	return
++func writeFull(w io.Writer, b []byte) error {
++	for len(b) > 0 {
++		n, err := w.Write(b)
++		if err != nil {
++			return err
++		}
++		if n <= 0 {
++			return io.ErrShortWrite
++		}
++		b = b[n:]
++	}
++	return nil
+ }
+ 
+ func (c *udpTunConn) Write(b []byte) (n int, err error) {

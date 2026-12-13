@@ -1,0 +1,27 @@
+diff --git a/internal/net/pipe.go b/internal/net/pipe.go
+index adaea0a..40253d8 100644
+--- a/internal/net/pipe.go
++++ b/internal/net/pipe.go
+@@ -9,10 +9,9 @@ import (
+ 	xio "github.com/go-gost/x/internal/io"
+ )
+ 
+-const (
+-	// tcpWaitTimeout implements a TCP half-close timeout.
+-	tcpWaitTimeout = 10 * time.Second
+-)
++// tcpWaitTimeout implements a TCP half-close timeout. It is a variable so
++// that tests can shorten it.
++var tcpWaitTimeout = 10 * time.Second
+ 
+ // PipeOption configures the behaviour of Pipe.
+ type PipeOption func(*pipeOptions)
+@@ -91,7 +90,7 @@ func pipeHalf(ctx context.Context, src, dst io.ReadWriteCloser, readTimeout time
+ 		halfClose(src, dst)
+ 	}()
+ 
+-	buf := bufpool.Get(bufferSize / 2)
++	buf := bufpool.Get(bufferSize)
+ 	defer bufpool.Put(buf)
+ 
+ 	// 创建带超时的读取器

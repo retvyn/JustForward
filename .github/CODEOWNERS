@@ -1,0 +1,12 @@
+# High-blast-radius paths requiring explicit security, contract, or rollback review
+/scripts/runtime-patches/    @retvyn
+/scripts/realm-patches/      @retvyn
+/scripts/install-agent.sh    @retvyn
+/scripts/docker-entrypoint.sh @retvyn
+/server/agentCrypto.ts       @retvyn
+/server/agentAuthChallenge.ts @retvyn
+/server/dbSchema.ts          @retvyn
+/drizzle/schema.ts           @retvyn
+/agent/upgrade.go            @retvyn
+/dataplane/src/sys.rs        @retvyn
+/formal/                     @retvyn

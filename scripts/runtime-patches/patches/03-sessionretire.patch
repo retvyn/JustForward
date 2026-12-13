@@ -1,0 +1,967 @@
+--- a/api/config_chain.go
++++ b/api/config_chain.go
+@@ -203,10 +203,8 @@
+ 		writeError(ctx, NewError(http.StatusInternalServerError, ErrCodeFailed, fmt.Sprintf("create chain %s failed: %s", name, err.Error())))
+ 		return
+ 	}
+-
+-	registry.ChainRegistry().Unregister(name)
+ 
+-	if err := registry.ChainRegistry().Register(name, v); err != nil {
++	if err := registry.ReplaceChain(name, v); err != nil {
+ 		writeError(ctx, NewError(http.StatusBadRequest, ErrCodeDup, fmt.Sprintf("chain %s already exists", name)))
+ 		return
+ 	}
+--- a/chain/chain.go
++++ b/chain/chain.go
+@@ -30,6 +30,7 @@
+ 
+ import (
+ 	"context"
++	"errors"
+ 	"io"
+ 	"time"
+ 
+@@ -70,11 +71,12 @@
+ }
+ 
+ type Chain struct {
+-	name     string
+-	hops     []hop.Hop
+-	marker   selector.Marker
+-	metadata metadata.Metadata
+-	logger   logger.Logger
++	name      string
++	hops      []hop.Hop
++	ownedHops []hop.Hop
++	marker    selector.Marker
++	metadata  metadata.Metadata
++	logger    logger.Logger
+ }
+ 
+ // NewChain creates a new Chain with the given name and options.
+@@ -96,8 +98,15 @@
+ 
+ // AddHop appends a hop to the chain. Hops are traversed in order during
+ // route construction.
+-func (c *Chain) AddHop(hop hop.Hop) {
++func (c *Chain) AddHop(hop hop.Hop, owned ...bool) {
+ 	c.hops = append(c.hops, hop)
++	isOwned := true
++	if len(owned) > 0 {
++		isOwned = owned[0]
++	}
++	if isOwned {
++		c.ownedHops = append(c.ownedHops, hop)
++	}
+ }
+ 
+ // Metadata returns the chain's metadata.
+@@ -115,15 +124,35 @@
+ 	return c.name
+ }
+ 
++// Retire gracefully drains resources owned by a chain that has been replaced.
++func (c *Chain) Retire() {
++	if c == nil {
++		return
++	}
++	for _, h := range c.ownedHops {
++		if retirer, ok := h.(interface{ Retire() }); ok {
++			retirer.Retire()
++			continue
++		}
++		if closer, ok := h.(io.Closer); ok {
++			_ = closer.Close()
++		}
++	}
++}
++
+ // Close stops all probe goroutines by cascading to each hop's Close,
+ // which in turn cascades to node.Close() for every node.
+ func (c *Chain) Close() error {
+-	for _, h := range c.hops {
++	if c == nil {
++		return nil
++	}
++	var errs []error
++	for _, h := range c.ownedHops {
+ 		if closer, ok := h.(io.Closer); ok {
+-			closer.Close()
++			errs = append(errs, closer.Close())
+ 		}
+ 	}
+-	return nil
++	return errors.Join(errs...)
+ }
+ 
+ // Route builds a route by selecting one node from each hop. If a node
+--- a/chain/transport.go
++++ b/chain/transport.go
+@@ -2,6 +2,8 @@
+ 
+ import (
+ 	"context"
++	"errors"
++	"io"
+ 	"net"
+ 
+ 	"github.com/go-gost/core/chain"
+@@ -111,3 +113,32 @@
+ 	*tr2 = *tr
+ 	return tr2
+ }
++
++// Retire prevents long-lived dialer sessions owned by an obsolete chain from
++// accepting new streams while allowing existing streams to drain.
++func (tr *Transport) Retire() {
++	if tr == nil {
++		return
++	}
++	if retirer, ok := tr.dialer.(interface{ Retire() }); ok {
++		retirer.Retire()
++	}
++	if retirer, ok := tr.connector.(interface{ Retire() }); ok {
++		retirer.Retire()
++	}
++}
++
++// Close immediately releases transport-owned dialer and connector resources.
++func (tr *Transport) Close() error {
++	if tr == nil {
++		return nil
++	}
++	var errs []error
++	if closer, ok := tr.dialer.(io.Closer); ok {
++		errs = append(errs, closer.Close())
++	}
++	if closer, ok := tr.connector.(io.Closer); ok {
++		errs = append(errs, closer.Close())
++	}
++	return errors.Join(errs...)
++}
+--- a/config/parsing/chain/parse.go
++++ b/config/parsing/chain/parse.go
+@@ -42,16 +42,18 @@
+ 
+ 		var hop hop.Hop
+ 		var err error
++		owned := false
+ 
+ 		if ch.Nodes != nil || ch.Plugin != nil {
+ 			if hop, err = hop_parser.ParseHop(ch, log); err != nil {
+ 				return nil, err
+ 			}
++			owned = true
+ 		} else {
+ 			hop = registry.HopRegistry().Get(ch.Name)
+ 		}
+ 		if hop != nil {
+-			c.AddHop(hop)
++			c.AddHop(hop, owned)
+ 		}
+ 	}
+ 
+--- a/internal/util/mux/mux.go
++++ b/internal/util/mux/mux.go
+@@ -53,6 +53,7 @@
+ 	Accept() (net.Conn, error)
+ 	Close() error
+ 	IsClosed() bool
++	NumStreams() int
+ }
+ 
+ func muxType(cfg *Config) string {
+@@ -171,6 +172,13 @@
+ 	return session.session.IsClosed()
+ }
+ 
++func (session *smuxSession) NumStreams() int {
++	if session == nil || session.session == nil {
++		return 0
++	}
++	return session.session.NumStreams()
++}
++
+ type streamConn struct {
+ 	net.Conn
+ 	stream *smux.Stream
+@@ -296,6 +304,13 @@
+ 	return session.session.IsClosed()
+ }
+ 
++func (session *yamuxSession) NumStreams() int {
++	if session == nil || session.session == nil {
++		return 0
++	}
++	return session.session.NumStreams()
++}
++
+ type yamuxStreamConn struct {
+ 	net.Conn
+ 	stream net.Conn
+--- a/dialer/mtcp/conn.go
++++ b/dialer/mtcp/conn.go
+@@ -2,11 +2,31 @@
+ 
+ import (
+ 	"net"
++	"sync"
+ 
+ 	"github.com/go-gost/x/internal/util/mux"
+ )
+ 
++type sharedMuxConn struct {
++	net.Conn
++}
++
++func (sharedMuxConn) Close() error {
++	return nil
++}
++
++func unwrapSharedMuxConn(conn net.Conn) (net.Conn, bool) {
++	if shared, ok := conn.(sharedMuxConn); ok {
++		return shared.Conn, true
++	}
++	if shared, ok := conn.(*sharedMuxConn); ok && shared != nil {
++		return shared.Conn, true
++	}
++	return conn, false
++}
++
+ type muxSession struct {
++	mu      sync.Mutex
+ 	conn    net.Conn
+ 	session mux.Session
+ }
+@@ -20,15 +40,46 @@
+ }
+ 
+ func (session *muxSession) Close() error {
+-	if session.session == nil {
++	if session == nil {
+ 		return nil
+ 	}
+-	return session.session.Close()
++	session.mu.Lock()
++	s := session.session
++	if s == nil {
++		conn := session.conn
++		session.conn = nil
++		session.mu.Unlock()
++		if conn != nil {
++			return conn.Close()
++		}
++		return nil
++	}
++	session.mu.Unlock()
++	return s.Close()
+ }
+ 
+ func (session *muxSession) IsClosed() bool {
+-	if session.session == nil {
++	if session == nil {
+ 		return true
+ 	}
+-	return session.session.IsClosed()
++	session.mu.Lock()
++	s := session.session
++	session.mu.Unlock()
++	if s == nil {
++		return true
++	}
++	return s.IsClosed()
+ }
++
++func (session *muxSession) NumStreams() int {
++	if session == nil {
++		return 0
++	}
++	session.mu.Lock()
++	s := session.session
++	session.mu.Unlock()
++	if s == nil {
++		return 0
++	}
++	return s.NumStreams()
++}
+--- a/dialer/mtcp/dialer.go
++++ b/dialer/mtcp/dialer.go
+@@ -2,6 +2,7 @@
+ 
+ import (
+ 	"context"
++	"errors"
+ 	"net"
+ 	"sync"
+ 	"time"
+@@ -13,6 +14,7 @@
+ 	xnet "github.com/go-gost/x/internal/net"
+ 	"github.com/go-gost/x/internal/net/proxyproto"
+ 	"github.com/go-gost/x/internal/util/mux"
++	"github.com/go-gost/x/internal/util/sessionretire"
+ 	"github.com/go-gost/x/registry"
+ )
+ 
+@@ -23,6 +25,7 @@
+ type mtcpDialer struct {
+ 	sessions     map[string]*muxSession
+ 	sessionMutex sync.Mutex
++	retired      bool
+ 	logger       logger.Logger
+ 	md           metadata
+ 	options      dialer.Options
+@@ -57,6 +60,9 @@
+ func (d *mtcpDialer) Dial(ctx context.Context, addr string, opts ...dialer.DialOption) (conn net.Conn, err error) {
+ 	d.sessionMutex.Lock()
+ 	defer d.sessionMutex.Unlock()
++	if d.retired {
++		return nil, net.ErrClosed
++	}
+ 
+ 	session, ok := d.sessions[addr]
+ 	if session != nil && session.IsClosed() {
+@@ -103,6 +109,9 @@
+ 		d.sessions[addr] = session
+ 	}
+ 
++	if session.session != nil {
++		return sharedMuxConn{Conn: session.conn}, err
++	}
+ 	return session.conn, err
+ }
+ 
+@@ -113,16 +122,28 @@
+ 		option(opts)
+ 	}
+ 
++	baseConn, isShared := unwrapSharedMuxConn(conn)
++
+ 	d.sessionMutex.Lock()
+ 	defer d.sessionMutex.Unlock()
++	if d.retired {
++		if !isShared && baseConn != nil {
++			baseConn.Close()
++		}
++		return nil, net.ErrClosed
++	}
+ 
+-	if d.md.handshakeTimeout > 0 {
+-		conn.SetDeadline(time.Now().Add(d.md.handshakeTimeout))
+-		defer conn.SetDeadline(time.Time{})
++	if !isShared && d.md.handshakeTimeout > 0 {
++		baseConn.SetDeadline(time.Now().Add(d.md.handshakeTimeout))
++		defer baseConn.SetDeadline(time.Time{})
+ 	}
+ 
+ 	session, ok := d.sessions[opts.Addr]
+-	if session != nil && session.conn != conn {
++	if isShared {
++		if !ok || session == nil || session.session == nil || session.conn != baseConn {
++			return nil, net.ErrClosed
++		}
++	} else if session != nil && session.conn != baseConn {
+ 		// Another Dial registered a conn of its own while this one waited
+ 		// for the lock. If it has become a live session, use that and drop
+ 		// this conn; otherwise build the session on this conn, and the other
+@@ -130,15 +151,15 @@
+ 		if session.IsClosed() {
+ 			ok = false
+ 		} else {
+-			conn.Close()
++			baseConn.Close()
+ 		}
+ 	}
+ 
+ 	if !ok || session.session == nil {
+-		s, err := d.initSession(ctx, conn)
++		s, err := d.initSession(ctx, baseConn)
+ 		if err != nil {
+ 			d.logger.Error(err)
+-			conn.Close()
++			baseConn.Close()
+ 			delete(d.sessions, opts.Addr)
+ 			return nil, err
+ 		}
+@@ -163,3 +184,34 @@
+ 	}
+ 	return &muxSession{conn: conn, session: session}, nil
+ }
++
++func (d *mtcpDialer) Retire() {
++	for _, session := range d.detachSessions() {
++		sessionretire.Gracefully(session)
++	}
++}
++
++func (d *mtcpDialer) Close() error {
++	var errs []error
++	for _, session := range d.detachSessions() {
++		errs = append(errs, session.Close())
++	}
++	return errors.Join(errs...)
++}
++
++func (d *mtcpDialer) detachSessions() []*muxSession {
++	if d == nil {
++		return nil
++	}
++	d.sessionMutex.Lock()
++	d.retired = true
++	sessions := make([]*muxSession, 0, len(d.sessions))
++	for _, session := range d.sessions {
++		if session != nil {
++			sessions = append(sessions, session)
++		}
++	}
++	d.sessions = make(map[string]*muxSession)
++	d.sessionMutex.Unlock()
++	return sessions
++}
+--- a/dialer/mtls/conn.go
++++ b/dialer/mtls/conn.go
+@@ -2,11 +2,31 @@
+ 
+ import (
+ 	"net"
++	"sync"
+ 
+ 	"github.com/go-gost/x/internal/util/mux"
+ )
+ 
++type sharedMuxConn struct {
++	net.Conn
++}
++
++func (sharedMuxConn) Close() error {
++	return nil
++}
++
++func unwrapSharedMuxConn(conn net.Conn) (net.Conn, bool) {
++	if shared, ok := conn.(sharedMuxConn); ok {
++		return shared.Conn, true
++	}
++	if shared, ok := conn.(*sharedMuxConn); ok && shared != nil {
++		return shared.Conn, true
++	}
++	return conn, false
++}
++
+ type muxSession struct {
++	mu      sync.Mutex
+ 	conn    net.Conn
+ 	session mux.Session
+ }
+@@ -20,15 +40,46 @@
+ }
+ 
+ func (session *muxSession) Close() error {
+-	if session.session == nil {
++	if session == nil {
+ 		return nil
+ 	}
+-	return session.session.Close()
++	session.mu.Lock()
++	s := session.session
++	if s == nil {
++		conn := session.conn
++		session.conn = nil
++		session.mu.Unlock()
++		if conn != nil {
++			return conn.Close()
++		}
++		return nil
++	}
++	session.mu.Unlock()
++	return s.Close()
+ }
+ 
+ func (session *muxSession) IsClosed() bool {
+-	if session.session == nil {
++	if session == nil {
+ 		return true
+ 	}
+-	return session.session.IsClosed()
++	session.mu.Lock()
++	s := session.session
++	session.mu.Unlock()
++	if s == nil {
++		return true
++	}
++	return s.IsClosed()
+ }
++
++func (session *muxSession) NumStreams() int {
++	if session == nil {
++		return 0
++	}
++	session.mu.Lock()
++	s := session.session
++	session.mu.Unlock()
++	if s == nil {
++		return 0
++	}
++	return s.NumStreams()
++}
+--- a/dialer/mtls/dialer.go
++++ b/dialer/mtls/dialer.go
+@@ -3,6 +3,7 @@
+ import (
+ 	"context"
+ 	"crypto/tls"
++	"errors"
+ 	"net"
+ 	"sync"
+ 	"time"
+@@ -14,6 +15,7 @@
+ 	xnet "github.com/go-gost/x/internal/net"
+ 	"github.com/go-gost/x/internal/net/proxyproto"
+ 	"github.com/go-gost/x/internal/util/mux"
++	"github.com/go-gost/x/internal/util/sessionretire"
+ 	"github.com/go-gost/x/registry"
+ )
+ 
+@@ -24,6 +26,7 @@
+ type mtlsDialer struct {
+ 	sessions     map[string]*muxSession
+ 	sessionMutex sync.Mutex
++	retired      bool
+ 	logger       logger.Logger
+ 	md           metadata
+ 	options      dialer.Options
+@@ -58,6 +61,9 @@
+ func (d *mtlsDialer) Dial(ctx context.Context, addr string, opts ...dialer.DialOption) (conn net.Conn, err error) {
+ 	d.sessionMutex.Lock()
+ 	defer d.sessionMutex.Unlock()
++	if d.retired {
++		return nil, net.ErrClosed
++	}
+ 
+ 	session, ok := d.sessions[addr]
+ 	if session != nil && session.IsClosed() {
+@@ -104,6 +110,9 @@
+ 		d.sessions[addr] = session
+ 	}
+ 
++	if session.session != nil {
++		return sharedMuxConn{Conn: session.conn}, err
++	}
+ 	return session.conn, err
+ }
+ 
+@@ -114,16 +123,28 @@
+ 		option(opts)
+ 	}
+ 
++	baseConn, isShared := unwrapSharedMuxConn(conn)
++
+ 	d.sessionMutex.Lock()
+ 	defer d.sessionMutex.Unlock()
++	if d.retired {
++		if !isShared && baseConn != nil {
++			baseConn.Close()
++		}
++		return nil, net.ErrClosed
++	}
+ 
+-	if d.md.handshakeTimeout > 0 {
+-		conn.SetDeadline(time.Now().Add(d.md.handshakeTimeout))
+-		defer conn.SetDeadline(time.Time{})
++	if !isShared && d.md.handshakeTimeout > 0 {
++		baseConn.SetDeadline(time.Now().Add(d.md.handshakeTimeout))
++		defer baseConn.SetDeadline(time.Time{})
+ 	}
+ 
+ 	session, ok := d.sessions[opts.Addr]
+-	if session != nil && session.conn != conn {
++	if isShared {
++		if !ok || session == nil || session.session == nil || session.conn != baseConn {
++			return nil, net.ErrClosed
++		}
++	} else if session != nil && session.conn != baseConn {
+ 		// Another Dial registered a conn of its own while this one waited
+ 		// for the lock. If it has become a live session, use that and drop
+ 		// this conn; otherwise build the session on this conn, and the other
+@@ -131,15 +152,15 @@
+ 		if session.IsClosed() {
+ 			ok = false
+ 		} else {
+-			conn.Close()
++			baseConn.Close()
+ 		}
+ 	}
+ 
+ 	if !ok || session.session == nil {
+-		s, err := d.initSession(ctx, conn)
++		s, err := d.initSession(ctx, baseConn)
+ 		if err != nil {
+ 			d.logger.Error(err)
+-			conn.Close()
++			baseConn.Close()
+ 			delete(d.sessions, opts.Addr)
+ 			return nil, err
+ 		}
+@@ -182,3 +203,34 @@
+ 	}
+ 	return &muxSession{conn: conn, session: session}, nil
+ }
++
++func (d *mtlsDialer) Retire() {
++	for _, session := range d.detachSessions() {
++		sessionretire.Gracefully(session)
++	}
++}
++
++func (d *mtlsDialer) Close() error {
++	var errs []error
++	for _, session := range d.detachSessions() {
++		errs = append(errs, session.Close())
++	}
++	return errors.Join(errs...)
++}
++
++func (d *mtlsDialer) detachSessions() []*muxSession {
++	if d == nil {
++		return nil
++	}
++	d.sessionMutex.Lock()
++	d.retired = true
++	sessions := make([]*muxSession, 0, len(d.sessions))
++	for _, session := range d.sessions {
++		if session != nil {
++			sessions = append(sessions, session)
++		}
++	}
++	d.sessions = make(map[string]*muxSession)
++	d.sessionMutex.Unlock()
++	return sessions
++}
+--- a/dialer/mws/conn.go
++++ b/dialer/mws/conn.go
+@@ -2,11 +2,31 @@
+ 
+ import (
+ 	"net"
++	"sync"
+ 
+ 	"github.com/go-gost/x/internal/util/mux"
+ )
+ 
++type sharedMuxConn struct {
++	net.Conn
++}
++
++func (sharedMuxConn) Close() error {
++	return nil
++}
++
++func unwrapSharedMuxConn(conn net.Conn) (net.Conn, bool) {
++	if shared, ok := conn.(sharedMuxConn); ok {
++		return shared.Conn, true
++	}
++	if shared, ok := conn.(*sharedMuxConn); ok && shared != nil {
++		return shared.Conn, true
++	}
++	return conn, false
++}
++
+ type muxSession struct {
++	mu      sync.Mutex
+ 	conn    net.Conn
+ 	session mux.Session
+ }
+@@ -20,15 +40,46 @@
+ }
+ 
+ func (session *muxSession) Close() error {
+-	if session.session == nil {
++	if session == nil {
+ 		return nil
+ 	}
+-	return session.session.Close()
++	session.mu.Lock()
++	s := session.session
++	if s == nil {
++		conn := session.conn
++		session.conn = nil
++		session.mu.Unlock()
++		if conn != nil {
++			return conn.Close()
++		}
++		return nil
++	}
++	session.mu.Unlock()
++	return s.Close()
+ }
+ 
+ func (session *muxSession) IsClosed() bool {
+-	if session.session == nil {
++	if session == nil {
+ 		return true
+ 	}
+-	return session.session.IsClosed()
++	session.mu.Lock()
++	s := session.session
++	session.mu.Unlock()
++	if s == nil {
++		return true
++	}
++	return s.IsClosed()
+ }
++
++func (session *muxSession) NumStreams() int {
++	if session == nil {
++		return 0
++	}
++	session.mu.Lock()
++	s := session.session
++	session.mu.Unlock()
++	if s == nil {
++		return 0
++	}
++	return s.NumStreams()
++}
+--- a/dialer/mws/dialer.go
++++ b/dialer/mws/dialer.go
+@@ -2,6 +2,7 @@
+ 
+ import (
+ 	"context"
++	"errors"
+ 	"net"
+ 	"net/url"
+ 	"sync"
+@@ -14,6 +15,7 @@
+ 	xnet "github.com/go-gost/x/internal/net"
+ 	"github.com/go-gost/x/internal/net/proxyproto"
+ 	"github.com/go-gost/x/internal/util/mux"
++	"github.com/go-gost/x/internal/util/sessionretire"
+ 	ws_util "github.com/go-gost/x/internal/util/ws"
+ 	"github.com/go-gost/x/registry"
+ 	"github.com/gorilla/websocket"
+@@ -27,6 +29,7 @@
+ type mwsDialer struct {
+ 	sessions     map[string]*muxSession
+ 	sessionMutex sync.Mutex
++	retired      bool
+ 	tlsEnabled   bool
+ 	md           metadata
+ 	options      dialer.Options
+@@ -75,6 +78,9 @@
+ func (d *mwsDialer) Dial(ctx context.Context, addr string, opts ...dialer.DialOption) (conn net.Conn, err error) {
+ 	d.sessionMutex.Lock()
+ 	defer d.sessionMutex.Unlock()
++	if d.retired {
++		return nil, net.ErrClosed
++	}
+ 
+ 	session, ok := d.sessions[addr]
+ 	if session != nil && session.IsClosed() {
+@@ -121,6 +127,9 @@
+ 		d.sessions[addr] = session
+ 	}
+ 
++	if session.session != nil {
++		return sharedMuxConn{Conn: session.conn}, err
++	}
+ 	return session.conn, err
+ }
+ 
+@@ -136,11 +145,23 @@
+ 		"remote": conn.RemoteAddr().String(),
+ 	})
+ 
++	baseConn, isShared := unwrapSharedMuxConn(conn)
++
+ 	d.sessionMutex.Lock()
+ 	defer d.sessionMutex.Unlock()
++	if d.retired {
++		if !isShared && baseConn != nil {
++			baseConn.Close()
++		}
++		return nil, net.ErrClosed
++	}
+ 
+ 	session, ok := d.sessions[opts.Addr]
+-	if session != nil && session.conn != conn {
++	if isShared {
++		if !ok || session == nil || session.session == nil || session.conn != baseConn {
++			return nil, net.ErrClosed
++		}
++	} else if session != nil && session.conn != baseConn {
+ 		// Another Dial registered a conn of its own while this one waited
+ 		// for the lock. If it has become a live session, use that and drop
+ 		// this conn; otherwise build the session on this conn, and the other
+@@ -148,7 +169,7 @@
+ 		if session.IsClosed() {
+ 			ok = false
+ 		} else {
+-			conn.Close()
++			baseConn.Close()
+ 		}
+ 	}
+ 
+@@ -157,10 +178,10 @@
+ 		if host == "" {
+ 			host = opts.Addr
+ 		}
+-		s, err := d.initSession(ctx, host, conn, log, opts.Addr)
++		s, err := d.initSession(ctx, host, baseConn, log, opts.Addr)
+ 		if err != nil {
+ 			log.Error(err)
+-			conn.Close()
++			baseConn.Close()
+ 			delete(d.sessions, opts.Addr)
+ 			return nil, err
+ 		}
+@@ -263,5 +284,36 @@
+ 			return
+ 		}
+ 		conn.SetWriteDeadline(time.Time{})
++	}
++}
++
++func (d *mwsDialer) Retire() {
++	for _, session := range d.detachSessions() {
++		sessionretire.Gracefully(session)
+ 	}
+ }
++
++func (d *mwsDialer) Close() error {
++	var errs []error
++	for _, session := range d.detachSessions() {
++		errs = append(errs, session.Close())
++	}
++	return errors.Join(errs...)
++}
++
++func (d *mwsDialer) detachSessions() []*muxSession {
++	if d == nil {
++		return nil
++	}
++	d.sessionMutex.Lock()
++	d.retired = true
++	sessions := make([]*muxSession, 0, len(d.sessions))
++	for _, session := range d.sessions {
++		if session != nil {
++			sessions = append(sessions, session)
++		}
++	}
++	d.sessions = make(map[string]*muxSession)
++	d.sessionMutex.Unlock()
++	return sessions
++}
+--- a/hop/hop.go
++++ b/hop/hop.go
+@@ -127,6 +127,7 @@
+ 	logger     logger.Logger
+ 	mu         sync.RWMutex
+ 	cancelFunc context.CancelFunc
++	stopOnce   sync.Once
+ }
+ 
+ // NewHop creates a new hop with the given options and starts periodic reloading.
+@@ -506,21 +507,57 @@
+ 	return nodes, errors.Join(errs...)
+ }
+ 
++func (p *chainHop) stopReload() {
++	if p == nil {
++		return
++	}
++	p.stopOnce.Do(func() {
++		p.cancelFunc()
++		if p.options.fileLoader != nil {
++			p.options.fileLoader.Close()
++		}
++		if p.options.redisLoader != nil {
++			p.options.redisLoader.Close()
++		}
++		if p.options.httpLoader != nil {
++			p.options.httpLoader.Close()
++		}
++	})
++}
++
++func (p *chainHop) Retire() {
++	if p == nil {
++		return
++	}
++	p.stopReload()
++	for _, n := range p.Nodes() {
++		if n == nil {
++			continue
++		}
++		n.Close()
++		if n.Options().Transport != nil {
++			if retirer, ok := n.Options().Transport.(interface{ Retire() }); ok {
++				retirer.Retire()
++			}
++		}
++	}
++}
++
+ func (p *chainHop) Close() error {
+-	p.cancelFunc()
++	if p == nil {
++		return nil
++	}
++	p.stopReload()
++	var errs []error
+ 	for _, n := range p.Nodes() {
+ 		if n != nil {
+ 			n.Close()
++			if n.Options().Transport != nil {
++				if closer, ok := n.Options().Transport.(io.Closer); ok {
++					errs = append(errs, closer.Close())
++				}
++			}
+ 		}
+ 	}
+-	if p.options.fileLoader != nil {
+-		p.options.fileLoader.Close()
+-	}
+-	if p.options.redisLoader != nil {
+-		p.options.redisLoader.Close()
+-	}
+-	if p.options.httpLoader != nil {
+-		p.options.httpLoader.Close()
+-	}
+-	return nil
++	return errors.Join(errs...)
+ }
+--- a/registry/chain.go
++++ b/registry/chain.go
+@@ -13,11 +13,32 @@
+ 	registry[chain.Chainer]
+ }
+ 
++func ReplaceChain(name string, v chain.Chainer) error {
++	if name == "" {
++		return nil
++	}
++	if r, ok := chainReg.(*chainRegistry); ok {
++		r.replace(name, v)
++		return nil
++	}
++	return chainReg.Register(name, v)
++}
++
+ // Register stores a Chainer under the given name.
+ func (r *chainRegistry) Register(name string, v chain.Chainer) error {
+ 	return r.registry.Register(name, v)
+ }
+ 
++func (r *chainRegistry) replace(name string, v chain.Chainer) {
++	old, loaded := r.m.Swap(name, v)
++	if !loaded {
++		return
++	}
++	if retirer, ok := old.(interface{ Retire() }); ok {
++		retirer.Retire()
++	}
++}
++
+ // Get returns a wrapper that delegates to the currently registered Chainer.
+ // Returns nil if name is empty.
+ func (r *chainRegistry) Get(name string) chain.Chainer {

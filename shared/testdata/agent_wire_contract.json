@@ -1,0 +1,49 @@
+{
+  "token": "jf-contract-test-token-2026",
+  "fingerprint": "c49cddd55594eafde75758a53f0f6bee",
+  "method": "POST",
+  "path": "/api/sync",
+  "body": "{\"path\":\"/api/agent/heartbeat\",\"payload\":{\"version\":\"0.0.8\",\"dnsChanged\":[\"edge.example.com\"]}}",
+  "ts": 1760000000000,
+  "nonce": "00112233445566778899aabbccddeeff",
+  "challenge": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "v1Sig": "9c2551a41c622aa7a6f5f1622bc637b763d5314ac23fc29aad47c1a58236210b",
+  "v2Sig": "ec87148c6668390ff1e5d59e50c57bcc208e43ba90dc3ccc384fb9aacbff7c53",
+  "v1Header": "v1.c49cddd55594eafde75758a53f0f6bee.1760000000000.00112233445566778899aabbccddeeff.9c2551a41c622aa7a6f5f1622bc637b763d5314ac23fc29aad47c1a58236210b",
+  "v2Header": "v2.c49cddd55594eafde75758a53f0f6bee.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.00112233445566778899aabbccddeeff.ec87148c6668390ff1e5d59e50c57bcc208e43ba90dc3ccc384fb9aacbff7c53",
+  "envelope": {
+    "v": 1,
+    "iv": "0102030405060708090a0b0c0d0e0f10",
+    "ct": "7bfb8a3d0445b6335c4f7e037fd3598cfc7252fc4128c2324ab650e76253da312f7945d3538339f45b5870aa96896509eb8ceb7227c0beac14b0b190a159b56a75e26f1d8458bd907c378d7fdf0a68dd327019d5a4a1e58cfe9a2e158dbb93",
+    "mac": "64ff251019c9b64e5c715193bf0a5ee639354869862ec8bf14091c5446edfcfc",
+    "ts": 1760000000000
+  },
+  "guardRuleSample": {
+    "ruleId": 42,
+    "tunnelId": 7,
+    "listenPort": 18443,
+    "bindAddress": "127.0.0.1",
+    "targetIp": "127.0.0.1",
+    "targetPort": 28443,
+    "backupTargets": [
+      {
+        "targetIp": "127.0.0.1",
+        "targetPort": 28444
+      }
+    ],
+    "backendPort": 28443,
+    "backendForwardType": "gost",
+    "protocol": "both",
+    "policy": {
+      "blockHttp": true,
+      "blockSocks": false,
+      "blockTls": false
+    },
+    "proxyProtocolReceive": false,
+    "proxyProtocolSend": true,
+    "proxyProtocolVersion": 1,
+    "limitIn": 1048576,
+    "limitOut": 2097152,
+    "rateLimitScope": "rule:42"
+  }
+}

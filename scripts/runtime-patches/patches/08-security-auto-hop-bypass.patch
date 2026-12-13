@@ -1,0 +1,1845 @@
+diff --git a/bypass/bypass.go b/bypass/bypass.go
+index abf54b5..81e1660 100644
+--- a/bypass/bypass.go
++++ b/bypass/bypass.go
+@@ -181,6 +181,7 @@ func (ps *patternSet) matchAny(addr string) bool {
+ 	if ps == nil {
+ 		return false
+ 	}
++	addr = trimDomainRootDot(addr)
+ 	if ps.ipRange.Match(addr) {
+ 		return true
+ 	}
+@@ -284,22 +285,33 @@ func (p *localBypass) reload(ctx context.Context) error {
+ 	if err != nil {
+ 		return err
+ 	}
+-	patterns := append(p.options.matchers, v...)
++	patterns := make([]string, 0, len(p.options.matchers)+len(v))
++	patterns = append(patterns, p.options.matchers...)
++	patterns = append(patterns, v...)
+ 	p.logger.Debugf("load items %d", len(patterns))
+ 
+-	p.mu.Lock()
+-	if len(patterns) > 0 {
+-		p.patterns = classifyPatterns(patterns, p.logger)
++	var ps *patternSet
++	if len(patterns) > 0 || p.hasExternalLoaders() {
++		ps = classifyPatterns(patterns, p.logger)
+ 	}
++
++	p.mu.Lock()
++	p.patterns = ps
+ 	p.mu.Unlock()
+ 
+ 	return nil
+ }
+ 
++// hasExternalLoaders reports whether any external pattern source (file, Redis,
++// or HTTP) is configured.
++func (p *localBypass) hasExternalLoaders() bool {
++	return p.options.fileLoader != nil || p.options.redisLoader != nil || p.options.httpLoader != nil
++}
++
+ // hasLoaders reports whether any external data source is configured,
+ // which determines whether a background reload goroutine is needed.
+ func (p *localBypass) hasLoaders() bool {
+-	return p.options.fileLoader != nil || p.options.redisLoader != nil || p.options.httpLoader != nil || p.options.period > 0
++	return p.hasExternalLoaders() || p.options.period > 0
+ }
+ 
+ // classifyPatterns sorts raw pattern strings into typed matchers.
+@@ -311,6 +323,7 @@ func classifyPatterns(patterns []string, log logger.Logger) *patternSet {
+ 	var ipRanges []xnet.IPRange
+ 
+ 	for _, pattern := range patterns {
++		pattern = trimDomainRootDot(pattern)
+ 		if _, inet, err := net.ParseCIDR(pattern); err == nil {
+ 			inets = append(inets, inet)
+ 			continue
+@@ -341,13 +354,29 @@ func classifyPatterns(patterns []string, log logger.Logger) *patternSet {
+ 	}
+ }
+ 
++// trimDomainRootDot returns the canonical form of a domain address by
++// removing its optional DNS root dot while preserving any port.
++func trimDomainRootDot(addr string) string {
++	host, port, err := net.SplitHostPort(addr)
++	if err == nil {
++		host = strings.TrimSuffix(host, ".")
++		return net.JoinHostPort(host, port)
++	}
++	if net.ParseIP(addr) == nil {
++		return strings.TrimSuffix(addr, ".")
++	}
++	return addr
++}
++
+ // load reads patterns from file, Redis and HTTP loaders if configured.
+ func (p *localBypass) load(ctx context.Context) (patterns []string, err error) {
++	var errs []error
+ 	if p.options.fileLoader != nil {
+ 		if lister, ok := p.options.fileLoader.(loader.Lister); ok {
+ 			list, er := lister.List(ctx)
+ 			if er != nil {
+ 				p.logger.Warnf("file loader: %v", er)
++				errs = append(errs, er)
+ 			}
+ 			for _, s := range list {
+ 				if line := p.parseLine(s); line != "" {
+@@ -358,8 +387,12 @@ func (p *localBypass) load(ctx context.Context) (patterns []string, err error) {
+ 			r, er := p.options.fileLoader.Load(ctx)
+ 			if er != nil {
+ 				p.logger.Warnf("file loader: %v", er)
++				errs = append(errs, er)
+ 			}
+-			if v, _ := p.parsePatterns(r); v != nil {
++			if v, er := p.parsePatterns(r); er != nil {
++				p.logger.Warnf("file loader: %v", er)
++				errs = append(errs, er)
++			} else if v != nil {
+ 				patterns = append(patterns, v...)
+ 			}
+ 		}
+@@ -369,14 +402,19 @@ func (p *localBypass) load(ctx context.Context) (patterns []string, err error) {
+ 			list, er := lister.List(ctx)
+ 			if er != nil {
+ 				p.logger.Warnf("redis loader: %v", er)
++				errs = append(errs, er)
+ 			}
+ 			patterns = append(patterns, list...)
+ 		} else {
+ 			r, er := p.options.redisLoader.Load(ctx)
+ 			if er != nil {
+ 				p.logger.Warnf("redis loader: %v", er)
++				errs = append(errs, er)
+ 			}
+-			if v, _ := p.parsePatterns(r); v != nil {
++			if v, er := p.parsePatterns(r); er != nil {
++				p.logger.Warnf("redis loader: %v", er)
++				errs = append(errs, er)
++			} else if v != nil {
+ 				patterns = append(patterns, v...)
+ 			}
+ 		}
+@@ -385,12 +423,17 @@ func (p *localBypass) load(ctx context.Context) (patterns []string, err error) {
+ 		r, er := p.options.httpLoader.Load(ctx)
+ 		if er != nil {
+ 			p.logger.Warnf("http loader: %v", er)
++			errs = append(errs, er)
+ 		}
+-		if v, _ := p.parsePatterns(r); v != nil {
++		if v, er := p.parsePatterns(r); er != nil {
++			p.logger.Warnf("http loader: %v", er)
++			errs = append(errs, er)
++		} else if v != nil {
+ 			patterns = append(patterns, v...)
+ 		}
+ 	}
+ 
++	err = errors.Join(errs...)
+ 	return
+ }
+ 
+@@ -412,16 +455,30 @@ func (p *localBypass) parsePatterns(r io.Reader) (patterns []string, err error)
+ 	return
+ }
+ 
++// Contains reports whether the address is a bypass match. opts may carry the
++// caller's own name for the destination (the host a resolved address came
++// from), which is matched as well: a rule written for a domain has to decide a
++// flow whose address is already an IP.
+ func (p *localBypass) Contains(ctx context.Context, network, addr string, opts ...bypass.Option) bool {
+ 	if addr == "" || p == nil {
+ 		return false
+ 	}
+ 
+-	decision := p.decide(network, addr)
++	var options bypass.Options
++	for _, opt := range opts {
++		if opt != nil {
++			opt(&options)
++		}
++	}
++
++	decision := p.decide(network, addr, options.Host)
+ 
+ 	log := p.logger.WithFields(map[string]any{
+ 		"sid": ctxvalue.SidFromContext(ctx),
+ 	})
++	if options.Host != "" && options.Host != addr {
++		log = log.WithFields(map[string]any{"host": options.Host})
++	}
+ 	log.Debugf("%s: %s, whitelist: %t", decision, addr, p.options.whitelist)
+ 
+ 	return decision == decisionBypass
+@@ -429,16 +486,23 @@ func (p *localBypass) Contains(ctx context.Context, network, addr string, opts .
+ 
+ // decide returns the bypass decision for the given address. Network and
+ // address predicates form one base match, then whitelist mode is applied once
+-// to that combined result.
+-func (p *localBypass) decide(network string, addr string) bypassDecision {
++// to that combined result. host is the caller's name for the destination (the
++// domain an address was resolved from, typically); a rule may name that instead
++// of the address, so either one matching counts as the destination matching.
++func (p *localBypass) decide(network string, addr, host string) bypassDecision {
+ 	p.mu.RLock()
+ 	defer p.mu.RUnlock()
+ 
+ 	matched := p.options.network == "" || p.options.network == network
+ 	if p.patterns != nil {
+-		matched = matched && p.patterns.matchAny(addr)
+-	} else if p.options.network == "" {
+-		// A bypass with no predicates has no base match.
++		hit := p.patterns.matchAny(addr)
++		if !hit && host != "" && host != addr {
++			hit = p.patterns.matchAny(host)
++		}
++		matched = matched && hit
++	} else if p.options.network == "" || p.hasExternalLoaders() || len(p.options.matchers) > 0 {
++		// A bypass with no predicates, or with address sources that have not
++		// yet loaded patterns, has no base match.
+ 		matched = false
+ 	}
+ 
+diff --git a/bypass/bypass_test.go b/bypass/bypass_test.go
+index 4bcfe69..c83fa39 100644
+--- a/bypass/bypass_test.go
++++ b/bypass/bypass_test.go
+@@ -147,6 +147,38 @@ func TestContains_StripsPort(t *testing.T) {
+ 	assert.True(t, b.Contains(context.Background(), "tcp", "192.168.1.1:8080"))
+ }
+ 
++// TestContains_HostOption pins the host a caller passes beside an already
++// resolved address. A rule naming a domain (".example.com" matches the apex and
++// its subdomains) has to decide the flow even when the dial address is an IP:
++// the hop selector resolves the target before it consults the rule, so the
++// address alone can no longer carry the name the rule was written with.
++func TestContains_HostOption(t *testing.T) {
++	tests := []struct {
++		name      string
++		whitelist bool
++		matchers  []string
++		addr      string
++		host      string
++		want      bool
++	}{
++		{"whitelist suffix rule matches the host", true, []string{".home.pi"}, "192.168.100.200:80", "ai.home.pi:80", false},
++		{"whitelist exact rule matches the host", true, []string{"ai.home.pi"}, "192.168.100.200:80", "ai.home.pi:80", false},
++		{"whitelist rule with a port matches the host", true, []string{".home.pi:80"}, "192.168.100.200:80", "ai.home.pi:80", false},
++		{"whitelist rule matches neither", true, []string{".home.pi"}, "203.0.113.9:80", "example.com:80", true},
++		{"whitelist keeps the address decision without a host", true, []string{".home.pi"}, "192.168.100.200:80", "", true},
++		{"blacklist rule matches the host", false, []string{".home.pi"}, "192.168.100.200:80", "ai.home.pi:80", true},
++		{"blacklist rule matches neither", false, []string{".home.pi"}, "192.168.100.200:80", "example.com:80", false},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			b := newSyncedBypass(WhitelistOption(tt.whitelist), MatchersOption(tt.matchers))
++			defer b.Close()
++
++			assert.Equal(t, tt.want, b.Contains(context.Background(), "tcp", tt.addr, bypass.WithHostOption(tt.host)))
++		})
++	}
++}
++
+ func TestContains_CIDRMatch(t *testing.T) {
+ 	b := newSyncedBypass(MatchersOption([]string{"10.0.0.0/8"}))
+ 	defer b.Close()
+@@ -214,6 +246,30 @@ func TestContains_WildcardWithPort(t *testing.T) {
+ 	assert.False(t, b.Contains(context.Background(), "tcp", "foo.example.com:9090"))
+ }
+ 
++func TestContains_DomainTrailingDotEquivalent(t *testing.T) {
++	tests := []struct {
++		name    string
++		pattern string
++		addr    string
++	}{
++		{name: "undotted item", pattern: "example.com", addr: "example.com."},
++		{name: "dotted item", pattern: "example.com.", addr: "example.com"},
++		{name: "undotted item with port", pattern: "example.com:443", addr: "example.com.:443"},
++		{name: "dotted item with port", pattern: "example.com.:443", addr: "example.com:443"},
++		{name: "undotted wildcard", pattern: "*.example.com", addr: "www.example.com."},
++		{name: "dotted wildcard", pattern: "*.example.com.", addr: "www.example.com"},
++	}
++
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			b := newSyncedBypass(MatchersOption([]string{tt.pattern}))
++			defer b.Close()
++
++			assert.True(t, b.Contains(context.Background(), "tcp", tt.addr))
++		})
++	}
++}
++
+ // --- IsWhitelist tests ---
+ 
+ func TestIsWhitelist_Blacklist(t *testing.T) {
+@@ -288,32 +344,32 @@ func TestMatched_IP(t *testing.T) {
+ 	b := newSyncedBypass(MatchersOption([]string{"192.168.1.1"}))
+ 	defer b.Close()
+ 
+-	assert.Equal(t, decisionBypass, b.decide("", "192.168.1.1"))
+-	assert.Equal(t, decisionProxy, b.decide("", "10.0.0.1"))
++	assert.Equal(t, decisionBypass, b.decide("", "192.168.1.1", ""))
++	assert.Equal(t, decisionProxy, b.decide("", "10.0.0.1", ""))
+ }
+ 
+ func TestMatched_CIDR(t *testing.T) {
+ 	b := newSyncedBypass(MatchersOption([]string{"10.0.0.0/8"}))
+ 	defer b.Close()
+ 
+-	assert.Equal(t, decisionBypass, b.decide("", "10.0.0.1"))
+-	assert.Equal(t, decisionProxy, b.decide("", "192.168.1.1"))
++	assert.Equal(t, decisionBypass, b.decide("", "10.0.0.1", ""))
++	assert.Equal(t, decisionProxy, b.decide("", "192.168.1.1", ""))
+ }
+ 
+ func TestMatched_Wildcard(t *testing.T) {
+ 	b := newSyncedBypass(MatchersOption([]string{"*.example.com"}))
+ 	defer b.Close()
+ 
+-	assert.Equal(t, decisionBypass, b.decide("", "foo.example.com"))
+-	assert.Equal(t, decisionProxy, b.decide("", "foo.other.com"))
++	assert.Equal(t, decisionBypass, b.decide("", "foo.example.com", ""))
++	assert.Equal(t, decisionProxy, b.decide("", "foo.other.com", ""))
+ }
+ 
+ func TestMatched_IPRange(t *testing.T) {
+ 	b := newSyncedBypass(MatchersOption([]string{"10.0.0.1-10.0.0.100"}))
+ 	defer b.Close()
+ 
+-	assert.Equal(t, decisionBypass, b.decide("", "10.0.0.50"))
+-	assert.Equal(t, decisionProxy, b.decide("", "10.0.0.200"))
++	assert.Equal(t, decisionBypass, b.decide("", "10.0.0.50", ""))
++	assert.Equal(t, decisionProxy, b.decide("", "10.0.0.200", ""))
+ }
+ 
+ // --- reload tests ---
+@@ -452,7 +508,7 @@ func TestLoad_FileLoaderWithListError(t *testing.T) {
+ 		logger: xlogger.Nop(),
+ 	}
+ 	patterns, err := lb.load(context.Background())
+-	assert.NoError(t, err)
++	assert.ErrorIs(t, err, io.ErrUnexpectedEOF)
+ 	assert.Nil(t, patterns)
+ }
+ 
+@@ -464,7 +520,7 @@ func TestLoad_FileLoaderWithLoadError(t *testing.T) {
+ 		logger: xlogger.Nop(),
+ 	}
+ 	patterns, err := lb.load(context.Background())
+-	assert.NoError(t, err)
++	assert.ErrorIs(t, err, io.ErrUnexpectedEOF)
+ 	assert.Nil(t, patterns)
+ }
+ 
+@@ -476,7 +532,7 @@ func TestLoad_RedisLoaderWithListError(t *testing.T) {
+ 		logger: xlogger.Nop(),
+ 	}
+ 	patterns, err := lb.load(context.Background())
+-	assert.NoError(t, err)
++	assert.ErrorIs(t, err, io.ErrUnexpectedEOF)
+ 	assert.Nil(t, patterns)
+ }
+ 
+@@ -488,7 +544,7 @@ func TestLoad_RedisLoaderWithLoadError(t *testing.T) {
+ 		logger: xlogger.Nop(),
+ 	}
+ 	patterns, err := lb.load(context.Background())
+-	assert.NoError(t, err)
++	assert.ErrorIs(t, err, io.ErrUnexpectedEOF)
+ 	assert.Nil(t, patterns)
+ }
+ 
+@@ -500,7 +556,7 @@ func TestLoad_HTTPLoaderError(t *testing.T) {
+ 		logger: xlogger.Nop(),
+ 	}
+ 	patterns, err := lb.load(context.Background())
+-	assert.NoError(t, err)
++	assert.ErrorIs(t, err, io.ErrUnexpectedEOF)
+ 	assert.Nil(t, patterns)
+ }
+ 
+@@ -1153,33 +1209,33 @@ func TestDecide_BlacklistMatched(t *testing.T) {
+ 	b := newSyncedBypass(MatchersOption([]string{"192.168.1.1"}))
+ 	defer b.Close()
+ 
+-	assert.Equal(t, decisionBypass, b.decide("", "192.168.1.1"))
++	assert.Equal(t, decisionBypass, b.decide("", "192.168.1.1", ""))
+ }
+ 
+ func TestDecide_BlacklistNotMatched(t *testing.T) {
+ 	b := newSyncedBypass(MatchersOption([]string{"192.168.1.1"}))
+ 	defer b.Close()
+ 
+-	assert.Equal(t, decisionProxy, b.decide("", "10.0.0.1"))
++	assert.Equal(t, decisionProxy, b.decide("", "10.0.0.1", ""))
+ }
+ 
+ func TestDecide_WhitelistMatched(t *testing.T) {
+ 	b := newSyncedBypass(WhitelistOption(true), MatchersOption([]string{"192.168.1.1"}))
+ 	defer b.Close()
+ 
+-	assert.Equal(t, decisionProxy, b.decide("", "192.168.1.1"))
++	assert.Equal(t, decisionProxy, b.decide("", "192.168.1.1", ""))
+ }
+ 
+ func TestDecide_WhitelistNotMatched(t *testing.T) {
+ 	b := newSyncedBypass(WhitelistOption(true), MatchersOption([]string{"192.168.1.1"}))
+ 	defer b.Close()
+ 
+-	assert.Equal(t, decisionBypass, b.decide("", "10.0.0.1"))
++	assert.Equal(t, decisionBypass, b.decide("", "10.0.0.1", ""))
+ }
+ 
+ func TestDecide_NilPatterns(t *testing.T) {
+ 	lb := &localBypass{logger: xlogger.Nop()}
+-	assert.Equal(t, decisionProxy, lb.decide("", "anything"))
++	assert.Equal(t, decisionProxy, lb.decide("", "anything", ""))
+ }
+ 
+ // --- evaluate (bypassGroup) tests ---
+@@ -1235,3 +1291,115 @@ func TestHasLoaders_WithPeriod(t *testing.T) {
+ 	lb := &localBypass{options: options{period: time.Second}}
+ 	assert.True(t, lb.hasLoaders())
+ }
++
++// --- Reload empty & error preservation tests (issue #157) ---
++
++func TestReload_NonEmptyToEmpty_Whitelist(t *testing.T) {
++	fl := &mockLoader{data: "allowed.example\n"}
++	b := &localBypass{
++		options: options{
++			whitelist:  true,
++			fileLoader: fl,
++		},
++		logger: xlogger.Nop(),
++	}
++	require.NoError(t, b.reload(context.Background()))
++
++	// Allowed host passes through proxy (Contains == false in whitelist mode).
++	assert.False(t, b.Contains(context.Background(), "tcp", "allowed.example:443"))
++	assert.True(t, b.Contains(context.Background(), "tcp", "other.example:443"))
++
++	// Empty the file and reload: previously allowed host must now be bypassed/denied.
++	fl.data = ""
++	require.NoError(t, b.reload(context.Background()))
++	assert.True(t, b.Contains(context.Background(), "tcp", "allowed.example:443"))
++	assert.True(t, b.Contains(context.Background(), "tcp", "other.example:443"))
++}
++
++func TestReload_NonEmptyToEmpty_Blacklist(t *testing.T) {
++	fl := &mockLoader{data: "bypass.example\n"}
++	b := &localBypass{
++		options: options{
++			fileLoader: fl,
++		},
++		logger: xlogger.Nop(),
++	}
++	require.NoError(t, b.reload(context.Background()))
++
++	assert.True(t, b.Contains(context.Background(), "tcp", "bypass.example:443"))
++
++	fl.data = ""
++	require.NoError(t, b.reload(context.Background()))
++	assert.False(t, b.Contains(context.Background(), "tcp", "bypass.example:443"))
++}
++
++func TestReload_NonEmptyToEmpty_WithNetworkOption(t *testing.T) {
++	fl := &mockLoader{data: "allowed.example\n"}
++	b := &localBypass{
++		options: options{
++			network:    "tcp",
++			whitelist:  true,
++			fileLoader: fl,
++		},
++		logger: xlogger.Nop(),
++	}
++	require.NoError(t, b.reload(context.Background()))
++
++	assert.False(t, b.Contains(context.Background(), "tcp", "allowed.example:443"))
++	assert.True(t, b.Contains(context.Background(), "tcp", "other.example:443"))
++
++	// Emptying the loader must NOT fall back to network-only matching.
++	fl.data = ""
++	require.NoError(t, b.reload(context.Background()))
++	assert.True(t, b.Contains(context.Background(), "tcp", "allowed.example:443"))
++	assert.True(t, b.Contains(context.Background(), "tcp", "other.example:443"))
++}
++
++func TestReload_LoaderError_KeepsPreviousPatterns(t *testing.T) {
++	fl := &mockLoader{data: "allowed.example\n"}
++	b := &localBypass{
++		options: options{
++			whitelist:  true,
++			fileLoader: fl,
++		},
++		logger: xlogger.Nop(),
++	}
++	require.NoError(t, b.reload(context.Background()))
++
++	assert.False(t, b.Contains(context.Background(), "tcp", "allowed.example:443"))
++
++	// Transient loader failure must preserve existing patterns.
++	fl.data = ""
++	fl.loadErr = io.ErrUnexpectedEOF
++	assert.ErrorIs(t, b.reload(context.Background()), io.ErrUnexpectedEOF)
++	assert.False(t, b.Contains(context.Background(), "tcp", "allowed.example:443"))
++
++	// Once the loader recovers with an empty file, patterns are cleared.
++	fl.loadErr = nil
++	require.NoError(t, b.reload(context.Background()))
++	assert.True(t, b.Contains(context.Background(), "tcp", "allowed.example:443"))
++}
++
++func TestReload_PartialLoaderError_KeepsPreviousPatterns(t *testing.T) {
++	fl := &mockLoader{data: "file.example\n"}
++	hl := &mockLoader{data: "http.example\n"}
++	b := &localBypass{
++		options: options{
++			whitelist:  true,
++			fileLoader: fl,
++			httpLoader: hl,
++		},
++		logger: xlogger.Nop(),
++	}
++	require.NoError(t, b.reload(context.Background()))
++
++	assert.False(t, b.Contains(context.Background(), "tcp", "file.example:443"))
++	assert.False(t, b.Contains(context.Background(), "tcp", "http.example:443"))
++
++	// If one loader fails, keep the previous pattern set intact.
++	fl.data = ""
++	hl.loadErr = io.ErrUnexpectedEOF
++	assert.ErrorIs(t, b.reload(context.Background()), io.ErrUnexpectedEOF)
++	assert.False(t, b.Contains(context.Background(), "tcp", "file.example:443"))
++	assert.False(t, b.Contains(context.Background(), "tcp", "http.example:443"))
++}
+diff --git a/bypass/plugin/http.go b/bypass/plugin/http.go
+index 4143e99..8944c75 100644
+--- a/bypass/plugin/http.go
++++ b/bypass/plugin/http.go
+@@ -31,10 +31,11 @@ type httpPluginResponse struct {
+ // All error paths return true (fail-open) so that a down plugin
+ // does not block traffic.
+ type httpPlugin struct {
+-	url    string
+-	client *http.Client
+-	header http.Header
+-	log    logger.Logger
++	url       string
++	client    *http.Client
++	header    http.Header
++	log       logger.Logger
++	whitelist bool
+ }
+ 
+ // NewHTTPPlugin creates a Bypass that delegates decisions to an HTTP
+@@ -47,9 +48,10 @@ func NewHTTPPlugin(name string, url string, opts ...plugin.Option) bypass.Bypass
+ 	}
+ 
+ 	return &httpPlugin{
+-		url:    url,
+-		client: plugin.NewHTTPClient(&options),
+-		header: options.Header,
++		url:       url,
++		client:    plugin.NewHTTPClient(&options),
++		header:    options.Header,
++		whitelist: options.Whitelist,
+ 		log: logger.Default().WithFields(map[string]any{
+ 			"kind":   "bypass",
+ 			"bypass": name,
+@@ -112,7 +114,7 @@ func (p *httpPlugin) Contains(ctx context.Context, network, addr string, opts ..
+ 		log.Error(err)
+ 		return true
+ 	}
+-	return res.OK
++	return res.OK != p.whitelist
+ }
+ 
+ func (p *httpPlugin) Close() error {
+@@ -125,5 +127,5 @@ func (p *httpPlugin) Close() error {
+ }
+ 
+ func (p *httpPlugin) IsWhitelist() bool {
+-	return false
++	return p.whitelist
+ }
+diff --git a/bypass/plugin/http_test.go b/bypass/plugin/http_test.go
+index 79e3bd4..a339bf5 100644
+--- a/bypass/plugin/http_test.go
++++ b/bypass/plugin/http_test.go
+@@ -2,6 +2,7 @@ package bypass
+ 
+ import (
+ 	"context"
++	"encoding/json"
+ 	"io"
+ 	"net/http"
+ 	"net/http/httptest"
+@@ -49,6 +50,28 @@ func TestHTTPPlugin_Contains_Deny(t *testing.T) {
+ 	assert.False(t, p.Contains(context.Background(), "tcp", "192.168.1.1"))
+ }
+ 
++func TestHTTPPlugin_Contains_Whitelist(t *testing.T) {
++	for _, tc := range []struct {
++		name string
++		ok   bool
++		want bool
++	}{
++		{name: "match", ok: true, want: false},
++		{name: "no match", ok: false, want: true},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++				w.WriteHeader(http.StatusOK)
++				json.NewEncoder(w).Encode(map[string]bool{"ok": tc.ok})
++			}))
++			defer srv.Close()
++
++			p := NewHTTPPlugin("test", srv.URL, plugin.WhitelistOption(true))
++			assert.Equal(t, tc.want, p.Contains(context.Background(), "tcp", "192.168.1.1"))
++		})
++	}
++}
++
+ func TestHTTPPlugin_Contains_Non200(t *testing.T) {
+ 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+ 		w.WriteHeader(http.StatusForbidden)
+@@ -167,8 +190,8 @@ func TestHTTPPlugin_Close_WithClient(t *testing.T) {
+ }
+ 
+ func TestHTTPPlugin_IsWhitelist(t *testing.T) {
+-	hp := &httpPlugin{}
+-	assert.False(t, hp.IsWhitelist())
++	assert.False(t, NewHTTPPlugin("test", "").IsWhitelist())
++	assert.True(t, NewHTTPPlugin("test", "", plugin.WhitelistOption(true)).IsWhitelist())
+ }
+ 
+ var _ io.Closer = (*httpPlugin)(nil)
+diff --git a/chain/chain_test.go b/chain/chain_test.go
+index 5f09891..73f5f1f 100644
+--- a/chain/chain_test.go
++++ b/chain/chain_test.go
+@@ -919,6 +919,30 @@ func TestChainRoute_Dial_MultipleNodes(t *testing.T) {
+ 	conn.Close()
+ }
+ 
++func TestChainRoute_Dial_PreservesIntermediateHostname(t *testing.T) {
++	var intermediateAddr string
++	tr1 := NewTransport(&testDialer{}, &testConnector{
++		connectFn: func(ctx context.Context, conn net.Conn, network, address string, opts ...connector.ConnectOption) (net.Conn, error) {
++			intermediateAddr = address
++			return conn, nil
++		},
++	})
++	tr2 := NewTransport(&testDialer{}, &testConnector{})
++
++	node1 := chain.NewNode("entry", "127.0.0.1:8080", chain.TransportNodeOption(tr1))
++	node2 := chain.NewNode("exit", "upstream:1080", chain.TransportNodeOption(tr2))
++
++	rt := NewRoute()
++	rt.addNode(node1, node2)
++
++	conn, err := rt.Dial(context.Background(), "tcp", "example.com:80")
++	require.NoError(t, err)
++	require.NotNil(t, conn)
++	defer conn.Close()
++
++	assert.Equal(t, "upstream:1080", intermediateAddr)
++}
++
+ func TestChainRoute_Dial_DialError(t *testing.T) {
+ 	dialErr := errors.New("cannot dial")
+ 	tr := NewTransport(
+diff --git a/chain/route.go b/chain/route.go
+index af53c55..8f6e249 100644
+--- a/chain/route.go
++++ b/chain/route.go
+@@ -13,6 +13,7 @@ import (
+ 	"github.com/go-gost/core/logger"
+ 	"github.com/go-gost/core/metrics"
+ 	"github.com/go-gost/core/selector"
++	ictx "github.com/go-gost/x/internal/ctx"
+ 	xnet "github.com/go-gost/x/internal/net"
+ 	"github.com/go-gost/x/internal/net/dialer"
+ 	"github.com/go-gost/x/internal/net/udp"
+@@ -284,6 +285,9 @@ func (r *chainRoute) resetChainSuccess(node *chain.Node) {
+ }
+ 
+ func (r *chainRoute) connect(ctx context.Context, logger logger.Logger) (conn net.Conn, err error) {
++	// Strip the service's destination dial bypass before connecting to proxy
++	// chain hops so hop addresses are never rejected by destination policies.
++	ctx = ictx.ContextWithoutDialBypass(ctx)
+ 	network := "ip"
+ 	node := r.nodes[0]
+ 	failedNode := node
+diff --git a/config/parsing/bypass/parse.go b/config/parsing/bypass/parse.go
+index 6c07da2..955521c 100644
+--- a/config/parsing/bypass/parse.go
++++ b/config/parsing/bypass/parse.go
+@@ -24,6 +24,7 @@ func ParseBypass(cfg *config.BypassConfig) bypass.Bypass {
+ 	}
+ 
+ 	if cfg.Plugin != nil {
++		whitelist := cfg.Reverse || cfg.Whitelist
+ 		if err := xplugin.Spawn(cfg.Plugin.Command); err != nil {
+ 			logger.Default().Errorf("spawn plugin %s: %v", cfg.Name, err)
+ 		}
+@@ -41,12 +42,14 @@ func ParseBypass(cfg *config.BypassConfig) bypass.Bypass {
+ 				plugin.TokenOption(cfg.Plugin.Token),
+ 				plugin.TLSConfigOption(tlsCfg),
+ 				plugin.TimeoutOption(cfg.Plugin.Timeout),
++				plugin.WhitelistOption(whitelist),
+ 			)
+ 		default:
+ 			return bypass_plugin.NewGRPCPlugin(
+ 				cfg.Name, cfg.Plugin.Addr,
+ 				plugin.TokenOption(cfg.Plugin.Token),
+ 				plugin.TLSConfigOption(tlsCfg),
++				plugin.WhitelistOption(whitelist),
+ 			)
+ 		}
+ 	}
+diff --git a/config/parsing/bypass/parse_test.go b/config/parsing/bypass/parse_test.go
+index c2e101f..498515a 100644
+--- a/config/parsing/bypass/parse_test.go
++++ b/config/parsing/bypass/parse_test.go
+@@ -82,6 +82,26 @@ func TestParseBypass_Whitelist(t *testing.T) {
+ 	if bp == nil {
+ 		t.Fatal("expected non-nil bypass")
+ 	}
++	if !bp.IsWhitelist() {
++		t.Fatal("expected whitelist bypass")
++	}
++}
++
++func TestParseBypass_PluginWhitelist(t *testing.T) {
++	for _, typ := range []string{"http", "grpc"} {
++		t.Run(typ, func(t *testing.T) {
++			bp := ParseBypass(&config.BypassConfig{
++				Name:      typ + "-whitelist-bp",
++				Whitelist: true,
++				Plugin: &config.PluginConfig{
++					Type: typ,
++				},
++			})
++			if !bp.IsWhitelist() {
++				t.Fatal("expected plugin bypass to preserve whitelist setting")
++			}
++		})
++	}
+ }
+ 
+ func TestParseBypass_Reverse(t *testing.T) {
+@@ -92,6 +112,9 @@ func TestParseBypass_Reverse(t *testing.T) {
+ 	if bp == nil {
+ 		t.Fatal("expected non-nil bypass")
+ 	}
++	if !bp.IsWhitelist() {
++		t.Fatal("expected reverse bypass to operate as a whitelist")
++	}
+ }
+ 
+ func TestParseBypass_FileLoader(t *testing.T) {
+diff --git a/config/parsing/chain/parse.go b/config/parsing/chain/parse.go
+index 6163ba0..8b4de7a 100644
+--- a/config/parsing/chain/parse.go
++++ b/config/parsing/chain/parse.go
+@@ -14,7 +14,9 @@ import (
+ 
+ // ParseChain converts a ChainConfig into a chain.Chainer. Each hop reference
+ // is either looked up from the registry (by name) or parsed inline via
+-// ParseHop. Returns nil with no error when cfg is nil.
++// ParseHop. A hop is inline when it declares nodes, a plugin, or a runtime
++// loader (file, Redis, or HTTP); a name-only entry is a registry reference.
++// Returns nil with no error when cfg is nil.
+ func ParseChain(cfg *config.ChainConfig, log logger.Logger) (chain.Chainer, error) {
+ 	if cfg == nil {
+ 		return nil, nil
+@@ -44,7 +46,7 @@ func ParseChain(cfg *config.ChainConfig, log logger.Logger) (chain.Chainer, erro
+ 		var err error
+ 		owned := false
+ 
+-		if ch.Nodes != nil || ch.Plugin != nil {
++		if ch.Nodes != nil || ch.Plugin != nil || ch.File != nil || ch.Redis != nil || ch.HTTP != nil {
+ 			if hop, err = hop_parser.ParseHop(ch, log); err != nil {
+ 				return nil, err
+ 			}
+diff --git a/config/parsing/chain/parse_test.go b/config/parsing/chain/parse_test.go
+index f02305b..73a5f7e 100644
+--- a/config/parsing/chain/parse_test.go
++++ b/config/parsing/chain/parse_test.go
+@@ -1,12 +1,20 @@
+ package chain
+ 
+ import (
++	"context"
+ 	"io"
++	"os"
++	"path/filepath"
+ 	"testing"
++	"time"
+ 
+ 	"github.com/go-gost/core/logger"
+ 	"github.com/go-gost/x/config"
+ 	xlogger "github.com/go-gost/x/logger"
++
++	// Register connector and dialer implementations needed for node parsing.
++	_ "github.com/go-gost/x/connector/http"
++	_ "github.com/go-gost/x/dialer/tcp"
+ )
+ 
+ func TestMain(m *testing.M) {
+@@ -119,3 +127,44 @@ func TestParseChain_InlineHopWithPlugin(t *testing.T) {
+ 		t.Fatal("expected non-nil chain")
+ 	}
+ }
++
++// TestParseChain_InlineHopWithFileLoader is a regression test for inline chain
++// hops that only declare a file source (no nodes, no plugin). Such hops must
++// be parsed inline instead of silently falling back to the hop registry,
++// which returns an empty wrapper for an unknown name.
++func TestParseChain_InlineHopWithFileLoader(t *testing.T) {
++	path := filepath.Join(t.TempDir(), "nodes.json")
++	if err := os.WriteFile(path, []byte(`[{"name":"n1","addr":"127.0.0.1:8080"}]`), 0o644); err != nil {
++		t.Fatalf("write nodes file: %v", err)
++	}
++
++	c, err := ParseChain(&config.ChainConfig{
++		Name: "inline-file-hop-chain",
++		Hops: []*config.HopConfig{
++			{
++				Name: "file-hop",
++				File: &config.FileLoader{Path: path},
++			},
++		},
++	}, testLogger())
++	if err != nil {
++		t.Fatalf("ParseChain: %v", err)
++	}
++	defer c.(io.Closer).Close()
++
++	// The file source is loaded asynchronously by the hop's reload goroutine.
++	deadline := time.Now().Add(2 * time.Second)
++	for {
++		route := c.Route(context.Background(), "tcp", "example.com:80")
++		if route != nil && len(route.Nodes()) == 1 {
++			if route.Nodes()[0].Addr != "127.0.0.1:8080" {
++				t.Fatalf("route node addr = %q, want 127.0.0.1:8080", route.Nodes()[0].Addr)
++			}
++			return
++		}
++		if time.Now().After(deadline) {
++			t.Fatalf("inline file hop not loaded: route has %d nodes", len(route.Nodes()))
++		}
++		time.Sleep(10 * time.Millisecond)
++	}
++}
+diff --git a/config/parsing/hop/parse.go b/config/parsing/hop/parse.go
+index 28a2893..3c4784c 100644
+--- a/config/parsing/hop/parse.go
++++ b/config/parsing/hop/parse.go
+@@ -9,7 +9,6 @@ import (
+ 	"github.com/go-gost/core/logger"
+ 	xbypass "github.com/go-gost/x/bypass"
+ 	"github.com/go-gost/x/config"
+-	"github.com/go-gost/x/config/parsing"
+ 	bypass_parser "github.com/go-gost/x/config/parsing/bypass"
+ 	node_parser "github.com/go-gost/x/config/parsing/node"
+ 	selector_parser "github.com/go-gost/x/config/parsing/selector"
+@@ -17,8 +16,6 @@ import (
+ 	hop_plugin "github.com/go-gost/x/hop/plugin"
+ 	"github.com/go-gost/x/internal/loader"
+ 	"github.com/go-gost/x/internal/plugin"
+-	"github.com/go-gost/x/metadata"
+-	mdutil "github.com/go-gost/x/metadata/util"
+ 	xplugin "github.com/go-gost/x/plugin"
+ 	xs "github.com/go-gost/x/selector"
+ )
+@@ -60,27 +57,9 @@ func ParseHop(cfg *config.HopConfig, log logger.Logger) (hop.Hop, error) {
+ 		}
+ 	}
+ 
+-	var ppv int
+-	var soMark int
+-	ifce := cfg.Interface
+-	var netns string
+-
+-	if cfg.SockOpts != nil {
+-		soMark = cfg.SockOpts.Mark
+-	}
+-
+-	if cfg.Metadata != nil {
+-		md := metadata.NewMetadata(cfg.Metadata)
+-		if v := mdutil.GetString(md, parsing.MDKeyInterface); v != "" {
+-			ifce = v
+-		}
+-
+-		if v := mdutil.GetInt(md, parsing.MDKeySoMark); v > 0 {
+-			soMark = v
+-		}
+-		ppv = mdutil.GetInt(md, parsing.MDKeyProxyProtocol)
+-		netns = mdutil.GetString(md, parsing.MDKeyNetns)
+-	}
++	// Hop-level defaults are shared by inline nodes and nodes loaded at runtime
++	// from file, Redis, or HTTP sources. Node-level values always win.
++	defaults := node_parser.HopDefaultsFromConfig(cfg)
+ 
+ 	var nodes []*chain.Node
+ 	for _, v := range cfg.Nodes {
+@@ -98,48 +77,9 @@ func ParseHop(cfg *config.HopConfig, log logger.Logger) (hop.Hop, error) {
+ 			return nil, err
+ 		}
+ 
+-		// Build a merged metadata map for inheritance without mutating
+-		// the original node config.
+-		merged := make(map[string]any)
+-		for k, val := range v.Metadata {
+-			merged[k] = val
+-		}
+-		md := metadata.NewMetadata(merged)
+-
+-		if v.Resolver == "" {
+-			v.Resolver = cfg.Resolver
+-		}
+-		if v.Hosts == "" {
+-			v.Hosts = cfg.Hosts
+-		}
+-
+-		if !md.IsExists(parsing.MDKeyInterface) {
+-			if ifce != "" {
+-				merged[parsing.MDKeyInterface] = ifce
+-			}
+-			if v.Interface != "" {
+-				merged[parsing.MDKeyInterface] = v.Interface
+-			}
+-		}
+-		if !md.IsExists(parsing.MDKeySoMark) {
+-			if soMark != 0 {
+-				merged[parsing.MDKeySoMark] = soMark
+-			}
+-			if v.SockOpts != nil && v.SockOpts.Mark != 0 {
+-				merged[parsing.MDKeySoMark] = v.SockOpts.Mark
+-			}
+-		}
+-		if !md.IsExists(parsing.MDKeyProxyProtocol) && ppv > 0 {
+-			merged[parsing.MDKeyProxyProtocol] = ppv
+-		}
+-		if !md.IsExists(parsing.MDKeyNetns) {
+-			if netns != "" {
+-				merged[parsing.MDKeyNetns] = netns
+-			}
+-			if v.Netns != "" {
+-				merged[parsing.MDKeyNetns] = v.Netns
+-			}
+-		}
++		// Apply hop-level defaults (resolver, hosts, interface, so_mark,
++		// proxy protocol, netns). Node-level values take precedence.
++		v = defaults.Apply(v)
+ 
+ 		if v.Connector == nil {
+ 			v.Connector = &config.ConnectorConfig{}
+@@ -155,11 +95,7 @@ func ParseHop(cfg *config.HopConfig, log logger.Logger) (hop.Hop, error) {
+ 			v.Dialer.Type = "tcp"
+ 		}
+ 
+-		// Temporarily swap merged metadata so ParseNode sees inherited values.
+-		origMeta := v.Metadata
+-		v.Metadata = merged
+ 		node, err := node_parser.ParseNode(cfg.Name, v, log)
+-		v.Metadata = origMeta
+ 		if err != nil {
+ 			return nil, err
+ 		}
+@@ -188,6 +124,7 @@ func ParseHop(cfg *config.HopConfig, log logger.Logger) (hop.Hop, error) {
+ 		xhop.NodeOption(nodes...),
+ 		xhop.SelectorOption(sel),
+ 		xhop.FailFilterSettingsOption(maxFails, timeout),
++		xhop.NodeDefaultsOption(defaults),
+ 		xhop.BypassOption(xbypass.BypassGroup(bypass_parser.List(cfg.Bypass, cfg.Bypasses...)...)),
+ 		xhop.ReloadPeriodOption(cfg.Reload),
+ 		xhop.LoggerOption(log.WithFields(map[string]any{
+diff --git a/config/parsing/hop/parse_test.go b/config/parsing/hop/parse_test.go
+index 1645138..76f3055 100644
+--- a/config/parsing/hop/parse_test.go
++++ b/config/parsing/hop/parse_test.go
+@@ -1,11 +1,17 @@
+ package hop
+ 
+ import (
++	"context"
+ 	"io"
++	"net"
++	"os"
++	"path/filepath"
+ 	"testing"
++	"time"
+ 
+ 	"github.com/go-gost/core/chain"
+ 	"github.com/go-gost/core/hop"
++	"github.com/go-gost/core/hosts"
+ 	"github.com/go-gost/core/logger"
+ 	"github.com/go-gost/x/config"
+ 	"github.com/go-gost/x/config/parsing"
+@@ -143,8 +149,8 @@ func TestParseHop_NoNodesNoPlugin(t *testing.T) {
+ 
+ func TestParseHop_WithBypass(t *testing.T) {
+ 	h, err := ParseHop(&config.HopConfig{
+-		Name:   "bypass-hop",
+-		Bypass: "bypass1",
++		Name:     "bypass-hop",
++		Bypass:   "bypass1",
+ 		Bypasses: []string{"bypass2", "bypass3"},
+ 	}, testLogger())
+ 	if err != nil {
+@@ -503,3 +509,69 @@ func TestParseHop_NodeResolverHostsInheritance(t *testing.T) {
+ 		t.Fatalf("expected 1 node, got %d", len(nodes))
+ 	}
+ }
++
++// staticHostMapper is a hosts.HostMapper with a fixed answer. Unlike
++// xhosts.NewHostMapper it has no background reload goroutine, so lookups are
++// deterministic in tests.
++type staticHostMapper struct {
++	ips []net.IP
++}
++
++func (m *staticHostMapper) Lookup(ctx context.Context, network, host string, opts ...hosts.Option) ([]net.IP, bool) {
++	return m.ips, true
++}
++
++// waitHopNodes polls until the hop reports at least n nodes. Nodes from file,
++// Redis, and HTTP sources are loaded asynchronously by the hop's reload
++// goroutine, so tests must wait for the first reload to complete.
++func waitHopNodes(t *testing.T, h hop.Hop, n int) []*chain.Node {
++	t.Helper()
++	deadline := time.Now().Add(2 * time.Second)
++	for {
++		nodes := h.(hop.NodeList).Nodes()
++		if len(nodes) >= n {
++			return nodes
++		}
++		if time.Now().After(deadline) {
++			t.Fatalf("timed out waiting for %d loaded nodes, got %d", n, len(nodes))
++		}
++		time.Sleep(10 * time.Millisecond)
++	}
++}
++
++// TestParseHop_FileNodeInheritsHosts is a regression test for
++// https://github.com/go-gost/gost/issues/924: nodes loaded from a hop file
++// source must inherit the hop-level hosts mapper, just like inline nodes do.
++func TestParseHop_FileNodeInheritsHosts(t *testing.T) {
++	const hostsName = "hop-file-hosts"
++	mapper := &staticHostMapper{ips: []net.IP{net.ParseIP("10.9.8.7")}}
++	if err := registry.HostsRegistry().Register(hostsName, mapper); err != nil {
++		t.Fatalf("register hosts mapper: %v", err)
++	}
++	t.Cleanup(func() { registry.HostsRegistry().Unregister(hostsName) })
++
++	path := filepath.Join(t.TempDir(), "nodes.json")
++	if err := os.WriteFile(path, []byte(`[{"name":"file-node","addr":"node.example:8080"}]`), 0o644); err != nil {
++		t.Fatalf("write nodes file: %v", err)
++	}
++
++	h, err := ParseHop(&config.HopConfig{
++		Name:  "file-hosts-hop",
++		Hosts: hostsName,
++		File:  &config.FileLoader{Path: path},
++	}, testLogger())
++	if err != nil {
++		t.Fatalf("ParseHop: %v", err)
++	}
++	defer h.(io.Closer).Close()
++
++	nodes := waitHopNodes(t, h, 1)
++	hm := nodes[0].Options().HostMapper
++	if hm == nil {
++		t.Fatal("file-loaded node did not inherit the hop hosts mapper")
++	}
++	ips, ok := hm.Lookup(context.Background(), "ip", "node.example")
++	if !ok || len(ips) != 1 || !ips[0].Equal(net.ParseIP("10.9.8.7")) {
++		t.Fatalf("Lookup() = %v, %v; want 10.9.8.7", ips, ok)
++	}
++}
+diff --git a/config/parsing/node/parse.go b/config/parsing/node/parse.go
+index 88bf92c..d96b2e1 100644
+--- a/config/parsing/node/parse.go
++++ b/config/parsing/node/parse.go
+@@ -191,6 +191,106 @@ func cloneStringMap(m map[string]string) map[string]string {
+ 	return c
+ }
+ 
++// HopDefaults carries hop-level settings that nodes inherit when they do not
++// set their own values. The same defaults apply to nodes declared inline in a
++// hop and to nodes loaded at runtime from file, Redis, or HTTP sources.
++type HopDefaults struct {
++	Resolver      string
++	Hosts         string
++	Interface     string
++	SoMark        int
++	ProxyProtocol int
++	Netns         string
++}
++
++// HopDefaultsFromConfig extracts the node defaults declared on a hop config.
++// Values in hop metadata override the deprecated top-level fields, matching
++// the precedence used for inline nodes.
++func HopDefaultsFromConfig(cfg *config.HopConfig) HopDefaults {
++	var d HopDefaults
++	if cfg == nil {
++		return d
++	}
++
++	d.Resolver = cfg.Resolver
++	d.Hosts = cfg.Hosts
++	d.Interface = cfg.Interface
++	if cfg.SockOpts != nil {
++		d.SoMark = cfg.SockOpts.Mark
++	}
++
++	if cfg.Metadata != nil {
++		md := mdx.NewMetadata(cfg.Metadata)
++		if v := mdutil.GetString(md, parsing.MDKeyInterface); v != "" {
++			d.Interface = v
++		}
++		if v := mdutil.GetInt(md, parsing.MDKeySoMark); v > 0 {
++			d.SoMark = v
++		}
++		d.ProxyProtocol = mdutil.GetInt(md, parsing.MDKeyProxyProtocol)
++		d.Netns = mdutil.GetString(md, parsing.MDKeyNetns)
++	}
++
++	return d
++}
++
++// Apply returns a copy of cfg with the hop defaults filled in. Node-level
++// values always win, including metadata keys that are present but empty. The
++// input config is never modified, so shared global node definitions are safe
++// to use as the source.
++func (d HopDefaults) Apply(cfg *config.NodeConfig) *config.NodeConfig {
++	if cfg == nil {
++		return nil
++	}
++
++	c := *cfg
++	if c.Resolver == "" {
++		c.Resolver = d.Resolver
++	}
++	if c.Hosts == "" {
++		c.Hosts = d.Hosts
++	}
++
++	md := make(map[string]any, len(c.Metadata)+4)
++	for k, v := range c.Metadata {
++		md[k] = v
++	}
++	merged := mdx.NewMetadata(md)
++
++	if !mdutil.IsExists(merged, parsing.MDKeyInterface) {
++		if d.Interface != "" {
++			md[parsing.MDKeyInterface] = d.Interface
++		}
++		if c.Interface != "" {
++			md[parsing.MDKeyInterface] = c.Interface
++		}
++	}
++	if !mdutil.IsExists(merged, parsing.MDKeySoMark) {
++		if d.SoMark != 0 {
++			md[parsing.MDKeySoMark] = d.SoMark
++		}
++		if c.SockOpts != nil && c.SockOpts.Mark != 0 {
++			md[parsing.MDKeySoMark] = c.SockOpts.Mark
++		}
++	}
++	if !mdutil.IsExists(merged, parsing.MDKeyProxyProtocol) && d.ProxyProtocol > 0 {
++		md[parsing.MDKeyProxyProtocol] = d.ProxyProtocol
++	}
++	if !mdutil.IsExists(merged, parsing.MDKeyNetns) {
++		if d.Netns != "" {
++			md[parsing.MDKeyNetns] = d.Netns
++		}
++		if c.Netns != "" {
++			md[parsing.MDKeyNetns] = c.Netns
++		}
++	}
++	if len(md) > 0 {
++		c.Metadata = md
++	}
++
++	return &c
++}
++
+ // filterToMatcherRule converts a deprecated NodeFilterConfig (host/protocol/
+ // path) into an equivalent matcher DSL rule. Empty fields are omitted; an
+ // empty result means the node is unconditional. Path maps to PathPrefix
+diff --git a/config/parsing/node/parse_test.go b/config/parsing/node/parse_test.go
+index bbe53c3..2191082 100644
+--- a/config/parsing/node/parse_test.go
++++ b/config/parsing/node/parse_test.go
+@@ -8,6 +8,8 @@ import (
+ 	"github.com/go-gost/x/config"
+ 	"github.com/go-gost/x/config/parsing"
+ 	xlogger "github.com/go-gost/x/logger"
++	mdx "github.com/go-gost/x/metadata"
++	mdutil "github.com/go-gost/x/metadata/util"
+ 	"github.com/go-gost/x/registry"
+ 
+ 	// Register connector and dialer implementations needed for node parsing.
+@@ -673,3 +675,116 @@ func TestResolveConfig_DeepCopyIsolation(t *testing.T) {
+ 		t.Fatalf("global definition was mutated via the resolved copy: %+v", global)
+ 	}
+ }
++
++func TestHopDefaultsFromConfig(t *testing.T) {
++	d := HopDefaultsFromConfig(&config.HopConfig{
++		Resolver:  "hop-resolver",
++		Hosts:     "hop-hosts",
++		Interface: "eth0",
++		SockOpts:  &config.SockOptsConfig{Mark: 100},
++		Metadata: map[string]any{
++			parsing.MDKeyInterface:     "eth1",
++			parsing.MDKeySoMark:        200,
++			parsing.MDKeyProxyProtocol: 2,
++			parsing.MDKeyNetns:         "hopns",
++		},
++	})
++
++	if d.Resolver != "hop-resolver" || d.Hosts != "hop-hosts" {
++		t.Fatalf("resolver/hosts = %q/%q", d.Resolver, d.Hosts)
++	}
++	// Hop metadata overrides the deprecated top-level fields.
++	if d.Interface != "eth1" || d.SoMark != 200 {
++		t.Fatalf("interface/so_mark = %q/%d, want eth1/200", d.Interface, d.SoMark)
++	}
++	if d.ProxyProtocol != 2 || d.Netns != "hopns" {
++		t.Fatalf("proxyProtocol/netns = %d/%q, want 2/hopns", d.ProxyProtocol, d.Netns)
++	}
++}
++
++func TestHopDefaultsFromConfig_Nil(t *testing.T) {
++	if d := HopDefaultsFromConfig(nil); d != (HopDefaults{}) {
++		t.Fatalf("defaults = %+v, want zero value", d)
++	}
++}
++
++func TestHopDefaultsApply(t *testing.T) {
++	defaults := HopDefaults{
++		Resolver:      "hop-resolver",
++		Hosts:         "hop-hosts",
++		Interface:     "eth0",
++		SoMark:        100,
++		ProxyProtocol: 2,
++		Netns:         "hopns",
++	}
++	orig := &config.NodeConfig{Name: "n1", Addr: "example.com:8080"}
++
++	got := defaults.Apply(orig)
++	if got == orig {
++		t.Fatal("Apply must return a copy")
++	}
++	if got.Resolver != "hop-resolver" || got.Hosts != "hop-hosts" {
++		t.Fatalf("resolver/hosts = %q/%q", got.Resolver, got.Hosts)
++	}
++	md := mdx.NewMetadata(got.Metadata)
++	if v := mdutil.GetString(md, parsing.MDKeyInterface); v != "eth0" {
++		t.Fatalf("interface = %q, want eth0", v)
++	}
++	if v := mdutil.GetInt(md, parsing.MDKeySoMark); v != 100 {
++		t.Fatalf("so_mark = %d, want 100", v)
++	}
++	if v := mdutil.GetInt(md, parsing.MDKeyProxyProtocol); v != 2 {
++		t.Fatalf("proxyProtocol = %d, want 2", v)
++	}
++	if v := mdutil.GetString(md, parsing.MDKeyNetns); v != "hopns" {
++		t.Fatalf("netns = %q, want hopns", v)
++	}
++
++	// The input config must not be mutated: it may be a shared global
++	// node definition referenced by multiple hops.
++	if orig.Resolver != "" || orig.Hosts != "" || orig.Metadata != nil {
++		t.Fatalf("Apply mutated its input: %+v", orig)
++	}
++}
++
++func TestHopDefaultsApply_NodeValuesWin(t *testing.T) {
++	defaults := HopDefaults{
++		Resolver:      "hop-resolver",
++		Hosts:         "hop-hosts",
++		Interface:     "eth0",
++		SoMark:        100,
++		ProxyProtocol: 2,
++		Netns:         "hopns",
++	}
++	orig := &config.NodeConfig{
++		Name:      "n1",
++		Addr:      "example.com:8080",
++		Resolver:  "node-resolver",
++		Hosts:     "node-hosts",
++		Interface: "ndeth",
++		Netns:     "nodenetns",
++		SockOpts:  &config.SockOptsConfig{Mark: 111},
++		Metadata: map[string]any{
++			parsing.MDKeyInterface: "node-eth",
++		},
++	}
++
++	got := defaults.Apply(orig)
++	if got.Resolver != "node-resolver" || got.Hosts != "node-hosts" {
++		t.Fatalf("resolver/hosts = %q/%q, want node values", got.Resolver, got.Hosts)
++	}
++	md := mdx.NewMetadata(got.Metadata)
++	if v := mdutil.GetString(md, parsing.MDKeyInterface); v != "node-eth" {
++		t.Fatalf("interface = %q, want node-eth", v)
++	}
++	if v := mdutil.GetInt(md, parsing.MDKeySoMark); v != 111 {
++		t.Fatalf("so_mark = %d, want 111", v)
++	}
++	// proxyProtocol is not set on the node, so the hop default applies.
++	if v := mdutil.GetInt(md, parsing.MDKeyProxyProtocol); v != 2 {
++		t.Fatalf("proxyProtocol = %d, want 2", v)
++	}
++	if v := mdutil.GetString(md, parsing.MDKeyNetns); v != "nodenetns" {
++		t.Fatalf("netns = %q, want nodenetns", v)
++	}
++}
+diff --git a/config/parsing/service/parse.go b/config/parsing/service/parse.go
+index 4943b55..b9b4552 100644
+--- a/config/parsing/service/parse.go
++++ b/config/parsing/service/parse.go
+@@ -149,6 +149,7 @@ func ParseService(cfg *config.ServiceConfig) (service.Service, error) {
+ 	var limiterRefreshInterval time.Duration
+ 	var limiterCleanupInterval time.Duration
+ 	var limiterScope string
++	var bypassResolved bool
+ 
+ 	if cfg.Metadata != nil {
+ 		md := metadata.NewMetadata(cfg.Metadata)
+@@ -166,6 +167,8 @@ func ParseService(cfg *config.ServiceConfig) (service.Service, error) {
+ 		postUp = mdutil.GetStrings(md, parsing.MDKeyPostUp)
+ 		postDown = mdutil.GetStrings(md, parsing.MDKeyPostDown)
+ 		ignoreChain = mdutil.GetBool(md, parsing.MDKeyIgnoreChain)
++		// bypass.resolved: also check the service bypass against resolved addresses.
++		bypassResolved = mdutil.GetBool(md, MDKeyBypassResolved)
+ 
+ 		if mdutil.GetBool(md, parsing.MDKeyEnableStats) {
+ 			pStats = xstats.NewStats(mdutil.GetBool(md, parsing.MDKeyObserverResetTraffic))
+@@ -415,11 +418,17 @@ func ParseService(cfg *config.ServiceConfig) (service.Service, error) {
+ 		if mdutil.GetBool(metadata.NewMetadata(cfg.Handler.Metadata), "chain.strict") {
+ 			hRouter.WithRequiredChain()
+ 		}
++		svcBypass := xbypass.BypassGroup(bypass_parser.List(cfg.Bypass, cfg.Bypasses...)...)
++		var handlerRouter chain.Router = hRouter
++		if bypassResolved {
++			handlerRouter = &resolvedBypassRouter{Router: hRouter, bypass: svcBypass, service: cfg.Name}
++			serviceLogger.Infof("bypass.resolved: bypass re-checked on outbound dials and direct SOCKS5 and HTTP UDP relays")
++		}
+ 		h = rf(
+-			handler.RouterOption(hRouter),
++			handler.RouterOption(handlerRouter),
+ 			handler.AutherOption(auther),
+ 			handler.AuthOption(auth_parser.Info(cfg.Handler.Auth)),
+-			handler.BypassOption(xbypass.BypassGroup(bypass_parser.List(cfg.Bypass, cfg.Bypasses...)...)),
++			handler.BypassOption(svcBypass),
+ 			handler.TLSConfigOption(tlsConfig),
+ 			handler.RateLimiterOption(registry.RateLimiterRegistry().Get(cfg.RLimiter)),
+ 			handler.TrafficLimiterOption(registry.TrafficLimiterRegistry().Get(cfg.Handler.Limiter)),
+diff --git a/handler/auto/handler.go b/handler/auto/handler.go
+index e33187b..0de3fb5 100644
+--- a/handler/auto/handler.go
++++ b/handler/auto/handler.go
+@@ -4,6 +4,7 @@ import (
+ 	"bufio"
+ 	"bytes"
+ 	"context"
++	"errors"
+ 	"net"
+ 	"time"
+ 
+@@ -20,6 +21,10 @@ import (
+ 	"github.com/go-gost/x/registry"
+ )
+ 
++// ErrRawTLSWithAuther reports a raw TLS connection that cannot provide
++// credentials to an auto handler with authentication configured.
++var ErrRawTLSWithAuther = errors.New("auto: raw TLS is unavailable when authentication is configured")
++
+ func init() {
+ 	registry.HandlerRegistry().Register("auto", NewHandler)
+ }
+@@ -133,6 +138,18 @@ func (h *autoHandler) Handle(ctx context.Context, conn net.Conn, opts ...handler
+ 	conn = xnet.NewReadWriteConn(br, conn, conn)
+ 
+ 	if proto == sniffing.ProtoTLS {
++		// The service does not close accepted connections after Handle returns,
++		// so this path owns the downstream connection on every exit, including
++		// ClientHello parse errors, bypass decisions, and dial failures.
++		defer conn.Close()
++
++		// A raw TLS ClientHello carries no GOST credentials. Forwarding it
++		// while an auther is configured would bypass the authenticated HTTP
++		// and SOCKS subhandlers entirely.
++		if h.options.Auther != nil {
++			log.Debug(ErrRawTLSWithAuther)
++			return ErrRawTLSWithAuther
++		}
+ 		return h.handleTLS(ctx, conn, log)
+ 	}
+ 
+diff --git a/handler/http/udp.go b/handler/http/udp.go
+index 3c4837d..b649edb 100644
+--- a/handler/http/udp.go
++++ b/handler/http/udp.go
+@@ -4,17 +4,13 @@ import (
+ 	"bytes"
+ 	"context"
+ 	"errors"
+-	"fmt"
+ 	"net"
+ 	"net/http"
+ 	"net/http/httputil"
+-	"strconv"
+ 	"time"
+ 
+-	"github.com/go-gost/core/hosts"
+ 	"github.com/go-gost/core/logger"
+ 	stats "github.com/go-gost/core/observer/stats"
+-	"github.com/go-gost/core/resolver"
+ 	ictx "github.com/go-gost/x/internal/ctx"
+ 	"github.com/go-gost/x/internal/net/udp"
+ 	"github.com/go-gost/x/internal/util/socks"
+@@ -97,15 +93,7 @@ func (h *httpHandler) handleUDP(ctx context.Context, conn net.Conn, clientID str
+ 		return err
+ 	}
+ 
+-	// Wrap raw *net.UDPConn so domainAddr from socks.UDPTunServerConn.ReadFrom
+-	// are resolved through the configured resolver instead of failing WriteTo.
+-	if _, ok := pc.(*net.UDPConn); ok {
+-		pc = &resolvePacketConn{
+-			PacketConn: pc,
+-			resolver:   h.options.Router.Options().Resolver,
+-			hostMapper: h.options.Router.Options().HostMapper,
+-		}
+-	}
++	pc = udp.ResolvePacketConn(ctx, pc, h.options.Router, log)
+ 
+ 	// Wrap the HTTP connection as a SOCKS5 UDP tunnel server conn so
+ 	// that the relay can read/write SOCKS5-encapsulated UDP datagrams.
+@@ -124,45 +112,3 @@ func (h *httpHandler) handleUDP(ctx context.Context, conn net.Conn, clientID str
+ 
+ 	return nil
+ }
+-
+-// resolvePacketConn wraps a net.PacketConn and resolves domain addresses
+-// in WriteTo calls through hostMapper → configured resolver → system DNS.
+-type resolvePacketConn struct {
+-	net.PacketConn
+-	resolver   resolver.Resolver
+-	hostMapper hosts.HostMapper
+-}
+-
+-func (c *resolvePacketConn) WriteTo(b []byte, addr net.Addr) (int, error) {
+-	host, portStr, err := net.SplitHostPort(addr.String())
+-	if err != nil {
+-		return c.PacketConn.WriteTo(b, addr)
+-	}
+-	if net.ParseIP(host) != nil {
+-		return c.PacketConn.WriteTo(b, addr)
+-	}
+-
+-	var ips []net.IP
+-	if c.hostMapper != nil {
+-		ips, _ = c.hostMapper.Lookup(context.Background(), "ip", host)
+-	}
+-	if len(ips) == 0 && c.resolver != nil {
+-		ips, _ = c.resolver.Resolve(context.Background(), "ip", host)
+-	}
+-	if len(ips) == 0 {
+-		ips, _ = net.LookupIP(host)
+-	}
+-	if len(ips) == 0 {
+-		return 0, fmt.Errorf("http udp: cannot resolve %s", host)
+-	}
+-
+-	ip := ips[0]
+-	for _, candidate := range ips {
+-		if candidate.To4() != nil {
+-			ip = candidate
+-			break
+-		}
+-	}
+-	port, _ := strconv.Atoi(portStr)
+-	return c.PacketConn.WriteTo(b, &net.UDPAddr{IP: ip, Port: port})
+-}
+diff --git a/handler/socks/v5/udp.go b/handler/socks/v5/udp.go
+index 18341da..d282db4 100644
+--- a/handler/socks/v5/udp.go
++++ b/handler/socks/v5/udp.go
+@@ -99,20 +99,7 @@ func (h *socks5Handler) handleUDP(ctx context.Context, conn net.Conn, network st
+ 		return err
+ 	}
+ 
+-	// A direct (no-chain) UDP association yields a raw *net.UDPConn, which
+-	// cannot consume the domainAddr returned by udpConn.ReadFrom for
+-	// ATYP=DOMAINNAME datagrams. Wrap it so domains are resolved through the
+-	// configured resolver (hostMapper → resolver → system DNS) instead of the
+-	// previous hardcoded net.ResolveUDPAddr in the SOCKS5 decode path.
+-	// Chain-backed PacketConns (udpTunConn, udpRelayConn, ...) encode domains
+-	// as ATYP=Domain themselves and are left untouched.
+-	if _, isDirect := pc.(*net.UDPConn); isDirect {
+-		pc = &resolvePacketConn{
+-			PacketConn: pc,
+-			resolver:   h.options.Router.Options().Resolver,
+-			hostMapper: h.options.Router.Options().HostMapper,
+-		}
+-	}
++	pc = udp.ResolvePacketConn(ctx, pc, h.options.Router, log)
+ 
+ 	saddr := gosocks5.Addr{}
+ 	saddr.ParseFrom(cc.LocalAddr().String())
+@@ -254,55 +241,6 @@ func (f *filteredPacketConn) ReadFrom(p []byte) (n int, addr net.Addr, err error
+ 	}
+ }
+ 
+-// resolvePacketConn wraps the upstream net.PacketConn for a direct (no-chain)
+-// UDP association and resolves domain addresses to IPs in WriteTo calls.
+-//
+-// udpConn.ReadFrom now returns a domainAddr for ATYP=DOMAINNAME datagrams so
+-// the domain survives to the chain; a raw *net.UDPConn cannot consume a
+-// domainAddr (WriteTo needs *net.UDPAddr), so direct connections are wrapped
+-// here. Resolution order is hostMapper → configured resolver → system DNS, so a
+-// configured resolver (e.g. resolver=1.1.1.1) is honored instead of leaking
+-// through the system resolver.
+-type resolvePacketConn struct {
+-	net.PacketConn
+-	resolver   resolver.Resolver
+-	hostMapper hosts.HostMapper
+-}
+-
+-func (c *resolvePacketConn) WriteTo(b []byte, addr net.Addr) (int, error) {
+-	host, portStr, err := net.SplitHostPort(addr.String())
+-	if err != nil {
+-		return c.PacketConn.WriteTo(b, addr)
+-	}
+-	if net.ParseIP(host) != nil {
+-		return c.PacketConn.WriteTo(b, addr)
+-	}
+-
+-	var ips []net.IP
+-	if c.hostMapper != nil {
+-		ips, _ = c.hostMapper.Lookup(context.Background(), "ip", host)
+-	}
+-	if len(ips) == 0 && c.resolver != nil {
+-		ips, _ = c.resolver.Resolve(context.Background(), "ip", host)
+-	}
+-	if len(ips) == 0 {
+-		ips, _ = net.LookupIP(host)
+-	}
+-	if len(ips) == 0 {
+-		return 0, fmt.Errorf("socks5 udp: cannot resolve %s", host)
+-	}
+-
+-	ip := ips[0]
+-	for _, candidate := range ips {
+-		if candidate.To4() != nil {
+-			ip = candidate
+-			break
+-		}
+-	}
+-	port, _ := strconv.Atoi(portStr)
+-	return c.PacketConn.WriteTo(b, &net.UDPAddr{IP: ip, Port: port})
+-}
+-
+ // domainResolvePacketConn wraps a net.PacketConn and resolves domain
+ // addresses to IPs in WriteTo calls. This guarantees that SOCKS5 UDP
+ // response datagrams never carry ATYP=Domain (0x03), which some clients
+diff --git a/handler/socks/v5/udp_tun.go b/handler/socks/v5/udp_tun.go
+index 75390d1..dfcfc4b 100644
+--- a/handler/socks/v5/udp_tun.go
++++ b/handler/socks/v5/udp_tun.go
+@@ -114,16 +114,7 @@ func (h *socks5Handler) handleUDPTun(ctx context.Context, conn net.Conn, network
+ 	}
+ 	defer pc.Close()
+ 
+-	// If the upstream is a raw *net.UDPConn (direct dial or BIND mode),
+-	// wrap it so domainAddr from socks.UDPTunServerConn.ReadFrom are
+-	// resolved through the configured resolver instead of failing WriteTo.
+-	if _, ok := pc.(*net.UDPConn); ok {
+-		pc = &resolvePacketConn{
+-			PacketConn: pc,
+-			resolver:   h.options.Router.Options().Resolver,
+-			hostMapper: h.options.Router.Options().HostMapper,
+-		}
+-	}
++	pc = udp.ResolvePacketConn(ctx, pc, h.options.Router, log)
+ 
+ 	{
+ 		pStats := xstats.Stats{}
+diff --git a/hop/hop.go b/hop/hop.go
+index 239367f..2734b3d 100644
+--- a/hop/hop.go
++++ b/hop/hop.go
+@@ -43,6 +43,9 @@ type options struct {
+ 	httpLoader   loader.Loader
+ 	period       time.Duration
+ 	logger       logger.Logger
++	// nodeDefaults are hop-level settings (resolver, hosts, interface, etc.)
++	// inherited by nodes loaded at runtime from file, Redis, or HTTP sources.
++	nodeDefaults node_parser.HopDefaults
+ }
+ 
+ // Option configures a hop.
+@@ -114,6 +117,16 @@ func HTTPLoaderOption(httpLoader loader.Loader) Option {
+ 	}
+ }
+ 
++// NodeDefaultsOption sets the hop-level values (resolver, hosts, interface,
++// so_mark, proxy protocol, netns) inherited by nodes loaded at runtime from
++// file, Redis, or HTTP sources. Inline nodes receive these at parse time;
++// this option makes the same values available to runtime-loaded nodes.
++func NodeDefaultsOption(defaults node_parser.HopDefaults) Option {
++	return func(opts *options) {
++		opts.nodeDefaults = defaults
++	}
++}
++
+ // LoggerOption sets the logger for the hop.
+ func LoggerOption(logger logger.Logger) Option {
+ 	return func(opts *options) {
+@@ -496,6 +509,9 @@ func (p *chainHop) parseNode(r io.Reader) ([]*chain.Node, error) {
+ 			continue
+ 		}
+ 
++		// Loaded nodes inherit the same hop-level defaults as inline nodes.
++		nc = p.options.nodeDefaults.Apply(nc)
++
+ 		node, err := node_parser.ParseNode(p.options.name, nc, logger.Default())
+ 		if err != nil {
+ 			p.logger.Warnf("skip node %s: %v", nc.Name, err)
+diff --git a/hop/hop_test.go b/hop/hop_test.go
+index 085156f..d4b466e 100644
+--- a/hop/hop_test.go
++++ b/hop/hop_test.go
+@@ -18,8 +18,11 @@ import (
+ 	"github.com/go-gost/core/metadata"
+ 	"github.com/go-gost/core/routing"
+ 	"github.com/go-gost/x/config"
++	"github.com/go-gost/x/config/parsing"
++	node_parser "github.com/go-gost/x/config/parsing/node"
+ 	xlogger "github.com/go-gost/x/logger"
+ 	xmd "github.com/go-gost/x/metadata"
++	mdutil "github.com/go-gost/x/metadata/util"
+ 	"github.com/go-gost/x/registry"
+ 	xrouting "github.com/go-gost/x/routing"
+ 	xselector "github.com/go-gost/x/selector"
+@@ -1329,3 +1332,53 @@ func TestNewHop_StartsPeriodReload(t *testing.T) {
+ 	}
+ 	h.(*chainHop).Close()
+ }
++
++// TestParseNode_InheritsHopDefaults verifies that nodes loaded at runtime from
++// file/Redis/HTTP sources inherit the hop-level resolver, hosts mapper, and
++// connection metadata, matching the behavior of inline hop nodes.
++func TestParseNode_InheritsHopDefaults(t *testing.T) {
++	ch := &chainHop{
++		logger: xlogger.Nop(),
++		options: options{
++			name: "test-hop",
++			nodeDefaults: node_parser.HopDefaults{
++				Resolver:      "hop-resolver",
++				Hosts:         "hop-hosts",
++				Interface:     "eth9",
++				SoMark:        4321,
++				ProxyProtocol: 2,
++				Netns:         "testns",
++			},
++		},
++	}
++
++	nodes, err := ch.parseNode(strings.NewReader(`[{"name":"loaded","addr":"node.example:8080"}]`))
++	if err != nil {
++		t.Fatalf("parseNode: %v", err)
++	}
++	if len(nodes) != 1 {
++		t.Fatalf("expected 1 node, got %d", len(nodes))
++	}
++
++	opts := nodes[0].Options()
++	if opts.HostMapper == nil {
++		t.Error("loaded node did not inherit the hop hosts mapper")
++	}
++	if opts.Resolver == nil {
++		t.Error("loaded node did not inherit the hop resolver")
++	}
++
++	md := nodes[0].Metadata()
++	if got := mdutil.GetString(md, parsing.MDKeyInterface); got != "eth9" {
++		t.Errorf("interface = %q, want eth9", got)
++	}
++	if got := mdutil.GetInt(md, parsing.MDKeySoMark); got != 4321 {
++		t.Errorf("so_mark = %d, want 4321", got)
++	}
++	if got := mdutil.GetInt(md, parsing.MDKeyProxyProtocol); got != 2 {
++		t.Errorf("proxyProtocol = %d, want 2", got)
++	}
++	if got := mdutil.GetString(md, parsing.MDKeyNetns); got != "testns" {
++		t.Errorf("netns = %q, want testns", got)
++	}
++}
+diff --git a/internal/net/dialer/dialer.go b/internal/net/dialer/dialer.go
+index 58e4bd5..9f1cdc3 100644
+--- a/internal/net/dialer/dialer.go
++++ b/internal/net/dialer/dialer.go
+@@ -2,6 +2,7 @@ package dialer
+ 
+ import (
+ 	"context"
++	"errors"
+ 	"fmt"
+ 	"net"
+ 	"runtime"
+@@ -9,6 +10,7 @@ import (
+ 	"syscall"
+ 	"time"
+ 
++	"github.com/go-gost/core/bypass"
+ 	"github.com/go-gost/core/logger"
+ 	ctxvalue "github.com/go-gost/x/ctx"
+ 	ictx "github.com/go-gost/x/internal/ctx"
+@@ -23,6 +25,10 @@ const (
+ // DefaultNetDialer is the default Dialer used when a nil Dialer is provided.
+ var (
+ 	DefaultNetDialer = &Dialer{}
++
++	// ErrDialDenied is returned when the resolved destination address is
++	// refused by the service bypass carried in the dial context.
++	ErrDialDenied = errors.New("destination denied by bypass")
+ )
+ 
+ // Dialer is a network dialer with support for interface binding, network
+@@ -150,6 +156,10 @@ func (d *Dialer) dialOnce(ctx context.Context, network, addr, ifceName string, i
+ 	default:
+ 		return nil, fmt.Errorf("dial: unsupported network %s", network)
+ 	}
++	bypassNetwork := "tcp"
++	if strings.HasPrefix(network, "udp") {
++		bypassNetwork = "udp"
++	}
+ 	// Prefer the pure-Go resolver on most platforms to avoid cgo DNS
+ 	// lookups blocking OS threads. On Android this must NOT be forced:
+ 	// the pure-Go resolver reads /etc/resolv.conf, which does not exist
+@@ -165,6 +175,19 @@ func (d *Dialer) dialOnce(ctx context.Context, network, addr, ifceName string, i
+ 		Resolver:  resolver,
+ 		LocalAddr: ifAddr,
+ 		Control: func(network, address string, c syscall.RawConn) error {
++			// address is the RESOLVED ip:port of this connection attempt (Go calls
++			// Control after DNS, once per candidate address). Re-check the service's
++			// bypass here so a hostname can't reach an address the bypass refuses.
++			if bp, svc := ictx.DialBypassFromContext(ctx); bp != nil {
++				targetHost := ictx.DialBypassHostFromContext(ctx)
++				if targetHost == "" {
++					targetHost = addr
++				}
++				if bp.Contains(ctx, bypassNetwork, address, bypass.WithService(svc), bypass.WithHostOption(targetHost)) {
++					log.Warnf("dial %s/%s: resolved address denied by bypass (requested %s)", address, network, targetHost)
++					return fmt.Errorf("dial %s: %w", address, ErrDialDenied)
++				}
++			}
+ 			return c.Control(func(fd uintptr) {
+ 				if ifceName != "" && bindToDevice {
+ 					if err := bindDevice(network, address, fd, ifceName); err != nil {
+diff --git a/internal/net/resolve.go b/internal/net/resolve.go
+index ee37bfb..cf5eeb9 100644
+--- a/internal/net/resolve.go
++++ b/internal/net/resolve.go
+@@ -9,6 +9,7 @@ import (
+ 	"github.com/go-gost/core/logger"
+ 	"github.com/go-gost/core/resolver"
+ 	ctxvalue "github.com/go-gost/x/ctx"
++	ictx "github.com/go-gost/x/internal/ctx"
+ )
+ 
+ // Resolve resolves addr to a single concrete IP address. It is a thin wrapper
+@@ -57,7 +58,9 @@ func ResolveAll(ctx context.Context, network, addr string, r resolver.Resolver,
+ 	}
+ 
+ 	if r != nil {
+-		ips, err := r.Resolve(ctx, network, host)
++		// The request context carries the destination bypass when
++		// bypass.resolved is set. Nameserver dials must not inherit it.
++		ips, err := r.Resolve(ictx.ContextWithoutDialBypass(ctx), network, host)
+ 		if err != nil {
+ 			if err == resolver.ErrInvalid {
+ 				return []string{addr}, nil
+diff --git a/internal/net/resolve_test.go b/internal/net/resolve_test.go
+index e1270ae..3b06e2c 100644
+--- a/internal/net/resolve_test.go
++++ b/internal/net/resolve_test.go
+@@ -5,11 +5,21 @@ import (
+ 	"net"
+ 	"testing"
+ 
++	"github.com/go-gost/core/bypass"
+ 	"github.com/go-gost/core/hosts"
+ 	"github.com/go-gost/core/resolver"
++	ictx "github.com/go-gost/x/internal/ctx"
+ 	"github.com/stretchr/testify/require"
+ )
+ 
++// denyAll is a bypass that refuses every address.
++type denyAll struct{}
++
++func (denyAll) IsWhitelist() bool { return false }
++func (denyAll) Contains(context.Context, string, string, ...bypass.Option) bool {
++	return true
++}
++
+ type mockResolver struct {
+ 	ips []net.IP
+ 	err error
+@@ -22,6 +32,16 @@ func (m *mockResolver) Resolve(ctx context.Context, network, host string, opts .
+ 	return m.ips, nil
+ }
+ 
++type ctxResolver struct {
++	mockResolver
++	ctx context.Context
++}
++
++func (m *ctxResolver) Resolve(ctx context.Context, network, host string, opts ...resolver.Option) ([]net.IP, error) {
++	m.ctx = ctx
++	return m.mockResolver.Resolve(ctx, network, host, opts...)
++}
++
+ type mockHostMapper struct {
+ 	ips []net.IP
+ }
+@@ -69,6 +89,25 @@ func TestResolve_HostMapperMatch(t *testing.T) {
+ 	}
+ }
+ 
++func TestResolve_ResolverDoesNotInheritDialBypass(t *testing.T) {
++	ctx := ictx.ContextWithDialBypass(context.Background(), denyAll{}, "svc")
++	r := &ctxResolver{mockResolver: mockResolver{ips: []net.IP{net.ParseIP("1.1.1.1")}}}
++
++	addr, err := Resolve(ctx, "tcp", "example.com:443", r, nil, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if addr != "1.1.1.1:443" {
++		t.Fatalf("addr = %s", addr)
++	}
++	if bp, _ := ictx.DialBypassFromContext(r.ctx); bp != nil {
++		t.Fatal("resolver saw the destination dial bypass")
++	}
++	if bp, _ := ictx.DialBypassFromContext(ctx); bp == nil {
++		t.Fatal("request context lost its dial bypass")
++	}
++}
++
+ func TestResolve_Resolver(t *testing.T) {
+ 	ctx := context.Background()
+ 	r := &mockResolver{ips: []net.IP{net.ParseIP("192.168.1.1")}}

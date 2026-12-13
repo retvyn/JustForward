@@ -1,0 +1,757 @@
+name: Build, Release and Deploy
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "版本号（例如 0.1.0）"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  DOCKER_BUILD_SUMMARY: "false"
+  DOCKER_BUILD_RECORD_UPLOAD: "false"
+
+concurrency:
+  group: "justforward-release-${{ inputs.version || github.ref_name }}"
+  cancel-in-progress: false
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      version_no_v: ${{ steps.version.outputs.version_no_v }}
+      tag_sha: ${{ steps.version.outputs.tag_sha }}
+      image_name: ${{ steps.version.outputs.image_name }}
+      is_prerelease: ${{ steps.version.outputs.is_prerelease }}
+    steps:
+      - name: Checkout release ref
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: "26.15.0"
+
+      - name: Resolve release version and metadata
+        id: version
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            RAW_VERSION="${INPUT_VERSION:-}"
+          else
+            RAW_VERSION="${GITHUB_REF_NAME:-}"
+          fi
+          RAW_VERSION="$(printf '%s' "$RAW_VERSION" | xargs)"
+          VERSION_NO_V="${RAW_VERSION#[vV]}"
+          if [[ ! "$VERSION_NO_V" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || [[ "$VERSION_NO_V" == *..* ]] || [[ "$VERSION_NO_V" == "0.0.0-dev" ]]; then
+            echo "::error::Invalid panel release version: ${RAW_VERSION:-<empty>} (expected semver x.y.z[-prerelease])"
+            exit 1
+          fi
+
+          VERSION="v${VERSION_NO_V}"
+          if git rev-parse -q --verify "refs/tags/${VERSION}" >/dev/null; then
+            TAG_SHA="$(git rev-list -n 1 "${VERSION}^{commit}")"
+          else
+            TAG_SHA="$(git rev-parse HEAD)"
+            echo "Tag ${VERSION} does not exist yet; release will target ${TAG_SHA}"
+          fi
+
+          OWNER_LOWER="$(printf '%s' "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')"
+          IMAGE_NAME="ghcr.io/${OWNER_LOWER}/justforward"
+
+          IS_PRERELEASE="false"
+          if [[ "$VERSION_NO_V" == *-* ]]; then
+            IS_PRERELEASE="true"
+          fi
+
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "version_no_v=$VERSION_NO_V" >> "$GITHUB_OUTPUT"
+          echo "tag_sha=$TAG_SHA" >> "$GITHUB_OUTPUT"
+          echo "image_name=$IMAGE_NAME" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=$IS_PRERELEASE" >> "$GITHUB_OUTPUT"
+          echo "Resolved release version=${VERSION} sha=${TAG_SHA} image=${IMAGE_NAME} prerelease=${IS_PRERELEASE}"
+
+      - name: Check release versions and tag
+        env:
+          JUSTFORWARD_VERSION: ${{ steps.version.outputs.version_no_v }}
+          JUSTFORWARD_AGENT_VERSION: ${{ steps.version.outputs.version_no_v }}
+          JUSTFORWARD_RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+        run: node scripts/check-versions.mjs && node --test scripts/check-versions.test.mjs
+
+  build-panel:
+    needs: version
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.version.outputs.tag_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install Z3 solver
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends z3
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: 12.28.0
+
+      - name: Setup Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: "26.15.0"
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Static checks, type check and build panel assets
+        env:
+          JUSTFORWARD_VERSION: ${{ needs.version.outputs.version_no_v }}
+          JUSTFORWARD_AGENT_VERSION: ${{ needs.version.outputs.version_no_v }}
+        run: |
+          bash -n scripts/*.sh
+          sh -n scripts/install-agent.sh scripts/migrate-agent-legacy.sh scripts/docker-entrypoint.sh
+          pnpm check:hygiene
+          pnpm typecheck
+          pnpm build
+          test -s dist/index.js
+          test -s dist/reset-admin-password.js
+          test -s dist/migrate-legacy.js
+          test -s client/dist/index.html
+          test ! -e dist/sea-entry.cjs
+          node dist/reset-admin-password.js --help >/dev/null
+          node dist/migrate-legacy.js --help >/dev/null
+
+      - name: Run verification tests
+        env:
+          CI: "true"
+          JUSTFORWARD_VERSION: ${{ needs.version.outputs.version_no_v }}
+          JUSTFORWARD_AGENT_VERSION: ${{ needs.version.outputs.version_no_v }}
+          JUSTFORWARD_JWT_SECRET_PATH: ${{ runner.temp }}/justforward-test-jwt.secret
+          JUSTFORWARD_LOG_DIR: ${{ runner.temp }}/justforward-test-logs
+        run: pnpm test
+
+  build-agent:
+    needs: version
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.version.outputs.tag_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: "1.27.4"
+          cache-dependency-path: |
+            agent/go.mod
+            agent/go.sum
+            shared/runtimeBuild.ts
+            scripts/build-runtime.sh
+            scripts/patch-runtime.sh
+            scripts/runtime-patches/**
+
+      - name: Setup Rust stable with Linux musl targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: x86_64-unknown-linux-musl,aarch64-unknown-linux-musl
+
+      - name: Setup Zig for static musl cross-compilation
+        shell: bash
+        run: |
+          set -euo pipefail
+          ZIG_VER="0.17.1"
+          ZIG_SHA="3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a"
+          ZIG_DIR="${RUNNER_TEMP}/zig-${ZIG_VER}"
+          curl -fsSL --retry 3 --connect-timeout 15 --max-time 180 \
+            "https://ziglang.org/download/${ZIG_VER}/zig-x86_64-linux-${ZIG_VER}.tar.xz" \
+            -o "${RUNNER_TEMP}/zig.tar.xz"
+          printf '%s  %s\n' "${ZIG_SHA}" "${RUNNER_TEMP}/zig.tar.xz" | sha256sum -c -
+          rm -rf "${ZIG_DIR}" && mkdir -p "${ZIG_DIR}"
+          tar -xJf "${RUNNER_TEMP}/zig.tar.xz" -C "${ZIG_DIR}" --strip-components=1
+          rm -f "${RUNNER_TEMP}/zig.tar.xz"
+          echo "${ZIG_DIR}" >> "$GITHUB_PATH"
+          "${ZIG_DIR}/zig" version
+
+      - name: Install cargo-zigbuild
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild@0.24.1
+
+      - name: Cache Rust cargo dependencies
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: realm-cargo-${{ hashFiles('shared/runtimeBuild.ts', 'scripts/realm-patches/**') }}
+          restore-keys: |
+            realm-cargo-
+
+      - name: Cache GOST and Realm source archives
+        uses: actions/cache@v6
+        with:
+          path: .cache/runtime
+          key: runtime-sources-${{ hashFiles('shared/runtimeBuild.ts') }}
+
+      - name: Run Dataplane clippy/tests and Agent Go vet/race tests
+        run: |
+          (cd dataplane && cargo clippy --all-targets --locked -- -D warnings && cargo test --release --locked && cargo build --release --locked)
+          (cd agent && go vet ./... && go test -race -count=1 ./...)
+
+      - name: Build multi-arch Linux Agent, GOST and Realm binaries
+        shell: bash
+        env:
+          JUSTFORWARD_VERSION: ${{ needs.version.outputs.version_no_v }}
+          JUSTFORWARD_AGENT_VERSION: ${{ needs.version.outputs.version_no_v }}
+        run: |
+          set -euo pipefail
+          bash scripts/build-agent-release.sh "${{ needs.version.outputs.version_no_v }}"
+          ls -lh dist/agent/
+
+      - name: Upload Agent release artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: justforward-agent-binaries
+          path: dist/agent/*
+          if-no-files-found: error
+          retention-days: 7
+
+  docker-build:
+    needs: version
+    name: Docker Build ${{ matrix.platform }}
+    runs-on: ${{ matrix.arch == 'arm64' && !github.event.repository.private && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            arch: amd64
+            node_arch: x64
+          - platform: linux/arm64
+            arch: arm64
+            node_arch: arm64
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.version.outputs.tag_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up QEMU
+        if: matrix.arch == 'arm64' && github.event.repository.private
+        uses: docker/setup-qemu-action@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Build and push by digest
+        id: build
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: ${{ matrix.platform }}
+          outputs: type=image,name=${{ needs.version.outputs.image_name }},push-by-digest=true,name-canonical=true,push=true
+          labels: |
+            org.opencontainers.image.title=JustForward Panel
+            org.opencontainers.image.description=JustForward lightweight tunnel and port forwarding panel
+            org.opencontainers.image.version=${{ needs.version.outputs.version_no_v }}
+            org.justforward.version=${{ needs.version.outputs.version_no_v }}
+          build-args: |
+            JUSTFORWARD_VERSION=${{ needs.version.outputs.version_no_v }}
+            JUSTFORWARD_AGENT_VERSION=${{ needs.version.outputs.version_no_v }}
+          cache-from: type=gha,scope=justforward-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=justforward-${{ matrix.arch }}
+
+      - name: Verify Debian stable-slim native runtime
+        shell: bash
+        env:
+          IMAGE_NAME: ${{ needs.version.outputs.image_name }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+          EXPECTED_NODE_ARCH: ${{ matrix.node_arch }}
+          PLATFORM: ${{ matrix.platform }}
+          VERSION: ${{ needs.version.outputs.version_no_v }}
+        run: |
+          set -euo pipefail
+          docker pull --platform "${PLATFORM}" "${IMAGE_NAME}@${DIGEST}"
+          docker run --rm \
+            --platform "${PLATFORM}" \
+            --entrypoint node \
+            -e "EXPECTED_NODE_ARCH=${EXPECTED_NODE_ARCH}" \
+            -e "EXPECTED_VERSION=${VERSION}" \
+            -e "EXPECTED_AGENT_VERSION=${VERSION}" \
+            "${IMAGE_NAME}@${DIGEST}" \
+            -e '
+              const fs = require("node:fs");
+              const { DatabaseSync } = require("node:sqlite");
+              if (!fs.existsSync("/etc/debian_version")) throw new Error("Expected Debian base image");
+              if (!process.versions.node.startsWith("26.")) throw new Error(`Expected Node 26.x, got ${process.versions.node}`);
+              const db = new DatabaseSync(":memory:");
+              const row = db.prepare("select 1 as value").get();
+              db.close();
+              if (!row || row.value !== 1) throw new Error("SQLite runtime check failed");
+              if (process.arch !== process.env.EXPECTED_NODE_ARCH) {
+                throw new Error(`Expected ${process.env.EXPECTED_NODE_ARCH}, got ${process.arch}`);
+              }
+              if (process.env.JUSTFORWARD_IMAGE_VERSION !== process.env.EXPECTED_VERSION) {
+                throw new Error(`Expected version ${process.env.EXPECTED_VERSION}, got ${process.env.JUSTFORWARD_IMAGE_VERSION}`);
+              }
+              if (process.env.JUSTFORWARD_AGENT_VERSION !== process.env.EXPECTED_AGENT_VERSION) {
+                throw new Error(`Expected agent version ${process.env.EXPECTED_AGENT_VERSION}, got ${process.env.JUSTFORWARD_AGENT_VERSION}`);
+              }
+              for (const requiredFile of ["/app/dist/index.js", "/app/dist/reset-admin-password.js", "/app/dist/migrate-legacy.js", "/app/client/dist/index.html", "/app/LICENSE", "/app/package.json", "/usr/local/bin/docker-entrypoint.sh"]) {
+                if (!fs.existsSync(requiredFile)) throw new Error(`Missing required file in runner image: ${requiredFile}`);
+              }
+              if (fs.existsSync("/app/dist/agent") || fs.existsSync("/app/node_modules") || fs.existsSync("/app/drizzle") || fs.existsSync("/app/dist/sea-entry.cjs")) {
+                throw new Error("Unexpected legacy asset directory found in runner image");
+              }
+            '
+          upgrade_vol="$(mktemp -d "${RUNNER_TEMP}/jf-upgrade-vol.XXXXXX")"
+          sudo chown 0:0 "${upgrade_vol}"
+          sudo sh -c "umask 077 && printf 'upgrade-secret-check\n' > '${upgrade_vol}/jwt.secret'"
+          docker run --rm \
+            --platform "${PLATFORM}" \
+            -v "${upgrade_vol}:/data" \
+            "${IMAGE_NAME}@${DIGEST}" \
+            node -e '
+              const fs = require("node:fs");
+              if (process.getuid() !== 10001 || process.getgid() !== 10001) {
+                throw new Error(`Expected non-root UID/GID 10001:10001, got ${process.getuid()}:${process.getgid()}`);
+              }
+              if (fs.readFileSync("/data/jwt.secret", "utf8").trim() !== "upgrade-secret-check") {
+                throw new Error("Entrypoint did not preserve or unlock root-owned /data/jwt.secret on upgrade");
+              }
+              fs.writeFileSync("/data/write-probe", "ok");
+            '
+          sudo rm -rf "${upgrade_vol}"
+
+      - name: Export digest
+        shell: bash
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/digests"
+          touch "${RUNNER_TEMP}/digests/${DIGEST#sha256:}"
+
+      - name: Upload digest
+        uses: actions/upload-artifact@v7
+        with:
+          name: justforward-digest-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  docker-merge:
+    needs: [version, build-panel, docker-build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Download digests
+        uses: actions/download-artifact@v8
+        with:
+          pattern: justforward-digest-*
+          path: ${{ runner.temp }}/digests
+          merge-multiple: true
+
+      - name: Create and verify multi-platform manifest
+        shell: bash
+        env:
+          IMAGE_NAME: ${{ needs.version.outputs.image_name }}
+          VERSION: ${{ needs.version.outputs.version_no_v }}
+          IS_PRERELEASE: ${{ needs.version.outputs.is_prerelease }}
+        run: |
+          set -euo pipefail
+          mapfile -t digest_files < <(find "${RUNNER_TEMP}/digests" -maxdepth 1 -type f | sort)
+          if [ "${#digest_files[@]}" -ne 2 ]; then
+            echo "::error::Expected 2 platform digests, found ${#digest_files[@]}"
+            exit 1
+          fi
+
+          sources=()
+          for digest_file in "${digest_files[@]}"; do
+            sources+=("${IMAGE_NAME}@sha256:$(basename "${digest_file}")")
+          done
+
+          tags=(-t "${IMAGE_NAME}:v${VERSION}")
+          if [ "${IS_PRERELEASE}" = "true" ]; then
+            tags+=(-t "${IMAGE_NAME}:rc")
+          else
+            tags+=(-t "${IMAGE_NAME}:latest")
+          fi
+
+          docker buildx imagetools create "${tags[@]}" "${sources[@]}"
+
+          manifest_json="$(docker buildx imagetools inspect "${IMAGE_NAME}:v${VERSION}" --raw)"
+          echo "${manifest_json}" | jq -e '
+            ([.manifests[] | select(.platform.os == "linux" and .platform.architecture == "amd64")] | length) == 1
+            and
+            ([.manifests[] | select(.platform.os == "linux" and .platform.architecture == "arm64")] | length) == 1
+          '
+          echo "Published multi-arch Debian stable-slim image ${IMAGE_NAME}:v${VERSION}"
+
+  release:
+    needs: [version, build-panel, build-agent, docker-merge]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.version.outputs.tag_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Download agent binaries
+        uses: actions/download-artifact@v8
+        with:
+          name: justforward-agent-binaries
+          path: dist/agent
+
+      - name: Verify and publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ needs.version.outputs.version }}
+          TAG_SHA: ${{ needs.version.outputs.tag_sha }}
+          IS_PRERELEASE: ${{ needs.version.outputs.is_prerelease }}
+        run: |
+          set -euo pipefail
+
+          if [ ! -s "dist/agent/SHA256SUMS" ]; then
+            echo "::error::Missing or empty agent checksum file: dist/agent/SHA256SUMS"
+            exit 1
+          fi
+
+          for bin_file in \
+            dist/agent/justforward-agent-linux-amd64 \
+            dist/agent/justforward-agent-linux-arm64 \
+            dist/agent/gost-amd64 \
+            dist/agent/gost-arm64 \
+            dist/agent/realm-amd64 \
+            dist/agent/realm-arm64; do
+            if [ ! -s "$bin_file" ]; then
+              echo "::error::Missing or empty release binary: $bin_file"
+              exit 1
+            fi
+            chmod 755 "$bin_file"
+          done
+
+          (
+            cd dist/agent
+            sha256sum -c SHA256SUMS
+          )
+          cp dist/agent/SHA256SUMS dist/SHA256SUMS
+
+          files=(
+            "dist/agent/justforward-agent-linux-amd64"
+            "dist/agent/justforward-agent-linux-arm64"
+            "dist/agent/gost-amd64"
+            "dist/agent/gost-arm64"
+            "dist/agent/realm-amd64"
+            "dist/agent/realm-arm64"
+            "dist/SHA256SUMS"
+          )
+
+          for file in "${files[@]}"; do
+            if [ ! -s "$file" ]; then
+              echo "::error::Missing or empty release artifact: $file"
+              exit 1
+            fi
+          done
+
+          release_flags=()
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            release_flags+=(--prerelease)
+          else
+            release_flags+=(--latest)
+          fi
+
+          notes_file="${RUNNER_TEMP}/release-summary.md"
+          IMAGE_NAME="${{ needs.version.outputs.image_name }}" \
+          RELEASE_VERSION="$RELEASE_VERSION" \
+          TAG_SHA="$TAG_SHA" \
+          NOTES_FILE="$notes_file" \
+          node --input-type=module <<'NODE'
+          import { execFileSync } from "node:child_process";
+          import fs from "node:fs";
+
+          const releaseVersion = process.env.RELEASE_VERSION || "v0.0.0";
+          const tagSha = process.env.TAG_SHA || "HEAD";
+          const imageName = process.env.IMAGE_NAME || "ghcr.io/retvyn/justforward";
+          const notesFile = process.env.NOTES_FILE;
+
+          const git = (args) => {
+            try {
+              return execFileSync("git", args, { encoding: "utf8" }).trim();
+            } catch {
+              return "";
+            }
+          };
+
+          const allTags = git(["tag", "-l", "v*", "--sort=-v:refname"])
+            .split("\n")
+            .map((t) => t.trim())
+            .filter((t) => t && t !== releaseVersion);
+          const prevTag = allTags[0] || "";
+          const commitRange = prevTag ? `${prevTag}..${tagSha}` : tagSha;
+          const rawSubjects = git(["log", "--no-merges", "--pretty=format:%s", commitRange])
+            .split("\n")
+            .map((s) => s.trim())
+            .filter(Boolean);
+
+          const isInitial = !prevTag && (rawSubjects.length <= 1 || rawSubjects.every((s) => /^initial commit$/i.test(s)));
+          const lines = [];
+
+          if (isInitial) {
+            lines.push(
+              "### 新增功能",
+              "- **极简 Docker Compose 双端口部署**：默认独立监听 Web 管理端（`54321`）与 Agent 通信端（`54322`），本地数据统一持久化至 `./data`，开箱自动初始化 SQLite 并提供面板内在线迁移至 MySQL / PostgreSQL。",
+              "- **面板后台热升级**：支持 Docker 部署免挂载 `docker.sock` 在后台拉取并 SHA-256 校验新版镜像应用层自动更新重启，同步提供节点 Go Agent 批量在线升级。",
+              "- **多引擎转发与加密隧道**：支持加固 GOST（`v3.3.3`）与 Realm（`v2.9.6`）多入口/多出口隧道及故障切换组，支持 `iptables` / `nftables` / `Realm` / `socat` / `GOST` 端口转发与 Looking Glass 网络诊断。",
+              "- **可视化运维与快捷引导**：内置实时流量/延迟监控、运维看板、无密码或 AES-256-GCM 加密备份恢复、仪表盘分步快速开始引导与精细化用户配额限制。",
+              "",
+              "### 安全加固与漏洞修复",
+              "- **双端口攻击面隔离**：Web 端口（`54321`）屏蔽所有 Agent 接口，Agent 端口（`54322`）屏蔽所有 Web 页面与管理 API，数据库异常期间仍严格维持 `404` 隔离，便于 WAF 与防火墙分层防护。",
+              "- **认证与传输加固**：Agent 通信启用 `challenge-v2` 握手与 AES-256-CTR 加密，内置本地图形验证码与 Cloudflare Turnstile；首次启动自动生成 `0600` 持久化会话密钥并强制修改初始默认密码，封堵首次改密接口重复调用越权风险。",
+            );
+          } else {
+            const security = [];
+            const features = [];
+            const fixes = [];
+            const improvements = [];
+            for (const subject of rawSubjects) {
+              if (/^(?:merge|chore\(release\)|release\b|bump\b)/i.test(subject)) continue;
+              const clean = subject.replace(/^(?:feat|fix|security|sec|perf|refactor|docs|chore)(?:\([^)]+\))?:\s*/i, "").trim();
+              if (!clean) continue;
+              if (/^(?:sec|security)(?:\([^)]+\))?:/i.test(subject) || /漏洞|越权|注入|安全|cve|xss|csrf|ssrf|bypass|privilege/i.test(subject)) {
+                security.push(clean);
+              } else if (/^feat(?:\([^)]+\))?:/i.test(subject) || /^(?:新增|支持|加入|添加)/.test(clean)) {
+                features.push(clean);
+              } else if (/^fix(?:\([^)]+\))?:/i.test(subject) || /^(?:修复|修正|解决)/.test(clean)) {
+                fixes.push(clean);
+              } else {
+                improvements.push(clean);
+              }
+            }
+            const pushSection = (title, items) => {
+              if (items.length === 0) return;
+              if (lines.length > 0) lines.push("");
+              lines.push(`### ${title}`);
+              for (const item of items.slice(0, 12)) lines.push(`- ${item}`);
+            };
+            pushSection("安全与漏洞修复", security);
+            pushSection("新增功能", features);
+            pushSection("问题修复", fixes);
+            pushSection("优化与改进", improvements);
+            if (lines.length === 0) {
+              lines.push("### 更新说明", "- 例行维护、稳定性改进与依赖更新。");
+            }
+          }
+
+          lines.push(
+            "",
+            "### 发布产物",
+            `- 面板镜像（\`linux/amd64\` / \`linux/arm64\`）：\`${imageName}:${releaseVersion}\``,
+            "- 节点程序：`justforward-agent-linux-amd64`、`justforward-agent-linux-arm64`、`gost-amd64`、`gost-arm64`、`realm-amd64`、`realm-arm64`、`SHA256SUMS`",
+          );
+          fs.writeFileSync(notesFile, `${lines.join("\n")}\n`, "utf8");
+          NODE
+
+          publish_release() {
+            if gh release view "$RELEASE_VERSION" >/dev/null 2>&1; then
+              gh release upload "$RELEASE_VERSION" "${files[@]}" --clobber
+              gh release edit "$RELEASE_VERSION" \
+                --title "$RELEASE_VERSION" \
+                --notes-file "$notes_file" \
+                "${release_flags[@]}"
+            else
+              gh release create "$RELEASE_VERSION" "${files[@]}" \
+                --title "$RELEASE_VERSION" \
+                --target "$TAG_SHA" \
+                --notes-file "$notes_file" \
+                "${release_flags[@]}"
+            fi
+          }
+
+          attempt=1
+          delay=8
+          until publish_release; do
+            if [ "$attempt" -ge 5 ]; then
+              echo "::error::GitHub Release publish failed after ${attempt} attempts"
+              exit 1
+            fi
+            sleep "$delay"
+            attempt=$((attempt + 1))
+            delay=$((delay * 2))
+          done
+
+  docs:
+    needs: [version, release]
+    if: github.event.repository.has_pages == true
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.version.outputs.tag_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: 12.28.0
+
+      - name: Setup Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: "26.15.0"
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Setup Pages
+        id: pages
+        uses: actions/configure-pages@v6
+
+      - name: Build VitePress docs
+        env:
+          JUSTFORWARD_VERSION: ${{ needs.version.outputs.version_no_v }}
+          JUSTFORWARD_COMMIT: ${{ needs.version.outputs.tag_sha }}
+          GITHUB_SHA: ${{ needs.version.outputs.tag_sha }}
+          VITEPRESS_BASE: ${{ vars.VITEPRESS_BASE || format('{0}/', steps.pages.outputs.base_path) }}
+        run: pnpm docs:build
+
+      - name: Validate Pages artifact
+        shell: bash
+        env:
+          JUSTFORWARD_VERSION: ${{ needs.version.outputs.version_no_v }}
+          EXPECTED_COMMIT: ${{ needs.version.outputs.tag_sha }}
+        run: |
+          set -euo pipefail
+          artifact_dir="docs/.vitepress/dist"
+          if [ ! -d "$artifact_dir" ]; then
+            echo "::error::Pages artifact directory does not exist: $artifact_dir"
+            exit 1
+          fi
+          if [ ! -f "$artifact_dir/index.html" ]; then
+            echo "::error::Pages artifact is missing index.html: $artifact_dir/index.html"
+            exit 1
+          fi
+          node --input-type=module -e '
+            import fs from "node:fs";
+            import assert from "node:assert/strict";
+            const info = JSON.parse(fs.readFileSync("docs/.vitepress/dist/build-info.json", "utf8"));
+            const expectedVersion = (process.env.JUSTFORWARD_VERSION || "").trim().replace(/^v/i, "") || "dev";
+            assert.equal(info.version, expectedVersion);
+            assert.equal(info.commit, process.env.EXPECTED_COMMIT);
+            for (const page of ["guide/index.html", "guide/interface.html", "guide/releases.html", "guide/rules.html", "guide/tunnels.html", "guide/deploy-panel.html", "guide/deploy-docker.html", "guide/agent.html", "guide/agent-proxy-manager.html"]) {
+              assert.ok(fs.statSync(`docs/.vitepress/dist/${page}`).size > 0, page);
+            }
+            assert.ok(!fs.existsSync("docs/.vitepress/dist/guide/deploy-local.html"), "deploy-local.html must not exist");
+            console.log(`Validated docs ${info.version} at ${info.commit}`);
+          '
+          file_count="$(find "$artifact_dir" -type f | wc -l | tr -d '[:space:]')"
+          total_bytes="$(du -sb "$artifact_dir" | awk '{print $1}')"
+          echo "Pages artifact directory: $artifact_dir"
+          echo "Pages artifact files: $file_count"
+          echo "Pages artifact bytes: $total_bytes"
+          if [ "$file_count" -le 0 ]; then
+            echo "::error::Pages artifact is empty: $artifact_dir"
+            exit 1
+          fi
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: docs/.vitepress/dist
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v5
+        with:
+          timeout: 600000
+
+      - name: Verify published docs version
+        env:
+          DOCS_URL: ${{ steps.deployment.outputs.page_url }}
+          EXPECTED_COMMIT: ${{ needs.version.outputs.tag_sha }}
+          EXPECTED_VERSION: ${{ needs.version.outputs.version_no_v }}
+        run: |
+          node --input-type=module <<'NODE'
+          import assert from "node:assert/strict";
+          const url = new URL("build-info.json", process.env.DOCS_URL.replace(/\/?$/, "/"));
+          let lastError;
+          for (let attempt = 0; attempt < 12; attempt++) {
+            try {
+              url.searchParams.set("verify", `${process.env.EXPECTED_COMMIT}-${attempt}`);
+              const response = await fetch(url, { cache: "no-store", signal: AbortSignal.timeout(15000) });
+              assert.ok(response.ok, `HTTP ${response.status}`);
+              const info = await response.json();
+              assert.equal(info.version, process.env.EXPECTED_VERSION);
+              assert.equal(info.commit, process.env.EXPECTED_COMMIT);
+              console.log(`Published docs v${info.version}: ${process.env.DOCS_URL}`);
+              process.exit(0);
+            } catch (error) { lastError = error; }
+            await new Promise(resolve => setTimeout(resolve, 10000));
+          }
+          throw new Error(`Published docs did not match this release: ${lastError}`);
+          NODE

@@ -1,0 +1,174 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: "justforward-ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}"
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  panel-and-docs:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Z3 solver and ShellCheck
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends z3 shellcheck
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: 12.28.0
+
+      - name: Setup Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: "26.15.0"
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Shell syntax, static hygiene, version, TypeScript and production build checks
+        run: |
+          bash -n scripts/*.sh
+          sh -n scripts/install-agent.sh scripts/migrate-agent-legacy.sh scripts/docker-entrypoint.sh
+          shellcheck -S error scripts/build-*.sh scripts/patch-*.sh scripts/docker-entrypoint.sh
+          pnpm check:versions
+          pnpm check:hygiene
+          pnpm typecheck
+          pnpm build
+          pnpm docs:build
+          test -s dist/index.js
+          test -s dist/reset-admin-password.js
+          test -s dist/migrate-legacy.js
+          test -s client/dist/index.html
+          test -s docs/.vitepress/dist/index.html
+          node dist/reset-admin-password.js --help >/dev/null
+          node dist/migrate-legacy.js --help >/dev/null
+
+      - name: Run Z3 formal, contract, behavioral, safety, property, and 100x verification suites
+        env:
+          CI: "true"
+          JUSTFORWARD_JWT_SECRET_PATH: ${{ runner.temp }}/justforward-ci-jwt.secret
+          JUSTFORWARD_LOG_DIR: ${{ runner.temp }}/justforward-ci-logs
+        run: pnpm test
+
+  dataplane:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy,rustfmt
+
+      - name: Clippy, debug tests, release tests, and locked release build
+        run: |
+          cd dataplane
+          cargo clippy --all-targets --locked -- -D warnings
+          cargo test --locked
+          cargo test --release --locked
+          cargo build --release --locked
+
+      - name: Upload compiled dataplane binary for cross-language Go<->Rust contract E2E
+        uses: actions/upload-artifact@v7
+        with:
+          name: ci-dataplane-linux-amd64
+          path: dataplane/target/release/justforward-dataplane
+          if-no-files-found: error
+          retention-days: 1
+
+  agent:
+    needs: dataplane
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: "1.27.4"
+          cache-dependency-path: agent/go.sum
+
+      - name: Download compiled dataplane binary
+        uses: actions/download-artifact@v8
+        with:
+          name: ci-dataplane-linux-amd64
+          path: dataplane/target/release
+
+      - name: Run Agent Go fmt, vet, race tests, live Go<->Rust contract E2E, and smoke fuzzing
+        run: |
+          chmod +x dataplane/target/release/justforward-dataplane
+          cd agent
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "Unformatted Go files:" >&2
+            echo "$unformatted" >&2
+            exit 1
+          fi
+          go vet ./...
+          go test -race -count=1 ./...
+          go test -fuzz=FuzzIPAccessMatcher -fuzztime=3s -run=^$ .
+          go test -fuzz=FuzzConsumeProxyProtocol -fuzztime=3s -run=^$ .
+
+  runtime-patches:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: "1.27.4"
+          cache-dependency-path: |
+            shared/runtimeBuild.ts
+            scripts/build-runtime.sh
+            scripts/patch-runtime.sh
+            scripts/runtime-patches/**
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache GOST and Realm source archives
+        uses: actions/cache@v6
+        with:
+          path: .cache/runtime
+          key: runtime-sources-${{ hashFiles('shared/runtimeBuild.ts') }}
+
+      - name: Cache Realm Cargo registry
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: realm-cargo-ci-${{ hashFiles('shared/runtimeBuild.ts', 'scripts/realm-patches/Cargo.lock') }}
+          restore-keys: |
+            realm-cargo-ci-
+
+      - name: Verify patched GOST runtime build & unit tests
+        run: JUSTFORWARD_RUNTIME_OUT_DIR="${RUNNER_TEMP}/gost-out" bash scripts/build-runtime.sh amd64
+
+      - name: Verify patched Realm runtime locked build & unit tests
+        run: JUSTFORWARD_REALM_OUT_DIR="${RUNNER_TEMP}/realm-out" bash scripts/build-realm.sh native

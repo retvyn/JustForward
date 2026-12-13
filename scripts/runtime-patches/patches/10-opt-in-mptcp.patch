@@ -1,0 +1,374 @@
+diff --git a/dialer/mtcp/dialer.go b/dialer/mtcp/dialer.go
+index e0db53f..8a06c73 100644
+--- a/dialer/mtcp/dialer.go
++++ b/dialer/mtcp/dialer.go
+@@ -11,6 +11,7 @@ import (
+ 	"github.com/go-gost/core/logger"
+ 	md "github.com/go-gost/core/metadata"
+ 	xctx "github.com/go-gost/x/ctx"
++	ictx "github.com/go-gost/x/internal/ctx"
+ 	xnet "github.com/go-gost/x/internal/net"
+ 	"github.com/go-gost/x/internal/net/proxyproto"
+ 	"github.com/go-gost/x/internal/util/mux"
+@@ -86,6 +87,7 @@ func (d *mtcpDialer) Dial(ctx context.Context, addr string, opts ...dialer.DialO
+ 
+ 	// The dial runs outside sessionMutex: an unreachable node must not stall
+ 	// dials to other addresses.
++	ctx = ictx.ContextWithMPTCP(ctx, d.md.mptcp)
+ 	conn, err = options.Dialer.Dial(ctx, "tcp", addr)
+ 	if err != nil {
+ 		return
+diff --git a/dialer/mtcp/metadata.go b/dialer/mtcp/metadata.go
+index 72a1b49..5adabe9 100644
+--- a/dialer/mtcp/metadata.go
++++ b/dialer/mtcp/metadata.go
+@@ -11,6 +11,7 @@ import (
+ type metadata struct {
+ 	handshakeTimeout time.Duration
+ 	muxCfg           *mux.Config
++	mptcp            bool
+ 
+ 	keepalive         bool
+ 	keepaliveIdle     time.Duration
+@@ -20,6 +21,7 @@ type metadata struct {
+ 
+ func (d *mtcpDialer) parseMetadata(md mdata.Metadata) (err error) {
+ 	d.md.handshakeTimeout = mdutil.GetDuration(md, "handshakeTimeout")
++	d.md.mptcp = mdutil.GetBool(md, "mptcp")
+ 
+ 	d.md.keepalive = mdutil.GetBool(md, "keepalive")
+ 	d.md.keepaliveIdle = mdutil.GetDuration(md, "keepalive.idle")
+diff --git a/dialer/mtls/dialer.go b/dialer/mtls/dialer.go
+index 1aa9382..4e39ae1 100644
+--- a/dialer/mtls/dialer.go
++++ b/dialer/mtls/dialer.go
+@@ -12,6 +12,7 @@ import (
+ 	"github.com/go-gost/core/logger"
+ 	md "github.com/go-gost/core/metadata"
+ 	xctx "github.com/go-gost/x/ctx"
++	ictx "github.com/go-gost/x/internal/ctx"
+ 	xnet "github.com/go-gost/x/internal/net"
+ 	"github.com/go-gost/x/internal/net/proxyproto"
+ 	"github.com/go-gost/x/internal/util/mux"
+@@ -87,6 +88,7 @@ func (d *mtlsDialer) Dial(ctx context.Context, addr string, opts ...dialer.DialO
+ 
+ 	// The dial runs outside sessionMutex: an unreachable node must not stall
+ 	// dials to other addresses.
++	ctx = ictx.ContextWithMPTCP(ctx, d.md.mptcp)
+ 	conn, err = options.Dialer.Dial(ctx, "tcp", addr)
+ 	if err != nil {
+ 		return
+diff --git a/dialer/mtls/metadata.go b/dialer/mtls/metadata.go
+index e576c58..7b34954 100644
+--- a/dialer/mtls/metadata.go
++++ b/dialer/mtls/metadata.go
+@@ -12,6 +12,7 @@ import (
+ type metadata struct {
+ 	handshakeTimeout time.Duration
+ 	muxCfg           *mux.Config
++	mptcp            bool
+ 
+ 	keepalive         bool
+ 	keepaliveIdle     time.Duration
+@@ -23,6 +24,7 @@ type metadata struct {
+ 
+ func (d *mtlsDialer) parseMetadata(md mdata.Metadata) (err error) {
+ 	d.md.handshakeTimeout = mdutil.GetDuration(md, "handshakeTimeout")
++	d.md.mptcp = mdutil.GetBool(md, "mptcp")
+ 
+ 	d.md.keepalive = mdutil.GetBool(md, "keepalive")
+ 	d.md.keepaliveIdle = mdutil.GetDuration(md, "keepalive.idle")
+diff --git a/dialer/mws/dialer.go b/dialer/mws/dialer.go
+index 791441e..96c8977 100644
+--- a/dialer/mws/dialer.go
++++ b/dialer/mws/dialer.go
+@@ -12,6 +12,7 @@ import (
+ 	"github.com/go-gost/core/logger"
+ 	md "github.com/go-gost/core/metadata"
+ 	xctx "github.com/go-gost/x/ctx"
++	ictx "github.com/go-gost/x/internal/ctx"
+ 	xnet "github.com/go-gost/x/internal/net"
+ 	"github.com/go-gost/x/internal/net/proxyproto"
+ 	"github.com/go-gost/x/internal/util/mux"
+@@ -106,6 +107,7 @@ func (d *mwsDialer) Dial(ctx context.Context, addr string, opts ...dialer.DialOp
+ 
+ 	// The dial runs outside sessionMutex: an unreachable node must not stall
+ 	// dials to other addresses.
++	ctx = ictx.ContextWithMPTCP(ctx, d.md.mptcp)
+ 	conn, err = options.Dialer.Dial(ctx, "tcp", addr)
+ 	if err != nil {
+ 		return
+diff --git a/dialer/mws/metadata.go b/dialer/mws/metadata.go
+index 940a697..e17813c 100644
+--- a/dialer/mws/metadata.go
++++ b/dialer/mws/metadata.go
+@@ -28,6 +28,7 @@ type metadata struct {
+ 	header            http.Header
+ 	keepaliveInterval time.Duration
+ 	muxCfg            *mux.Config
++	mptcp             bool
+ 
+ 	tcpKeepalive         bool
+ 	tcpKeepaliveIdle     time.Duration
+@@ -79,6 +80,7 @@ func (d *mwsDialer) parseMetadata(md mdata.Metadata) (err error) {
+ 		}
+ 	}
+ 
++	d.md.mptcp = mdutil.GetBool(md, "mptcp")
+ 	d.md.tcpKeepalive = mdutil.GetBool(md, "tcp.keepalive")
+ 	d.md.tcpKeepaliveIdle = mdutil.GetDuration(md, "tcp.keepalive.idle")
+ 	d.md.tcpKeepaliveInterval = mdutil.GetDuration(md, "tcp.keepalive.interval")
+diff --git a/dialer/tcp/dialer.go b/dialer/tcp/dialer.go
+index 79bbbf9..fad6e67 100644
+--- a/dialer/tcp/dialer.go
++++ b/dialer/tcp/dialer.go
+@@ -8,6 +8,7 @@ import (
+ 	"github.com/go-gost/core/logger"
+ 	md "github.com/go-gost/core/metadata"
+ 	xctx "github.com/go-gost/x/ctx"
++	ictx "github.com/go-gost/x/internal/ctx"
+ 	"github.com/go-gost/x/internal/net/proxyproto"
+ 	"github.com/go-gost/x/registry"
+ )
+@@ -44,6 +45,7 @@ func (d *tcpDialer) Dial(ctx context.Context, addr string, opts ...dialer.DialOp
+ 		opt(&options)
+ 	}
+ 
++	ctx = ictx.ContextWithMPTCP(ctx, d.md.mptcp)
+ 	conn, err := options.Dialer.Dial(ctx, "tcp", addr)
+ 	if err != nil {
+ 		d.logger.Error(err)
+diff --git a/dialer/tcp/metadata.go b/dialer/tcp/metadata.go
+index 03810a7..ebab94d 100644
+--- a/dialer/tcp/metadata.go
++++ b/dialer/tcp/metadata.go
+@@ -17,6 +17,7 @@ const (
+ 
+ type metadata struct {
+ 	dialTimeout time.Duration
++	mptcp       bool
+ 
+ 	keepalive         bool
+ 	keepaliveIdle     time.Duration
+@@ -25,6 +26,7 @@ type metadata struct {
+ }
+ 
+ func (d *tcpDialer) parseMetadata(md md.Metadata) (err error) {
++	d.md.mptcp = mdutil.GetBool(md, "mptcp")
+ 	d.md.keepalive = mdutil.GetBool(md, "keepalive")
+ 	d.md.keepaliveIdle = mdutil.GetDuration(md, "keepalive.idle")
+ 	d.md.keepaliveInterval = mdutil.GetDuration(md, "keepalive.interval")
+diff --git a/dialer/tls/dialer.go b/dialer/tls/dialer.go
+index 2c7b629..6317ee9 100644
+--- a/dialer/tls/dialer.go
++++ b/dialer/tls/dialer.go
+@@ -10,6 +10,7 @@ import (
+ 	"github.com/go-gost/core/logger"
+ 	md "github.com/go-gost/core/metadata"
+ 	xctx "github.com/go-gost/x/ctx"
++	ictx "github.com/go-gost/x/internal/ctx"
+ 	xnet "github.com/go-gost/x/internal/net"
+ 	"github.com/go-gost/x/internal/net/proxyproto"
+ 	"github.com/go-gost/x/registry"
+@@ -51,6 +52,7 @@ func (d *tlsDialer) Dial(ctx context.Context, addr string, opts ...dialer.DialOp
+ 		opt(&options)
+ 	}
+ 
++	ctx = ictx.ContextWithMPTCP(ctx, d.md.mptcp)
+ 	conn, err := options.Dialer.Dial(ctx, "tcp", addr)
+ 	if err != nil {
+ 		if d.log != nil {
+diff --git a/dialer/tls/metadata.go b/dialer/tls/metadata.go
+index dd688bb..a097281 100644
+--- a/dialer/tls/metadata.go
++++ b/dialer/tls/metadata.go
+@@ -10,6 +10,7 @@ import (
+ 
+ type metadata struct {
+ 	handshakeTimeout time.Duration
++	mptcp            bool
+ 
+ 	keepalive         bool
+ 	keepaliveIdle     time.Duration
+@@ -25,6 +26,7 @@ func (d *tlsDialer) parseMetadata(md mdata.Metadata) (err error) {
+ 	)
+ 
+ 	d.md.handshakeTimeout = mdutil.GetDuration(md, handshakeTimeout)
++	d.md.mptcp = mdutil.GetBool(md, "mptcp")
+ 
+ 	d.md.keepalive = mdutil.GetBool(md, "keepalive")
+ 	d.md.keepaliveIdle = mdutil.GetDuration(md, "keepalive.idle")
+diff --git a/dialer/ws/dialer.go b/dialer/ws/dialer.go
+index 0b8c086..bdd96b5 100644
+--- a/dialer/ws/dialer.go
++++ b/dialer/ws/dialer.go
+@@ -9,6 +9,7 @@ import (
+ 	"github.com/go-gost/core/dialer"
+ 	md "github.com/go-gost/core/metadata"
+ 	xctx "github.com/go-gost/x/ctx"
++	ictx "github.com/go-gost/x/internal/ctx"
+ 	xnet "github.com/go-gost/x/internal/net"
+ 	"github.com/go-gost/x/internal/net/proxyproto"
+ 	ws_util "github.com/go-gost/x/internal/util/ws"
+@@ -67,6 +68,7 @@ func (d *wsDialer) Dial(ctx context.Context, addr string, opts ...dialer.DialOpt
+ 		opt(&options)
+ 	}
+ 
++	ctx = ictx.ContextWithMPTCP(ctx, d.md.mptcp)
+ 	conn, err := options.Dialer.Dial(ctx, "tcp", addr)
+ 	if err != nil {
+ 		d.options.Logger.Error(err)
+diff --git a/dialer/ws/metadata.go b/dialer/ws/metadata.go
+index 031fc38..a620b03 100644
+--- a/dialer/ws/metadata.go
++++ b/dialer/ws/metadata.go
+@@ -26,6 +26,7 @@ type metadata struct {
+ 
+ 	header            http.Header
+ 	keepaliveInterval time.Duration
++	mptcp             bool
+ 
+ 	tcpKeepalive         bool
+ 	tcpKeepaliveIdle     time.Duration
+@@ -64,6 +65,7 @@ func (d *wsDialer) parseMetadata(md mdata.Metadata) (err error) {
+ 		}
+ 	}
+ 
++	d.md.mptcp = mdutil.GetBool(md, "mptcp")
+ 	d.md.tcpKeepalive = mdutil.GetBool(md, "tcp.keepalive")
+ 	d.md.tcpKeepaliveIdle = mdutil.GetDuration(md, "tcp.keepalive.idle")
+ 	d.md.tcpKeepaliveInterval = mdutil.GetDuration(md, "tcp.keepalive.interval")
+diff --git a/internal/net/dialer/dialer.go b/internal/net/dialer/dialer.go
+index 9f1cdc3..1ad3888 100644
+--- a/internal/net/dialer/dialer.go
++++ b/internal/net/dialer/dialer.go
+@@ -38,6 +38,7 @@ type Dialer struct {
+ 	Interface string
+ 	Netns     string
+ 	Mark      int
++	MPTCP     bool
+ 	DialFunc  func(ctx context.Context, network, addr string) (net.Conn, error)
+ 	Log       logger.Logger
+ }
+@@ -156,6 +157,14 @@ func (d *Dialer) dialOnce(ctx context.Context, network, addr, ifceName string, i
+ 	default:
+ 		return nil, fmt.Errorf("dial: unsupported network %s", network)
+ 	}
++	netd := d.newNetDialer(ctx, network, addr, ifceName, ifAddr, bindToDevice, log)
++	return netd.DialContext(ctx, network, addr)
++}
++
++func (d *Dialer) newNetDialer(ctx context.Context, network, addr, ifceName string, ifAddr net.Addr, bindToDevice bool, log logger.Logger) net.Dialer {
++	if log == nil {
++		log = logger.Default()
++	}
+ 	bypassNetwork := "tcp"
+ 	if strings.HasPrefix(network, "udp") {
+ 		bypassNetwork = "udp"
+@@ -202,12 +211,19 @@ func (d *Dialer) dialOnce(ctx context.Context, network, addr, ifceName string, i
+ 			})
+ 		},
+ 	}
++	// Disable Multipath TCP by default to preserve CVE-2026-98432 safety even
++	// when GODEBUG=multipathtcp=1 is set in the process environment. Callers
++	// opt in explicitly via Dialer.MPTCP or dialer "mptcp" metadata.
++	netd.SetMultipathTCP(false)
++	if d.MPTCP || ictx.MPTCPFromContext(ctx) {
++		netd.SetMultipathTCP(true)
++	}
+ 	if d.Netns != "" {
+ 		// https://github.com/golang/go/issues/44922#issuecomment-796645858
+ 		netd.FallbackDelay = -1
+ 	}
+ 
+-	return netd.DialContext(ctx, network, addr)
++	return netd
+ }
+ 
+ func shouldBindUDPDevice(ctx context.Context, ifceName string, bindToDevice bool) bool {
+diff --git a/internal/net/net.go b/internal/net/net.go
+index 8c2f655..4f9324e 100644
+--- a/internal/net/net.go
++++ b/internal/net/net.go
+@@ -16,7 +16,7 @@ import (
+ 
+ func init() {
+ 	// Disable Multipath TCP by default to mitigate CVE-2026-98432.
+-	// Listeners opt in explicitly via their "mptcp" metadata.
++	// Listeners and dialers opt in explicitly via their "mptcp" metadata.
+ 	if v := os.Getenv("GODEBUG"); !strings.Contains(v, "multipathtcp") {
+ 		if v == "" {
+ 			os.Setenv("GODEBUG", "multipathtcp=0")
+@@ -53,12 +53,23 @@ func IsIPv4(address string) bool {
+ 	return address != "" && address[0] != ':' && address[0] != '['
+ }
+ 
+-// ListenConfig extends net.ListenConfig with network namespace support.
++// ListenConfig extends net.ListenConfig with network namespace support and
++// explicit opt-in Multipath TCP (default off to preserve CVE-2026-98432 safety).
+ type ListenConfig struct {
+ 	Netns string
++	MPTCP bool
+ 	net.ListenConfig
+ }
+ 
++func (lc *ListenConfig) effectiveListenConfig() net.ListenConfig {
++	cfg := lc.ListenConfig
++	cfg.SetMultipathTCP(false)
++	if lc.MPTCP {
++		cfg.SetMultipathTCP(true)
++	}
++	return cfg
++}
++
+ // Listen announces on the local network address, switching into the configured
+ // network namespace first if one is set.
+ func (lc *ListenConfig) Listen(ctx context.Context, network, address string) (net.Listener, error) {
+@@ -88,7 +99,8 @@ func (lc *ListenConfig) Listen(ctx context.Context, network, address string) (ne
+ 		}
+ 	}
+ 
+-	return lc.ListenConfig.Listen(ctx, network, address)
++	cfg := lc.effectiveListenConfig()
++	return cfg.Listen(ctx, network, address)
+ }
+ 
+ // ListenPacket announces on the local network address for packet connections,
+diff --git a/listener/tcp/listener.go b/listener/tcp/listener.go
+index e7958ad..ce1f5c9 100644
+--- a/listener/tcp/listener.go
++++ b/listener/tcp/listener.go
+@@ -51,15 +51,10 @@ func (l *tcpListener) Init(md md.Metadata) (err error) {
+ 		network = "tcp4"
+ 	}
+ 
+-	lc := net.ListenConfig{}
+-	lc.SetMultipathTCP(false)
+-	if l.md.mptcp {
+-		lc.SetMultipathTCP(true)
++	lc := l.listenConfig()
++	if l.md.mptcp && l.logger != nil {
+ 		l.logger.Debugf("mptcp enabled: %v", lc.MultipathTCP())
+ 	}
+-	if l.md.reuseport {
+-		lc.Control = l.setReusePort
+-	}
+ 	ln, err := lc.Listen(context.Background(), network, l.options.Addr)
+ 	if err != nil {
+ 		return
+@@ -116,3 +111,15 @@ func (l *tcpListener) Close() error {
+ 	return l.ln.Close()
+ }
+ 
++func (l *tcpListener) listenConfig() net.ListenConfig {
++	lc := net.ListenConfig{}
++	lc.SetMultipathTCP(false)
++	if l.md.mptcp {
++		lc.SetMultipathTCP(true)
++	}
++	if l.md.reuseport {
++		lc.Control = l.setReusePort
++	}
++	return lc
++}
++

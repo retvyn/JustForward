@@ -1,0 +1,19 @@
+name: justforward
+
+services:
+  justforward:
+    image: ghcr.io/retvyn/justforward:latest
+    container_name: justforward-panel
+    restart: unless-stopped
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "54321:54321"  # Web panel UI & admin API
+      - "54322:54322"  # Agent communication API
+    volumes:
+      - ./data:/data
+    logging:
+      driver: local
+      options:
+        max-size: "20m"
+        max-file: "3"

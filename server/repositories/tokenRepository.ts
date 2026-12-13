@@ -1,0 +1,65 @@
+﻿import { and, desc, eq } from "drizzle-orm";
+import { hosts, users } from "../../drizzle/schema";
+import { getDb } from "../dbRuntime";
+
+export const AGENT_AUTH_TOKEN_CACHE_TTL_MS = 60_000;
+type AgentAuthHostIdentity = { id: number; name: string; agentInstallationId: string };
+type Snapshot = { tokens: string[]; tokenSet: Set<string>; hostIdentityByToken: Map<string, AgentAuthHostIdentity> };
+
+const TRUSTED = () => and(eq(users.role, "admin"), eq(users.accountEnabled, true));
+const HOST_SEL = { id: hosts.id, name: hosts.name, token: hosts.agentToken, agentInstallationId: hosts.agentInstallationId };
+const toIdentity = (r: any): AgentAuthHostIdentity => ({ id: Number(r.id), name: String(r.name || ""), agentInstallationId: String(r.agentInstallationId || "") });
+
+let cache: (Snapshot & { expiresAt: number; loadedAt: number }) | null = null;
+let pendingLoad: Promise<Snapshot> | null = null;
+let generation = 0;
+
+export function invalidateAgentAuthTokenCandidates() {
+  generation += 1;
+  cache = null;
+  pendingLoad = null;
+}
+
+async function loadCandidates(): Promise<Snapshot> {
+  const db = await getDb();
+  const hostIdentityByToken = new Map<string, AgentAuthHostIdentity>();
+  if (!db) return { tokens: [], tokenSet: new Set(), hostIdentityByToken };
+  const rows = await db.select(HOST_SEL).from(hosts).innerJoin(users, eq(hosts.userId, users.id)).where(TRUSTED());
+  const tokenSet = new Set<string>();
+  for (const row of rows as any[]) {
+    const token = String(row?.token || "").trim(), id = Number(row?.id || 0);
+    if (!token) continue;
+    tokenSet.add(token);
+    if (Number.isInteger(id) && id > 0) hostIdentityByToken.set(token, toIdentity(row));
+  }
+  return { tokens: Array.from(tokenSet), tokenSet, hostIdentityByToken };
+}
+
+async function getSnapshot(options: { force?: boolean } = {}) {
+  const now = Date.now();
+  if (cache && cache.expiresAt > now && (!options.force || now - cache.loadedAt < 1000)) return cache;
+  if (pendingLoad) return pendingLoad;
+  const gen = generation;
+  const load = loadCandidates().then((snap) => {
+    if (gen === generation) cache = { loadedAt: Date.now(), expiresAt: Date.now() + AGENT_AUTH_TOKEN_CACHE_TTL_MS, ...snap };
+    return snap;
+  });
+  pendingLoad = load;
+  try { return await load; } finally { if (pendingLoad === load) pendingLoad = null; }
+}
+
+export const getAgentAuthTokenCandidates = async (options: { force?: boolean } = {}) => (await getSnapshot(options)).tokens;
+export const isKnownAgentAuthToken = async (token: string, options: { force?: boolean } = {}) => (await getSnapshot(options)).tokenSet.has(token);
+
+export async function getAgentAuthHostIdentity(tokenValue: unknown, options: { force?: boolean; installationId?: string } = {}) {
+  const token = String(tokenValue || "").trim();
+  if (!token) return undefined;
+  if (!options.installationId) return (await getSnapshot(options)).hostIdentityByToken.get(token);
+  const db = await getDb();
+  if (!db) return undefined;
+  const query = (withInstall: boolean) => db.select(HOST_SEL).from(hosts).innerJoin(users, eq(hosts.userId, users.id))
+    .where(and(eq(hosts.agentToken, token), ...(withInstall ? [eq(hosts.agentInstallationId, options.installationId!)] : []), TRUSTED()))
+    .orderBy(desc(hosts.id)).limit(1);
+  const host = (await query(true))[0] ?? (await query(false))[0];
+  return host?.id ? toIdentity(host) : undefined;
+}

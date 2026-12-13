@@ -1,0 +1,100 @@
+diff --git a/chain/router.go b/chain/router.go
+index b641802..e045117 100644
+--- a/chain/router.go
++++ b/chain/router.go
+@@ -21,7 +21,8 @@ import (
+ // selects routes through the configured chain, retries on failure, and
+ // records telemetry (address events, errors, metrics).
+ type Router struct {
+-	options chain.RouterOptions
++	options      chain.RouterOptions
++	requireChain bool
+ }
+ 
+ // NewRouter creates a Router with the given options. Defaults: 15s timeout,
+@@ -43,6 +44,13 @@ func NewRouter(opts ...chain.RouterOption) *Router {
+ 	return r
+ }
+ 
++// WithRequiredChain disables direct fallback when an explicitly required chain
++// is absent or selects no route. Configure it before serving requests.
++func (r *Router) WithRequiredChain() *Router {
++	r.requireChain = true
++	return r
++}
++
+ func (r *Router) Options() *chain.RouterOptions {
+ 	if r == nil {
+ 		return nil
+@@ -144,6 +152,11 @@ func (r *Router) dial(ctx context.Context, network, address string, log logger.L
+ 				route = r.options.Chain.Route(ctx, network, ipAddr, chain.WithHostRouteOption(address))
+ 			}
+ 
++			if r.requireChain && (route == nil || len(route.Nodes()) == 0) {
++				err = ErrEmptyRoute
++				return
++			}
++
+ 			if buf == nil {
+ 				buf = &bytes.Buffer{}
+ 			}
+@@ -225,6 +238,11 @@ func (r *Router) Bind(ctx context.Context, network, address string, opts ...chai
+ 				defer cancel()
+ 			}
+ 
++			if r.requireChain && r.options.Chain == nil {
++				err = ErrEmptyRoute
++				return
++			}
++
+ 			var route chain.Route
+ 			if r.options.Chain != nil {
+ 				route = r.options.Chain.Route(ctx, network, address)
+diff --git a/config/parsing/service/parse.go b/config/parsing/service/parse.go
+index 9c69ed1..4943b55 100644
+--- a/config/parsing/service/parse.go
++++ b/config/parsing/service/parse.go
+@@ -213,12 +213,17 @@ func ParseService(cfg *config.ServiceConfig) (service.Service, error) {
+ 	// The routers may hold a chainGroup running probe goroutines, and the
+ 	// forwarder hop may run probe goroutines of its own; make sure they are
+ 	// closed if service construction fails after this point.
++	var ln listener.Listener
++	lnInitialized := false
+ 	var hRouter *xchain.Router
+ 	var fwdCloser io.Closer
+ 	success := false
+ 	defer func() {
+ 		if !success {
+ 			lnRouter.Close()
++			if lnInitialized && ln != nil {
++				ln.Close()
++			}
+ 			if hRouter != nil {
+ 				hRouter.Close()
+ 			}
+@@ -278,7 +283,6 @@ func ParseService(cfg *config.ServiceConfig) (service.Service, error) {
+ 		}
+ 	}
+ 
+-	var ln listener.Listener
+ 	if rf := registry.ListenerRegistry().Get(cfg.Listener.Type); rf != nil {
+ 		ln = rf(listenOpts...)
+ 	} else {
+@@ -293,6 +297,7 @@ func ParseService(cfg *config.ServiceConfig) (service.Service, error) {
+ 		listenerLogger.Error("init: ", err)
+ 		return nil, err
+ 	}
++	lnInitialized = true
+ 
+ 	for _, qname := range cfg.Quotas {
+ 		ln = quota_wrapper.WrapListener(ln, strings.TrimSpace(qname))
+@@ -407,6 +412,9 @@ func ParseService(cfg *config.ServiceConfig) (service.Service, error) {
+ 	var h handler.Handler
+ 	if rf := registry.HandlerRegistry().Get(cfg.Handler.Type); rf != nil {
+ 		hRouter = xchain.NewRouter(routerOpts...)
++		if mdutil.GetBool(metadata.NewMetadata(cfg.Handler.Metadata), "chain.strict") {
++			hRouter.WithRequiredChain()
++		}
+ 		h = rf(
+ 			handler.RouterOption(hRouter),
+ 			handler.AutherOption(auther),

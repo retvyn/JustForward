@@ -1,0 +1,260 @@
+--- a/chain/route.go
++++ b/chain/route.go
+@@ -5,6 +5,7 @@
+ 	"errors"
+ 	"fmt"
+ 	"net"
++	"strings"
+ 	"time"
+ 
+ 	"github.com/go-gost/core/chain"
+@@ -166,13 +167,24 @@
+ 		return nil, err
+ 	}
+ 
+-	cc, err := r.getNode(len(r.Nodes())-1).Options().Transport.Connect(ctx, conn, network, address)
++	lastNode := r.getNode(len(r.Nodes()) - 1)
++	if lastNode == nil || lastNode.Options() == nil || lastNode.Options().Transport == nil {
++		r.resetChainSuccess(lastNode)
++		return conn, nil
++	}
++	cc, err := lastNode.Options().Transport.Connect(ctx, conn, network, address)
+ 	if err != nil {
+ 		if conn != nil {
+ 			conn.Close()
+ 		}
++		if isDownstreamUnreachable(err) {
++			r.resetChainSuccess(lastNode)
++		} else {
++			r.markChainFailure(lastNode)
++		}
+ 		return nil, err
+ 	}
++	r.resetChainSuccess(lastNode)
+ 	return cc, nil
+ }
+ 
+@@ -193,7 +205,14 @@
+ 		return nil, err
+ 	}
+ 
+-	ln, err := r.getNode(len(r.Nodes())-1).Options().Transport.Bind(ctx,
++	lastNode := r.getNode(len(r.Nodes()) - 1)
++	if lastNode == nil || lastNode.Options() == nil || lastNode.Options().Transport == nil {
++		if conn != nil {
++			conn.Close()
++		}
++		return nil, fmt.Errorf("chain bind transport unavailable")
++	}
++	ln, err := lastNode.Options().Transport.Bind(ctx,
+ 		conn, network, address,
+ 		connector.BacklogBindOption(options.Backlog),
+ 		connector.MuxBindOption(options.Mux),
+@@ -202,41 +221,93 @@
+ 		connector.UDPDataQueueSizeBindOption(options.UDPDataQueueSize),
+ 	)
+ 	if err != nil {
+-		conn.Close()
++		if conn != nil {
++			conn.Close()
++		}
++		r.markChainFailure(lastNode)
+ 		return nil, err
+ 	}
++	r.resetChainSuccess(lastNode)
+ 
+ 	return ln, nil
+ }
+ 
++func isDownstreamUnreachable(err error) bool {
++	if err == nil {
++		return false
++	}
++	msg := strings.ToLower(err.Error())
++	return strings.Contains(msg, "network unreachable") || strings.Contains(msg, "host unreachable") || strings.Contains(msg, "connection refused") || strings.Contains(msg, "no route to host") || strings.Contains(msg, "forbidden") || strings.Contains(msg, "not allowed") || strings.Contains(msg, "service unavailable")
++}
++
++func (r *chainRoute) markChainFailure(node *chain.Node) {
++	if node != nil {
++		if marker := node.Marker(); marker != nil {
++			marker.Mark()
++		}
++	}
++	if r == nil || r.options.Chain == nil {
++		return
++	}
++	if m, ok := r.options.Chain.(selector.Markable); ok && m != nil {
++		if marker := m.Marker(); marker != nil {
++			marker.Mark()
++		}
++	}
++	var name, nodeName string
++	if cn, _ := r.options.Chain.(chainNamer); cn != nil {
++		name = cn.Name()
++	}
++	if node != nil {
++		nodeName = node.Name
++	}
++	if v := xmetrics.GetCounter(xmetrics.MetricChainErrorsCounter,
++		metrics.Labels{"chain": name, "node": nodeName}); v != nil {
++		v.Inc()
++	}
++}
++
++func (r *chainRoute) resetChainSuccess(node *chain.Node) {
++	if node != nil {
++		if marker := node.Marker(); marker != nil {
++			marker.Reset()
++		}
++	}
++	if r == nil || r.options.Chain == nil {
++		return
++	}
++	if m, ok := r.options.Chain.(selector.Markable); ok && m != nil {
++		if marker := m.Marker(); marker != nil {
++			marker.Reset()
++		}
++	}
++}
++
+ func (r *chainRoute) connect(ctx context.Context, logger logger.Logger) (conn net.Conn, err error) {
+ 	network := "ip"
+ 	node := r.nodes[0]
++	failedNode := node
++	if node == nil || node.Options() == nil || node.Options().Transport == nil {
++		return nil, fmt.Errorf("chain node transport unavailable")
++	}
+ 
+ 	defer func() {
+-		if r.options.Chain != nil {
+-			var marker selector.Marker
++		if err != nil && r.options.Chain != nil {
+ 			if m, ok := r.options.Chain.(selector.Markable); ok && m != nil {
+-				marker = m.Marker()
++				if marker := m.Marker(); marker != nil {
++					marker.Mark()
++				}
+ 			}
+-			var name string
++			var name, nodeName string
+ 			if cn, _ := r.options.Chain.(chainNamer); cn != nil {
+ 				name = cn.Name()
+ 			}
+-			// chain error
+-			if err != nil {
+-				if marker != nil {
+-					marker.Mark()
+-				}
+-				if v := xmetrics.GetCounter(xmetrics.MetricChainErrorsCounter,
+-					metrics.Labels{"chain": name, "node": node.Name}); v != nil {
+-					v.Inc()
+-				}
+-				return
++			if failedNode != nil {
++				nodeName = failedNode.Name
+ 			}
+-
+-			if marker != nil {
+-				marker.Reset()
++			if v := xmetrics.GetCounter(xmetrics.MetricChainErrorsCounter,
++				metrics.Labels{"chain": name, "node": nodeName}); v != nil {
++				v.Inc()
+ 			}
+ 		}
+ 	}()
+@@ -297,9 +368,6 @@
+ 		}
+ 		return
+ 	}
+-	if marker != nil {
+-		marker.Reset()
+-	}
+ 
+ 	if r.options.Chain != nil {
+ 		var name string
+@@ -317,11 +385,12 @@
+ 		addr string
+ 		cc   net.Conn
+ 	)
+-	for _, node := range r.nodes[1:] {
+-		marker := node.Marker()
+-		addr, err = xnet.Resolve(ctx, network, node.Addr, node.Options().Resolver, node.Options().HostMapper, logger)
++	for _, nextNode := range r.nodes[1:] {
++		marker := nextNode.Marker()
++		addr, err = xnet.Resolve(ctx, network, nextNode.Addr, nextNode.Options().Resolver, nextNode.Options().HostMapper, logger)
+ 		if err != nil {
+ 			cn.Close()
++			failedNode = nextNode
+ 			if marker != nil {
+ 				marker.Mark()
+ 			}
+@@ -333,31 +402,50 @@
+ 				cc.Close()
+ 			}
+ 			cn.Close()
+-			if marker != nil {
+-				marker.Mark()
++			if isDownstreamUnreachable(err) {
++				if pm := preNode.Marker(); pm != nil {
++					pm.Reset()
++				}
++				failedNode = nextNode
++				if marker != nil {
++					marker.Mark()
++				}
++			} else {
++				failedNode = preNode
++				if pm := preNode.Marker(); pm != nil {
++					pm.Mark()
++				}
+ 			}
+ 			return
+ 		}
++		if pm := preNode.Marker(); pm != nil {
++			pm.Reset()
++		}
++		if nextNode == nil || nextNode.Options() == nil || nextNode.Options().Transport == nil {
++			cc.Close()
++			cn.Close()
++			failedNode = nextNode
++			err = fmt.Errorf("chain hop transport unavailable")
++			return
++		}
+ 		var cc2 net.Conn
+-		cc2, err = node.Options().Transport.Handshake(ctx, cc)
++		cc2, err = nextNode.Options().Transport.Handshake(ctx, cc)
+ 		if err != nil {
+ 			if cc2 != nil {
+ 				cc2.Close()
+ 			}
+ 			cc.Close()
+ 			cn.Close()
++			failedNode = nextNode
+ 			if marker != nil {
+ 				marker.Mark()
+ 			}
+ 			return
+ 		}
+ 		cc = cc2
+-		if marker != nil {
+-			marker.Reset()
+-		}
+ 
+ 		cn = cc
+-		preNode = node
++		preNode = nextNode
+ 	}
+ 
+ 	conn = cn
+--- a/chain/transport.go
++++ b/chain/transport.go
+@@ -70,6 +70,9 @@
+ }
+ 
+ func (tr *Transport) Connect(ctx context.Context, conn net.Conn, network, address string) (net.Conn, error) {
++	if tr == nil || tr.connector == nil {
++		return conn, nil
++	}
+ 	netd := &net_dialer.Dialer{
+ 		Interface: tr.options.IfceName,
+ 		Netns:     tr.options.Netns,

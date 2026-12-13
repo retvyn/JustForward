@@ -1,0 +1,90 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Work only on the build's private source copy, NEVER edit shared Cargo caches.
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SOURCE_DIR="$(cd "${1:?realm source directory required}" && pwd)"
+KAMINARI_TARBALL="${2:?kaminari crate tarball required}"
+LIGHTWS_TARBALL="${3:?lightws crate tarball required}"
+REALM_VERSION="${4:?realm version required}"
+
+cd "$SOURCE_DIR"
+
+# 1. Remove upstream nightly toolchain pin so stable Rust (1.75+) works everywhere.
+rm -f "$SOURCE_DIR/rust-toolchain.toml"
+
+# 2. Unpack verified kaminari 0.14.0 and lightws 0.6.14 into vendor/ and apply
+#    stable-Rust + kTLS overlays.
+rm -rf "$SOURCE_DIR/vendor/kaminari" "$SOURCE_DIR/vendor/lightws"
+mkdir -p "$SOURCE_DIR/vendor"
+VENDOR_TMP="$(mktemp -d)"
+trap 'rm -rf -- "$VENDOR_TMP"' EXIT
+
+mkdir -p "$VENDOR_TMP/kaminari" "$VENDOR_TMP/lightws"
+tar -xzf "$KAMINARI_TARBALL" -C "$VENDOR_TMP/kaminari"
+KAMINARI_EXTRACTED="$(find "$VENDOR_TMP/kaminari" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+[ -n "$KAMINARI_EXTRACTED" ] && [ -d "$KAMINARI_EXTRACTED" ]
+mv "$KAMINARI_EXTRACTED" "$SOURCE_DIR/vendor/kaminari"
+cp -R "$ROOT_DIR/scripts/realm-patches/kaminari/." "$SOURCE_DIR/vendor/kaminari/"
+cat >> "$SOURCE_DIR/vendor/kaminari/Cargo.toml" <<'EOF'
+
+[workspace]
+
+[patch.crates-io]
+lightws = { path = "../lightws" }
+EOF
+
+tar -xzf "$LIGHTWS_TARBALL" -C "$VENDOR_TMP/lightws"
+LIGHTWS_EXTRACTED="$(find "$VENDOR_TMP/lightws" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+[ -n "$LIGHTWS_EXTRACTED" ] && [ -d "$LIGHTWS_EXTRACTED" ]
+mv "$LIGHTWS_EXTRACTED" "$SOURCE_DIR/vendor/lightws"
+cp -R "$ROOT_DIR/scripts/realm-patches/lightws/." "$SOURCE_DIR/vendor/lightws/"
+printf '\n[workspace]\n' >> "$SOURCE_DIR/vendor/lightws/Cargo.toml"
+
+# 3. Overlay JustForward Realm patches (kTLS zero-copy, Arc-safe cancellable core,
+#    hot-reload EndpointManager, Unix/TCP Control API, passive failover/HA, UDP LB,
+#    TLS SNI routing, hardened PROXY protocol v1/v2, pre-connect hook bounds fix).
+cp -R "$ROOT_DIR/scripts/realm-patches/overlay/." "$SOURCE_DIR/"
+
+# 4. Brand root Cargo.toml version, enable required tokio runtime features, and
+#    wire [patch.crates-io] to local workspace crates + vendor/kaminari.
+CARGO_TOML="$SOURCE_DIR/Cargo.toml"
+[ "$(grep -Fc 'version = "2.9.6"' "$CARGO_TOML")" = 1 ]
+[ "$(grep -Fc 'tokio = { version = "1", features = ["rt"] }' "$CARGO_TOML")" = 1 ]
+sed -e "s/^version = \"2\.9\.6\"$/version = \"${REALM_VERSION}\"/" \
+    -e 's/^tokio = { version = "1", features = \["rt"\] }$/tokio = { version = "1", features = ["rt", "net", "io-util", "sync", "signal", "time"] }/' \
+    -e 's/, "brutal-shutdown"//g' \
+    "$CARGO_TOML" > "$CARGO_TOML.tmp" && mv -f "$CARGO_TOML.tmp" "$CARGO_TOML"
+
+cat >> "$CARGO_TOML" <<'EOF'
+
+[patch.crates-io]
+realm_io = { path = "realm_io" }
+realm_lb = { path = "realm_lb" }
+realm_syscall = { path = "realm_syscall" }
+realm_hook = { path = "realm_hook" }
+kaminari = { path = "vendor/kaminari" }
+lightws = { path = "vendor/lightws" }
+EOF
+
+# Install pinned Cargo.lock for reproducible transitive crate resolution.
+rm -f "$SOURCE_DIR/Cargo.lock" "$SOURCE_DIR/vendor/kaminari/Cargo.lock" "$SOURCE_DIR/vendor/lightws/Cargo.lock"
+if [ -f "$ROOT_DIR/scripts/realm-patches/Cargo.lock" ]; then
+  cp "$ROOT_DIR/scripts/realm-patches/Cargo.lock" "$SOURCE_DIR/Cargo.lock"
+fi
+
+# 5. Run unit & integration tests on the exact patched source unless explicitly skipped.
+if [ "${JUSTFORWARD_SKIP_REALM_TESTS:-0}" != "1" ]; then
+  echo "[realm] running unit tests on patched lightws, kaminari, realm_lb, realm_core, and realm"
+  LOCK_FLAG=()
+  if [ -f "$SOURCE_DIR/Cargo.lock" ]; then
+    LOCK_FLAG=(--locked)
+  fi
+  cargo test --manifest-path vendor/lightws/Cargo.toml --features unsafe_auto_mask_write --lib
+  cargo test --manifest-path vendor/kaminari/Cargo.toml --features tls-ring,mix --lib
+  cargo test ${LOCK_FLAG[@]+"${LOCK_FLAG[@]}"} -p realm_io --lib
+  cargo test ${LOCK_FLAG[@]+"${LOCK_FLAG[@]}"} -p realm_lb --lib
+  cargo test ${LOCK_FLAG[@]+"${LOCK_FLAG[@]}"} -p realm_core --lib --features proxy,balance,multi-thread,transport,transport-tls-ring,batched-udp
+  cargo test ${LOCK_FLAG[@]+"${LOCK_FLAG[@]}"} --no-default-features --features default-ring --lib
+  cargo test ${LOCK_FLAG[@]+"${LOCK_FLAG[@]}"} --no-default-features --features default-ring --bin realm
+fi

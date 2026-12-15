@@ -5,18 +5,17 @@ package net
 import (
 	"context"
 	"io"
-	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
 )
 
 const (
-	spliceMove      = 0x1
-	spliceNonblock  = 0x2
-	spliceChunkSize = 256 * 1024
-	splicePipeSize  = 256 * 1024
-	fcntlFSetPipeSz = 1031
+	spliceMove           = 0x1
+	spliceNonblock       = 0x2
+	spliceChunkSize      = 64 * 1024
+	splicePipePoolCap    = 64
+	spliceMaxActivePipes = 512
 )
 
 type splicePipe struct {
@@ -37,19 +36,36 @@ func (p *splicePipe) close() {
 	}
 }
 
-var splicePipePool sync.Pool
+var (
+	splicePipePool    = make(chan *splicePipe, splicePipePoolCap)
+	spliceActivePipes atomic.Int32
+)
 
 func acquireSplicePipe() (*splicePipe, error) {
-	if v := splicePipePool.Get(); v != nil {
-		if p, ok := v.(*splicePipe); ok && p != nil && p.r >= 0 && p.w >= 0 {
+	for {
+		cur := spliceActivePipes.Load()
+		if cur >= spliceMaxActivePipes {
+			return nil, syscall.EAGAIN
+		}
+		if spliceActivePipes.CompareAndSwap(cur, cur+1) {
+			break
+		}
+	}
+	select {
+	case p := <-splicePipePool:
+		if p != nil && p.r >= 0 && p.w >= 0 {
 			return p, nil
 		}
+		if p != nil {
+			p.close()
+		}
+	default:
 	}
 	var fds [2]int
 	if err := syscall.Pipe2(fds[:], syscall.O_CLOEXEC|syscall.O_NONBLOCK); err != nil {
+		spliceActivePipes.Add(-1)
 		return nil, err
 	}
-	_, _, _ = syscall.Syscall(syscall.SYS_FCNTL, uintptr(fds[1]), uintptr(fcntlFSetPipeSz), uintptr(splicePipeSize))
 	return &splicePipe{r: fds[0], w: fds[1]}, nil
 }
 
@@ -57,11 +73,16 @@ func releaseSplicePipe(p *splicePipe, clean bool) {
 	if p == nil {
 		return
 	}
-	if !clean {
+	defer spliceActivePipes.Add(-1)
+	if !clean || p.r < 0 || p.w < 0 {
 		p.close()
 		return
 	}
-	splicePipePool.Put(p)
+	select {
+	case splicePipePool <- p:
+	default:
+		p.close()
+	}
 }
 
 func pipeHalfSplice(ctx context.Context, src, dst io.ReadWriteCloser, readTimeout time.Duration, srcHalfClosed *atomic.Bool) (bool, error) {
@@ -81,16 +102,16 @@ func pipeHalfSplice(ctx context.Context, src, dst io.ReadWriteCloser, readTimeou
 	if err != nil {
 		return false, nil
 	}
-	pipe, err := acquireSplicePipe()
-	if err != nil {
-		return false, nil
-	}
-	clean := true
+
+	var pipe *splicePipe
+	pipeClean := true
 	defer func() {
-		releaseSplicePipe(pipe, clean)
+		if pipe != nil {
+			releaseSplicePipe(pipe, pipeClean)
+			pipe = nil
+		}
 	}()
 
-	anyTransferred := false
 	for {
 		select {
 		case <-ctx.Done():
@@ -108,40 +129,83 @@ func pipeHalfSplice(ctx context.Context, src, dst io.ReadWriteCloser, readTimeou
 
 		var inPipe int64
 		var spliceErr error
+		acquireFailed := false
 		rawErr := srcRaw.Read(func(fd uintptr) bool {
+			if pipe == nil {
+				p, aerr := acquireSplicePipe()
+				if aerr != nil {
+					acquireFailed = true
+					return true
+				}
+				pipe = p
+				pipeClean = true
+			}
 			for {
 				n, e := syscall.Splice(int(fd), nil, pipe.w, nil, spliceChunkSize, spliceNonblock|spliceMove)
 				if e == syscall.EINTR {
 					continue
 				}
 				if e == syscall.EAGAIN {
+					releaseSplicePipe(pipe, true)
+					pipe = nil
 					return false
 				}
 				inPipe, spliceErr = n, e
+				if e != nil || n <= 0 {
+					releaseSplicePipe(pipe, true)
+					pipe = nil
+				} else {
+					pipeClean = false
+				}
 				return true
 			}
 		})
+		if acquireFailed {
+			if pipe != nil {
+				releaseSplicePipe(pipe, pipeClean)
+				pipe = nil
+			}
+			return false, nil
+		}
 		if rawErr != nil {
+			if pipe != nil {
+				releaseSplicePipe(pipe, pipeClean)
+				pipe = nil
+			}
 			return true, rawErr
 		}
 		if spliceErr != nil {
-			if !anyTransferred && (spliceErr == syscall.EINVAL || spliceErr == syscall.ENOSYS || spliceErr == syscall.EOPNOTSUPP) {
+			if pipe != nil {
+				releaseSplicePipe(pipe, pipeClean)
+				pipe = nil
+			}
+			if spliceErr == syscall.EINVAL || spliceErr == syscall.ENOSYS || spliceErr == syscall.EOPNOTSUPP || spliceErr == syscall.EPERM {
 				return false, nil
 			}
 			return true, spliceErr
 		}
-		if inPipe == 0 {
+		if inPipe <= 0 {
+			if pipe != nil {
+				releaseSplicePipe(pipe, pipeClean)
+				pipe = nil
+			}
 			return true, nil
 		}
 
-		anyTransferred = true
-		clean = false
+		pipeClean = false
 		for _, fn := range srcOnRead {
 			fn(inPipe)
 		}
 
 		rem := inPipe
 		for rem > 0 {
+			select {
+			case <-ctx.Done():
+				releaseSplicePipe(pipe, false)
+				pipe = nil
+				return true, ctx.Err()
+			default:
+			}
 			var written int64
 			var werr error
 			wRawErr := dstRaw.Write(func(fd uintptr) bool {
@@ -158,6 +222,8 @@ func pipeHalfSplice(ctx context.Context, src, dst io.ReadWriteCloser, readTimeou
 				}
 			})
 			if wRawErr != nil {
+				releaseSplicePipe(pipe, false)
+				pipe = nil
 				return true, wRawErr
 			}
 			if written > 0 {
@@ -167,12 +233,18 @@ func pipeHalfSplice(ctx context.Context, src, dst io.ReadWriteCloser, readTimeou
 				}
 			}
 			if werr != nil {
+				releaseSplicePipe(pipe, false)
+				pipe = nil
 				return true, werr
 			}
 			if written == 0 {
+				releaseSplicePipe(pipe, false)
+				pipe = nil
 				return true, io.ErrShortWrite
 			}
 		}
-		clean = true
+		pipeClean = true
+		releaseSplicePipe(pipe, true)
+		pipe = nil
 	}
 }

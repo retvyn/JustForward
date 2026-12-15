@@ -22,7 +22,7 @@ index cfc3940..d1d4149 100644
  	"github.com/go-gost/x/config"
  	parser "github.com/go-gost/x/config/parsing/service"
  	"github.com/go-gost/x/registry"
-@@ -61,6 +62,96 @@ func getServiceList(ctx *gin.Context) {
+@@ -61,6 +62,103 @@ func getServiceList(ctx *gin.Context) {
  	})
  }
  
@@ -72,46 +72,53 @@ index cfc3940..d1d4149 100644
 +}
 +
 +func getServiceStats(ctx *gin.Context) {
-+	list := config.Global().Services
-+	entries := make([]serviceStatsEntry, 0, len(list))
++	var entries []serviceStatsEntry
++	config.OnRead(func(c *config.Config) {
++		entries = make([]serviceStatsEntry, 0, len(c.Services))
++		for _, svc := range c.Services {
++			if svc == nil {
++				continue
++			}
++			var lt string
++			if svc.Listener != nil {
++				lt = svc.Listener.Type
++			}
++			entries = append(entries, serviceStatsEntry{
++				Name: svc.Name,
++				Addr: svc.Addr,
++				Metadata: serviceStatsMetadata{
++					EnableStats:  metadataBool(svc.Metadata, "enableStats"),
++					ResetTraffic: metadataBool(svc.Metadata, "observer.resetTraffic"),
++				},
++				Listener: serviceStatsListener{Type: lt},
++			})
++		}
++	})
 +	reg := registry.ServiceRegistry()
-+	for _, svc := range list {
-+		if svc == nil {
-+			continue
-+		}
-+		var lt string
-+		if svc.Listener != nil {
-+			lt = svc.Listener.Type
-+		}
-+		entry := serviceStatsEntry{
-+			Name: svc.Name,
-+			Addr: svc.Addr,
-+			Metadata: serviceStatsMetadata{
-+				EnableStats:  metadataBool(svc.Metadata, "enableStats"),
-+				ResetTraffic: metadataBool(svc.Metadata, "observer.resetTraffic"),
-+			},
-+			Listener: serviceStatsListener{Type: lt},
-+		}
-+		if s := reg.Get(svc.Name); s != nil {
++	for i := range entries {
++		if s := reg.Get(entries[i].Name); s != nil {
 +			if ss, ok := s.(serviceStatus); ok && ss != nil {
-+				status := ss.Status()
-+				stEntry := &config.ServiceStatus{
-+					CreateTime: status.CreateTime().Unix(),
-+					State:      string(status.State()),
-+				}
-+				if st := status.Stats(); st != nil {
-+					stEntry.Stats = &config.ServiceStats{
-+						TotalConns:   st.Get(stats.KindTotalConns),
-+						CurrentConns: st.Get(stats.KindCurrentConns),
-+						TotalErrs:    st.Get(stats.KindTotalErrs),
-+						InputBytes:   st.Get(stats.KindInputBytes),
-+						OutputBytes:  st.Get(stats.KindOutputBytes),
++				if status := ss.Status(); status != nil {
++					stEntry := &config.ServiceStatus{
++						CreateTime: status.CreateTime().Unix(),
++						State:      string(status.State()),
 +					}
++					if st := status.Stats(); st != nil {
++						stEntry.Stats = &config.ServiceStats{
++							TotalConns:   st.Get(stats.KindTotalConns),
++							CurrentConns: st.Get(stats.KindCurrentConns),
++							TotalErrs:    st.Get(stats.KindTotalErrs),
++							InputBytes:   st.Get(stats.KindInputBytes),
++							OutputBytes:  st.Get(stats.KindOutputBytes),
++						}
++					}
++					entries[i].Status = stEntry
 +				}
-+				entry.Status = stEntry
 +			}
 +		}
-+		entries = append(entries, entry)
++	}
++	if entries == nil {
++		entries = []serviceStatsEntry{}
 +	}
 +	ctx.JSON(http.StatusOK, serviceStatsSnapshot{Services: entries})
 +}
@@ -202,7 +209,7 @@ index b097340..7764cad 100644
  		expired = timer.C
  	}
  
-@@ -240,12 +260,21 @@ func (s *sessionStall) observe(err error) {
+@@ -240,12 +260,23 @@ func (s *sessionStall) observe(err error) {
  	if s == nil {
  		return
  	}
@@ -210,15 +217,17 @@ index b097340..7764cad 100644
  	if err == nil {
 -		s.suspect.Store(false)
 -		s.lastGood.Store(now.UnixNano())
++		cleared := false
 +		if s.suspect.Load() {
 +			s.suspect.Store(false)
++			cleared = true
 +		}
 +		nowNano := time.Now().UnixNano()
 +		step := int64(s.window / 8)
 +		if step < 1 {
 +			step = 1
 +		}
-+		if nowNano-s.lastGood.Load() >= step {
++		if cleared || nowNano-s.lastGood.Load() >= step {
 +			s.lastGood.Store(nowNano)
 +		}
  		return
@@ -231,11 +240,14 @@ diff --git a/limiter/conn/wrapper/conn.go b/limiter/conn/wrapper/conn.go
 index 7fd73d0..1a356ad 100644
 --- a/limiter/conn/wrapper/conn.go
 +++ b/limiter/conn/wrapper/conn.go
-@@ -44,6 +44,10 @@ func (c *serverConn) UnwrapConn() net.Conn {
+@@ -44,6 +44,13 @@ func (c *serverConn) UnwrapConn() net.Conn {
  	return c.Conn
  }
  
 +func (c *serverConn) UnwrapSpliceConn() (net.Conn, func(int64), func(int64), bool) {
++	if c == nil {
++		return nil, nil, nil, false
++	}
 +	return c.Conn, nil, nil, true
 +}
 +
@@ -338,11 +350,14 @@ diff --git a/metrics/wrapper/conn.go b/metrics/wrapper/conn.go
 index 8a4d287..246c356 100644
 --- a/metrics/wrapper/conn.go
 +++ b/metrics/wrapper/conn.go
-@@ -48,6 +48,25 @@ func (c *serverConn) UnwrapConn() net.Conn {
+@@ -48,6 +48,28 @@ func (c *serverConn) UnwrapConn() net.Conn {
  	return c.Conn
  }
  
 +func (c *serverConn) UnwrapSpliceConn() (net.Conn, func(int64), func(int64), bool) {
++	if c == nil {
++		return nil, nil, nil, false
++	}
 +	labels := metrics.Labels{
 +		"service": c.service,
 +		"client":  c.clientIP,
@@ -368,11 +383,17 @@ diff --git a/observer/stats/wrapper/conn.go b/observer/stats/wrapper/conn.go
 index f1a9667..08d5a8d 100644
 --- a/observer/stats/wrapper/conn.go
 +++ b/observer/stats/wrapper/conn.go
-@@ -51,6 +51,13 @@ func (c *conn) UnwrapConn() net.Conn {
+@@ -51,6 +51,19 @@ func (c *conn) UnwrapConn() net.Conn {
  	return c.Conn
  }
  
 +func (c *conn) UnwrapSpliceConn() (net.Conn, func(int64), func(int64), bool) {
++	if c == nil {
++		return nil, nil, nil, false
++	}
++	if c.stats == nil {
++		return c.Conn, nil, nil, true
++	}
 +	return c.Conn,
 +		func(n int64) { c.stats.Add(stats.KindInputBytes, n) },
 +		func(n int64) { c.stats.Add(stats.KindOutputBytes, n) },

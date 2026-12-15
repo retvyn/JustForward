@@ -101,7 +101,7 @@ build_one() {
   echo "[agent] building linux/$goarch -> $out"
   (
     cd "$ROOT_DIR/agent"
-    CGO_ENABLED=0 GOOS=linux GOARCH="$goarch" \
+    CGO_ENABLED=0 GOOS=linux GOARCH="$goarch" GOAMD64=v1 GOARM64=v8.0 \
       go build -mod=readonly -trimpath -buildvcs=false -ldflags "-s -w -X main.Version=$VERSION" -o "$OUT_DIR/$out" .
   )
 }
@@ -114,9 +114,9 @@ JUSTFORWARD_REALM_OUT_DIR="$OUT_DIR" bash "$ROOT_DIR/scripts/build-realm.sh" all
 JUSTFORWARD_DATAPLANE_OUT_DIR="$OUT_DIR" bash "$ROOT_DIR/scripts/build-dataplane.sh" all
 
 if command -v sha256sum >/dev/null 2>&1; then
-  (cd "$OUT_DIR"; sha256sum justforward-agent-linux-* justforward-dataplane-linux-* gost-amd64 gost-arm64 realm-amd64 realm-arm64) > "$OUT_DIR"/SHA256SUMS
+  (cd "$OUT_DIR"; sha256sum justforward-agent-linux-amd64 justforward-agent-linux-arm64 justforward-dataplane-linux-amd64 justforward-dataplane-linux-arm64 gost-amd64 gost-arm64 realm-amd64 realm-arm64) > "$OUT_DIR"/SHA256SUMS
 else
-  (cd "$OUT_DIR"; shasum -a 256 justforward-agent-linux-* justforward-dataplane-linux-* gost-amd64 gost-arm64 realm-amd64 realm-arm64) > "$OUT_DIR"/SHA256SUMS
+  (cd "$OUT_DIR"; shasum -a 256 justforward-agent-linux-amd64 justforward-agent-linux-arm64 justforward-dataplane-linux-amd64 justforward-dataplane-linux-arm64 gost-amd64 gost-arm64 realm-amd64 realm-arm64) > "$OUT_DIR"/SHA256SUMS
 fi
 cp "$OUT_DIR/SHA256SUMS" "$ROOT_DIR/dist/SHA256SUMS"
 

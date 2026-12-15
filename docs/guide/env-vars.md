@@ -36,9 +36,10 @@
 | --- | --- | --- |
 | `JUSTFORWARD_AGENT_RELEASE_VERSION` | 自动解析最新 | 等同 `--version vX.Y.Z` |
 | `JUSTFORWARD_AGENT_PROXY` | 读取配置 | 安装/运行代理覆盖，见 [Agent 代理](./agent-proxy-manager.md) |
-| `JUSTFORWARD_RUNTIME_VERSION` | `3.3.3-justforward.4` | 加固 GOST 运行时版本（与 `shared/runtimeBuild.ts` 同步校验） |
+| `JUSTFORWARD_RUNTIME_VERSION` | `3.3.3-justforward.5` | 加固 GOST 运行时版本（与 `shared/runtimeBuild.ts` 同步校验） |
 | `JUSTFORWARD_REALM_VERSION` / `JUSTFORWARD_REALM_SHA256` | `2.9.6-justforward.2` / 自动校验 | 加固 Realm 版本与可选 SHA-256 覆盖 |
 | `JUSTFORWARD_DATAPLANE_BIN` | 自动探测同目录 / `/usr/local/bin` | 可选 Rust `justforward-dataplane` 路径；设为 `off`/`0`/`false`/`go` 强制使用 Go 协议守卫 |
+| `JUSTFORWARD_DATAPLANE_MAX_TCP_CONNS` | 按宿主机内存自动分级（256–2048） | Rust `justforward-dataplane` 最大并发 TCP 连接上限（范围 `16`–`8192`，防止小内存节点线程/管道膨胀） |
 | `JUSTFORWARD_AGENT_PPROF_ADDR` | 空（关闭） | 可选 Go Agent `pprof` 诊断监听地址（默认仅允许回环地址，如 `127.0.0.1:6060`） |
 | `JUSTFORWARD_AGENT_VERBOSE_LOG` | 空 | 开启 Agent 详细调试日志 |
 | `JUSTFORWARD_INSTANCE_KEY` / `JUSTFORWARD_{ETC,STATE,LOG,RUN}_DIR` | 默认单实例路径 | 多面板实例隔离键与目录覆盖 |

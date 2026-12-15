@@ -11,7 +11,7 @@ mkdir -p "$OUT_DIR"
 OUT_DIR="$(cd "$OUT_DIR" && pwd)"
 
 CURRENT_CANDIDATE=""
-trap 'rm -f -- "${CURRENT_CANDIDATE:-}"' EXIT
+trap 'rm -f -- "${CURRENT_CANDIDATE:-}" "$ROOT_DIR/dataplane/.docker-dataplane-out"' EXIT
 
 REMAP_FLAG="--remap-path-prefix=$ROOT_DIR=/src"
 

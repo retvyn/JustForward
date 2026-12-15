@@ -22,18 +22,18 @@ RELEASE_VERSION="${JUSTFORWARD_AGENT_RELEASE_VERSION:-}"
 FALLBACK_RELEASE_VERSION="${FALLBACK_RELEASE_VERSION:-}"
 GITHUB_ACCELERATOR_DEFAULT_ENABLED="${GITHUB_ACCELERATOR_DEFAULT_ENABLED:-false}"
 GITHUB_ACCELERATOR_DEFAULT_URL="${GITHUB_ACCELERATOR_DEFAULT_URL:-}"
-RUNTIME_VERSION="${JUSTFORWARD_RUNTIME_VERSION:-3.3.3-justforward.4}"
+RUNTIME_VERSION="${JUSTFORWARD_RUNTIME_VERSION:-3.3.3-justforward.5}"
 REALM_VERSION="${JUSTFORWARD_REALM_VERSION:-2.9.6-justforward.2}"
 # --- END JUSTFORWARD PANEL DEFAULTS ---
 
 PANEL_URL_ENV_EXPLICIT="false"; [ "${PANEL_URL+x}" = "x" ] && [ -n "${PANEL_URL:-}" ] && PANEL_URL_ENV_EXPLICIT="true"
 PROXY_ENV_EXPLICIT="false"; [ "${JUSTFORWARD_AGENT_PROXY+x}" = "x" ] && PROXY_ENV_EXPLICIT="true"
-PANEL_URL="${PANEL_URL:-$PANEL_URL_DEFAULT}"; AGENT_TOKEN="${AGENT_TOKEN:-$TOKEN_DEFAULT}"
+PANEL_URL="${PANEL_URL:-${PANEL_URL_DEFAULT:-}}"; AGENT_TOKEN="${AGENT_TOKEN:-${TOKEN_DEFAULT:-}}"
 DEFAULT_GITHUB_REPO="https://github.com/retvyn/JustForward"
 GITHUB_REPO="${JUSTFORWARD_GITHUB_REPO:-$DEFAULT_GITHUB_REPO}"
-GITHUB_ACCELERATOR_ENABLED="${GITHUB_ACCELERATOR_ENABLED:-$GITHUB_ACCELERATOR_DEFAULT_ENABLED}"
-GITHUB_ACCELERATOR_URL="${GITHUB_ACCELERATOR_URL:-$GITHUB_ACCELERATOR_DEFAULT_URL}"
-JUSTFORWARD_REALM_VERSION="${JUSTFORWARD_REALM_VERSION:-$REALM_VERSION}"; JUSTFORWARD_REALM_SHA256="${JUSTFORWARD_REALM_SHA256:-}"
+GITHUB_ACCELERATOR_ENABLED="${GITHUB_ACCELERATOR_ENABLED:-${GITHUB_ACCELERATOR_DEFAULT_ENABLED:-false}}"
+GITHUB_ACCELERATOR_URL="${GITHUB_ACCELERATOR_URL:-${GITHUB_ACCELERATOR_DEFAULT_URL:-}}"
+JUSTFORWARD_REALM_VERSION="${JUSTFORWARD_REALM_VERSION:-${REALM_VERSION:-2.9.6-justforward.2}}"; JUSTFORWARD_REALM_SHA256="${JUSTFORWARD_REALM_SHA256:-}"
 JUSTFORWARD_AGENT_PROXY="${JUSTFORWARD_AGENT_PROXY:-}"; JUSTFORWARD_CURL_CONNECT_TIMEOUT="${JUSTFORWARD_CURL_CONNECT_TIMEOUT:-15}"
 JUSTFORWARD_CURL_LOW_SPEED_LIMIT="${JUSTFORWARD_CURL_LOW_SPEED_LIMIT:-1024}"
 JUSTFORWARD_CURL_LOW_SPEED_TIME="${JUSTFORWARD_CURL_LOW_SPEED_TIME:-${JUSTFORWARD_CURL_ASSET_LOW_SPEED_TIME:-20}}"
@@ -504,18 +504,29 @@ install_pkg_with_fallback() {
     apt) DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "$@" >/dev/null 2>&1 || for _ipwf_pkg in "$@"; do DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "$_ipwf_pkg" >/dev/null 2>&1 || true; done ;;
     dnf|yum) "$_ipwf_mgr" install -y -q "$@" >/dev/null 2>&1 || for _ipwf_pkg in "$@"; do "$_ipwf_mgr" install -y -q "$_ipwf_pkg" >/dev/null 2>&1 || true; done ;;
     zypper) zypper --non-interactive install -y "$@" >/dev/null 2>&1 || for _ipwf_pkg in "$@"; do zypper --non-interactive install -y "$_ipwf_pkg" >/dev/null 2>&1 || true; done ;;
-    pacman) pacman -Sy --noconfirm --needed "$@" >/dev/null 2>&1 || for _ipwf_pkg in "$@"; do pacman -S --noconfirm --needed "$_ipwf_pkg" >/dev/null 2>&1 || true; done ;;
+    pacman)
+      # Only install missing packages on Arch to avoid partial upgrades (-Sy on already-installed openssl/coreutils)
+      # and iptables vs iptables-nft conflicts when iptables-nft already satisfies `iptables`.
+      _ipwf_missing=""
+      for _ipwf_pkg in "$@"; do
+        pacman -T "$_ipwf_pkg" >/dev/null 2>&1 || _ipwf_missing="${_ipwf_missing:+$_ipwf_missing }$_ipwf_pkg"
+      done
+      if [ -n "$_ipwf_missing" ]; then
+        pacman -Sy --noconfirm --needed $_ipwf_missing >/dev/null 2>&1 || for _ipwf_pkg in $_ipwf_missing; do pacman -S --noconfirm --needed "$_ipwf_pkg" >/dev/null 2>&1 || true; done
+      fi ;;
   esac
 }
 
 install_deps() {
-  # Avoid dnf/yum curl vs curl-minimal conflicts when curl is already installed.
+  # Avoid dnf/yum curl vs curl-minimal and coreutils vs coreutils-single conflicts when already installed.
   _id_curl_pkg=""; command -v curl >/dev/null 2>&1 || _id_curl_pkg="curl"
+  _id_coreutils_pkg=""; command -v sha256sum >/dev/null 2>&1 || _id_coreutils_pkg="coreutils"
   _id_common="ca-certificates jq socat iptables nftables ipset coreutils openssl"
+  _id_rpm_common="ca-certificates jq socat iptables nftables ipset ${_id_coreutils_pkg:+$_id_coreutils_pkg }openssl"
   if [ -f /etc/alpine-release ] && command -v apk >/dev/null 2>&1; then install_pkg_with_fallback apk bash curl ip6tables conntrack-tools iproute2 $_id_common
   elif command -v apt-get >/dev/null 2>&1; then DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 || true; install_pkg_with_fallback apt curl conntrack iproute2 $_id_common
-  elif command -v dnf >/dev/null 2>&1; then install_pkg_with_fallback dnf ${_id_curl_pkg:+$_id_curl_pkg} conntrack-tools iproute $_id_common
-  elif command -v yum >/dev/null 2>&1; then command -v jq >/dev/null 2>&1 || yum install -y -q epel-release >/dev/null 2>&1 || true; install_pkg_with_fallback yum ${_id_curl_pkg:+$_id_curl_pkg} conntrack-tools iproute $_id_common
+  elif command -v dnf >/dev/null 2>&1; then install_pkg_with_fallback dnf ${_id_curl_pkg:+$_id_curl_pkg} conntrack-tools iproute $_id_rpm_common
+  elif command -v yum >/dev/null 2>&1; then command -v jq >/dev/null 2>&1 || yum install -y -q epel-release >/dev/null 2>&1 || true; install_pkg_with_fallback yum ${_id_curl_pkg:+$_id_curl_pkg} conntrack-tools iproute $_id_rpm_common
   elif command -v zypper >/dev/null 2>&1; then install_pkg_with_fallback zypper curl conntrack-tools iproute2 $_id_common
   elif command -v pacman >/dev/null 2>&1; then install_pkg_with_fallback pacman curl conntrack-tools iproute2 $_id_common; fi
 }
@@ -566,7 +577,7 @@ is_valid_sha256_hex() {
 parse_sha256sums_file() {
   _psf_file="$1"; _psf_asset="$2"
   tr -d '\r' < "$_psf_file" | awk -v target="$_psf_asset" '
-    $2 == target || $2 == ("*" target) { h = tolower($1); if (h !~ /^[0-9a-f]{64}$/) next; if (found != "" && found != h) { conflict = 1; exit 2 }; found = h }
+    $2 == target || $2 == ("*" target) { h = tolower($1); if (length(h) != 64 || h !~ /^[0-9a-f]+$/) next; if (found != "" && found != h) { conflict = 1; exit 2 }; found = h }
     END { if (conflict) exit 2; if (found != "") print found }
   '
 }
@@ -607,7 +618,7 @@ fetch_expected_sha256() {
 
 restore_selinux_context() {
   if command -v restorecon >/dev/null 2>&1; then
-    for _rsc_path in "$GO_AGENT_BIN" "$RUNTIME_BIN" "$DATAPLANE_BIN" /usr/local/bin/realm "$CONFIG_DIR" "$LEGACY_CONFIG_DIR" "$LOG_DIR" "$STATE_DIR" "${JF_INSTANCES_DIR:-/etc/justforward/instances}" "${JF_LIB_BIN_ROOT:-/usr/local/lib/justforward}" "${JF_ETC_ROOT:-/etc/justforward}"; do
+    for _rsc_path in "$GO_AGENT_BIN" "$RUNTIME_BIN" "$DATAPLANE_BIN" "${REALM_BIN:-/usr/local/bin/realm}" "$CONFIG_DIR" "$LEGACY_CONFIG_DIR" "$LOG_DIR" "$STATE_DIR" "${JF_INSTANCES_DIR:-/etc/justforward/instances}" "${JF_LIB_BIN_ROOT:-/usr/local/lib/justforward}" "${JF_ETC_ROOT:-/etc/justforward}"; do
       [ -e "$_rsc_path" ] && restorecon -RF "$_rsc_path" 2>/dev/null || true
     done
   fi
@@ -653,8 +664,8 @@ runtime_self_check() {
   _rsc_bin="$1"; [ -x "$_rsc_bin" ] || return 1
   _rsc_out="$("$_rsc_bin" -V 2>&1 || "$_rsc_bin" --version 2>&1 || true)"
   _rsc_help="$("$_rsc_bin" -h 2>&1 || true)"
-  echo "$_rsc_help" | grep -qi -- "-l" && echo "$_rsc_help" | grep -qi -- "-f" || return 1
-  printf '%s\n' "$_rsc_out" | grep -Fq "justforward-runtime ${RUNTIME_VERSION:-3.3.3-justforward.4} ("
+  printf '%s\n' "$_rsc_help" | grep -qi -- "-l" && printf '%s\n' "$_rsc_help" | grep -qi -- "-f" || return 1
+  printf '%s\n' "$_rsc_out" | grep -Fq "justforward-runtime ${RUNTIME_VERSION:-3.3.3-justforward.5} ("
 }
 
 realm_self_check() {
@@ -695,7 +706,7 @@ install_runtime() {
   fi
   ensure_release_version
   if [ "$_ir_arch" = "amd64" ]; then _ir_env_hash="${JUSTFORWARD_GOST_AMD64_SHA256:-}"; else _ir_env_hash="${JUSTFORWARD_GOST_ARM64_SHA256:-}"; fi
-  _ir_staged="$(mktemp "${RUNTIME_BIN}.candidate.XXXXXX")" || return 1; rm -f "$_ir_staged"
+  _ir_staged="$(mktemp "${RUNTIME_BIN}.candidate.XXXXXX")" || return 1
   if download_release_binary "gost-${_ir_arch}" "$_ir_staged" "GOST runtime" "$_ir_env_hash" && runtime_self_check "$_ir_staged" && mv -f "$_ir_staged" "$RUNTIME_BIN"; then
     chmod 0755 "$RUNTIME_BIN" 2>/dev/null || true
     command -v restore_selinux_context >/dev/null 2>&1 && restore_selinux_context; return 0
@@ -709,7 +720,7 @@ install_realm() {
   if [ -x "$_irl_dest" ] && realm_self_check "$_irl_dest"; then echo "[信息] Realm 运行时已就绪: ${_irl_dest}"; return 0; fi
   mkdir -p "$(dirname "$_irl_dest")"; ensure_release_version
   if [ "$_irl_arch" = "amd64" ]; then _irl_env_hash="${JUSTFORWARD_REALM_AMD64_SHA256:-${JUSTFORWARD_REALM_SHA256:-}}"; else _irl_env_hash="${JUSTFORWARD_REALM_ARM64_SHA256:-${JUSTFORWARD_REALM_SHA256:-}}"; fi
-  _irl_staged="$(mktemp "${_irl_dest}.candidate.XXXXXX")" || return 1; rm -f "$_irl_staged"
+  _irl_staged="$(mktemp "${_irl_dest}.candidate.XXXXXX")" || return 1
   if download_release_binary "realm-${_irl_arch}" "$_irl_staged" "Realm runtime" "$_irl_env_hash" && realm_self_check "$_irl_staged" && mv -f "$_irl_staged" "$_irl_dest"; then
     chmod 0755 "$_irl_dest" 2>/dev/null || true
     command -v restore_selinux_context >/dev/null 2>&1 && restore_selinux_context
@@ -723,7 +734,7 @@ install_dataplane() {
   mkdir -p "$(dirname "$DATAPLANE_BIN")"
   ensure_release_version
   if [ "$_idp_arch" = "amd64" ]; then _idp_env_hash="${JUSTFORWARD_DATAPLANE_AMD64_SHA256:-}"; else _idp_env_hash="${JUSTFORWARD_DATAPLANE_ARM64_SHA256:-}"; fi
-  _idp_staged="$(mktemp "${DATAPLANE_BIN}.candidate.XXXXXX")" || return 1; rm -f "$_idp_staged"
+  _idp_staged="$(mktemp "${DATAPLANE_BIN}.candidate.XXXXXX")" || return 1
   if download_release_binary "justforward-dataplane-linux-${_idp_arch}" "$_idp_staged" "Rust dataplane" "$_idp_env_hash" && dataplane_self_check "$_idp_staged" && mv -f "$_idp_staged" "$DATAPLANE_BIN"; then
     chmod 0755 "$DATAPLANE_BIN" 2>/dev/null || true
     command -v restore_selinux_context >/dev/null 2>&1 && restore_selinux_context
@@ -774,10 +785,14 @@ command="${GO_AGENT_BIN}"
 command_args="-config ${CONFIG_DIR}/config.json"
 command_background=true
 pidfile="/run/\${RC_SVCNAME}.pid"
-rc_ulimit="-n 1048576"
 output_log="/dev/null"
 error_log="${LOG_DIR}/${SERVICE_NAME}-stderr.log"
-start_pre() { export GODEBUG=disablethp=1; }
+start_pre() {
+  mkdir -p "${LOG_DIR}"
+  ulimit -n 1048576 2>/dev/null || ulimit -n 65536 2>/dev/null || true
+  ulimit -c 0 2>/dev/null || true
+  export GODEBUG=disablethp=1
+}
 depend() { need net; after justforward-runtime justforward-tunnel-runtime; }
 EOF
   chmod 755 "${_wao_initd}${SERVICE_NAME}"
@@ -798,26 +813,40 @@ write_agent_sysv_service() {
 ### END INIT INFO
 PIDFILE=${PID_FILE}
 ERRLOG=${LOG_DIR}/${SERVICE_NAME}-stderr.log
+AGENT_BIN=${GO_AGENT_BIN}
+is_running() {
+  _pid="\$1"
+  case "\$_pid" in ''|*[!0-9]*) return 1 ;; esac
+  [ "\$_pid" -gt 1 ] && kill -0 "\$_pid" 2>/dev/null || return 1
+  if [ -d "/proc/\$_pid" ]; then
+    _exe="\$(readlink "/proc/\$_pid/exe" 2>/dev/null || true)"; _exe="\${_exe% (deleted)}"
+    _cmd="\$(tr '\000' ' ' < "/proc/\$_pid/cmdline" 2>/dev/null || true)"
+    case "\$_exe" in "\$AGENT_BIN"|*/justforward-agent) return 0 ;; esac
+    case "\$_cmd" in *"\$AGENT_BIN"*|*justforward-agent*) return 0 ;; esac
+    return 1
+  fi
+  return 0
+}
 start() {
   mkdir -p "\$(dirname "\$PIDFILE")" "${LOG_DIR}"
-  if [ -s "\$PIDFILE" ] && kill -0 "\$(cat "\$PIDFILE")" 2>/dev/null; then return 0; fi
+  if [ -s "\$PIDFILE" ] && is_running "\$(tr -d '[:space:]' < "\$PIDFILE" 2>/dev/null || true)"; then return 0; fi
   nohup sh -c 'ulimit -n 1048576 2>/dev/null || ulimit -n 65536 2>/dev/null || true; ulimit -c 0 2>/dev/null || true; export GODEBUG=disablethp=1; exec "\$1" -config "\$2"' sh "${GO_AGENT_BIN}" "${CONFIG_DIR}/config.json" >/dev/null 2>>"\$ERRLOG" &
   echo \$! > "\$PIDFILE"
 }
 stop() {
   if [ -s "\$PIDFILE" ]; then
-    _pid="\$(cat "\$PIDFILE" 2>/dev/null || true)"
-    if [ -n "\$_pid" ] && kill -0 "\$_pid" 2>/dev/null; then
+    _pid="\$(tr -d '[:space:]' < "\$PIDFILE" 2>/dev/null || true)"
+    if is_running "\$_pid"; then
       kill "\$_pid" 2>/dev/null || true; _wait=0
-      while [ "\$_wait" -lt 10 ]; do kill -0 "\$_pid" 2>/dev/null || break; sleep 1; _wait=\$((_wait + 1)); done
-      if kill -0 "\$_pid" 2>/dev/null; then kill -9 "\$_pid" 2>/dev/null || true; sleep 1; fi
+      while [ "\$_wait" -lt 10 ]; do is_running "\$_pid" || break; sleep 1; _wait=\$((_wait + 1)); done
+      if is_running "\$_pid"; then kill -9 "\$_pid" 2>/dev/null || true; sleep 1; fi
     fi
     rm -f "\$PIDFILE"
   fi
 }
 case "\$1" in
   start) start ;; stop) stop ;; restart) stop; start ;;
-  status) [ -s "\$PIDFILE" ] && kill -0 "\$(cat "\$PIDFILE")" 2>/dev/null ;;
+  status) [ -s "\$PIDFILE" ] && is_running "\$(tr -d '[:space:]' < "\$PIDFILE" 2>/dev/null || true)" ;;
   *) echo "Usage: \$0 {start|stop|restart|status}"; exit 1 ;;
 esac
 EOF
@@ -865,11 +894,9 @@ EOF
 start_background_nohup() {
   mkdir -p "$(dirname "$PID_FILE")" "$LOG_DIR"
   if [ -s "$PID_FILE" ]; then
-    _sbn_old="$(cat "$PID_FILE" 2>/dev/null || true)"
-    if [ -n "$_sbn_old" ] && kill -0 "$_sbn_old" 2>/dev/null; then
-      kill "$_sbn_old" 2>/dev/null || true; _sbn_w=0
-      while [ "$_sbn_w" -lt 10 ]; do kill -0 "$_sbn_old" 2>/dev/null || break; sleep 1; _sbn_w=$((_sbn_w + 1)); done
-      if kill -0 "$_sbn_old" 2>/dev/null; then kill -9 "$_sbn_old" 2>/dev/null || true; sleep 1; fi
+    _sbn_old="$(tr -d '[:space:]' < "$PID_FILE" 2>/dev/null || true)"
+    if [ -n "$_sbn_old" ] && pid_matches_agent_slot "$_sbn_old" && is_pid_running "$_sbn_old"; then
+      terminate_pids_gracefully "$_sbn_old"
     fi
     rm -f "$PID_FILE"
   fi
@@ -908,7 +935,9 @@ remove_service_by_name() {
   command -v chkconfig >/dev/null 2>&1 && chkconfig "$_rsbn_name" off 2>/dev/null || true
   rm -f "${_rsbn_initd}$_rsbn_name" "${_rsbn_confd}$_rsbn_name"
   if [ "$_rsbn_name" = "${SERVICE_NAME:-}" ] && [ -n "${PID_FILE:-}" ] && [ -s "$PID_FILE" ]; then
-    _rsbn_pid="$(cat "$PID_FILE" 2>/dev/null || true)"; [ -n "$_rsbn_pid" ] && kill "$_rsbn_pid" 2>/dev/null || true; rm -f "$PID_FILE"
+    _rsbn_pid="$(tr -d '[:space:]' < "$PID_FILE" 2>/dev/null || true)"
+    if [ -n "$_rsbn_pid" ] && pid_matches_agent_slot "$_rsbn_pid"; then kill "$_rsbn_pid" 2>/dev/null || true; fi
+    rm -f "$PID_FILE"
   fi
 }
 
@@ -927,11 +956,16 @@ json_escape() {
 }
 
 write_agent_config_json() {
+  _wacj_dest="$1"; _wacj_dir="$(dirname "$_wacj_dest")"
+  mkdir -p "$_wacj_dir"
+  _wacj_tmp="$(umask 077; mktemp "${_wacj_dir}/.config.json.tmp.XXXXXX")" || return 1
   if command -v jq >/dev/null 2>&1; then
-    (umask 077; jq -n --arg panelUrl "$2" --arg token "$3" --arg proxy "$4" '{panelUrl:$panelUrl, token:$token, interval:30, proxyUrl:$proxy}' > "$1")
-    return $?
+    (umask 077; jq -n --arg panelUrl "$2" --arg token "$3" --arg proxy "$4" '{panelUrl:$panelUrl, token:$token, interval:30, proxyUrl:$proxy}' > "$_wacj_tmp") || { rm -f "$_wacj_tmp"; return 1; }
+  else
+    (umask 077; printf '{"panelUrl":"%s","token":"%s","interval":30,"proxyUrl":"%s"}\n' "$(json_escape "$2")" "$(json_escape "$3")" "$(json_escape "$4")" > "$_wacj_tmp") || { rm -f "$_wacj_tmp"; return 1; }
   fi
-  (umask 077; printf '{"panelUrl":"%s","token":"%s","interval":30,"proxyUrl":"%s"}\n' "$(json_escape "$2")" "$(json_escape "$3")" "$(json_escape "$4")" > "$1")
+  chmod 600 "$_wacj_tmp" 2>/dev/null || true
+  mv -f "$_wacj_tmp" "$_wacj_dest" || { rm -f "$_wacj_tmp"; return 1; }
 }
 
 read_existing_config() {
@@ -946,8 +980,44 @@ read_existing_config() {
 
 enable_ip_forwarding_sysctl() {
   _eifs_bin="$(command -v sysctl 2>/dev/null || true)"
-  if [ -z "$_eifs_bin" ]; then [ -x /sbin/sysctl ] && _eifs_bin="/sbin/sysctl" || { [ -x /usr/sbin/sysctl ] && _eifs_bin="/usr/sbin/sysctl"; }; fi
-  if [ -n "$_eifs_bin" ]; then "$_eifs_bin" -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || true; "$_eifs_bin" -w net.ipv6.conf.all.forwarding=1 >/dev/null 2>&1 || true; fi
+  if [ -z "$_eifs_bin" ]; then
+    if [ -x /sbin/sysctl ]; then _eifs_bin="/sbin/sysctl"
+    elif [ -x /usr/sbin/sysctl ]; then _eifs_bin="/usr/sbin/sysctl"; fi
+  fi
+  if ! { [ -w /proc/sys/net/ipv4/ip_forward ] && (printf '1\n' > /proc/sys/net/ipv4/ip_forward) 2>/dev/null; } && [ -n "$_eifs_bin" ]; then
+    "$_eifs_bin" -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || true
+  fi
+  _eifs_v6_conf="${JUSTFORWARD_PROC_NET_IPV6_CONF:-/proc/sys/net/ipv6/conf}"
+  _eifs_use_sysctl="false"
+  [ "$_eifs_v6_conf" = "/proc/sys/net/ipv6/conf" ] && [ -n "$_eifs_bin" ] && _eifs_use_sysctl="true"
+  if [ -r "${_eifs_v6_conf}/all/forwarding" ]; then
+    _eifs_v6_fwd="$(tr -d '[:space:]' < "${_eifs_v6_conf}/all/forwarding" 2>/dev/null || true)"
+    if [ "$_eifs_v6_fwd" != "1" ]; then
+      _eifs_ra_ok="true"
+      for _eifs_ifdir in "${_eifs_v6_conf}"/*; do
+        [ -d "$_eifs_ifdir" ] || continue
+        _eifs_if="${_eifs_ifdir##*/}"
+        [ "$_eifs_if" = "lo" ] && continue
+        [ -r "${_eifs_ifdir}/accept_ra" ] || continue
+        _eifs_ra="$(tr -d '[:space:]' < "${_eifs_ifdir}/accept_ra" 2>/dev/null || true)"
+        if [ "$_eifs_ra" = "1" ]; then
+          if ! { [ -w "${_eifs_ifdir}/accept_ra" ] && (printf '2\n' > "${_eifs_ifdir}/accept_ra") 2>/dev/null; }; then
+            _eifs_key="net.ipv6.conf.$(printf '%s' "$_eifs_if" | tr '.' '/').accept_ra"
+            if [ "$_eifs_use_sysctl" != "true" ] || ! "$_eifs_bin" -w "${_eifs_key}=2" >/dev/null 2>&1; then
+              _eifs_ra_ok="false"
+            fi
+          fi
+          _eifs_ra_after="$(tr -d '[:space:]' < "${_eifs_ifdir}/accept_ra" 2>/dev/null || true)"
+          [ "$_eifs_ra_after" = "2" ] || _eifs_ra_ok="false"
+        fi
+      done
+      if [ "$_eifs_ra_ok" = "true" ]; then
+        if ! { [ -w "${_eifs_v6_conf}/all/forwarding" ] && (printf '1\n' > "${_eifs_v6_conf}/all/forwarding") 2>/dev/null; } && [ "$_eifs_use_sysctl" = "true" ]; then
+          "$_eifs_bin" -w net.ipv6.conf.all.forwarding=1 >/dev/null 2>&1 || true
+        fi
+      fi
+    fi
+  fi
 }
 
 is_pid_running() {
@@ -991,7 +1061,7 @@ list_process_commands() {
         _lpc_exe="${_lpc_exe% (deleted)}"
       fi
       if [ -r "$_lpc_entry/cmdline" ]; then
-        _lpc_cmd="$(tr '\000' ' ' < "$_lpc_entry/cmdline" 2>/dev/null || true)"
+        _lpc_cmd="$(tr '\000\r\n\t' '    ' < "$_lpc_entry/cmdline" 2>/dev/null || true)"
         while [ "${_lpc_cmd% }" != "$_lpc_cmd" ]; do _lpc_cmd="${_lpc_cmd% }"; done
       fi
       [ -n "$_lpc_exe" ] || [ -n "$_lpc_cmd" ] || continue
@@ -1163,6 +1233,14 @@ find_agent_pids() {
   '
 }
 
+pid_matches_agent_slot() {
+  _pmas_pid="${1:-}"
+  case "$_pmas_pid" in ''|*[!0-9]*) return 1 ;; esac
+  [ "$_pmas_pid" -gt 1 ] || return 1
+  if [ ! -d /proc ] && ! command -v ps >/dev/null 2>&1; then return 0; fi
+  find_agent_pids | awk -v target="$_pmas_pid" '$1 == target { found=1; exit 0 } END { exit(found ? 0 : 1) }'
+}
+
 find_forwarding_pids() {
   _ffp_other_count="$(count_other_installed_slots)"; _ffp_owned_ports="$(collect_slot_owned_ports)"
   _ffp_socat_bin="$(command -v socat 2>/dev/null || printf '/usr/bin/socat')"
@@ -1172,12 +1250,19 @@ find_forwarding_pids() {
     -v instances_dir="$JF_INSTANCES_DIR" -v lib_bin_root="$JF_LIB_BIN_ROOT" -v other_count="$_ffp_other_count" -v owned_ports="$_ffp_owned_ports" '
     function is_shell(tok) { return tok ~ /(^|\/)(sh|bash|dash|ash|zsh)$/ }
     function first_exec_tok(cmd, n, parts) { n = split(cmd, parts, " "); return n < 1 ? "" : (is_shell(parts[1]) && n >= 2 ? parts[2] : parts[1]) }
-    function match_socat(cmd, require_owned, n_tok, s_parts, s_off, lspec) {
+    function match_socat(cmd, require_owned, n_tok, s_parts, s_off, rem, l_idx, d_idx, lspec) {
       n_tok = split(cmd, s_parts, " "); s_off = (n_tok >= 2 && is_shell(s_parts[1])) ? 2 : 1
-      if ((n_tok - s_off + 1) != 3) return 0
-      if (s_parts[s_off + 1] !~ /^(TCP4|TCP6|TCP|UDP4|UDP6|UDP)-LISTEN:[0-9]+,.*fork,reuseaddr/ || s_parts[s_off + 2] !~ /^(TCP|TCP6|UDP|UDP6):.+:[0-9]+$/) return 0
+      rem = n_tok - s_off + 1
+      if (rem == 3) {
+        l_idx = s_off + 1; d_idx = s_off + 2
+      } else if (rem == 5 && s_parts[s_off + 1] == "-T" && s_parts[s_off + 2] ~ /^[0-9]+$/) {
+        l_idx = s_off + 3; d_idx = s_off + 4
+      } else {
+        return 0
+      }
+      if (s_parts[l_idx] !~ /^(TCP4|TCP6|TCP|UDP4|UDP6|UDP)-LISTEN:[0-9]+,.*fork,reuseaddr/ || s_parts[d_idx] !~ /^(TCP|TCP6|UDP|UDP6):.+:[0-9]+$/) return 0
       if (!require_owned) return 1
-      lspec = s_parts[s_off + 1]; sub(/^[A-Z0-9]+-LISTEN:/, "", lspec); sub(/,.*$/, "", lspec)
+      lspec = s_parts[l_idx]; sub(/^[A-Z0-9]+-LISTEN:/, "", lspec); sub(/,.*$/, "", lspec)
       return (lspec ~ /^[0-9]+$/ && index(owned_ports, "," lspec ",") > 0) ? 1 : 0
     }
     $1 ~ /^[0-9]+$/ {
@@ -1187,7 +1272,7 @@ find_forwarding_pids() {
       is_rt = (exe == runtime_bin || exe ~ /\/justforward-runtime$/ || bin == runtime_bin || bin == "justforward-runtime" || bin ~ /\/justforward-runtime$/)
       is_dp = (exe == dataplane_bin || exe ~ /\/justforward-dataplane$/ || bin == dataplane_bin || bin == "justforward-dataplane" || bin ~ /\/justforward-dataplane$/)
       is_gost = (exe ~ /\/gost$/ || bin == "gost" || bin ~ /\/gost$/)
-      is_realm = (exe == realm_bin || bin == realm_bin || bin == "realm" || index(cmd, realm_cfg_dir "/") > 0 || index(cmd, agent_run_dir "/realm-api/") > 0)
+      is_realm = (exe == realm_bin || exe ~ /\/realm$/ || bin == realm_bin || bin == "realm" || bin ~ /\/realm$/)
       is_socat = (exe == socat_bin || bin == socat_bin || bin == "socat" || bin == "/usr/bin/socat" || bin == "/bin/socat" || bin == "/usr/local/bin/socat")
       if (slot_id == "primary") {
         in_named = ((lib_bin_root != "" && (index(exe, lib_bin_root "/") == 1 || index(cmd, lib_bin_root "/") > 0)) || (instances_dir != "" && index(cmd, instances_dir "/") > 0) || cmd ~ /justforward-agent-[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]+/)
@@ -1213,7 +1298,7 @@ terminate_pids_gracefully() {
   _tpg_pids="$*"; [ -n "$_tpg_pids" ] || return 0; _tpg_live=""
   for _tpg_pid in $_tpg_pids; do
     case "$_tpg_pid" in ''|*[!0-9]*) continue ;; esac
-    [ "$_tpg_pid" = "$$" ] || [ "$_tpg_pid" = "${PPID:-0}" ] && continue
+    [ "$_tpg_pid" -le 1 ] || [ "$_tpg_pid" = "$$" ] || [ "$_tpg_pid" = "${PPID:-0}" ] && continue
     if is_pid_running "$_tpg_pid"; then kill -TERM "$_tpg_pid" 2>/dev/null || kill "$_tpg_pid" 2>/dev/null || true; _tpg_live="${_tpg_live:+$_tpg_live }$_tpg_pid"; fi
   done
   [ -n "$_tpg_live" ] || return 0; sleep 0.05 2>/dev/null || true; _tpg_step=0
@@ -1235,7 +1320,7 @@ stop_all_agent_processes() {
   _saap_pids=""
   if [ -s "$PID_FILE" ]; then
     _saap_pv="$(tr -d '[:space:]' < "$PID_FILE" 2>/dev/null || true)"
-    case "$_saap_pv" in ''|*[!0-9]*) ;; *) _saap_pids="$_saap_pv" ;; esac
+    if [ -n "$_saap_pv" ] && pid_matches_agent_slot "$_saap_pv"; then _saap_pids="$_saap_pv"; fi
     rm -f "$PID_FILE"
   fi
   _saap_found="$(find_agent_pids | tr '\n' ' ')"
@@ -1357,12 +1442,12 @@ do_install() {
   if [ -n "$_di_pt" ] || [ -n "$_di_pp" ]; then
     [ "$_di_pt" != "$_di_token" ] || [ "$_di_pp" != "$PANEL_URL" ] && _di_changed="true"
   elif [ -d "$RUNTIME_CONFIG_DIR" ] || [ -d "$REALM_CONFIG_DIR" ] || [ -d "$STATE_DIR" ] || [ -d "$AGENT_RUN_DIR" ]; then _di_changed="true"; fi
+  install_go_agent; install_dataplane || true; install_realm || true; install_runtime
   stop_all_agent_processes
   if [ "$_di_changed" = "true" ]; then
     if [ -n "$_di_pt" ] || [ -n "$_di_pp" ]; then echo "[信息] 检测到面板地址或 Agent Token 变更 (${SERVICE_NAME})，正在清理当前实例的转发进程、规则与本地状态..."; fi
     cleanup_previous_host_forwarding_state
   fi
-  install_go_agent; install_dataplane || true; install_realm || true; install_runtime
   mkdir -p "$CONFIG_DIR" "$RUNTIME_CONFIG_DIR" "$REALM_CONFIG_DIR" "$STATE_DIR"
   [ "$_di_changed" = "true" ] && rm -rf "$CONFIG_DIR/installation.json" "$CONFIG_DIR/retired-installations"
   write_agent_config_json "$CONFIG_DIR/config.json" "$PANEL_URL" "$_di_token" "${JUSTFORWARD_AGENT_PROXY:-}"
@@ -1378,7 +1463,12 @@ upgrade_active_slot() {
   [ -n "$_uas_panel" ] && [ -n "$_uas_token" ] || { echo "[错误] 未找到现有 Agent 配置 (${CONFIG_DIR}/config.json)" >&2; exit 1; }
   install_go_agent; install_dataplane || true; install_realm || true; install_runtime
   _du_cfg="$CONFIG_DIR/config.json"
-  if [ ! -f "$_du_cfg" ] && [ -f "$LEGACY_CONFIG_DIR/config.json" ]; then mkdir -p "$CONFIG_DIR"; cp -p "$LEGACY_CONFIG_DIR/config.json" "$_du_cfg"; chmod 600 "$_du_cfg" 2>/dev/null || true; fi
+  if [ ! -f "$_du_cfg" ] && [ -f "$LEGACY_CONFIG_DIR/config.json" ]; then
+    mkdir -p "$CONFIG_DIR"
+    _du_mig_tmp="$(umask 077; mktemp "$CONFIG_DIR/.legacy-config.XXXXXX")"
+    if cp "$LEGACY_CONFIG_DIR/config.json" "$_du_mig_tmp" && chmod 600 "$_du_mig_tmp" && mv -f "$_du_mig_tmp" "$_du_cfg"; then :
+    else rm -f "$_du_mig_tmp"; echo "[错误] 迁移旧版配置文件失败: $_du_cfg" >&2; exit 1; fi
+  fi
   if { [ "$PROXY_EXPLICIT" = "true" ] || [ "$PANEL_URL_EXPLICIT" = "true" ] || [ "$TOKEN_EXPLICIT" = "true" ]; } && [ -f "$_du_cfg" ]; then
     _du_tmp="$(mktemp "$CONFIG_DIR/.upgrade-config.XXXXXX")"
     if command -v jq >/dev/null 2>&1; then
@@ -1571,8 +1661,8 @@ am_active_slot_is_running() {
   elif command -v systemctl >/dev/null 2>&1 && [ -d "${JUSTFORWARD_SYSTEMD_RUN_DIR:-/run/systemd/system}" ]; then systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null && return 0
   elif command -v rc-service >/dev/null 2>&1 && [ -d /run/openrc ]; then rc-service "$SERVICE_NAME" status >/dev/null 2>&1 && return 0
   elif [ -x "${_am_initd}${SERVICE_NAME}" ]; then "${_am_initd}${SERVICE_NAME}" status >/dev/null 2>&1 && return 0; fi
-  if [ -s "$PID_FILE" ]; then _am_pid="$(tr -d '[:space:]' < "$PID_FILE" 2>/dev/null || true)"; [ -n "$_am_pid" ] && is_pid_running "$_am_pid" && return 0; fi
-  [ -n "$(find_agent_pids | head -n 1)" ]
+  if [ -s "$PID_FILE" ]; then _am_pid="$(tr -d '[:space:]' < "$PID_FILE" 2>/dev/null || true)"; [ -n "$_am_pid" ] && pid_matches_agent_slot "$_am_pid" && is_pid_running "$_am_pid" && return 0; fi
+  find_agent_pids | awk 'NR == 1 { found=1 } END { exit(found ? 0 : 1) }'
 }
 
 am_active_slot_status_text() { am_active_slot_is_running && printf '运行中 (active)' || printf '已停止 (stopped)'; }

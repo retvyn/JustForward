@@ -82,6 +82,7 @@ if [ "${JUSTFORWARD_SKIP_RUNTIME_TESTS:-0}" != "1" ]; then
     cd "$PATCHED"
     CGO_ENABLED=0 go test -short -tags nomsgpack -p 2 -skip '^(TestNodeProbe|TestHopFailoverWithProbe)' \
       ./selector \
+      ./api \
       ./config/parsing/selector \
       ./chain \
       ./config/parsing/bypass \
@@ -125,6 +126,8 @@ if [ "${JUSTFORWARD_SKIP_RUNTIME_TESTS:-0}" != "1" ]; then
       ./sd/plugin
     # Also ensure Linux-specific UDP IP_PKTINFO/IPV6_RECVPKTINFO & MPTCP socket code compile cleanly.
     GOOS=linux go build -tags nomsgpack ./internal/net ./internal/net/dialer ./internal/net/udp ./listener/tcp ./listener/udp ./api
+    GOOS=linux go test -tags nomsgpack -c -o /dev/null ./internal/net
+    GOOS=linux go test -tags nomsgpack -c -o /dev/null ./api
     GOOS=linux go test -tags nomsgpack -c -o /dev/null ./internal/net/udp
     GOOS=linux go test -tags nomsgpack -c -o /dev/null ./listener/udp
   )

@@ -103,19 +103,38 @@ for (const dir of ["client/src", "server", "shared", "drizzle"]) {
   }
 }
 
-// 6. shared/runtimeBuild.ts <-> scripts/install-agent.sh version pin parity
+// 6. shared/runtimeBuild.ts <-> scripts/install-agent.sh <-> docs/guide/env-vars.md version pin parity
 {
   const runtimeBuildSrc = fs.readFileSync(path.join(rootDir, "shared", "runtimeBuild.ts"), "utf8");
   const installSrc = fs.readFileSync(path.join(rootDir, "scripts", "install-agent.sh"), "utf8");
+  const envVarsDocSrc = fs.readFileSync(path.join(rootDir, "docs", "guide", "env-vars.md"), "utf8");
   const rtVer = runtimeBuildSrc.match(/JUSTFORWARD_RUNTIME_VERSION\s*=\s*"([^"]+)"/)?.[1];
   const realmVer = runtimeBuildSrc.match(/JUSTFORWARD_REALM_VERSION\s*=\s*"([^"]+)"/)?.[1];
   const installRtVer = installSrc.match(/RUNTIME_VERSION="\$\{JUSTFORWARD_RUNTIME_VERSION:-([^}]+)\}"/)?.[1];
   const installRealmVer = installSrc.match(/REALM_VERSION="\$\{JUSTFORWARD_REALM_VERSION:-([^}]+)\}"/)?.[1];
+  const selfCheckRtVer = installSrc.match(/justforward-runtime \$\{RUNTIME_VERSION:-([^}]+)\} \(/)?.[1];
+  const selfCheckRealmVer = installSrc.match(/justforward-realm \$\{REALM_VERSION:-([^}]+)\} /)?.[1];
+  const fallbackRealmVer = installSrc.match(/JUSTFORWARD_REALM_VERSION="\$\{JUSTFORWARD_REALM_VERSION:-\$\{REALM_VERSION:-([^}]+)\}\}"/)?.[1];
   if (!rtVer || rtVer !== installRtVer) {
     errors.push(`[version-pin-drift] JUSTFORWARD_RUNTIME_VERSION mismatch: shared/runtimeBuild.ts="${rtVer}" vs scripts/install-agent.sh="${installRtVer}"`);
   }
+  if (rtVer && selfCheckRtVer !== rtVer) {
+    errors.push(`[version-pin-drift] runtime_self_check fallback mismatch: shared/runtimeBuild.ts="${rtVer}" vs scripts/install-agent.sh="${selfCheckRtVer}"`);
+  }
+  if (rtVer && !envVarsDocSrc.includes(`\`${rtVer}\``)) {
+    errors.push(`[version-pin-drift] docs/guide/env-vars.md does not cite JUSTFORWARD_RUNTIME_VERSION="${rtVer}"`);
+  }
   if (!realmVer || realmVer !== installRealmVer) {
     errors.push(`[version-pin-drift] JUSTFORWARD_REALM_VERSION mismatch: shared/runtimeBuild.ts="${realmVer}" vs scripts/install-agent.sh="${installRealmVer}"`);
+  }
+  if (realmVer && selfCheckRealmVer !== realmVer) {
+    errors.push(`[version-pin-drift] realm_self_check fallback mismatch: shared/runtimeBuild.ts="${realmVer}" vs scripts/install-agent.sh="${selfCheckRealmVer}"`);
+  }
+  if (realmVer && fallbackRealmVer && fallbackRealmVer !== realmVer) {
+    errors.push(`[version-pin-drift] JUSTFORWARD_REALM_VERSION inner fallback mismatch: shared/runtimeBuild.ts="${realmVer}" vs scripts/install-agent.sh="${fallbackRealmVer}"`);
+  }
+  if (realmVer && !envVarsDocSrc.includes(`\`${realmVer}\``)) {
+    errors.push(`[version-pin-drift] docs/guide/env-vars.md does not cite JUSTFORWARD_REALM_VERSION="${realmVer}"`);
   }
   const realmLockPath = path.join(rootDir, "scripts", "realm-patches", "Cargo.lock");
   if (!fs.existsSync(realmLockPath)) {
@@ -180,12 +199,14 @@ for (const dir of ["client/src", "server", "shared", "drizzle"]) {
   }
 }
 
-// 8. formal/INVARIANTS.md & formal/inv_*.smt2 cited source files must exist
+// 8. formal/INVARIANTS.md, formal/inv_*.smt2, and formal/tla/*.tla cited source files must exist
 {
   const formalDir = path.join(rootDir, "formal");
+  const tlaDir = path.join(formalDir, "tla");
   const formalFiles = [
     path.join(formalDir, "INVARIANTS.md"),
     ...fs.readdirSync(formalDir).filter((f) => f.endsWith(".smt2")).sort().map((f) => path.join(formalDir, f)),
+    ...(fs.existsSync(tlaDir) ? fs.readdirSync(tlaDir).filter((f) => f.endsWith(".tla")).sort().map((f) => path.join(tlaDir, f)) : []),
   ];
   const pathRe = /\b((?:server|shared|agent|client|dataplane|drizzle|scripts)\/[A-Za-z0-9_./-]+\.(?:ts|tsx|go|rs|sh|mjs))\b/g;
   for (const file of formalFiles) {
@@ -213,6 +234,9 @@ for (const dir of ["client/src", "server", "shared", "drizzle"]) {
       if (trimmed.startsWith("//")) continue;
       if (/\.unwrap\s*\(\s*\)/.test(line)) {
         errors.push(`[rust-safety] ${rel}:${i + 1}: production .unwrap() forbidden under panic="abort"`);
+      }
+      if (/\.expect\s*\(/.test(line)) {
+        errors.push(`[rust-safety] ${rel}:${i + 1}: production .expect() forbidden under panic="abort"`);
       }
       if (/\bunsafe\s*\{/.test(line)) {
         const prev = lines.slice(Math.max(0, i - 3), i + 1).join("\n");

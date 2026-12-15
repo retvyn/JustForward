@@ -11,7 +11,21 @@ import {
   signAgentChallengeAuthProof,
 } from "../agentCrypto";
 import { buildPortForwardSpec } from "../agentActionCommands";
-import { evaluateCanaryUpgradeGate, planAgentUpgradeWaves } from "../agentUpgradeRollout";
+import {
+  AGENT_UPGRADE_REQUEST_TTL_MS,
+  evaluateCanaryUpgradeGate,
+  isAgentUpgradeRequestExpired,
+  planAgentUpgradeWaves,
+} from "../agentUpgradeRollout";
+import {
+  AGENT_ASSET_NAMES,
+  AGENT_OPTIONAL_ASSET_NAMES,
+  AGENT_RELEASE_CHECKSUM_ASSET,
+  missingRequiredChecksumEntries,
+  parseReleaseSha256SumsAssetNames,
+  resolveRequiredReleaseAssets,
+} from "../agentAssets";
+import { assertAgentReleaseAssetsReady } from "../routers/hosts";
 import { renderRealmTunnelExitToml } from "../realmTunnelProtocol";
 import { GOST_MUX_KEEPALIVE_METADATA } from "../gostTunnelProtocol";
 import { gostExitSelector } from "../tunnelExitStrategy";
@@ -123,10 +137,130 @@ test("canary upgrade wave planning & failure gate", () => {
   assert.equal(plan[6].delayMs, 30_000);
 
   // Canary offline without reaching target halts remaining waves
-  assert.equal(evaluateCanaryUpgradeGate([{ id: 1, isOnline: false, agentVersion: "0.0.7" }], "0.0.8").ok, false);
-  // Canary online or already upgraded allows rollout to continue
-  assert.equal(evaluateCanaryUpgradeGate([{ id: 1, isOnline: true, agentVersion: "0.0.7" }], "0.0.8").ok, true);
-  assert.equal(evaluateCanaryUpgradeGate([{ id: 1, isOnline: false, agentVersion: "0.0.8" }], "0.0.8").ok, true);
+  const offlineOld = evaluateCanaryUpgradeGate([{ id: 1, isOnline: false, agentVersion: "0.0.7" }], "0.0.8");
+  assert.equal(offlineOld.ok, false);
+  assert.equal(offlineOld.status, "failed");
+
+  // Canary still online on old version MUST NOT fail open (stays pending until verified on target version)
+  const onlineOld = evaluateCanaryUpgradeGate([{ id: 1, isOnline: true, agentVersion: "0.0.7", agentUpgradeRequested: true }], "0.0.8");
+  assert.equal(onlineOld.ok, false);
+  assert.equal(onlineOld.status, "pending");
+
+  // Canary online on old version whose upgrade request was cleared halts rollout
+  const clearedOld = evaluateCanaryUpgradeGate([{ id: 1, isOnline: true, agentVersion: "0.0.7", agentUpgradeRequested: false }], "0.0.8");
+  assert.equal(clearedOld.ok, false);
+  assert.equal(clearedOld.status, "failed");
+
+  // Canary offline even after reaching target version MUST halt (matches AtomicUpgradeRollout.tla)
+  const offlineNew = evaluateCanaryUpgradeGate([{ id: 1, isOnline: false, agentVersion: "0.0.8" }], "0.0.8");
+  assert.equal(offlineNew.ok, false);
+  assert.equal(offlineNew.status, "failed");
+
+  // Missing expected canary halts rollout
+  const missingCanary = evaluateCanaryUpgradeGate([], "0.0.8", 1);
+  assert.equal(missingCanary.ok, false);
+  assert.equal(missingCanary.status, "failed");
+
+  // ONLY online AND on target (or newer) version allows post-canary waves to proceed
+  const healthyNew = evaluateCanaryUpgradeGate([{ id: 1, isOnline: true, agentVersion: "0.0.8" }], "0.0.8");
+  assert.equal(healthyNew.ok, true);
+  assert.equal(healthyNew.status, "ready");
+  const healthyNewer = evaluateCanaryUpgradeGate([{ id: 1, isOnline: true, agentVersion: "0.0.9" }], "0.0.8");
+  assert.equal(healthyNewer.ok, true);
+  assert.equal(healthyNewer.status, "ready");
+
+  // Upgrade request TTL expiry boundary check
+  const now = 1_750_000_000_000;
+  assert.equal(isAgentUpgradeRequestExpired(new Date(now - AGENT_UPGRADE_REQUEST_TTL_MS + 1_000), now), false);
+  assert.equal(isAgentUpgradeRequestExpired(new Date(now - AGENT_UPGRADE_REQUEST_TTL_MS), now), true);
+  assert.equal(isAgentUpgradeRequestExpired(Math.floor((now - AGENT_UPGRADE_REQUEST_TTL_MS - 5_000) / 1000), now), true);
+  assert.equal(isAgentUpgradeRequestExpired(null, now), false);
+});
+
+test("release assets readiness aligns with SHA256SUMS for modern and legacy releases", async () => {
+  const hash = "a".repeat(64);
+  const legacySums = AGENT_ASSET_NAMES.map((name) => `${hash}  ${name}`).join("\n") + "\n";
+  const modernSums = [...AGENT_ASSET_NAMES, ...AGENT_OPTIONAL_ASSET_NAMES].map((name) => `${hash}  ${name}`).join("\n") + "\n";
+
+  assert.deepEqual(parseReleaseSha256SumsAssetNames(legacySums), [...AGENT_ASSET_NAMES]);
+  assert.deepEqual(missingRequiredChecksumEntries(modernSums), []);
+  assert.deepEqual(missingRequiredChecksumEntries(`${hash}  justforward-agent-linux-amd64\n`), ["justforward-agent-linux-arm64"]);
+  assert.equal(resolveRequiredReleaseAssets(legacySums).includes("justforward-dataplane-linux-amd64"), false);
+  assert.equal(resolveRequiredReleaseAssets(modernSums).includes("justforward-dataplane-linux-amd64"), true);
+  assert.equal(resolveRequiredReleaseAssets(modernSums).includes("justforward-dataplane-linux-arm64"), true);
+
+  const mkAssets = (names: readonly string[]) =>
+    names.map((name) => ({
+      name,
+      state: "uploaded",
+      size: 1024,
+      browser_download_url: `https://github.com/retvyn/JustForward/releases/download/v0.1.0/${name}`,
+    }));
+
+  // 1. Modern release with all 8 binaries + SHA256SUMS passes
+  await assertAgentReleaseAssetsReady("0.1.0", "0.1.0", {
+    accelerator: { enabled: false, url: "" },
+    fetchImpl: (async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.includes("/releases/tags/v0.1.0")) {
+        return new Response(JSON.stringify({ draft: false, assets: mkAssets([...AGENT_ASSET_NAMES, ...AGENT_OPTIONAL_ASSET_NAMES, AGENT_RELEASE_CHECKSUM_ASSET]) }), { status: 200 });
+      }
+      if (url.includes("/SHA256SUMS")) return new Response(modernSums, { status: 200 });
+      return new Response("", { status: 404 });
+    }) as typeof fetch,
+  });
+
+  // 2. Modern release where SHA256SUMS lists dataplane but arm64 dataplane asset is missing MUST fail
+  await assert.rejects(
+    () =>
+      assertAgentReleaseAssetsReady("0.1.0", "0.1.0", {
+        accelerator: { enabled: false, url: "" },
+        fetchImpl: (async (input: string | URL | Request) => {
+          const url = String(input);
+          if (url.includes("/releases/tags/v0.1.0")) {
+            return new Response(
+              JSON.stringify({
+                draft: false,
+                assets: mkAssets([...AGENT_ASSET_NAMES, "justforward-dataplane-linux-amd64", AGENT_RELEASE_CHECKSUM_ASSET]),
+              }),
+              { status: 200 },
+            );
+          }
+          if (url.includes("/SHA256SUMS")) return new Response(modernSums, { status: 200 });
+          return new Response("", { status: 404 });
+        }) as typeof fetch,
+      }),
+    /justforward-dataplane-linux-arm64/,
+  );
+
+  // 3. Legacy release lacking dataplane binaries AND lacking dataplane entries in SHA256SUMS MUST pass
+  await assertAgentReleaseAssetsReady("0.0.5", "0.0.5", {
+    accelerator: { enabled: false, url: "" },
+    fetchImpl: (async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.includes("/releases/tags/v0.0.5")) {
+        return new Response(JSON.stringify({ draft: false, assets: mkAssets([...AGENT_ASSET_NAMES, AGENT_RELEASE_CHECKSUM_ASSET]) }), { status: 200 });
+      }
+      if (url.includes("/SHA256SUMS")) return new Response(legacySums, { status: 200 });
+      return new Response("", { status: 404 });
+    }) as typeof fetch,
+  });
+
+  // 4. GitHub API rate-limit fallback verifies SHA256SUMS-declared dataplane assets via direct URLs
+  await assert.rejects(
+    () =>
+      assertAgentReleaseAssetsReady("0.1.0", "0.1.0", {
+        accelerator: { enabled: false, url: "" },
+        fetchImpl: (async (input: string | URL | Request) => {
+          const url = String(input);
+          if (url.includes("api.github.com")) return new Response("rate limited", { status: 403 });
+          if (url.includes("/SHA256SUMS")) return new Response(modernSums, { status: 200 });
+          if (url.includes("/justforward-dataplane-linux-amd64")) return new Response("", { status: 404 });
+          return new Response("", { status: 200 });
+        }) as typeof fetch,
+      }),
+    /justforward-dataplane-linux-amd64/,
+  );
 });
 
 test("runtime boundary hardening: Zod env ports, Express agent payload schemas, request-ID ALS & Prometheus metrics", () => {

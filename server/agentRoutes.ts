@@ -1,6 +1,6 @@
 import { Router, type Request, type Response, type NextFunction } from "express";
 import * as db from "./db";
-import { AGENT_VERSION } from "./_core/systemRouter";
+import { AGENT_VERSION, readGithubAccelerator } from "./_core/systemRouter";
 import { isReleaseSemver } from "../shared/versions";
 import { appendPanelLog } from "./_core/panelLogger";
 import { generateInstallScript } from "./agentInstallScripts";
@@ -222,10 +222,14 @@ agentApiRouter.post("/api/agent/register", async (req, res) => {
     if (req.body?.occupiedPorts !== undefined) updateHostOccupiedPorts(host.id, req.body.occupiedPorts);
     const addr = mergeAgentReportedAddress(req.body, host);
     const entryChanged = (["ip", "ipv4", "ipv6"] as const).some((k) => String(addr[k] || "") !== String((host as any)[k] || ""));
+    const reportedVer = normalizeAgentText(agentVersion, 64) || (host as any).agentVersion;
+    const defT = isReleaseSemver(AGENT_VERSION) ? AGENT_VERSION : "", reqT = (host as any).agentUpgradeTargetVersion || defT;
+    const upgradeSatisfied = Boolean((host as any).agentUpgradeRequested && reportedVer && reqT && isAgentUpgradeTargetSatisfied(reportedVer, reqT, defT || undefined));
     await db.updateHost(host.id, {
       ...addr, ...(entryChanged ? { geoCountryCode: null, geoCountryName: null, geoRegion: null, geoEmoji: null, geoLatitudeMicro: null, geoLongitudeMicro: null, geoUpdatedAt: null } : {}),
       osInfo: normalizeAgentText(osInfo, 256) || host.osInfo, cpuInfo: normalizeAgentText(cpuInfo, 256) || host.cpuInfo,
-      memoryTotal: memoryTotal || host.memoryTotal, agentVersion: normalizeAgentText(agentVersion, 64) || (host as any).agentVersion,
+      memoryTotal: memoryTotal || host.memoryTotal, agentVersion: reportedVer,
+      ...(upgradeSatisfied ? { agentUpgradeRequested: false, agentUpgradeTargetVersion: null, agentUpgradeReleaseVersion: null } : {}),
       isOnline: true, lastHeartbeat: new Date(),
     });
     if (entryChanged) await handleHostAddressChanged(host.id, { ...host, ...addr }, host, "agent-address-changed");
@@ -250,7 +254,8 @@ agentRouter.get("/api/agent/install.sh", async (req, res) => {
     const token = auth.match(/^Bearer\s+(.+)$/i)?.[1]?.trim() || (typeof req.query.token === "string" ? req.query.token.trim() : "");
     const host = token && token.length <= 256 ? await db.getHostByAgentToken(token) : null;
     if (!host) { res.status(401).setHeader("Content-Type", "text/plain; charset=utf-8").send("Unauthorized\n"); return; }
-    res.setHeader("Content-Type", "text/plain; charset=utf-8").setHeader("Cache-Control", "no-store").send(generateInstallScript(await resolvePanelUrl(req), { defaultToken: token }));
+    const accelerator = await readGithubAccelerator().catch(() => null);
+    res.setHeader("Content-Type", "text/plain; charset=utf-8").setHeader("Cache-Control", "no-store").send(generateInstallScript(await resolvePanelUrl(req), { defaultToken: token, githubAccelerator: accelerator }));
   } catch (err) {
     console.warn(`[Agent] install script unavailable: ${errMsg(err)}`);
     if (res.headersSent) { res.end(); return; }

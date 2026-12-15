@@ -54,6 +54,7 @@ import { exitGroupUsesMultipleExits } from "@shared/exitStrategy";
 import { hostPolicyBool, hostTrafficExcluded } from "../shared/hostTrafficPolicy";
 import { isReverseTunnel } from "../shared/tunnelDirection";
 import { evaluateAgentHeartbeatPanelUrl } from "./agentPanelUrlRollout";
+import { isAgentUpgradeRequestExpired, parseUpgradeRequestedAtMs } from "./agentUpgradeRollout";
 import { registerDatabaseCloseHook } from "./dbRuntime";
 import { bumpTopologyEpoch, getHostTopologyEpoch } from "./topologyEpoch";
 
@@ -513,6 +514,23 @@ export function registerAgentHeartbeatRoute(agentRouter: Router) {
       }
 
       const effectiveAgentVersion = reportedAgentVersion || String((host as any).agentVersion || "");
+      let clearedUpgradeRequest = false;
+      let pendingUpgradeTarget = "";
+      if ((host as any).agentUpgradeRequested) {
+        const defTarget = isReleaseSemver(AGENT_VERSION) ? AGENT_VERSION : "";
+        const target = String((host as any).agentUpgradeTargetVersion || defTarget);
+        const reqAtMs = parseUpgradeRequestedAtMs((host as any).agentUpgradeRequestedAt);
+        if (!target || (effectiveAgentVersion && isAgentUpgradeTargetSatisfied(effectiveAgentVersion, target, defTarget || undefined))) {
+          await db.clearHostAgentUpgradeRequest(logHostId);
+          clearedUpgradeRequest = true;
+        } else if (isAgentUpgradeRequestExpired(reqAtMs, now)) {
+          await db.clearHostAgentUpgradeRequest(logHostId);
+          clearedUpgradeRequest = true;
+          appendPanelLog("warn", `[AgentUpgrade] expired stale upgrade request host=${logHostId} target=${target} current=${effectiveAgentVersion || "-"} requestedAt=${new Date(reqAtMs).toISOString()}`);
+        } else if (!reqAtMs || reqAtMs <= now) {
+          pendingUpgradeTarget = target;
+        }
+      }
       const planEpoch = getHostTopologyEpoch(logHostId);
       const [hostRulesRaw, hostTunnels, allSettings, pendingTests, fgProbeTopology] = await Promise.all([
         db.getForwardRulesForAgent(logHostId), db.getTunnelsByHost(logHostId), db.getAllSettings(),
@@ -520,19 +538,9 @@ export function registerAgentHeartbeatRoute(agentRouter: Router) {
         db.getForwardGroupProbeTopologyForHost(logHostId).catch(() => ({ chainGroups: [], chinaHealthProbes: [], entryHealthProbes: [] })),
       ]);
       let agentUpgrade: { targetVersion: string; releaseVersion: string | null; githubAccelerator?: string } | null = null;
-      if ((host as any).agentUpgradeRequested) {
-        const defTarget = isReleaseSemver(AGENT_VERSION) ? AGENT_VERSION : "";
-        const target = String((host as any).agentUpgradeTargetVersion || defTarget);
-        if (!target || (effectiveAgentVersion && isAgentUpgradeTargetSatisfied(effectiveAgentVersion, target, defTarget || undefined))) {
-          await db.clearHostAgentUpgradeRequest(logHostId);
-        } else {
-          const reqAtRaw = (host as any).agentUpgradeRequestedAt;
-          const reqAtMs = reqAtRaw instanceof Date ? reqAtRaw.getTime() : (typeof reqAtRaw === "number" ? (reqAtRaw < 1e12 ? reqAtRaw * 1000 : reqAtRaw) : 0);
-          if (!reqAtMs || reqAtMs <= now) {
-            const accel = effectiveGithubAcceleratorFromRecord(allSettings);
-            agentUpgrade = { targetVersion: target, releaseVersion: (host as any).agentUpgradeReleaseVersion || null, ...(accel.enabled ? { githubAccelerator: accel.url } : {}) };
-          }
-        }
+      if (pendingUpgradeTarget) {
+        const accel = effectiveGithubAcceleratorFromRecord(allSettings);
+        agentUpgrade = { targetVersion: pendingUpgradeTarget, releaseVersion: (host as any).agentUpgradeReleaseVersion || null, ...(accel.enabled ? { githubAccelerator: accel.url } : {}) };
       }
       const protoSettings = normalizeForwardProtocolSettings(allSettings);
       const tunnelById = new Map<number, any>((hostTunnels as any[]).map((t) => [Number(t.id), t]));
@@ -567,7 +575,13 @@ export function registerAgentHeartbeatRoute(agentRouter: Router) {
         exitsByTid.set(tid, exits);
       }
 
-      const updatedHost = { ...host, ...hostPatch, isOnline: true, lastHeartbeat: new Date(now) };
+      const updatedHost = {
+        ...host,
+        ...hostPatch,
+        ...(clearedUpgradeRequest ? { agentUpgradeRequested: false, agentUpgradeTargetVersion: null, agentUpgradeReleaseVersion: null } : {}),
+        isOnline: true,
+        lastHeartbeat: new Date(now),
+      };
       const hostById = new Map<number, any>((peerIds.size > 0 ? await db.getHostsByIds(Array.from(peerIds)) as any[] : []).map((h) => [Number(h.id), h]));
       hostById.set(logHostId, updatedHost);
 

@@ -127,6 +127,7 @@ jobs:
         run: |
           bash -n scripts/*.sh
           sh -n scripts/install-agent.sh scripts/migrate-agent-legacy.sh scripts/docker-entrypoint.sh
+          sh -eu scripts/install-agent.sh --help >/dev/null
           pnpm check:hygiene
           pnpm typecheck
           pnpm build
@@ -377,7 +378,7 @@ jobs:
           retention-days: 1
 
   docker-merge:
-    needs: [version, build-panel, docker-build]
+    needs: [version, build-panel, build-agent, docker-build]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -612,19 +613,20 @@ jobs:
           NODE
 
           publish_release() {
-            if gh release view "$RELEASE_VERSION" >/dev/null 2>&1; then
-              gh release upload "$RELEASE_VERSION" "${files[@]}" --clobber
-              gh release edit "$RELEASE_VERSION" \
-                --title "$RELEASE_VERSION" \
-                --notes-file "$notes_file" \
-                "${release_flags[@]}"
-            else
-              gh release create "$RELEASE_VERSION" "${files[@]}" \
+            if ! gh release view "$RELEASE_VERSION" >/dev/null 2>&1; then
+              gh release create "$RELEASE_VERSION" \
+                --draft \
                 --title "$RELEASE_VERSION" \
                 --target "$TAG_SHA" \
-                --notes-file "$notes_file" \
-                "${release_flags[@]}"
+                --notes-file "$notes_file"
             fi
+            gh release upload "$RELEASE_VERSION" "${files[@]}" --clobber
+            gh release edit "$RELEASE_VERSION" \
+              --draft=false \
+              --title "$RELEASE_VERSION" \
+              --target "$TAG_SHA" \
+              --notes-file "$notes_file" \
+              "${release_flags[@]}"
           }
 
           attempt=1

@@ -18,6 +18,7 @@ import { createNonOverlappingScheduledTask as createScheduledTask } from "./sche
 import { databaseHealth } from "./databaseHealthState";
 import { SELF_TEST_TIMEOUT_SECONDS, selfTestTimeoutSeconds, selfTestSweepActivity, startSelfTestSweepTimer } from "./selfTestTiming";
 import { billingMonthlyBoundary, billingStartOfCalendarDay } from "@shared/billingTime";
+import { AGENT_UPGRADE_REQUEST_TTL_MS } from "./agentUpgradeRollout";
 
 type TimedOutForwardTest = { id: number; ruleId: number; hostId: number; message: string | null; requestMessage?: string | null; batchId?: string | null; timeoutSeconds?: number };
 
@@ -133,6 +134,7 @@ export function startScheduler() {
   repeatAfter(monthlyReset, 3_600_000, 20_000);
   runAtMidnight(monthlyReset);
   repeatAfter(sched("database pool sizing", () => db.refreshDatabasePoolSettings()), 300_000, 25_000);
+  repeatAfter(sched("stale agent upgrade cleanup", () => db.clearStaleHostAgentUpgradeRequests(AGENT_UPGRADE_REQUEST_TTL_MS)), 60_000, 35_000);
   repeatAfter(sched("history cleanup", runTcpingCleanup, { slowTaskMs: 15_000 }), 300_000, 120_000);
   console.log("[Scheduler] Scheduled tasks started with overlap guards and staggered startup");
 }

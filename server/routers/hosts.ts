@@ -10,7 +10,14 @@ import { markHostMetricsWatching, pushAgentRefresh, pushAgentUpgrade } from "../
 import { invalidateAgentDesiredStateCache } from "../agentHeartbeatRoute";
 import { reconcileHostTrafficPolicy } from "../hostTrafficPolicy";
 import { normalizeHostTrafficMeasureMode, normalizeHostTrafficResetDay } from "../../shared/hostTrafficPolicy";
-import { AGENT_RELEASE_REQUIRED_ASSETS } from "../agentAssets";
+import {
+  AGENT_ASSET_NAMES,
+  AGENT_OPTIONAL_ASSET_NAMES,
+  AGENT_RELEASE_CHECKSUM_ASSET,
+  AGENT_RELEASE_REQUIRED_ASSETS,
+  missingRequiredChecksumEntries,
+  resolveRequiredReleaseAssets,
+} from "../agentAssets";
 import { pushTunnelEndpointRefresh, requireHostAccess, requireHostsAccess } from "./helpers";
 import { AGENT_VERSION, APP_VERSION, githubRepoParts, noCacheHeaders, readGithubAccelerator, REPO_URL } from "../_core/systemRouter";
 import { isReleaseSemver } from "../../shared/versions";
@@ -25,7 +32,11 @@ import { displayQueries } from "../displayQueryCache";
 import { registerDatabaseCloseHook } from "../dbRuntime";
 import { describePortPolicy, normalizePortAllowlist, portPolicyFrom, portPolicyHasRestriction } from "../portPolicy";
 import { isValidHostOrIp as isValidNetHost } from "../networkAddress";
-import { evaluateCanaryUpgradeGate, planAgentUpgradeWaves } from "../agentUpgradeRollout";
+import {
+  AGENT_UPGRADE_REQUEST_TTL_MS,
+  agentUpgradeRolloutManager,
+  planAgentUpgradeWaves,
+} from "../agentUpgradeRollout";
 import { deleteHostWithImpact, getHostDeletionImpact, prepareHostDeletion } from "../hostDeletion";
 import { normalizeHostIp, hostAddressOptions } from "../../shared/hostAddresses";
 import { mergeAgentReportedAddress } from "../agentAddressState";
@@ -37,9 +48,9 @@ import { buildAgentInstallerCommand, githubDownloadCandidates, type GithubAccele
 
 const DEV_AGENT_UPGRADE_MSG = "当前面板为开发构建（dev），未绑定正式发布版本，请指定目标 Agent 版本或使用正式发布包";
 const hostQueryCache = createQueryCache(500);
-registerDatabaseCloseHook(() => hostQueryCache.clear());
+registerDatabaseCloseHook(() => { hostQueryCache.clear(); agentUpgradeRolloutManager.clearAll(); });
 const periodicRunner = (ms: number, task: () => Promise<void>) => { let last = 0, busy = false; return () => { const now = Date.now(); if (busy || now - last < ms) return; busy = true; last = now; void task().finally(() => { busy = false; }); }; };
-const cleanupStaleUpgrades = periodicRunner(60_000, async () => { await db.clearStaleHostAgentUpgradeRequests().catch((e) => console.warn("[Hosts] Failed to clear stale Agent upgrade requests:", e)); });
+const cleanupStaleUpgrades = periodicRunner(60_000, async () => { await db.clearStaleHostAgentUpgradeRequests(AGENT_UPGRADE_REQUEST_TTL_MS).catch((e) => console.warn("[Hosts] Failed to clear stale Agent upgrade requests:", e)); });
 const cleanupOrphanHosts = periodicRunner(60_000, async () => { await db.purgeOrphanedAgentHosts().then((n) => { if (n > 0) console.info(`[Hosts] Purged orphaned Agent host records count=${n}`); }).catch((e) => console.warn("[Hosts] Failed to purge orphaned Agent hosts:", e instanceof Error ? e.message : String(e))); });
 async function refreshHostPolicyRuntime(hostId: number, reason: string) {
   const id = Number(hostId); if (!Number.isFinite(id) || id <= 0) return;
@@ -67,35 +78,78 @@ const hostSharedFields = {
   trafficFailoverEnabled: z.boolean().optional(),
 };
 const cancelBody = async (res: Response | null | undefined) => { try { await res?.body?.cancel(); } catch {} };
-async function releaseAssetExists(tag: string, name: string, accelerator?: GithubAcceleratorConfig | null) {
+const MAX_SHA256SUMS_BYTES = 1_048_576;
+async function releaseAssetExists(tag: string, name: string, accelerator?: GithubAcceleratorConfig | null, fetchImpl: typeof fetch = fetch) {
   const { owner, repo } = githubRepoParts(REPO_URL), direct = `https://github.com/${owner}/${repo}/releases/download/${encodeURIComponent(tag)}/${encodeURIComponent(name)}`, headers = noCacheHeaders();
   for (const url of githubDownloadCandidates(direct, accelerator)) {
     try {
-      let res = await fetch(`${url}?_=${Date.now()}`, { cache: "no-store", method: "HEAD", redirect: "follow", headers, signal: AbortSignal.timeout(4_500) });
-      if (res.status === 405) { await cancelBody(res); res = await fetch(`${url}?_=${Date.now()}`, { cache: "no-store", method: "GET", redirect: "follow", headers: { ...headers, Range: "bytes=0-0" }, signal: AbortSignal.timeout(4_500) }); }
+      let res = await fetchImpl(`${url}?_=${Date.now()}`, { cache: "no-store", method: "HEAD", redirect: "follow", headers, signal: AbortSignal.timeout(4_500) });
+      if (res.status === 405) { await cancelBody(res); res = await fetchImpl(`${url}?_=${Date.now()}`, { cache: "no-store", method: "GET", redirect: "follow", headers: { ...headers, Range: "bytes=0-0" }, signal: AbortSignal.timeout(4_500) }); }
       const ok = res.ok; await cancelBody(res); if (ok) return true;
     } catch {}
   }
   return false;
 }
-export async function assertAgentReleaseAssetsReady(agentVersion: string, releaseVersion = APP_VERSION) {
+async function fetchReleaseSha256Sums(tag: string, accelerator?: GithubAcceleratorConfig | null, downloadUrl?: string | null, fetchImpl: typeof fetch = fetch): Promise<string | null> {
+  const { owner, repo } = githubRepoParts(REPO_URL);
+  const direct = String(downloadUrl || "").trim() || `https://github.com/${owner}/${repo}/releases/download/${encodeURIComponent(tag)}/${encodeURIComponent(AGENT_RELEASE_CHECKSUM_ASSET)}`;
+  const headers = noCacheHeaders();
+  for (const url of githubDownloadCandidates(direct, accelerator)) {
+    try {
+      const sep = url.includes("?") ? "&" : "?";
+      const res = await fetchImpl(`${url}${sep}_=${Date.now()}`, { cache: "no-store", method: "GET", redirect: "follow", headers, signal: AbortSignal.timeout(4_500) });
+      if (!res.ok) { await cancelBody(res); continue; }
+      const contentLen = Number(res.headers?.get?.("content-length") || 0);
+      if (Number.isFinite(contentLen) && contentLen > MAX_SHA256SUMS_BYTES) { await cancelBody(res); continue; }
+      const text = await res.text();
+      if (text.length > MAX_SHA256SUMS_BYTES) continue;
+      return text;
+    } catch {}
+  }
+  return null;
+}
+export async function assertAgentReleaseAssetsReady(
+  agentVersion: string,
+  releaseVersion = APP_VERSION,
+  opts?: { fetchImpl?: typeof fetch; accelerator?: GithubAcceleratorConfig | null },
+) {
   const normAgent = normalizeVersion(agentVersion), effRel = isReleaseSemver(releaseVersion) ? normalizeVersion(releaseVersion) : normAgent;
   if (!isReleaseSemver(effRel)) throw new TRPCError({ code: "PRECONDITION_FAILED", message: DEV_AGENT_UPGRADE_MSG });
-  const required = [...AGENT_RELEASE_REQUIRED_ASSETS], tag = `v${effRel}`, { owner, repo } = githubRepoParts(REPO_URL), accelerator = await readGithubAccelerator();
+  const fetchImpl = opts?.fetchImpl ?? fetch;
+  const tag = `v${effRel}`, { owner, repo } = githubRepoParts(REPO_URL);
+  const accelerator = opts?.accelerator !== undefined ? opts.accelerator : await readGithubAccelerator();
   const directApiUrl = `https://api.github.com/repos/${owner}/${repo}/releases/tags/${encodeURIComponent(tag)}`;
   let lastRes: Response | null = null, apiErr: unknown = null, incomplete: string[] | null = null, sawRateLimit = false, sawApiErr = false, firstErr = "", all404 = true, saw404 = false;
   for (const apiBase of githubDownloadCandidates(directApiUrl, accelerator)) {
     try {
-      const res = await fetch(`${apiBase}?_=${Date.now()}`, { cache: "no-store", headers: noCacheHeaders({ Accept: "application/vnd.github+json" }), signal: AbortSignal.timeout(4_500) });
+      const res = await fetchImpl(`${apiBase}?_=${Date.now()}`, { cache: "no-store", headers: noCacheHeaders({ Accept: "application/vnd.github+json" }), signal: AbortSignal.timeout(4_500) });
       lastRes = res;
       if (res.ok) {
         try {
           const parsed = await res.json() as any;
           if (parsed && typeof parsed === "object" && Array.isArray(parsed.assets)) {
             all404 = false;
-            const byName = new Map<string, any>(parsed.assets.map((a: any) => [a.name || "", a])), missing = required.filter((n) => { const a = byName.get(n); return !a || (a.state && a.state !== "uploaded") || Number(a.size || 0) <= 0; });
-            if (!missing.length) return;
-            incomplete ??= missing; continue;
+            if (parsed.draft === true) { incomplete ??= ["draft-release"]; continue; }
+            const byName = new Map<string, any>(parsed.assets.map((a: any) => [a.name || "", a]));
+            const isUploaded = (name: string) => { const a = byName.get(name); return Boolean(a && (!a.state || a.state === "uploaded") && Number(a.size || 0) > 0); };
+            const baseMissing = AGENT_RELEASE_REQUIRED_ASSETS.filter((n) => !isUploaded(n));
+            if (baseMissing.length > 0) { incomplete ??= baseMissing; continue; }
+            const sumsAsset = byName.get(AGENT_RELEASE_CHECKSUM_ASSET);
+            const sumsText = await fetchReleaseSha256Sums(tag, accelerator, sumsAsset?.browser_download_url, fetchImpl);
+            if (sumsText !== null) {
+              const missingChecksums = missingRequiredChecksumEntries(sumsText);
+              if (missingChecksums.length > 0) {
+                incomplete ??= missingChecksums.map((n) => `${AGENT_RELEASE_CHECKSUM_ASSET}:${n}`);
+                continue;
+              }
+              const declaredMissing = resolveRequiredReleaseAssets(sumsText).filter((n) => !isUploaded(n));
+              if (declaredMissing.length > 0) { incomplete ??= declaredMissing; continue; }
+              return;
+            }
+            const anyOptionalPresent = AGENT_OPTIONAL_ASSET_NAMES.some((n) => byName.has(n));
+            const partialOptionalMissing = anyOptionalPresent ? AGENT_OPTIONAL_ASSET_NAMES.filter((n) => !isUploaded(n)) : [];
+            if (partialOptionalMissing.length > 0) { incomplete ??= partialOptionalMissing; continue; }
+            return;
           }
         } catch {}
         all404 = false; sawApiErr = true; firstErr ||= `${res.status} ${res.statusText}`; continue;
@@ -108,7 +162,15 @@ export async function assertAgentReleaseAssetsReady(agentVersion: string, releas
   if (all404 && saw404) throw new Error(`Agent v${normAgent} 所需的 Release ${tag} 尚未生成，可能仍在构建中，请稍后再试`);
   if (sawRateLimit || sawApiErr || !lastRes) {
     const missingByUrl: string[] = [];
-    for (const name of required) if (!await releaseAssetExists(tag, name, accelerator)) missingByUrl.push(name);
+    const sumsText = await fetchReleaseSha256Sums(tag, accelerator, null, fetchImpl);
+    if (sumsText === null) {
+      missingByUrl.push(AGENT_RELEASE_CHECKSUM_ASSET);
+      for (const name of AGENT_ASSET_NAMES) if (!await releaseAssetExists(tag, name, accelerator, fetchImpl)) missingByUrl.push(name);
+    } else {
+      for (const name of missingRequiredChecksumEntries(sumsText)) missingByUrl.push(`${AGENT_RELEASE_CHECKSUM_ASSET}:${name}`);
+      const requiredAssets = resolveRequiredReleaseAssets(sumsText).filter((n) => n !== AGENT_RELEASE_CHECKSUM_ASSET);
+      for (const name of requiredAssets) if (!await releaseAssetExists(tag, name, accelerator, fetchImpl)) missingByUrl.push(name);
+    }
     if (!missingByUrl.length) return;
     if (incomplete) throw new Error(`Agent v${normAgent} 所需的 Release ${tag} 资产还未构建完成，请稍后再试：${incomplete.join(", ")}`);
     if (sawRateLimit) throw new Error(`GitHub API 已限流，且无法通过下载直链确认 Release ${tag} 的 Agent 资产，请稍后再试：${missingByUrl.join(", ")}`);
@@ -169,7 +231,7 @@ export const hostsRouter = router({
     cleanupStaleUpgrades();
     if (!isReleaseSemver(AGENT_VERSION)) return { ids: [], totalItems: 0, offlineItems: 0 };
     const outdated = (await db.getHostUpgradeCandidates(input) as any[]).filter((h) => !!h.agentVersion && !isAgentVersionAtLeast(h.agentVersion, AGENT_VERSION));
-    const candidates = outdated.filter((h) => h.isOnline && (!h.agentUpgradeRequested || (h.agentUpgradeRequestedAt && Date.now() - new Date(h.agentUpgradeRequestedAt).getTime() > 600_000)));
+    const candidates = outdated.filter((h) => h.isOnline && (!h.agentUpgradeRequested || (h.agentUpgradeRequestedAt && Date.now() - new Date(h.agentUpgradeRequestedAt).getTime() > AGENT_UPGRADE_REQUEST_TTL_MS)));
     return { ids: candidates.map((h) => Number(h.id)), totalItems: candidates.length, offlineItems: outdated.filter((h) => !h.isOnline).length };
   }),
   statusSummary: protectedProcedure.input(z.object({ hostIds: z.array(z.number().int().positive()).max(100).optional() }).optional()).query(async ({ input, ctx }) => {
@@ -275,6 +337,7 @@ export const hostsRouter = router({
   deleteImpact: adminProcedure.input(z.object({ id: z.number().int().positive() })).query(async ({ input }) => { await requireHost(input.id); return getHostDeletionImpact(input.id); }),
   delete: adminProcedure.input(z.object({ id: z.number().int().positive(), confirmOfflineCleanup: z.boolean().optional(), uninstallAgent: z.boolean().optional().default(true) })).mutation(async ({ input }) => {
     await requireHost(input.id);
+    agentUpgradeRolloutManager.cancelHosts([input.id]);
     const res = await deleteHostWithImpact(input.id, input.confirmOfflineCleanup, input.uninstallAgent);
     hostQueryCache.clear((k) => k.endsWith(`:${input.id}`) || k.includes(`:${input.id}:`));
     return res;
@@ -316,49 +379,32 @@ export const hostsRouter = router({
     if (!(host as any).isOnline) return { success: true, pushed: false, alreadyLatest: false, skippedOffline: true };
     if (cur && isAgentVersionAtLeast(cur, targetVersion)) return { success: true, pushed: false, alreadyLatest: true };
     appendPanelLog("info", `[AgentUpgrade] request host=${host.id} name=${host.name} current=${cur || "-"} target=${targetVersion}`);
-    await assertAgentReleaseAssetsReady(targetVersion, releaseVersion); await db.requestHostAgentUpgrade(input.hostId, targetVersion, releaseVersion);
+    await assertAgentReleaseAssetsReady(targetVersion, releaseVersion);
+    agentUpgradeRolloutManager.cancelHosts([input.hostId]);
+    await db.requestHostAgentUpgrade(input.hostId, targetVersion, releaseVersion);
     const accel = await readGithubAccelerator();
     return { success: true, pushed: pushAgentUpgrade(input.hostId, targetVersion, releaseVersion, accel.enabled ? accel.url : undefined) };
   }),
   requestAgentUpgradeMany: adminProcedure.input(z.object({ hostIds: z.array(z.number()).min(1).max(500), targetVersion: z.string().max(64).nullable().optional() })).mutation(async ({ input }) => {
     const { targetVersion, releaseVersion } = resolveUpgradeVersions(input.targetVersion), missing: number[] = [], onlineHosts: any[] = [];
-    let requested = 0, pushed = 0, skippedLatest = 0, skippedOffline = 0, scheduled = 0;
+    let skippedLatest = 0, skippedOffline = 0;
     for (const hid of uniquePositiveIds(input.hostIds)) { const h = await db.getHostById(hid); if (!h) missing.push(hid); else if (!(h as any).isOnline) skippedOffline += 1; else onlineHosts.push(h); }
     if (onlineHosts.length > 0) await assertAgentReleaseAssetsReady(targetVersion, releaseVersion);
-    const accel = await readGithubAccelerator(), accelUrl = accel.enabled ? accel.url : undefined;
     const upgradeHosts = onlineHosts.filter((h) => { const cur = normalizeVersion((h as any).agentVersion); if (cur && isAgentVersionAtLeast(cur, targetVersion)) { skippedLatest += 1; return false; } return true; });
     const planned = planAgentUpgradeWaves(upgradeHosts);
-    const canaryHostIds = planned.filter((p) => p.isCanary).map((p) => Number(p.host.id));
-    for (const { host, wave, isCanary, delayMs, requestedAt } of planned) {
-      appendPanelLog("info", `[AgentUpgrade] request host=${host.id} name=${host.name} current=${normalizeVersion((host as any).agentVersion) || "-"} target=${targetVersion} batch=true canary=${isCanary} wave=${wave + 1} delayMs=${delayMs}`);
-      requested += 1;
-      if (delayMs === 0) {
-        await db.requestHostAgentUpgrade(host.id, targetVersion, releaseVersion, requestedAt);
-        if (pushAgentUpgrade(host.id, targetVersion, releaseVersion, accelUrl)) pushed += 1;
-      } else {
-        scheduled += 1;
-        setTimeout(() => {
-          void (async () => {
-            if (canaryHostIds.length > 0) {
-              const canaryRows = (await Promise.all(canaryHostIds.map((cid) => db.getHostById(cid)))).filter(Boolean) as any[];
-              const verdict = evaluateCanaryUpgradeGate(canaryRows, targetVersion);
-              if (!verdict.ok) {
-                appendPanelLog("warn", `[AgentUpgrade] halting wave=${wave + 1} host=${host.id}: ${verdict.reason}`);
-                await db.clearHostAgentUpgradeRequest(Number(host.id)).catch(() => {});
-                return;
-              }
-            }
-            const cur: any = await db.getHostById(Number(host.id));
-            if (!cur || !cur.isOnline) return;
-            const curVer = normalizeVersion(cur.agentVersion);
-            if (curVer && isAgentVersionAtLeast(curVer, targetVersion)) return;
-            const latestAccel = await readGithubAccelerator();
-            await db.requestHostAgentUpgrade(Number(host.id), targetVersion, releaseVersion, new Date());
-            pushAgentUpgrade(host.id, targetVersion, releaseVersion, latestAccel.enabled ? latestAccel.url : undefined);
-          })().catch((e) => console.warn(`[AgentUpgrade] scheduled push failed host=${host.id}: ${e instanceof Error ? e.message : String(e)}`));
-        }, delayMs).unref?.();
-      }
-    }
+    const { requested, pushed, scheduled } = await agentUpgradeRolloutManager.startRollout({
+      planned,
+      targetVersion,
+      releaseVersion,
+      deps: {
+        getHostById: (id) => db.getHostById(id) as Promise<any>,
+        requestHostAgentUpgrade: (id, tv, rv, at) => db.requestHostAgentUpgrade(id, tv, rv, at),
+        clearHostAgentUpgradeRequest: (id) => db.clearHostAgentUpgradeRequest(id),
+        pushAgentUpgrade: (id, tv, rv, accelUrl) => pushAgentUpgrade(id, tv, rv, accelUrl),
+        readGithubAccelerator,
+        log: (level, msg) => appendPanelLog(level, msg),
+      },
+    });
     return { success: true, requested, pushed, scheduled, missing, skippedLatest, skippedOffline };
   }),
 });

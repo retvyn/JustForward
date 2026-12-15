@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import http from "node:http";
+import { execFileSync } from "node:child_process";
 import * as db from "../db";
 import { closeDatabase, connectDatabase, executeRaw, insertAndGetId, nowDate, queryRaw } from "../dbRuntime";
 import { ensureDatabaseSchema } from "../dbSchema";
@@ -12,6 +13,8 @@ import { createBackendExpressApp } from "../backendListener";
 import { agentTokenFingerprint, decryptPayload, encryptPayload, resetAgentCryptoCaches, signAgentChallengeAuthProof } from "../agentCrypto";
 import { resetAgentAuthChallengesForTests } from "../agentAuthChallenge";
 import { getHeartbeatFastPathStats, resetHeartbeatFastPathStats } from "../agentHeartbeatRoute";
+import { generateInstallScript } from "../agentInstallScripts";
+import { AGENT_UPGRADE_REQUEST_TTL_MS, AgentUpgradeRolloutManager, planAgentUpgradeWaves } from "../agentUpgradeRollout";
 import { effectiveGithubAcceleratorFromRecord, githubAcceleratorSettingsFromRecord } from "../_core/systemRouter";
 import { buildLinkSpeedPlan } from "../linkSpeedPlan";
 import { buildTunnelLinkLatencies } from "../tunnelLatencyDetails";
@@ -575,6 +578,295 @@ test("behavioral: tunnel fallback primary/backup priority, ICMP-first per-host l
     assert.equal(pureLinks.find((l) => l.exitHostId === x2.id)?.latencyMs, 18);
     assert.equal(pureLinks.find((l) => l.exitHostId === x1.id)?.latencyMs, null);
   } finally {
+    if (agentSrv) await new Promise<void>((r) => agentSrv!.server.close(() => r()));
+    await closeDatabase();
+    ENV.sqlitePath = prevSqlite;
+    ENV.databaseType = prevDbType;
+    ENV.databaseConfigPath = prevDbCfg;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("behavioral: generateInstallScript preserves all panel defaults and passes sh -eu --help smoke test", () => {
+  const cleanEnv = { PATH: process.env.PATH || "/usr/local/bin:/usr/bin:/bin" };
+  const cases = [
+    {
+      name: "dev build without releaseVersion",
+      script: generateInstallScript("https://panel.example.com:54322", { defaultToken: "tok-dev-123", releaseVersion: "" }),
+      expectAccelEnabled: "false",
+    },
+    {
+      name: "semver release with special token characters",
+      script: generateInstallScript("https://panel.example.com:54322", { defaultToken: "tok'$(id)", releaseVersion: "0.0.8" }),
+      expectAccelEnabled: "false",
+    },
+    {
+      name: "semver release with GitHub accelerator enabled",
+      script: generateInstallScript("https://panel.example.com:54322", {
+        defaultToken: "tok-accel",
+        releaseVersion: "0.0.8",
+        githubAccelerator: { enabled: true, url: "https://mirror.example.com/" },
+      }),
+      expectAccelEnabled: "true",
+    },
+  ];
+
+  for (const tc of cases) {
+    assert.ok(tc.script.includes("FALLBACK_RELEASE_VERSION="), `${tc.name}: must preserve FALLBACK_RELEASE_VERSION`);
+    assert.ok(
+      tc.script.includes(`GITHUB_ACCELERATOR_DEFAULT_ENABLED="\${GITHUB_ACCELERATOR_DEFAULT_ENABLED:-${tc.expectAccelEnabled}}"`),
+      `${tc.name}: must preserve GITHUB_ACCELERATOR_DEFAULT_ENABLED`,
+    );
+    assert.ok(tc.script.includes("GITHUB_ACCELERATOR_DEFAULT_URL="), `${tc.name}: must preserve GITHUB_ACCELERATOR_DEFAULT_URL`);
+    const out = execFileSync("sh", ["-eu", "-s", "--", "--help"], {
+      input: tc.script,
+      encoding: "utf8",
+      env: cleanEnv,
+    });
+    assert.ok(out.includes("--panel") && out.includes("--github-accelerator"), `${tc.name}: expected installer help output`);
+  }
+});
+
+test("behavioral: canary rollout waits for verified target version, halts & clears failures, deduplicates timers, and heartbeat enforces upgrade TTL", async () => {
+  // Part A: deterministic fake-timer tests of AgentUpgradeRolloutManager
+  type FakeTimer = { id: number; at: number; cb: () => void; cleared: boolean };
+  const createFakeClock = () => {
+    let nowMs = 1_750_000_000_000;
+    let nextTimerId = 1;
+    const timers: FakeTimer[] = [];
+    const setTimer = ((cb: () => void, ms: number) => {
+      const entry: FakeTimer = { id: nextTimerId++, at: nowMs + Math.max(0, ms), cb, cleared: false };
+      timers.push(entry);
+      return entry as unknown as ReturnType<typeof setTimeout>;
+    }) as typeof setTimeout;
+    const clearTimer = ((handle: ReturnType<typeof setTimeout>) => {
+      const entry = handle as unknown as FakeTimer;
+      if (entry) entry.cleared = true;
+    }) as typeof clearTimeout;
+    const flushMicrotasks = async () => {
+      await new Promise<void>((r) => setImmediate(r));
+    };
+    const advanceBy = async (deltaMs: number) => {
+      const target = nowMs + deltaMs;
+      while (true) {
+        const next = timers
+          .filter((t) => !t.cleared && t.at <= target)
+          .sort((a, b) => a.at - b.at || a.id - b.id)[0];
+        if (!next) break;
+        next.cleared = true;
+        nowMs = next.at;
+        next.cb();
+        await flushMicrotasks();
+      }
+      nowMs = target;
+    };
+    return { now: () => nowMs, setTimer, clearTimer, advanceBy, activeTimers: () => timers.filter((t) => !t.cleared).length };
+  };
+
+  const makeMockEnv = (hostCount: number) => {
+    const clock = createFakeClock();
+    const hosts = new Map<number, { id: number; name: string; isOnline: boolean; agentVersion: string; agentUpgradeRequested: boolean; agentUpgradeTargetVersion: string | null }>();
+    for (let i = 1; i <= hostCount; i++) {
+      hosts.set(i, { id: i, name: `node-${i}`, isOnline: true, agentVersion: "0.0.7", agentUpgradeRequested: false, agentUpgradeTargetVersion: null });
+    }
+    const pushed: number[] = [];
+    const cleared: number[] = [];
+    const logs: Array<{ level: string; msg: string }> = [];
+    const manager = new AgentUpgradeRolloutManager();
+    const deps = {
+      getHostById: async (id: number) => {
+        const h = hosts.get(id);
+        return h ? { ...h } : null;
+      },
+      requestHostAgentUpgrade: async (id: number, tv: string) => {
+        const h = hosts.get(id);
+        if (h) { h.agentUpgradeRequested = true; h.agentUpgradeTargetVersion = tv; }
+      },
+      clearHostAgentUpgradeRequest: async (id: number) => {
+        cleared.push(id);
+        const h = hosts.get(id);
+        if (h) { h.agentUpgradeRequested = false; h.agentUpgradeTargetVersion = null; }
+      },
+      pushAgentUpgrade: (id: number) => { pushed.push(id); return true; },
+      readGithubAccelerator: async () => ({ enabled: false, url: "" }),
+      log: (level: "info" | "warn", msg: string) => { logs.push({ level, msg }); },
+      now: clock.now,
+      setTimer: clock.setTimer,
+      clearTimer: clock.clearTimer,
+      pollIntervalMs: 5_000,
+      canaryTimeoutMs: 60_000,
+      waveIntervalMs: 15_000,
+    };
+    return { clock, hosts, pushed, cleared, logs, manager, deps };
+  };
+
+  // A1: Canary stays on old version past 15s/30s -> post-canary waves MUST wait, then proceed once canary upgrades!
+  {
+    const env = makeMockEnv(7);
+    const planned = planAgentUpgradeWaves(Array.from(env.hosts.values()), env.clock.now(), 5, 15_000);
+    const res = await env.manager.startRollout({ planned, targetVersion: "0.0.8", releaseVersion: "0.0.8", deps: env.deps });
+    assert.equal(res.requested, 7);
+    assert.equal(res.pushed, 1);
+    assert.equal(res.scheduled, 6);
+    assert.deepEqual(env.pushed, [1]);
+
+    // Advance 35s while canary is still online on 0.0.7: waves MUST NOT fire!
+    await env.clock.advanceBy(35_000);
+    assert.deepEqual(env.pushed, [1], "Waves must never dispatch while canary is still on old version");
+    assert.equal(env.manager.activeCount(), 1);
+
+    // Canary completes upgrade to 0.0.8 and stays online -> next poll dispatches Wave 1 (hosts 2..6)
+    env.hosts.get(1)!.agentVersion = "0.0.8";
+    env.hosts.get(1)!.agentUpgradeRequested = false;
+    await env.clock.advanceBy(5_000);
+    assert.deepEqual(env.pushed, [1, 2, 3, 4, 5, 6]);
+
+    // Advance wave interval (15s) -> Wave 2 (host 7) dispatches and rollout completes
+    await env.clock.advanceBy(15_000);
+    assert.deepEqual(env.pushed, [1, 2, 3, 4, 5, 6, 7]);
+    assert.equal(env.manager.activeCount(), 0);
+    assert.equal(env.clock.activeTimers(), 0);
+  }
+
+  // A2: Canary drops offline before upgrading -> rollout halts, waves NEVER dispatch, failed canary flag is cleared!
+  {
+    const env = makeMockEnv(4);
+    const planned = planAgentUpgradeWaves(Array.from(env.hosts.values()), env.clock.now(), 5, 15_000);
+    await env.manager.startRollout({ planned, targetVersion: "0.0.8", releaseVersion: "0.0.8", deps: env.deps });
+    assert.equal(env.hosts.get(1)!.agentUpgradeRequested, true);
+
+    env.hosts.get(1)!.isOnline = false;
+    await env.clock.advanceBy(5_000);
+    assert.deepEqual(env.pushed, [1], "No wave host may be pushed when canary drops offline");
+    assert.equal(env.hosts.get(1)!.agentUpgradeRequested, false, "Failed canary agentUpgradeRequested must be cleared on halt");
+    assert.ok(env.cleared.includes(1));
+    assert.equal(env.manager.activeCount(), 0);
+    assert.equal(env.clock.activeTimers(), 0);
+  }
+
+  // A3: Canary stays stuck on old version past canaryTimeoutMs -> rollout halts & clears canary flag!
+  {
+    const env = makeMockEnv(3);
+    const planned = planAgentUpgradeWaves(Array.from(env.hosts.values()), env.clock.now(), 5, 15_000);
+    await env.manager.startRollout({ planned, targetVersion: "0.0.8", releaseVersion: "0.0.8", deps: env.deps });
+    await env.clock.advanceBy(65_000);
+    assert.deepEqual(env.pushed, [1]);
+    assert.equal(env.hosts.get(1)!.agentUpgradeRequested, false, "Timed-out canary upgrade flag must be cleared");
+    assert.equal(env.manager.activeCount(), 0);
+    assert.equal(env.clock.activeTimers(), 0);
+  }
+
+  // A4: Canary crashes AFTER Wave 1 dispatches -> Wave 2 halts immediately!
+  {
+    const env = makeMockEnv(7);
+    const planned = planAgentUpgradeWaves(Array.from(env.hosts.values()), env.clock.now(), 5, 15_000);
+    await env.manager.startRollout({ planned, targetVersion: "0.0.8", releaseVersion: "0.0.8", deps: env.deps });
+    env.hosts.get(1)!.agentVersion = "0.0.8";
+    env.hosts.get(1)!.agentUpgradeRequested = false;
+    await env.clock.advanceBy(5_000);
+    assert.deepEqual(env.pushed, [1, 2, 3, 4, 5, 6]);
+
+    // Canary drops offline before Wave 2 interval elapses
+    env.hosts.get(1)!.isOnline = false;
+    await env.clock.advanceBy(20_000);
+    assert.deepEqual(env.pushed, [1, 2, 3, 4, 5, 6], "Wave 2 must halt if canary drops offline after Wave 1");
+    assert.equal(env.manager.activeCount(), 0);
+    assert.equal(env.clock.activeTimers(), 0);
+  }
+
+  // A5: Duplicate batch re-click cancels old rollout timers so wave hosts are never pushed twice
+  {
+    const env = makeMockEnv(4);
+    const planned1 = planAgentUpgradeWaves(Array.from(env.hosts.values()), env.clock.now(), 5, 15_000);
+    await env.manager.startRollout({ planned: planned1, targetVersion: "0.0.8", releaseVersion: "0.0.8", deps: env.deps });
+    const planned2 = planAgentUpgradeWaves(Array.from(env.hosts.values()), env.clock.now(), 5, 15_000);
+    await env.manager.startRollout({ planned: planned2, targetVersion: "0.0.8", releaseVersion: "0.0.8", deps: env.deps });
+    assert.equal(env.manager.activeCount(), 1, "Re-click must supersede old rollout instead of stacking timers");
+    assert.equal(env.clock.activeTimers(), 1);
+
+    env.hosts.get(1)!.agentVersion = "0.0.8";
+    env.hosts.get(1)!.agentUpgradeRequested = false;
+    await env.clock.advanceBy(10_000);
+    assert.deepEqual(env.pushed.filter((id) => id > 1), [2, 3, 4], "Each wave host must be pushed exactly once");
+  }
+
+  // Part B: Real DB + encrypted heartbeat enforces upgrade TTL expiry and restores O(1) fast path without UI visits
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "jf-behav-upgrade-ttl-"));
+  const prevSqlite = ENV.sqlitePath, prevDbType = ENV.databaseType, prevDbCfg = ENV.databaseConfigPath;
+  const prevAllowInstall = process.env.JUSTFORWARD_ALLOW_PANEL_AGENT_INSTALL;
+  let agentSrv: { server: http.Server; port: number } | null = null;
+  try {
+    await closeDatabase();
+    resetTopologyEpoch();
+    resetAgentCryptoCaches();
+    resetAgentAuthChallengesForTests();
+    resetHeartbeatFastPathStats();
+    ENV.sqlitePath = path.join(tmpDir, "upgrade-ttl.sqlite");
+    ENV.databaseType = "sqlite";
+    ENV.databaseConfigPath = path.join(tmpDir, "db-config.json");
+    process.env.JUSTFORWARD_ALLOW_PANEL_AGENT_INSTALL = "true";
+    await db.initDatabase();
+
+    let admin = await db.getUserByUsername(db.DEFAULT_ADMIN_USERNAME);
+    assert.ok(admin);
+    await appRouter.createCaller(mkCtx(admin).ctx).auth.completeInitialPassword({ newPassword: "NewStrongPassword!2026" });
+    admin = await db.getUserByUsername(db.DEFAULT_ADMIN_USERNAME);
+    const adminCaller = appRouter.createCaller(mkCtx(admin!).ctx);
+
+    const h1 = await adminCaller.hosts.create({ name: "TTL-Host-1", ip: "198.51.100.41" });
+    const h2 = await adminCaller.hosts.create({ name: "TTL-Host-2", ip: "198.51.100.42" });
+
+    agentSrv = await listenAgentApp();
+
+    // Smoke-test /api/agent/install.sh HTTP route with sh -eu -s -- --help
+    const scriptRes = await rawReq(agentSrv.port, `/api/agent/install.sh?token=${encodeURIComponent(h1.agentToken)}`);
+    assert.equal(scriptRes.status, 200);
+    const scriptHelp = execFileSync("sh", ["-eu", "-s", "--", "--help"], {
+      input: scriptRes.body,
+      encoding: "utf8",
+      env: { PATH: process.env.PATH || "/usr/local/bin:/usr/bin:/bin" },
+    });
+    assert.ok(scriptHelp.includes("--panel"));
+
+    const installId = "b".repeat(64);
+    const reg = await agentSignedPost(agentSrv.port, "/api/agent/register", h1.agentToken, {
+      token: h1.agentToken, installationId: installId, osInfo: "Linux 6.6", cpuInfo: "x86_64", memoryTotal: 2048, agentVersion: "0.0.7",
+    });
+    assert.equal(reg.status, 200);
+
+    // Seed an expired upgrade request (> TTL ago) on h1 and verify heartbeat expires & clears it inline
+    const expiredAt = new Date(Date.now() - AGENT_UPGRADE_REQUEST_TTL_MS - 10_000);
+    await db.requestHostAgentUpgrade(h1.id, "0.0.8", "0.0.8", expiredAt);
+    const hbExpired = await agentSignedPost(agentSrv.port, "/api/agent/heartbeat", h1.agentToken, {
+      agentVersion: "0.0.7", agentBootId: "boot-ttl-1", defaultNetworkInterface: "eth0", installationId: installId,
+    });
+    assert.equal(hbExpired.status, 200);
+    assert.equal(hbExpired.data.agentUpgrade, null, "Expired upgrade request must not be dispatched on heartbeat");
+    assert.equal(Boolean((await db.getHostById(h1.id))?.agentUpgradeRequested), false, "Expired upgrade flag must be cleared in DB");
+
+    // Subsequent steady heartbeat recovers O(1) fast path immediately
+    resetHeartbeatFastPathStats();
+    const hbSteady = await agentSignedPost(agentSrv.port, "/api/agent/heartbeat", h1.agentToken, {
+      agentVersion: "0.0.7", agentBootId: "boot-ttl-1", defaultNetworkInterface: "eth0", installationId: installId,
+      agentLastReceivedRevision: hbExpired.data.desiredState.configRevision,
+      agentLastAppliedRevision: hbExpired.data.desiredState.configRevision,
+      agentLastReceivedHash: hbExpired.data.desiredState.configHash,
+      agentLastAppliedHash: hbExpired.data.desiredState.configHash,
+      stateSignatures: hbExpired.data.stateSignatures,
+    });
+    assert.equal(hbSteady.status, 200);
+    assert.ok(getHeartbeatFastPathStats().hits >= 1, "Host must return to O(1) steady-state fast path after stale upgrade expires");
+
+    // Background scheduler sweep (clearStaleHostAgentUpgradeRequests) clears expired offline requests while preserving fresh ones
+    await db.requestHostAgentUpgrade(h2.id, "0.0.8", "0.0.8", expiredAt);
+    await db.requestHostAgentUpgrade(h1.id, "0.0.8", "0.0.8", new Date());
+    const clearedCount = await db.clearStaleHostAgentUpgradeRequests(AGENT_UPGRADE_REQUEST_TTL_MS);
+    assert.equal(clearedCount, 1);
+    assert.equal(Boolean((await db.getHostById(h2.id))?.agentUpgradeRequested), false);
+    assert.equal(Boolean((await db.getHostById(h1.id))?.agentUpgradeRequested), true);
+  } finally {
+    if (prevAllowInstall === undefined) delete process.env.JUSTFORWARD_ALLOW_PANEL_AGENT_INSTALL;
+    else process.env.JUSTFORWARD_ALLOW_PANEL_AGENT_INSTALL = prevAllowInstall;
     if (agentSrv) await new Promise<void>((r) => agentSrv!.server.close(() => r()));
     await closeDatabase();
     ENV.sqlitePath = prevSqlite;

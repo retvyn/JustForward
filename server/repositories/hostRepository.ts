@@ -11,6 +11,7 @@ import { repairForwardGroupRuleIntegrity } from "../forwardGroupRuleIntegrity";
 import { pageResult, pageWindowForTotal, type PageRequest } from "../../shared/pagination";
 import { recordConfigAuditEvent, shouldAuditConfigPatch } from "../configAudit";
 import { HOST_ONLINE_TTL_MS } from "../hostHeartbeatPolicy";
+import { AGENT_UPGRADE_REQUEST_TTL_MS } from "../agentUpgradeRollout";
 import { invalidateAgentAuthTokenCandidates } from "./tokenRepository";
 import { getSetting, setSetting } from "./settingsRepository";
 import { getConfirmedOfflineHostIds, isPresenceCapableHostConfirmedOffline, removePresenceCapableHost } from "../agentFastLiveness";
@@ -266,10 +267,12 @@ export async function clearHostAgentUpgradeRequest(hostId: number) {
   await db.update(hosts).set({ agentUpgradeRequested: false, agentUpgradeTargetVersion: null, agentUpgradeReleaseVersion: null, updatedAt: nowDate() }).where(eq(hosts.id, hostId));
   touchTopology(hostId);
 }
-export async function clearStaleHostAgentUpgradeRequests(timeoutMs = 600_000) {
-  if (!await getDb()) return;
-  const res = await executeRaw(`UPDATE ${q("hosts")} SET ${q("agentUpgradeRequested")} = ?, ${q("agentUpgradeTargetVersion")} = NULL, ${q("agentUpgradeReleaseVersion")} = NULL, ${q("updatedAt")} = ? WHERE ${q("agentUpgradeRequested")} = ? AND ${q("agentUpgradeRequestedAt")} IS NOT NULL AND ${q("agentUpgradeRequestedAt")} < ?`, [boolValue(false), nowSec(), boolValue(true), Math.floor((Date.now() - timeoutMs) / 1000)]);
-  if (rawAffectedRows(res) > 0) touchTopology();
+export async function clearStaleHostAgentUpgradeRequests(timeoutMs = AGENT_UPGRADE_REQUEST_TTL_MS) {
+  if (!await getDb()) return 0;
+  const res = await executeRaw(`UPDATE ${q("hosts")} SET ${q("agentUpgradeRequested")} = ?, ${q("agentUpgradeTargetVersion")} = NULL, ${q("agentUpgradeReleaseVersion")} = NULL, ${q("updatedAt")} = ? WHERE ${q("agentUpgradeRequested")} = ? AND ${q("agentUpgradeRequestedAt")} IS NOT NULL AND ${q("agentUpgradeRequestedAt")} <= ?`, [boolValue(false), nowSec(), boolValue(true), Math.floor((Date.now() - timeoutMs) / 1000)]);
+  const cleared = rawAffectedRows(res);
+  if (cleared > 0) touchTopology();
+  return cleared;
 }
 export async function getHostsForTrafficAutoReset(reference = nowDate()) {
   const db = await getDb(); if (!db) return [];

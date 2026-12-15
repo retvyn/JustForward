@@ -121,12 +121,17 @@ func rollbackSwappedSlice(swapped []swappedExecutable) {
 		}
 		ok := false
 		if s.hadExisting {
-			data, err := os.ReadFile(s.backup)
-			ok = err == nil && writeTempFileAtomic(s.dest, ".justforward-agent-upgrade-*", data, 0755, 0755, true) == nil
+			if s.backup != "" && os.Rename(s.backup, s.dest) == nil {
+				ok = true
+			} else if data, err := os.ReadFile(s.backup); err == nil && writeTempFileAtomic(s.dest, ".justforward-agent-upgrade-*", data, 0755, 0755, true) == nil {
+				ok = true
+			}
 		} else if err := os.Remove(s.dest); err == nil || os.IsNotExist(err) {
 			ok = true
 		}
-		doIf(ok && s.backup != "", func() { _ = os.Remove(s.backup) })
+		if ok && s.backup != "" {
+			_ = os.Remove(s.backup)
+		}
 	}
 }
 func rollbackPendingForegroundUpgrade() {

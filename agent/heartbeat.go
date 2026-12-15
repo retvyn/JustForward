@@ -584,7 +584,8 @@ func buildHeartbeatBasePayload(includeStatic bool) (map[string]any, heartbeatSta
 	primary, mi := mapBool(ipv4 != "", ipv4, ipv6), readMeminfo()
 	memTot, memUsed := memTotalFrom(mi), memUsedFrom(mi)
 	cur := heartbeatStaticSnapshot{primary, ipv4, ipv6, defaultNetworkInterface(), osInfo(), Version, memTot, time.Time{}, false}
-	prev := heartbeatStaticReport
+	var prev heartbeatStaticSnapshot
+	withLock(&heartbeatStateMu, func() { prev = heartbeatStaticReport })
 	shouldStatic := !prev.Initialized || time.Since(prev.ReportedAt) >= heartbeatStaticReportInterval ||
 		cur.PrimaryIP != prev.PrimaryIP || cur.IPv4 != prev.IPv4 || cur.IPv6 != prev.IPv6 ||
 		cur.DefaultNetworkInterface != prev.DefaultNetworkInterface || cur.OSInfo != prev.OSInfo || cur.MemoryTotal != prev.MemoryTotal || cur.Version != prev.Version
@@ -652,7 +653,7 @@ func heartbeat(cfg Config, forceReconcile ...bool) (heartbeatResult, error) {
 		queuePendingDNSChanges(dnsChanges)
 	} else if !compactEnabled || shouldStatic {
 		curStatic.ReportedAt, curStatic.Initialized = time.Now(), true
-		heartbeatStaticReport = curStatic
+		withLock(&heartbeatStateMu, func() { heartbeatStaticReport = curStatic })
 	}
 	if applyCommonHeartbeatFlags(&resp) {
 		return heartbeatResult{NextInterval: 300}, nil

@@ -682,10 +682,14 @@ func trimLogFileTail(path string, keepBytes int64) {
 }
 func pruneAgentMemoryCaches() {
 	now := time.Now()
-	if !agentMemoryPrunedAt.IsZero() && now.Sub(agentMemoryPrunedAt) < time.Hour {
+	nowNano := now.UnixNano()
+	last := agentMemoryPrunedAt.Load()
+	if last > 0 && nowNano-last < int64(time.Hour) {
 		return
 	}
-	agentMemoryPrunedAt = now
+	if !agentMemoryPrunedAt.CompareAndSwap(last, nowNano) {
+		return
+	}
 	withLock(&agentReportLogMu, func() { pruneTimeMapLocked(agentReportLogAt, now, 24*time.Hour, 2048) })
 	withLock(&actionEpochMu, func() {
 		maps.DeleteFunc(latestActionIssuedAt, func(k string, v int64) bool {
@@ -698,6 +702,15 @@ func pruneAgentMemoryCaches() {
 	withLock(&runtimeActionMu, func() {
 		maps.DeleteFunc(runtimeActionCache, func(_ string, st runtimeActionState) bool {
 			return st.CheckedAt.IsZero() || now.Sub(st.CheckedAt) > 24*time.Hour
+		})
+	})
+	withLock(&actionStatusReportsMu, func() {
+		maps.DeleteFunc(actionStatusLatestIssued, func(k string, v int64) bool {
+			if actionStatusReports[k].key != "" {
+				return false
+			}
+			at := mapBool(v > 1_000_000_000_000, time.UnixMilli(v), mapBool(v > 0, time.Unix(v, 0), time.Time{}))
+			return at.IsZero() || now.Sub(at) > 24*time.Hour
 		})
 	})
 }

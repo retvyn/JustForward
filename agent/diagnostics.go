@@ -232,9 +232,17 @@ func scanCmdPipes(cmd *exec.Cmd, onLine func(string), onErr func(error)) (*sync.
 	outP, e1 := cmd.StdoutPipe()
 	errP, e2 := cmd.StderrPipe()
 	if e1 != nil || e2 != nil {
+		if outP != nil {
+			_ = outP.Close()
+		}
+		if errP != nil {
+			_ = errP.Close()
+		}
 		return nil, fmt.Errorf("pipe failed: %v %v", e1, e2)
 	}
 	if err := cmd.Start(); err != nil {
+		_ = outP.Close()
+		_ = errP.Close()
 		return nil, err
 	}
 	var wg sync.WaitGroup

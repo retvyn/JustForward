@@ -54,76 +54,76 @@ const (
 )
 
 var (
-	agentProcessStartedAt, agentBootID                         = time.Now(), readAgentBootID()
-	runtimeAgentToken, runtimePanelURL                         atomic.Value
-	encryptedResponseReplayMu, actionEpochMu                   sync.Mutex
-	encryptedResponseReplay                                    = map[[32]byte]time.Time{}
-	encryptedResponseClockMu                                   sync.RWMutex
-	encryptedResponseClock                                     = map[string]encryptedResponseClockAnchor{}
-	actionWorkerBaseConcurrency                                = min(max(runtime.NumCPU()*2, 8), 16)
-	actionWorkerConcurrency                                    = max(min(max(runtime.NumCPU()*8, 16), 64), actionWorkerBaseConcurrency)
-	actionWorkerStartedCount, actionPendingCount               int64
-	agentLogDir, agentLogPath                                  = "/var/log/justforward-agent", "/var/log/justforward-agent/agent-go.log"
-	runtimeConfigPath, tunnelRuntimeConfigPath                 = "/etc/justforward/runtime/gost.json", "/etc/justforward/runtime/tunnel-gost.json"
-	desiredStateRecordPath, desiredStateVersionPath            = "/var/lib/justforward-agent/desired_state_records.json", "/var/lib/justforward-agent/desired_state_agent_version"
-	upgradeStarted, upgradeStartedAt                           = int32(0), int64(0)
-	agentShuttingDown, agentMetricsForceTCPing                 atomic.Bool
-	protocolGuardMu, protocolGuardSyncMu                       sync.Mutex
-	protocolGuardSyncWaitMu, protocolGuardRateMu               sync.Mutex
-	protocolGuards, protocolGuardRates                         = map[string]*protocolGuardServer{}, map[protocolGuardRateKey]*protocolGuardSharedRateLimiter{}
-	protocolGuardsClosed, failoverProxiesClosed                bool
-	protocolGuardSyncGeneration, runtimeActionEpoch            atomic.Uint64
-	failoverControlMu, failoverMu, tcpingScheduleMu            sync.Mutex
-	failoverProxies                                            = map[string]*failoverProxy{}
-	lastTCPingAt, agentLogSizePrunedAt                         time.Time
-	agentLogRetentionPrunedAt, agentMemoryPrunedAt             time.Time
-	agentMetricsWakeCh, heartbeatWakeCh                        = make(chan struct{}, 1), make(chan struct{}, 1)
-	agentLogMu, desiredRunningRuleMu, iperf3Mu, dnsWatchMu     sync.Mutex
-	agentLogMaintenanceOnce, countingChainRepairWorkersOnce    sync.Once
-	activeConfigPath, lastLocalRuntimeStateSignature           string
-	actionQueue                                                = make(chan actionJob, actionQueueCapacity)
-	latestActionIssuedAt, latestActionConfigRevision           = map[string]int64{}, map[string]int64{}
-	desiredRunningRulesByPort, desiredRunningRulesByRulePort   = map[string]runningRule{}, map[string]runningRule{}
-	iperf3Server                                               *iperf3Process
-	iperf3Closed, publicIPRefreshRunning                       bool
-	dnsWatchSnapshot, dnsWatchCandidates                       = map[string][]string{}, map[string]dnsWatchCandidate{}
-	dnsWatchRetiredSnapshots, pendingDNSChanges                = map[string]dnsWatchRetiredSnapshot{}, []dnsChangeReport(nil)
-	publicIPMu, trafficCollectMu, cpuUsageMu                   sync.Mutex
-	publicIPv4Cache, publicIPv6Cache                           string
-	publicIPCheckedAt, lastTrafficCollectAt                    time.Time
-	nextTrafficCollectInterval                                 = trafficCollectInterval
-	trafficCollectRunning, previousCPUReady                    bool
-	previousCPUTimes                                           cpuTimes
-	countingChainMu, runtimeActionMu, runtimeProxyLogMu        sync.Mutex
-	countingChainSignatures, runtimeProxyLogSignatures         = map[string]string{}, map[string]string{}
-	countingChainCheckedAt, runtimeActionCache                 = map[string]time.Time{}, map[string]runtimeActionState{}
-	countingChainRepairPending, countingChainRepairCleanup     = map[string]bool{}, map[string]bool{}
-	countingChainRepairQueue                                   = make(chan runningRule, actionQueueCapacity)
-	dnsWatchHostPattern                                        = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9\-_.]*[A-Za-z0-9])?$`)
-	agentReportLogMu, queuedActionMu, protectedActionPortMu    sync.Mutex
-	agentReportLogAt                                           = map[string]time.Time{}
-	heartbeatWakeFromSSE, heartbeatUrgentWakeFromSSE           atomic.Bool
-	heartbeatForceReconcileWake, heartbeatMetricsWake          atomic.Bool
-	lastMetricsHeartbeatAt                                     atomic.Int64
-	presenceNetworkMetricsRequested, agentEventStreamConnected atomic.Bool
-	agentVerboseLogs                                           = isEnvTruthy(os.Getenv("JUSTFORWARD_AGENT_VERBOSE_LOG"))
-	queuedActionKeys, queuedActionConfigRevision               = map[string]int64{}, map[string]int64{}
-	protectedActionPorts                                       = map[string]int{}
-	compactAgentReports, agentPresenceSupported                atomic.Bool
-	heartbeatStaticReport                                      heartbeatStaticSnapshot
-	heartbeatStateMu, localRuntimeStateMu                      sync.Mutex
-	heartbeatStateCache                                        heartbeatStateSnapshot
-	heartbeatStateSignatures                                   = map[string]string{}
-	forceSendLocalRuntimeState                                 = true
-	localRuntimeReadinessCacheMu                               sync.Mutex
-	localRuntimeReadinessCacheResult                           *localRuntimeReadiness
-	localRuntimeReadinessCachedAt                              time.Time
-	localRuntimeReadinessCacheInvalid                          bool
-	managedRuntimeListenReadyMu                                sync.Mutex
-	managedRuntimeListenReadyCh                                = make(chan struct{})
-	agentDesiredStatePushes                                    = &desiredStatePushScheduler{process: handleAgentDesiredStatePush}
-	agentBufPool32K                                            = sync.Pool{New: func() any { return make([]byte, 32<<10) }}
-	agentBufPool65K                                            = sync.Pool{New: func() any { return make([]byte, 65<<10) }}
+	agentProcessStartedAt, agentBootID                            = time.Now(), readAgentBootID()
+	runtimeAgentToken, runtimePanelURL                            atomic.Value
+	encryptedResponseReplayMu, actionEpochMu                      sync.Mutex
+	encryptedResponseReplay                                       = map[[32]byte]time.Time{}
+	encryptedResponseClockMu                                      sync.RWMutex
+	encryptedResponseClock                                        = map[string]encryptedResponseClockAnchor{}
+	actionWorkerBaseConcurrency                                   = min(max(runtime.NumCPU()*2, 8), 16)
+	actionWorkerConcurrency                                       = max(min(max(runtime.NumCPU()*8, 16), 64), actionWorkerBaseConcurrency)
+	actionWorkerStartedCount, actionPendingCount                  int64
+	agentLogDir, agentLogPath                                     = "/var/log/justforward-agent", "/var/log/justforward-agent/agent-go.log"
+	runtimeConfigPath, tunnelRuntimeConfigPath                    = "/etc/justforward/runtime/gost.json", "/etc/justforward/runtime/tunnel-gost.json"
+	desiredStateRecordPath, desiredStateVersionPath               = "/var/lib/justforward-agent/desired_state_records.json", "/var/lib/justforward-agent/desired_state_agent_version"
+	upgradeStarted, upgradeStartedAt                              = int32(0), int64(0)
+	agentShuttingDown, agentMetricsForceTCPing                    atomic.Bool
+	protocolGuardMu, protocolGuardSyncMu                          sync.Mutex
+	protocolGuardSyncWaitMu, protocolGuardRateMu                  sync.Mutex
+	protocolGuards, protocolGuardRates                            = map[string]*protocolGuardServer{}, map[protocolGuardRateKey]*protocolGuardSharedRateLimiter{}
+	protocolGuardsClosed, failoverProxiesClosed                   bool
+	protocolGuardSyncGeneration, runtimeActionEpoch               atomic.Uint64
+	failoverControlMu, failoverMu, tcpingScheduleMu               sync.Mutex
+	failoverProxies                                               = map[string]*failoverProxy{}
+	lastTCPingAt, agentLogSizePrunedAt, agentLogRetentionPrunedAt time.Time
+	agentMemoryPrunedAt                                           atomic.Int64
+	agentMetricsWakeCh, heartbeatWakeCh                           = make(chan struct{}, 1), make(chan struct{}, 1)
+	agentLogMu, desiredRunningRuleMu, iperf3Mu, dnsWatchMu        sync.Mutex
+	agentLogMaintenanceOnce, countingChainRepairWorkersOnce       sync.Once
+	activeConfigPath, lastLocalRuntimeStateSignature              string
+	actionQueue                                                   = make(chan actionJob, actionQueueCapacity)
+	latestActionIssuedAt, latestActionConfigRevision              = map[string]int64{}, map[string]int64{}
+	desiredRunningRulesByPort, desiredRunningRulesByRulePort      = map[string]runningRule{}, map[string]runningRule{}
+	iperf3Server                                                  *iperf3Process
+	iperf3Closed, publicIPRefreshRunning                          bool
+	dnsWatchSnapshot, dnsWatchCandidates                          = map[string][]string{}, map[string]dnsWatchCandidate{}
+	dnsWatchRetiredSnapshots, pendingDNSChanges                   = map[string]dnsWatchRetiredSnapshot{}, []dnsChangeReport(nil)
+	publicIPMu, trafficCollectMu, cpuUsageMu                      sync.Mutex
+	publicIPv4Cache, publicIPv6Cache                              string
+	publicIPCheckedAt, lastTrafficCollectAt                       time.Time
+	nextTrafficCollectInterval                                    = trafficCollectInterval
+	trafficCollectRunning, previousCPUReady                       bool
+	previousCPUTimes                                              cpuTimes
+	countingChainMu, runtimeActionMu, runtimeProxyLogMu           sync.Mutex
+	countingChainSignatures, runtimeProxyLogSignatures            = map[string]string{}, map[string]string{}
+	countingChainCheckedAt, runtimeActionCache                    = map[string]time.Time{}, map[string]runtimeActionState{}
+	countingChainRepairPending, countingChainRepairCleanup        = map[string]bool{}, map[string]bool{}
+	countingChainRepairQueue                                      = make(chan runningRule, actionQueueCapacity)
+	dnsWatchHostPattern                                           = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9\-_.]*[A-Za-z0-9])?$`)
+	agentReportLogMu, queuedActionMu, protectedActionPortMu       sync.Mutex
+	agentReportLogAt                                              = map[string]time.Time{}
+	heartbeatWakeFromSSE, heartbeatUrgentWakeFromSSE              atomic.Bool
+	heartbeatForceReconcileWake, heartbeatMetricsWake             atomic.Bool
+	lastMetricsHeartbeatAt                                        atomic.Int64
+	presenceNetworkMetricsRequested, agentEventStreamConnected    atomic.Bool
+	agentVerboseLogs                                              = isEnvTruthy(os.Getenv("JUSTFORWARD_AGENT_VERBOSE_LOG"))
+	queuedActionKeys, queuedActionConfigRevision                  = map[string]int64{}, map[string]int64{}
+	protectedActionPorts                                          = map[string]int{}
+	compactAgentReports, agentPresenceSupported                   atomic.Bool
+	heartbeatStaticReport                                         heartbeatStaticSnapshot
+	heartbeatStateMu, localRuntimeStateMu                         sync.Mutex
+	heartbeatStateCache                                           heartbeatStateSnapshot
+	heartbeatStateSignatures                                      = map[string]string{}
+	forceSendLocalRuntimeState                                    = true
+	localRuntimeReadinessCacheMu                                  sync.Mutex
+	localRuntimeReadinessCacheResult                              *localRuntimeReadiness
+	localRuntimeReadinessCachedAt                                 time.Time
+	localRuntimeReadinessCacheInvalid                             bool
+	managedRuntimeListenReadyMu                                   sync.Mutex
+	managedRuntimeListenReadyCh                                   = make(chan struct{})
+	agentDesiredStatePushes                                       = &desiredStatePushScheduler{process: handleAgentDesiredStatePush}
+	agentBufPool32K                                               = sync.Pool{New: func() any { return make([]byte, 32<<10) }}
+	agentBufPool65K                                               = sync.Pool{New: func() any { return make([]byte, 65<<10) }}
 )
 
 func fnv64aAddByte(h uint64, b byte) uint64 { return (h ^ uint64(b)) * fnv64aPrime }

@@ -281,8 +281,25 @@ func executeSystemdManagedServiceBatch(reqs []managedServiceStartRequest) []bool
 	return results
 }
 func cacheManagedServiceActivity(n string, a bool) {
-	n, v := sanitizeServiceName(n), pick(a, time.Now().UnixNano(), -time.Now().UnixNano())
-	when(n != "", func() { withMu(&svcActMu, func() { svcActCache[n] = v }) })
+	n = sanitizeServiceName(n)
+	if n == "" {
+		return
+	}
+	now := time.Now().UnixNano()
+	v := pick(a, now, -now)
+	withMu(&svcActMu, func() {
+		if len(svcActCache) >= 512 {
+			for k, ts := range svcActCache {
+				if ts < 0 {
+					ts = -ts
+				}
+				if now-ts >= int64(5*time.Second) {
+					delete(svcActCache, k)
+				}
+			}
+		}
+		svcActCache[n] = v
+	})
 }
 func runInitServiceAction(name string, restart bool) bool {
 	if isNamedAgentInstance() {
@@ -350,7 +367,11 @@ func stopManagedServiceProcess(name string) bool {
 	when(ok && k == "realm" && name == realmProcessName(p, pr), func() { removeDynamicRealmEndpoint(p, pr) })
 	processSupervisor.stop(name)
 	reclaimOrphanedManagedServiceByName(name)
-	when(name == realmTunnelExitServiceName || name == realmRuntimeServiceName, func() { _ = os.Remove(realmSock(name)) })
+	if name == realmTunnelExitServiceName || name == realmRuntimeServiceName {
+		sock := realmSock(name)
+		closePooledUnixClientsForSocket(sock)
+		_ = os.Remove(sock)
+	}
 	cacheSvc(name, false)
 	return true
 }

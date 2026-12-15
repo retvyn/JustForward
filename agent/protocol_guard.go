@@ -1051,14 +1051,24 @@ func (s *protocolGuardServer) serveUDP() {
 	}()
 	buf := getAgentByteBuffer(65535)
 	defer putAgentByteBuffer(buf)
+	var readErrBackoff time.Duration
 	for {
 		n, clientAddr, err := s.udpConn.ReadFrom(buf)
 		if err != nil {
 			if isChannelClosed(s.done) || errors.Is(err, net.ErrClosed) {
 				return
 			}
+			readErrBackoff = min(max(readErrBackoff*2, 5*time.Millisecond), time.Second)
+			t := time.NewTimer(readErrBackoff)
+			select {
+			case <-s.done:
+				stopProtocolGuardRateTimer(t)
+				return
+			case <-t.C:
+			}
 			continue
 		}
+		readErrBackoff = 0
 		if n <= 0 || clientAddr == nil {
 			continue
 		}
@@ -1651,8 +1661,12 @@ func isFailoverProxyReady(ruleID, sourcePort int, raw failoverSpec) bool {
 	id, sig := failoverID(ruleID, sourcePort), failoverSignature(spec)
 	failoverMu.Lock()
 	ex := failoverProxies[id]
+	exSig := ""
+	if ex != nil {
+		exSig = ex.signature
+	}
 	failoverMu.Unlock()
-	return ex != nil && !isChannelClosed(ex.done) && ex.signature == sig
+	return ex != nil && !isChannelClosed(ex.done) && exSig == sig
 }
 func stopFailoverProxy(ruleID, sourcePort int) {
 	withLock(&failoverControlMu, func() {
@@ -1780,6 +1794,16 @@ func (p *failoverProxy) handleConn(client net.Conn) {
 	defer client.Close()
 	var upstream net.Conn
 	var err error
+	dialCtx, cancelDial := context.WithCancel(context.Background())
+	defer cancelDial()
+	go func() {
+		select {
+		case <-p.done:
+			cancelDial()
+		case <-dialCtx.Done():
+		}
+	}()
+	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
 	attempted := map[int]bool{}
 	for !isChannelClosed(p.done) {
 		t, idx := p.pickTarget(client, attempted)
@@ -1789,7 +1813,7 @@ func (p *failoverProxy) handleConn(client net.Conn) {
 			}
 			break
 		}
-		if upstream, err = net.DialTimeout("tcp", net.JoinHostPort(t.TargetIP, strconv.Itoa(t.TargetPort)), 10*time.Second); err == nil {
+		if upstream, err = dialer.DialContext(dialCtx, "tcp", net.JoinHostPort(t.TargetIP, strconv.Itoa(t.TargetPort))); err == nil {
 			withLock(&p.mu, func() {
 				p.ensureHealthLocked()
 				if idx < len(p.dialFailures) {
@@ -1817,9 +1841,11 @@ func (p *failoverProxy) handleConn(client net.Conn) {
 		}
 	}
 	if err != nil || upstream == nil {
+		cancelDial()
 		signalChan(p.healthTrigger)
 		return
 	}
+	cancelDial()
 	defer upstream.Close()
 	var lastActive atomic.Int64
 	lastActive.Store(time.Now().UnixNano())

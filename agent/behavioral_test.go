@@ -9,6 +9,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -16,9 +17,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1681,5 +1684,577 @@ func TestBehavioralGostServiceStatsFastPathAndDataplaneUpgrade(t *testing.T) {
 	gotDP, err := os.ReadFile(dpDest)
 	if err != nil || !bytes.Equal(gotDP, dpELF) {
 		t.Fatalf("expected upgraded dataplane ELF at %s, err=%v len=%d", dpDest, err, len(gotDP))
+	}
+}
+
+func TestBehavioralIPv6ForwardingPreservesRA(t *testing.T) {
+	setupFakeConf := func(t *testing.T, fwd string) string {
+		t.Helper()
+		dir := t.TempDir()
+		for iface, files := range map[string]map[string]string{
+			"all":      {"forwarding": fwd, "accept_ra": "1"},
+			"default":  {"accept_ra": "1"},
+			"lo":       {"accept_ra": "1"},
+			"eth0":     {"accept_ra": "1"},
+			"eth0.100": {"accept_ra": "1"},
+			"eth1":     {"accept_ra": "0"},
+		} {
+			d := filepath.Join(dir, iface)
+			if err := os.MkdirAll(d, 0755); err != nil {
+				t.Fatal(err)
+			}
+			for name, val := range files {
+				if err := os.WriteFile(filepath.Join(d, name), []byte(val+"\n"), 0644); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		return dir
+	}
+
+	// 1. Happy path: all accept_ra=1 non-lo entries (including VLAN dots) promoted to 2 BEFORE all/forwarding=1; accept_ra=0 preserved.
+	confDir := setupFakeConf(t, "0")
+	var writes []string
+	err := enableIPv6ForwardingPreservingRA(confDir, func(path, sysctlKey, val string) error {
+		writes = append(writes, sysctlKey+"="+val)
+		return os.WriteFile(path, []byte(val+"\n"), 0644)
+	})
+	if err != nil {
+		t.Fatalf("enableIPv6ForwardingPreservingRA failed: %v", err)
+	}
+	if len(writes) != 5 || writes[len(writes)-1] != "net.ipv6.conf.all.forwarding=1" {
+		t.Fatalf("expected forwarding=1 to be written last after 4 accept_ra=2 promotions, got %v", writes)
+	}
+	if !slices.Contains(writes, "net.ipv6.conf.eth0/100.accept_ra=2") {
+		t.Fatalf("expected VLAN interface dot-escaped sysctl key, got %v", writes)
+	}
+	for iface, want := range map[string]string{"all": "2", "default": "2", "eth0": "2", "eth0.100": "2", "eth1": "0", "lo": "1"} {
+		if got, ok := readProcSysFlag(filepath.Join(confDir, iface, "accept_ra")); !ok || got != want {
+			t.Fatalf("%s/accept_ra = %q (ok=%v), want %q", iface, got, ok, want)
+		}
+	}
+	if got, ok := readProcSysFlag(filepath.Join(confDir, "all", "forwarding")); !ok || got != "1" {
+		t.Fatalf("all/forwarding = %q (ok=%v), want 1", got, ok)
+	}
+
+	// 2. Fail-closed: if promoting an accept_ra=1 interface fails, forwarding MUST stay 0.
+	failDir := setupFakeConf(t, "0")
+	err = enableIPv6ForwardingPreservingRA(failDir, func(path, sysctlKey, val string) error {
+		if strings.Contains(sysctlKey, "eth0.accept_ra") {
+			return os.ErrPermission
+		}
+		return os.WriteFile(path, []byte(val+"\n"), 0644)
+	})
+	if err == nil {
+		t.Fatalf("expected error when eth0 accept_ra promotion fails")
+	}
+	if got, _ := readProcSysFlag(filepath.Join(failDir, "all", "forwarding")); got != "0" {
+		t.Fatalf("all/forwarding must remain 0 when accept_ra promotion fails, got %q", got)
+	}
+
+	// 3. Idempotent: already-enabled forwarding does not mutate accept_ra.
+	alreadyDir := setupFakeConf(t, "1")
+	touched := false
+	if err := enableIPv6ForwardingPreservingRA(alreadyDir, func(_, _, _ string) error {
+		touched = true
+		return nil
+	}); err != nil || touched {
+		t.Fatalf("expected no-op when forwarding already 1, err=%v touched=%v", err, touched)
+	}
+
+	// 3b. Missing all/forwarding fails fast without mutating any interface accept_ra.
+	missingFwdDir := setupFakeConf(t, "0")
+	if err := os.Remove(filepath.Join(missingFwdDir, "all", "forwarding")); err != nil {
+		t.Fatal(err)
+	}
+	touchedMissing := false
+	if err := enableIPv6ForwardingPreservingRA(missingFwdDir, func(_, _, _ string) error {
+		touchedMissing = true
+		return nil
+	}); err == nil || touchedMissing {
+		t.Fatalf("expected fast fail without mutating accept_ra when all/forwarding missing, err=%v touched=%v", err, touchedMissing)
+	}
+
+	// 4. Verify scripts/install-agent.sh enable_ip_forwarding_sysctl enforces the same invariant.
+	if runtime.GOOS != "windows" {
+		shDir := setupFakeConf(t, "0")
+		scriptPath, err := filepath.Abs(filepath.Join("..", "scripts", "install-agent.sh"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Extract and run only enable_ip_forwarding_sysctl in a clean POSIX sh with PATH stripped of sysctl.
+		cmd := exec.Command("sh", "-eu", "-c", `
+			fn="$(awk '/^enable_ip_forwarding_sysctl\(\)/,/^}/' "$1")"
+			eval "$fn"
+			enable_ip_forwarding_sysctl
+		`, "sh", scriptPath)
+		cmd.Env = []string{"PATH=/usr/bin:/bin", "JUSTFORWARD_PROC_NET_IPV6_CONF=" + shDir}
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("install-agent.sh enable_ip_forwarding_sysctl failed: %v (%s)", err, string(out))
+		}
+		for iface, want := range map[string]string{"all": "2", "default": "2", "eth0": "2", "eth0.100": "2", "eth1": "0", "lo": "1"} {
+			if got, ok := readProcSysFlag(filepath.Join(shDir, iface, "accept_ra")); !ok || got != want {
+				t.Fatalf("sh %s/accept_ra = %q (ok=%v), want %q", iface, got, ok, want)
+			}
+		}
+		if got, ok := readProcSysFlag(filepath.Join(shDir, "all", "forwarding")); !ok || got != "1" {
+			t.Fatalf("sh all/forwarding = %q (ok=%v), want 1", got, ok)
+		}
+
+		// Fail-closed in install-agent.sh: read-only eth0/accept_ra=1 prevents flipping all/forwarding to 1.
+		if os.Geteuid() != 0 {
+			shFailDir := setupFakeConf(t, "0")
+			roPath := filepath.Join(shFailDir, "eth0", "accept_ra")
+			if err := os.Chmod(roPath, 0444); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(roPath, 0644) })
+			cmd2 := exec.Command("sh", "-eu", "-c", `
+				fn="$(awk '/^enable_ip_forwarding_sysctl\(\)/,/^}/' "$1")"
+				eval "$fn"
+				enable_ip_forwarding_sysctl
+			`, "sh", scriptPath)
+			cmd2.Env = []string{"PATH=/usr/bin:/bin", "JUSTFORWARD_PROC_NET_IPV6_CONF=" + shFailDir}
+			if out, err := cmd2.CombinedOutput(); err != nil {
+				t.Fatalf("install-agent.sh fail-closed enable_ip_forwarding_sysctl exited nonzero: %v (%s)", err, string(out))
+			}
+			if got, _ := readProcSysFlag(filepath.Join(shFailDir, "all", "forwarding")); got != "0" {
+				t.Fatalf("sh all/forwarding must remain 0 when eth0/accept_ra cannot be promoted, got %q", got)
+			}
+		}
+	}
+}
+
+func TestBehavioralHostFirewallReposDeletesLowerDuplicateByRuleNumber(t *testing.T) {
+	origExec := forwardExecCommand
+	origKnown := maps.Clone(hostFirewallIptChainKnown)
+	t.Cleanup(func() {
+		forwardExecCommand = origExec
+		hostFirewallIptChainKnown = origKnown
+	})
+
+	inputRules := []string{
+		"-A INPUT -j ufw-before-input",
+		"-A INPUT -j DROP",
+		"-A INPUT -m comment --comment jf-hostfw-input -j " + jfHostFwInputChain,
+	}
+	chainRules := []string{
+		"-A " + jfHostFwInputChain + " -p tcp --dport 8080 -m comment --comment jf-hostfw-tcp-8080 -j ACCEPT",
+	}
+
+	forwardExecCommand = func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		// Strip "-w 5 -t filter".
+		rest := args
+		if len(rest) >= 2 && rest[0] == "-w" {
+			rest = rest[2:]
+		}
+		if len(rest) >= 2 && rest[0] == "-t" && rest[1] == "filter" {
+			rest = rest[2:]
+		}
+		if len(rest) < 2 {
+			return nil, fmt.Errorf("unexpected iptables args: %v", args)
+		}
+		op, ch := rest[0], rest[1]
+		switch op {
+		case "-S":
+			if ch == "INPUT" {
+				return []byte("-P INPUT DROP\n" + strings.Join(inputRules, "\n") + "\n"), nil
+			}
+			if ch == jfHostFwInputChain {
+				return []byte("-N " + jfHostFwInputChain + "\n" + strings.Join(chainRules, "\n") + "\n"), nil
+			}
+		case "-I":
+			if ch == "INPUT" && len(rest) >= 4 && rest[2] == "1" {
+				rule := "-A INPUT -m comment --comment jf-hostfw-input -j " + jfHostFwInputChain
+				inputRules = append([]string{rule}, inputRules...)
+				return nil, nil
+			}
+		case "-D":
+			if ch == "INPUT" && len(rest) == 3 {
+				num, err := strconv.Atoi(rest[2])
+				if err != nil || num < 1 || num > len(inputRules) {
+					return nil, fmt.Errorf("bad rule num %q", rest[2])
+				}
+				inputRules = append(inputRules[:num-1], inputRules[num:]...)
+				return nil, nil
+			}
+			// Simulate real iptables first-match deletion when given a rule spec.
+			if ch == "INPUT" && len(rest) > 3 {
+				for i, r := range inputRules {
+					if isHostFirewallJumpRule(r, jfHostFwInputChain, jfHostFwCommentPrefix+"input") {
+						inputRules = append(inputRules[:i], inputRules[i+1:]...)
+						return nil, nil
+					}
+				}
+				return nil, errors.New("no matching rule")
+			}
+		case "-C":
+			return nil, nil
+		}
+		return nil, fmt.Errorf("unhandled iptables args: %v", args)
+	}
+
+	initialList := "-P INPUT DROP\n" + strings.Join(inputRules, "\n") + "\n"
+	ok, active := reconcileIptablesHostFirewallInput("/usr/sbin/iptables", initialList, true, true, []hostFirewallPortSpec{{Proto: "tcp", Port: 8080}})
+	if !ok || !active {
+		t.Fatalf("reconcileIptablesHostFirewallInput returned ok=%v active=%v, want true/true", ok, active)
+	}
+	if len(inputRules) != 3 {
+		t.Fatalf("expected 3 INPUT rules after reposition, got %d: %v", len(inputRules), inputRules)
+	}
+	if !isHostFirewallJumpRule(inputRules[0], jfHostFwInputChain, jfHostFwCommentPrefix+"input") {
+		t.Fatalf("expected JF_INPUT jump at rule #1, got rules=%v", inputRules)
+	}
+	for i := 1; i < len(inputRules); i++ {
+		if isHostFirewallJumpRule(inputRules[i], jfHostFwInputChain, jfHostFwCommentPrefix+"input") {
+			t.Fatalf("expected stale duplicate jump removed, still found at #%d: %v", i+1, inputRules)
+		}
+	}
+}
+
+func TestBehavioralIPv6CanonicalTargetNotSelfDeletedInForwardRules(t *testing.T) {
+	spec, ok, err := resolvePortForwardSpec(action{
+		RuleID:      55,
+		ForwardType: "iptables",
+		Protocol:    "tcp",
+		SourcePort:  18443,
+		TargetIP:    "2001:0DB8::0001",
+		TargetPort:  443,
+		PortForward: &PortForwardSpec{
+			RuleID:       55,
+			Tool:         "iptables",
+			Protocol:     "tcp",
+			ListenPort:   18443,
+			BindIP:       "[2001:0DB8::0002]",
+			TargetHost:   "[2001:0DB8::0001]",
+			TargetPort:   443,
+			ExtraRemotes: []string{"[2001:0DB8::0003]:8443"},
+		},
+	}, true)
+	if err != nil || !ok {
+		t.Fatalf("resolvePortForwardSpec failed: ok=%v err=%v", ok, err)
+	}
+	if spec.TargetHost != "2001:db8::1" || spec.BindIP != "2001:db8::2" || len(spec.ExtraRemotes) != 1 || spec.ExtraRemotes[0] != "[2001:db8::3]:8443" {
+		t.Fatalf("expected canonical IPv6 addresses, got target=%q bind=%q extra=%v", spec.TargetHost, spec.BindIP, spec.ExtraRemotes)
+	}
+
+	if _, hasSysctl := resolveSysctlExecutable(); !hasSysctl {
+		t.Skip("sysctl binary not found")
+	}
+	origExec := forwardExecCommand
+	t.Cleanup(func() { forwardExecCommand = origExec })
+
+	var deletedSpecs []string
+	var natPre, natPost, filterFwd []string
+	forwardExecCommand = func(_ context.Context, bin string, args ...string) ([]byte, error) {
+		base := filepath.Base(bin)
+		if base == "sysctl" {
+			return nil, nil
+		}
+		if base == "nft" {
+			return nil, nil
+		}
+		rest := args
+		if len(rest) >= 2 && rest[0] == "-w" {
+			rest = rest[2:]
+		}
+		tbl := ""
+		if len(rest) >= 2 && rest[0] == "-t" {
+			tbl = rest[1]
+			rest = rest[2:]
+		}
+		if len(rest) < 1 {
+			return nil, nil
+		}
+		ch := ""
+		if len(rest) >= 2 {
+			ch = rest[1]
+		}
+		switch rest[0] {
+		case "-C":
+			return nil, errors.New("not present")
+		case "-A", "-I":
+			if strings.Contains(base, "ip6tables") {
+				// Simulate ip6tables canonical IPv6 output format.
+				if tbl == "nat" && ch == "PREROUTING" {
+					natPre = append(natPre, "-A PREROUTING -d 2001:db8::2/128 -p tcp -m tcp --dport 18443 -m comment --comment jf-rule-55 -j DNAT --to-destination [2001:db8::1]:443")
+				} else if tbl == "nat" && ch == "POSTROUTING" {
+					natPost = append(natPost, "-A POSTROUTING -d 2001:db8::1/128 -p tcp -m tcp --dport 443 -m comment --comment jf-rule-55 -j MASQUERADE")
+				} else if tbl == "filter" && ch == "FORWARD" {
+					if slices.Contains(rest, "--dport") {
+						filterFwd = append(filterFwd, "-A FORWARD -d 2001:db8::1/128 -p tcp -m tcp --dport 443 -m comment --comment jf-rule-55 -j ACCEPT")
+					} else {
+						filterFwd = append(filterFwd, "-A FORWARD -s 2001:db8::1/128 -p tcp -m tcp --sport 443 -m conntrack --ctstate RELATED,ESTABLISHED -m comment --comment jf-rule-55 -j ACCEPT")
+					}
+				}
+			}
+			return nil, nil
+		case "-S":
+			if strings.Contains(base, "ip6tables") {
+				if tbl == "nat" && ch == "PREROUTING" {
+					return []byte(strings.Join(natPre, "\n") + "\n"), nil
+				}
+				if tbl == "nat" && ch == "POSTROUTING" {
+					return []byte(strings.Join(natPost, "\n") + "\n"), nil
+				}
+				if tbl == "filter" && ch == "FORWARD" {
+					return []byte(strings.Join(filterFwd, "\n") + "\n"), nil
+				}
+			}
+			return []byte(""), nil
+		case "-D":
+			if strings.Contains(base, "ip6tables") {
+				deletedSpecs = append(deletedSpecs, tbl+":"+strings.Join(rest, " "))
+			}
+			return nil, nil
+		}
+		return nil, nil
+	}
+
+	rawSpec := PortForwardSpec{
+		RuleID:     55,
+		Tool:       "iptables",
+		Protocol:   "tcp",
+		ListenPort: 18443,
+		BindIP:     "2001:0DB8::0002",
+		TargetHost: "2001:0DB8::0001",
+		TargetPort: 443,
+	}
+	if err := applyIptablesForward(rawSpec); err != nil {
+		t.Fatalf("applyIptablesForward failed: %v", err)
+	}
+	if len(deletedSpecs) != 0 {
+		t.Fatalf("applyIptablesForward self-deleted newly added canonical IPv6 rules: %v", deletedSpecs)
+	}
+	if len(natPre) != 1 || len(natPost) != 1 || len(filterFwd) != 2 {
+		t.Fatalf("expected all ip6tables rules created, got natPre=%d natPost=%d filterFwd=%d", len(natPre), len(natPost), len(filterFwd))
+	}
+}
+
+func TestBehavioralClassifyOrphanedSocatTCPAndUDP(t *testing.T) {
+	tcpProc, ok := classifyOrphanedManagedProcess(osProcessEntry{
+		PID:  1201,
+		Exe:  "/usr/bin/socat",
+		Args: []string{"/usr/bin/socat", "TCP6-LISTEN:19080,fork,reuseaddr,backlog=1024,ipv6only=0", "TCP:1.2.3.4:80"},
+	})
+	if !ok || tcpProc.Kind != "socat" || tcpProc.Port != 19080 || tcpProc.Protocol != "tcp" || tcpProc.ServiceName != "justforward-socat-tcp-19080" {
+		t.Fatalf("failed to classify TCP socat: ok=%v proc=%+v", ok, tcpProc)
+	}
+
+	udpProc, ok := classifyOrphanedManagedProcess(osProcessEntry{
+		PID:  1202,
+		Exe:  "/usr/bin/socat",
+		Args: []string{"/usr/bin/socat", "-T", "60", "UDP6-LISTEN:19081,fork,reuseaddr,max-children=1024,ipv6only=0", "UDP:1.2.3.4:53"},
+	})
+	if !ok || udpProc.Kind != "socat" || udpProc.Port != 19081 || udpProc.Protocol != "udp" || udpProc.ServiceName != "justforward-socat-udp-19081" {
+		t.Fatalf("failed to classify UDP socat (-T 60): ok=%v proc=%+v", ok, udpProc)
+	}
+
+	if _, ok := classifyOrphanedManagedProcess(osProcessEntry{
+		PID:  1203,
+		Exe:  "/usr/bin/socat",
+		Args: []string{"/usr/bin/socat", "-", "UNIX-CONNECT:/tmp/foo.sock"},
+	}); ok {
+		t.Fatalf("unrelated socat must not be classified as managed orphan")
+	}
+}
+
+func TestBehavioralSupervisedProcessRetriesTransientStartErrorOnRestart(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("posix shell script test")
+	}
+	dir := t.TempDir()
+	scriptPath := filepath.Join(dir, "worker.sh")
+	markerPath := filepath.Join(dir, "runs.log")
+	script := "#!/bin/sh\necho run >> " + strconv.Quote(markerPath) + "\nsleep 0.25\n"
+	if err := os.WriteFile(scriptPath, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	sup := &managedProcessSupervisor{
+		processes: map[string]*supervisedProcess{},
+		opMu:      map[string]*supervisedOpLock{},
+		onRestart: map[string]func(){},
+	}
+	t.Cleanup(func() { sup.stopAll() })
+
+	if err := sup.startOrUpdate("test-retry-worker", scriptPath, nil, "sig-1"); err != nil {
+		t.Fatalf("initial startOrUpdate failed: %v", err)
+	}
+	// Make binary temporarily non-executable before the first run exits so restart cmd.Start fails with EACCES.
+	if err := os.Chmod(scriptPath, 0644); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(1500 * time.Millisecond)
+	if err := os.Chmod(scriptPath, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	recovered := waitUntil(5*time.Second, 100*time.Millisecond, nil, func() bool {
+		raw, err := os.ReadFile(markerPath)
+		return err == nil && len(strings.Fields(string(raw))) >= 2
+	})
+	if !recovered {
+		raw, _ := os.ReadFile(markerPath)
+		t.Fatalf("expected superviseLoop to retry and restart after transient EACCES, runs=%q", string(raw))
+	}
+}
+
+func TestBehavioralRustDataplaneStopInterruptsHungRPCAndTimeoutRecovers(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("posix shell script test")
+	}
+	dir := t.TempDir()
+	hungBin := filepath.Join(dir, "hung-dp.sh")
+	if err := os.WriteFile(hungBin, []byte("#!/bin/sh\nexec sleep 30\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. stop() must interrupt an in-flight hung call() promptly without deadlocking on rpcMu.
+	dp1 := &rustDataplaneClient{
+		binaryPath:  hungBin,
+		rpcTimeout:  10 * time.Second,
+		pending:     map[uint64]chan rustDataplaneMessage{},
+		activeRules: map[string]guardRule{},
+	}
+	dp1.enabled.Store(true)
+	callDone := make(chan error, 1)
+	go func() {
+		_, _, err := dp1.call("apply", []guardRule{}, true)
+		callDone <- err
+	}()
+	if !waitUntil(2*time.Second, 20*time.Millisecond, nil, dp1.live) {
+		t.Fatal("expected hung mock dataplane to start")
+	}
+	stopStart := time.Now()
+	dp1.stop()
+	if el := time.Since(stopStart); el > 3*time.Second {
+		t.Fatalf("dp.stop() took too long (%v) while call() was blocked", el)
+	}
+	select {
+	case err := <-callDone:
+		if err == nil {
+			t.Fatal("expected call() to fail after stop()")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("call() did not unblock after stop()")
+	}
+
+	// 2. RPC timeout kills the wedged child so dp.live() becomes false instead of wedging forever.
+	dp2 := &rustDataplaneClient{
+		binaryPath:  hungBin,
+		rpcTimeout:  150 * time.Millisecond,
+		pending:     map[uint64]chan rustDataplaneMessage{},
+		activeRules: map[string]guardRule{},
+	}
+	dp2.enabled.Store(true)
+	t.Cleanup(func() { dp2.stop() })
+	_, _, err := dp2.call("apply", []guardRule{}, true)
+	if err == nil || !strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("expected timeout error from hung dataplane, got %v", err)
+	}
+	if dp2.live() {
+		t.Fatal("expected hung dataplane to be killed on RPC timeout so live() is false")
+	}
+}
+
+func TestBehavioralFailoverProxyReadyConcurrentUpdateNoRace(t *testing.T) {
+	port := pickFreePort(t, "tcp")
+	ruleID := 987654
+	t.Cleanup(func() { stopFailoverProxy(ruleID, port) })
+
+	specA := failoverSpec{
+		Enabled:     true,
+		ListenPort:  port,
+		BindAddress: "127.0.0.1",
+		Strategy:    "fallback",
+		Targets:     []failoverTarget{{TargetIP: "127.0.0.1", TargetPort: 1}, {TargetIP: "127.0.0.1", TargetPort: 2}},
+	}
+	specB := failoverSpec{
+		Enabled:     true,
+		ListenPort:  port,
+		BindAddress: "127.0.0.1",
+		Strategy:    "round_robin",
+		Targets:     []failoverTarget{{TargetIP: "127.0.0.1", TargetPort: 1}, {TargetIP: "127.0.0.1", TargetPort: 3}},
+	}
+	if !startFailoverProxy(ruleID, port, specA, nil) {
+		t.Fatal("initial startFailoverProxy failed")
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := range 30 {
+			if i%2 == 0 {
+				startFailoverProxy(ruleID, port, specB, nil)
+			} else {
+				startFailoverProxy(ruleID, port, specA, nil)
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for range 60 {
+			_ = isFailoverProxyReady(ruleID, port, specA)
+			_ = isFailoverProxyReady(ruleID, port, specB)
+		}
+	}()
+	wg.Wait()
+}
+
+type failingPacketConn struct {
+	reads atomic.Int64
+}
+
+func (c *failingPacketConn) ReadFrom([]byte) (int, net.Addr, error) {
+	c.reads.Add(1)
+	return 0, nil, errors.New("simulated persistent udp error")
+}
+func (c *failingPacketConn) WriteTo([]byte, net.Addr) (int, error) { return 0, nil }
+func (c *failingPacketConn) Close() error                          { return nil }
+func (c *failingPacketConn) LocalAddr() net.Addr                   { return &net.UDPAddr{} }
+func (c *failingPacketConn) SetDeadline(time.Time) error           { return nil }
+func (c *failingPacketConn) SetReadDeadline(time.Time) error       { return nil }
+func (c *failingPacketConn) SetWriteDeadline(time.Time) error      { return nil }
+
+func TestBehavioralProtocolGuardUDPServeBacksOffOnPersistentError(t *testing.T) {
+	fc := &failingPacketConn{}
+	s := newProtocolGuardServer(guardRule{RuleID: 99, ListenPort: 19999, TargetIP: "127.0.0.1", TargetPort: 1, Protocol: "udp"})
+	s.udpConn = fc
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.serveUDP()
+	}()
+	time.Sleep(120 * time.Millisecond)
+	s.close()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("serveUDP did not exit after close()")
+	}
+	if reads := fc.reads.Load(); reads > 15 {
+		t.Fatalf("expected exponential backoff on persistent UDP read error (<=15 reads in 120ms), got %d reads", reads)
+	}
+}
+
+func TestBehavioralUpgradeRollbackAtomicRename(t *testing.T) {
+	dir := t.TempDir()
+	dest := filepath.Join(dir, "justforward-agent")
+	bak := dest + ".bak"
+	if err := os.WriteFile(dest, []byte("new-broken-bin"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(bak, []byte("old-good-bin"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	rollbackSwappedSlice([]swappedExecutable{{dest: dest, backup: bak, hadExisting: true}})
+	got, err := os.ReadFile(dest)
+	if err != nil || string(got) != "old-good-bin" {
+		t.Fatalf("expected rolled back content, got=%q err=%v", string(got), err)
+	}
+	if _, err := os.Stat(bak); !os.IsNotExist(err) {
+		t.Fatalf("expected backup removed after atomic rename rollback, stat err=%v", err)
 	}
 }

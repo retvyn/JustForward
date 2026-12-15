@@ -160,7 +160,11 @@ func withConntrackReader(fn func(io.Reader) error) error {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, bin, "-L", "-o", "extended")
 	pipe, err := cmd.StdoutPipe()
-	if err != nil || cmd.Start() != nil {
+	if err != nil {
+		return errors.New("conntrack start failed")
+	}
+	if err := cmd.Start(); err != nil {
+		_ = pipe.Close()
 		return errors.New("conntrack start failed")
 	}
 	scanErr := fn(pipe)

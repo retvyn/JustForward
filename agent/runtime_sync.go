@@ -119,6 +119,7 @@ type rustDataplaneClient struct {
 	syncMu, mu, rpcMu               sync.Mutex
 	enabled, processAlive, stopping atomic.Bool
 	binaryPath                      string
+	rpcTimeout                      time.Duration
 	cmd                             *exec.Cmd
 	stdin                           io.WriteCloser
 	exited                          chan struct{}
@@ -674,6 +675,7 @@ func triggerDynamicRealmRehydrate() {
 	for realmRehydratePend.Load() && realmRehydrateInFlight.CompareAndSwap(false, true) {
 		for i, retry := 0, true; i < 8 && (retry || realmRehydratePend.Load()); i++ {
 			realmRehydratePend.Store(false)
+			var invalidateCache bool
 			realmRuntimeMu.Lock()
 			gen, active := processSupervisor.generation(realmRuntimeServiceName)
 			if retry = false; !active || gen == 0 || len(realmDynamicEndpoints) == 0 {
@@ -687,10 +689,13 @@ func triggerDynamicRealmRehydrate() {
 				})
 				lg, la := processSupervisor.generation(realmRuntimeServiceName)
 				when(synced && la && lg == gen, func() { realmDynamicSyncedGeneration = gen })
-				when(err == nil, invalidateLocalRuntimeReadinessCache)
+				invalidateCache = err == nil
 				retry = la && lg > 0 && lg != gen
 			}
 			realmRuntimeMu.Unlock()
+			if invalidateCache {
+				invalidateLocalRuntimeReadinessCache()
+			}
 		}
 		realmRehydrateInFlight.Store(false)
 	}
@@ -703,6 +708,7 @@ func applyDynamicRealmEndpoint(binary string, spec PortForwardSpec) error {
 	if adopted := !active && adoptedRealm(false); !adopted {
 		if !active {
 			reclaimOrphanedManagedServiceByName(realmRuntimeServiceName)
+			closePooledUnixClientsForSocket(sock)
 			_ = os.Remove(sock)
 			realmDynamicSyncedGeneration = 0
 		}
@@ -747,6 +753,7 @@ func rmRealmLanes(port int, proto string, lanes []string) {
 	if stopShared {
 		processSupervisor.stop(realmRuntimeServiceName)
 		reclaimOrphanedManagedServiceByName(realmRuntimeServiceName)
+		closePooledUnixClientsForSocket(sock)
 		_ = os.Remove(sock)
 		realmDynamicSyncedGeneration = 0
 		cacheSvc(realmRuntimeServiceName, false)
@@ -809,6 +816,7 @@ func syncRealmTunnelExitRuntimeDynamic(binary, cfgPath string, forceRestart bool
 		forceRestart = true
 	}
 	reclaimOrphanedManagedServiceByName(realmTunnelExitServiceName)
+	closePooledUnixClientsForSocket(sock)
 	_ = os.Remove(sock)
 	return startRealmUnixService(realmTunnelExitServiceName, binary, sock, []string{"-c", cfgPath, "--api-unix", sock}, forceRestart, false)
 }
@@ -888,16 +896,17 @@ func drainDataplaneStderr(r io.ReadCloser) {
 	}
 }
 func (c *rustDataplaneClient) call(op string, guards []guardRule, allowStart bool) (rustDataplaneMessage, *exec.Cmd, error) {
-	c.rpcMu.Lock()
-	defer c.rpcMu.Unlock()
 	id, ch := c.nextID.Add(1), make(chan rustDataplaneMessage, 1)
 	payload, err := json.Marshal(pick[any](guards != nil, map[string]any{"op": op, "id": id, "guards": guards}, map[string]any{"op": op, "id": id}))
+	c.rpcMu.Lock()
 	c.mu.Lock()
 	if err == nil && (c.stopping.Load() || !c.enabled.Load() || agentShuttingDown.Load()) {
 		err = errors.New("rust dataplane disabled or shutting down")
 	}
 	if err == nil && (c.cmd == nil || c.stdin == nil || !c.processAlive.Load()) {
-		when(allowStart && c.binaryPath == "", func() { c.binaryPath = resolveRustDataplaneBinary() })
+		if allowStart && c.binaryPath == "" {
+			c.binaryPath = resolveRustDataplaneBinary()
+		}
 		if !allowStart || c.binaryPath == "" {
 			err = errors.New(mapBool(!allowStart, "rust dataplane not running", "rust dataplane binary unavailable"))
 		} else {
@@ -906,9 +915,20 @@ func (c *rustDataplaneClient) call(op string, guards []guardRule, allowStart boo
 			out, e2 := cmd.StdoutPipe()
 			errPipe, e3 := cmd.StderrPipe()
 			err = errors.Join(e1, e2, e3)
-			when(err == nil, func() { err = cmd.Start() })
-			when(err != nil && in != nil, func() { _ = in.Close() })
 			if err == nil {
+				err = cmd.Start()
+			}
+			if err != nil {
+				if in != nil {
+					_ = in.Close()
+				}
+				if out != nil {
+					_ = out.Close()
+				}
+				if errPipe != nil {
+					_ = errPipe.Close()
+				}
+			} else {
 				c.cmd, c.stdin, c.exited = cmd, in, make(chan struct{})
 				c.processAlive.Store(true)
 				go drainDataplaneStderr(errPipe)
@@ -916,20 +936,46 @@ func (c *rustDataplaneClient) call(op string, guards []guardRule, allowStart boo
 			}
 		}
 	}
-	usedCmd, stdin := c.cmd, c.stdin
-	when(err == nil, func() { c.pending[id] = ch })
+	usedCmd, stdin, exited, timeout := c.cmd, c.stdin, c.exited, c.rpcTimeout
+	if err == nil {
+		c.pending[id] = ch
+	}
 	c.mu.Unlock()
 	if err != nil {
+		c.rpcMu.Unlock()
 		return rustDataplaneMessage{}, nil, err
 	}
+	_, err = stdin.Write(append(payload, '\n'))
+	c.rpcMu.Unlock()
 	defer withMu(&c.mu, func() { delete(c.pending, id) })
-	if _, err = stdin.Write(append(payload, '\n')); err != nil {
+	if err != nil {
 		return rustDataplaneMessage{}, usedCmd, err
 	}
+	if timeout <= 0 {
+		timeout = 15 * time.Second
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
 	select {
 	case msg, ok := <-ch:
-		return msg, usedCmd, pick(ok, nil, errors.New("rust dataplane pipe closed"))
-	case <-time.After(15 * time.Second):
+		if !ok {
+			return rustDataplaneMessage{}, usedCmd, errors.New("rust dataplane pipe closed")
+		}
+		return msg, usedCmd, nil
+	case <-exited:
+		select {
+		case msg, ok := <-ch:
+			if ok {
+				return msg, usedCmd, nil
+			}
+		default:
+		}
+		return rustDataplaneMessage{}, usedCmd, errors.New("rust dataplane pipe closed")
+	case <-timer.C:
+		if usedCmd != nil && usedCmd.Process != nil {
+			_ = usedCmd.Process.Kill()
+		}
+		waitSignalOrTimeout(exited, 2*time.Second)
 		return rustDataplaneMessage{}, usedCmd, fmt.Errorf("rust dataplane %s timed out", op)
 	}
 }
@@ -1028,7 +1074,6 @@ func (c *rustDataplaneClient) trafficSnapshot(states []localRuleState) map[strin
 	return out
 }
 func (c *rustDataplaneClient) stop() {
-	c.rpcMu.Lock()
 	c.mu.Lock()
 	c.stopping.Store(true)
 	c.enabled.Store(false)
@@ -1036,14 +1081,25 @@ func (c *rustDataplaneClient) stop() {
 	c.activeRules = map[string]guardRule{}
 	c.mu.Unlock()
 	sd := "{\"op\":\"shutdown\",\"id\":0}\n"
-	when(cmd != nil && stdin != nil, func() { _, _ = stdin.Write([]byte(sd)); _ = stdin.Close() })
-	c.rpcMu.Unlock()
-	when(cmd != nil && exited != nil, func() { waitSignalOrTimeout(exited, 500*time.Millisecond) })
+	if cmd != nil && stdin != nil {
+		if c.rpcMu.TryLock() {
+			_, _ = stdin.Write([]byte(sd))
+			_ = stdin.Close()
+			c.rpcMu.Unlock()
+		} else {
+			_ = stdin.Close()
+		}
+	}
+	if cmd != nil && exited != nil {
+		waitSignalOrTimeout(exited, 500*time.Millisecond)
+	}
 	for i := 0; cmd != nil && exited == nil && stdin != nil && i < 20 && c.processAlive.Load(); i++ {
 		time.Sleep(25 * time.Millisecond)
 	}
 	if cmd != nil && (exited == nil || !isChannelClosed(exited)) {
-		when(c.processAlive.Load() && cmd.Process != nil, func() { _ = cmd.Process.Kill() })
+		if c.processAlive.Load() && cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
 		waitSignalOrTimeout(exited, 2*time.Second)
 	}
 }

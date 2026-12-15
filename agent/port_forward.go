@@ -136,6 +136,13 @@ func cleanForwardHost(s string) string {
 	doIf(strings.HasPrefix(s, "[") && strings.HasSuffix(s, "]"), func() { s = strings.TrimSpace(s[1 : len(s)-1]) })
 	return s
 }
+func canonicalForwardIP(s string) string {
+	h := cleanForwardHost(s)
+	if ip := net.ParseIP(h); ip != nil {
+		return ip.String()
+	}
+	return h
+}
 func isIPv6Host(h string) bool {
 	p := net.ParseIP(cleanForwardHost(h))
 	return p != nil && p.To4() == nil
@@ -161,7 +168,7 @@ func resolvePortForwardSpec(a action, reqTarget bool) (PortForwardSpec, bool, er
 		ip := net.ParseIP(host)
 		return cmp.Or(errIf(host == "", "targetHost is required"), errIf(strings.ContainsAny(host, " \t\r\n;|$`&<>\"'\\"), "invalid targetHost %q", host), errIf((tool == "iptables" || tool == "nftables") && ip == nil, "%s requires numeric IP targetHost, got %q", tool, host), errIf(ip == nil && (len(host) > 253 || !validForwardHostPattern.MatchString(host)), "invalid targetHost %q", host))
 	}
-	s.Tool, s.Protocol, s.BindIP, s.TargetHost, s.ProxyProtocolVersion, s.InterfaceName, s.ListenTransport, s.RemoteTransport, s.Balance = strings.ToLower(strings.TrimSpace(s.Tool)), normalizeForwardProtocol(s.Protocol), cleanForwardHost(s.BindIP), cleanForwardHost(s.TargetHost), cmp.Or(s.ProxyProtocolVersion, 1), strings.TrimSpace(s.InterfaceName), strings.TrimSpace(s.ListenTransport), strings.TrimSpace(s.RemoteTransport), strings.TrimSpace(s.Balance)
+	s.Tool, s.Protocol, s.BindIP, s.TargetHost, s.ProxyProtocolVersion, s.InterfaceName, s.ListenTransport, s.RemoteTransport, s.Balance = strings.ToLower(strings.TrimSpace(s.Tool)), normalizeForwardProtocol(s.Protocol), canonicalForwardIP(s.BindIP), canonicalForwardIP(s.TargetHost), cmp.Or(s.ProxyProtocolVersion, 1), strings.TrimSpace(s.InterfaceName), strings.TrimSpace(s.ListenTransport), strings.TrimSpace(s.RemoteTransport), strings.TrimSpace(s.Balance)
 	if err := cmp.Or(errIf(!slices.Contains(portForwardTools, s.Tool), "unsupported port forward tool %q", s.Tool), errIf(!validActionPort(s.ListenPort), "invalid listenPort %d", s.ListenPort), errIf(s.BindIP != "" && net.ParseIP(s.BindIP) == nil, "invalid bindIp %q", s.BindIP), errIf(s.ProxyProtocolVersion != 1 && s.ProxyProtocolVersion != 2, "invalid proxyProtocolVersion %d", s.ProxyProtocolVersion), errIf(s.RateLimitMbps < 0, "invalid rateLimitMbps %d", s.RateLimitMbps), errIf(s.InterfaceName != "" && !validForwardInterfacePattern.MatchString(s.InterfaceName), "invalid interfaceName %q", s.InterfaceName), errIf(s.ListenTransport != "" && !validRealmTransportPattern.MatchString(s.ListenTransport), "invalid listenTransport %q", s.ListenTransport), errIf(s.RemoteTransport != "" && !validRealmTransportPattern.MatchString(s.RemoteTransport), "invalid remoteTransport %q", s.RemoteTransport), errIf(s.Balance != "" && !validRealmBalancePattern.MatchString(s.Balance), "invalid balance %q", s.Balance)); err != nil {
 		return s, true, err
 	}
@@ -170,7 +177,7 @@ func resolvePortForwardSpec(a action, reqTarget bool) (PortForwardSpec, bool, er
 		if item = strings.TrimSpace(item); item != "" {
 			host, pStr, err := net.SplitHostPort(item)
 			pn, perr := strconv.Atoi(pStr)
-			ch := cleanForwardHost(host)
+			ch := canonicalForwardIP(host)
 			if err := cmp.Or(errIf(err != nil || perr != nil || !validActionPort(pn), "invalid extraRemote %q", item), checkHost("realm", ch)); err != nil {
 				return s, true, err
 			}
@@ -322,8 +329,19 @@ func (p *supervisedProcess) superviseLoop(ctx context.Context, firstStart chan<-
 		if err := cmd.Start(); err != nil {
 			p.setStopped(err)
 			logf("supervised process start failed name=%s binary=%s err=%v", p.name, p.binary, err)
-			report(err)
-			return
+			if !reported {
+				report(err)
+				return
+			}
+			retryTimer := time.NewTimer(backoff)
+			select {
+			case <-retryTimer.C:
+				backoff = min(backoff*2, 10*time.Second)
+			case <-ctx.Done():
+				retryTimer.Stop()
+				return
+			}
+			continue
 		}
 		isRestart, gen := reported, uint64(0)
 		doIf(p.supervisor != nil, func() { gen = p.supervisor.nextGeneration.Add(1) })
@@ -513,22 +531,68 @@ func removeOtherBackends(keep string, id, port int, proto string) {
 }
 
 // Kernel Forwarding: sysctl, iptables/ip6tables, nftables.
-func enableIPForwarding(ipv6 bool) error {
-	ensure := func(p, k string) error {
-		if v, ok := readProcSysFlag(p); ok && v == "1" {
-			return nil
-		}
-		err := os.WriteFile(p, []byte("1\n"), 0644)
-		if bin, ok := resolveSysctlExecutable(); err != nil && ok {
-			_, serr := runCmd(5, bin, "-w", k+"=1")
-			doIf(serr == nil, func() { err = nil })
-		}
-		return err
+func writeProcSysFlag(path, sysctlKey, val string) error {
+	if v, ok := readProcSysFlag(path); ok && v == val {
+		return nil
 	}
-	if err := ensure("/proc/sys/net/ipv4/ip_forward", "net.ipv4.ip_forward"); err != nil {
+	err := os.WriteFile(path, []byte(val+"\n"), 0644)
+	if err != nil {
+		if bin, ok := resolveSysctlExecutable(); ok {
+			if _, serr := runCmd(5, bin, "-w", sysctlKey+"="+val); serr == nil {
+				err = nil
+			}
+		}
+	}
+	return err
+}
+func enableIPv6ForwardingPreservingRA(confDir string, writeFlag func(path, sysctlKey, val string) error) error {
+	fwdPath := filepath.Join(confDir, "all", "forwarding")
+	curFwd, ok := readProcSysFlag(fwdPath)
+	if !ok {
+		return fmt.Errorf("read ipv6 forwarding flag %s: unavailable", fwdPath)
+	}
+	if curFwd == "1" {
+		return nil
+	}
+	entries, err := os.ReadDir(confDir)
+	if err != nil {
+		return fmt.Errorf("read ipv6 conf dir %s: %w", confDir, err)
+	}
+	for _, entry := range entries {
+		iface := entry.Name()
+		if iface == "lo" {
+			continue
+		}
+		if !entry.IsDir() {
+			info, serr := os.Stat(filepath.Join(confDir, iface))
+			if serr != nil || !info.IsDir() {
+				continue
+			}
+		}
+		raPath := filepath.Join(confDir, iface, "accept_ra")
+		cur, ok := readProcSysFlag(raPath)
+		if !ok || cur != "1" {
+			continue
+		}
+		raKey := "net.ipv6.conf." + strings.ReplaceAll(iface, ".", "/") + ".accept_ra"
+		if werr := writeFlag(raPath, raKey, "2"); werr != nil {
+			return fmt.Errorf("preserve ipv6 accept_ra=2 on %s: %w", iface, werr)
+		}
+		if after, ok := readProcSysFlag(raPath); !ok || after != "2" {
+			return fmt.Errorf("verify ipv6 accept_ra=2 on %s failed (got %q)", iface, after)
+		}
+	}
+	return writeFlag(fwdPath, "net.ipv6.conf.all.forwarding", "1")
+}
+func enableIPForwarding(ipv6 bool) error {
+	if err := writeProcSysFlag("/proc/sys/net/ipv4/ip_forward", "net.ipv4.ip_forward", "1"); err != nil {
 		return fmt.Errorf("enable ipv4 forwarding: %w", err)
 	}
-	doIf(ipv6, func() { _ = ensure("/proc/sys/net/ipv6/conf/all/forwarding", "net.ipv6.conf.all.forwarding") })
+	if ipv6 {
+		if err := enableIPv6ForwardingPreservingRA("/proc/sys/net/ipv6/conf", writeProcSysFlag); err != nil {
+			logRateLimited("ipv6-forwarding-preserve-ra", agentReportLogInterval, "skip enabling ipv6 forwarding to preserve RA routes: %v", err)
+		}
+	}
 	return nil
 }
 func resolveIptablesBinary(v6 bool) string {
@@ -565,6 +629,8 @@ func ensureIptablesForwardAcceptRules(bin string, s PortForwardSpec, proto, tp, 
 	return nil
 }
 func applyIptablesForward(s PortForwardSpec) error {
+	s.TargetHost = canonicalForwardIP(s.TargetHost)
+	s.BindIP = canonicalForwardIP(s.BindIP)
 	ipv6 := isIPv6Host(s.TargetHost)
 	if err := enableIPForwarding(ipv6); err != nil {
 		return err
@@ -849,6 +915,8 @@ func removeCountingRulesNative(port int) { removeCountingRulesForProtocol(port, 
 func resolveNftBinary() string            { p, ok := resolveNftExecutable(); return pick(ok, p, "/usr/sbin/nft") }
 func nftExec(a ...string) ([]byte, error) { return runCmd(10, resolveNftBinary(), a...) }
 func applyNftablesForward(s PortForwardSpec) error {
+	s.TargetHost = canonicalForwardIP(s.TargetHost)
+	s.BindIP = canonicalForwardIP(s.BindIP)
 	ipv6 := isIPv6Host(s.TargetHost)
 	if err := enableIPForwarding(ipv6); err != nil {
 		return err

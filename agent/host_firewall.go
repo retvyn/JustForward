@@ -432,6 +432,7 @@ func reconcileIptablesHostFirewallInput(binary, inputList string, restrictive, u
 		existingOut = nil
 	}
 	hostFirewallIptChainKnown[binary] = true
+	reposOK := true
 	if repos {
 		// Insert the new jump at position 1 BEFORE deleting the old lower-priority
 		// jump rule so active traffic never experiences a momentary drop window.
@@ -440,9 +441,15 @@ func reconcileIptablesHostFirewallInput(binary, inputList string, restrictive, u
 			return false, true
 		}
 		if out, serr := iptablesExec(binary, "-t", "filter", "-S", "INPUT"); serr == nil {
+			var dupRuleNums []int
+			ruleNum := 0
 			seenFirst := false
 			for _, raw := range strings.Split(string(out), "\n") {
 				l := strings.TrimSpace(raw)
+				if !strings.HasPrefix(l, "-A INPUT ") {
+					continue
+				}
+				ruleNum++
 				if !isHostFirewallJumpRule(l, chain, jumpCmt) {
 					continue
 				}
@@ -450,10 +457,17 @@ func reconcileIptablesHostFirewallInput(binary, inputList string, restrictive, u
 					seenFirst = true
 					continue
 				}
-				if f := splitIptablesRuleFields(l); len(f) >= 3 {
-					_, _ = iptablesExec(binary, append([]string{"-t", "filter", "-D", "INPUT"}, f[2:]...)...)
+				dupRuleNums = append(dupRuleNums, ruleNum)
+			}
+			// Delete stale lower-priority duplicates by rule number from bottom up;
+			// `-D INPUT <spec>` would always remove rule #1 (the newly inserted jump).
+			for i := len(dupRuleNums) - 1; i >= 0; i-- {
+				if _, derr := iptablesExec(binary, "-t", "filter", "-D", "INPUT", strconv.Itoa(dupRuleNums[i])); derr != nil {
+					reposOK = false
 				}
 			}
+		} else {
+			reposOK = false
 		}
 		present = true
 	}
@@ -467,7 +481,7 @@ func reconcileIptablesHostFirewallInput(binary, inputList string, restrictive, u
 	for _, s := range desired {
 		desiredCmts[jfHostFwCommentPrefix+s.Proto+"-"+strconv.Itoa(s.Port)] = true
 	}
-	allOK, existingCmts, lines := true, map[string]bool{}, strings.Split(string(existingOut), "\n")
+	allOK, existingCmts, lines := reposOK, map[string]bool{}, strings.Split(string(existingOut), "\n")
 	for i := len(lines) - 1; i >= 0; i-- {
 		l := strings.TrimSpace(lines[i])
 		if !strings.HasPrefix(l, "-A "+chain+" ") {
@@ -564,6 +578,7 @@ func reconcileNftHostFirewallInput(nftBinary string, chains []nftChainRef, desir
 	return allOK, hasActive
 }
 func ensureCompanionExternalNftForwardRules(spec PortForwardSpec, skipIptablesFilterForward bool) error {
+	spec.TargetHost = canonicalForwardIP(spec.TargetHost)
 	out, err := nftExec("-n", "-a", "list", "ruleset")
 	if err != nil || len(out) == 0 {
 		return nil

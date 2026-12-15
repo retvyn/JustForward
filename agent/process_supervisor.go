@@ -182,8 +182,14 @@ func classifyOrphanedManagedProcess(e osProcessEntry) (orphanedManagedProcess, b
 			return orphanedManagedProcess{PID: e.PID, ServiceName: "justforward-realm-" + strconv.Itoa(addrPort(l)), Kind: "realm", Port: addrPort(l), Protocol: "both", Legacy: true}, true
 		}
 	case "socat":
-		if len(argv) == 3 && socatManagedDialPattern.MatchString(strings.TrimSpace(argv[2])) {
-			if m := socatManagedListenPattern.FindStringSubmatch(strings.TrimSpace(argv[1])); len(m) == 3 && validActionPort(atoi(m[2])) {
+		var listenArg, dialArg string
+		if len(argv) == 3 {
+			listenArg, dialArg = strings.TrimSpace(argv[1]), strings.TrimSpace(argv[2])
+		} else if len(argv) == 5 && strings.TrimSpace(argv[1]) == "-T" {
+			listenArg, dialArg = strings.TrimSpace(argv[3]), strings.TrimSpace(argv[4])
+		}
+		if listenArg != "" && socatManagedDialPattern.MatchString(dialArg) {
+			if m := socatManagedListenPattern.FindStringSubmatch(listenArg); len(m) == 3 && validActionPort(atoi(m[2])) {
 				pr := mapBool(strings.HasPrefix(strings.ToUpper(m[1]), "UDP"), "udp", "tcp")
 				return orphanedManagedProcess{PID: e.PID, ServiceName: socatProcessName(atoi(m[2]), pr), Kind: "socat", Port: atoi(m[2]), Protocol: pr}, true
 			}
@@ -346,6 +352,7 @@ func prepareGostRuntimeBeforeSync(tx *managedConfigTransaction, forceRestart boo
 			sock := filepath.Join(orphanGostAPIDir, svc+".sock")
 			adopt := !forceRestart && len(pids) == 1 && b.hadPrevious && unmarshalJSON(readBytes(b.spec.Path), &des) && unmarshalJSON(b.previous, &prev) && gostHasSock(des, sock, true) && gostHasSock(prev, sock, true)
 			if svcs, _ := des["services"].([]any); (!adopt || len(svcs) == 0 || !probeUnixJSON(sock, "", 3*time.Second, true, &live) || checkGostGlobalSyncEligible(live, des) != "") && terminateOrphanPIDs(pids, "unadoptable-gost-runtime:"+svc) > 0 {
+				closePooledUnixClientsForSocket(sock)
 				_ = os.Remove(sock)
 				cacheManagedServiceActivity(svc, false)
 			}

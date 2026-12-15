@@ -82,10 +82,20 @@ const MAX_SHA256SUMS_BYTES = 1_048_576;
 async function releaseAssetExists(tag: string, name: string, accelerator?: GithubAcceleratorConfig | null, fetchImpl: typeof fetch = fetch) {
   const { owner, repo } = githubRepoParts(REPO_URL), direct = `https://github.com/${owner}/${repo}/releases/download/${encodeURIComponent(tag)}/${encodeURIComponent(name)}`, headers = noCacheHeaders();
   for (const url of githubDownloadCandidates(direct, accelerator)) {
+    let headStatus = 0;
     try {
-      let res = await fetchImpl(`${url}?_=${Date.now()}`, { cache: "no-store", method: "HEAD", redirect: "follow", headers, signal: AbortSignal.timeout(4_500) });
-      if (res.status === 405) { await cancelBody(res); res = await fetchImpl(`${url}?_=${Date.now()}`, { cache: "no-store", method: "GET", redirect: "follow", headers: { ...headers, Range: "bytes=0-0" }, signal: AbortSignal.timeout(4_500) }); }
-      const ok = res.ok; await cancelBody(res); if (ok) return true;
+      const res = await fetchImpl(url, { cache: "no-store", method: "HEAD", redirect: "follow", headers, signal: AbortSignal.timeout(12_000) });
+      headStatus = res.status;
+      const ok = res.ok;
+      await cancelBody(res);
+      if (ok) return true;
+      if (headStatus === 404) continue;
+    } catch {}
+    try {
+      const res = await fetchImpl(url, { cache: "no-store", method: "GET", redirect: "follow", headers: { ...headers, Range: "bytes=0-0" }, signal: AbortSignal.timeout(12_000) });
+      const ok = res.ok;
+      await cancelBody(res);
+      if (ok) return true;
     } catch {}
   }
   return false;
@@ -96,8 +106,7 @@ async function fetchReleaseSha256Sums(tag: string, accelerator?: GithubAccelerat
   const headers = noCacheHeaders();
   for (const url of githubDownloadCandidates(direct, accelerator)) {
     try {
-      const sep = url.includes("?") ? "&" : "?";
-      const res = await fetchImpl(`${url}${sep}_=${Date.now()}`, { cache: "no-store", method: "GET", redirect: "follow", headers, signal: AbortSignal.timeout(4_500) });
+      const res = await fetchImpl(url, { cache: "no-store", method: "GET", redirect: "follow", headers, signal: AbortSignal.timeout(12_000) });
       if (!res.ok) { await cancelBody(res); continue; }
       const contentLen = Number(res.headers?.get?.("content-length") || 0);
       if (Number.isFinite(contentLen) && contentLen > MAX_SHA256SUMS_BYTES) { await cancelBody(res); continue; }
@@ -122,7 +131,9 @@ export async function assertAgentReleaseAssetsReady(
   let lastRes: Response | null = null, apiErr: unknown = null, incomplete: string[] | null = null, sawRateLimit = false, sawApiErr = false, firstErr = "", all404 = true, saw404 = false;
   for (const apiBase of githubDownloadCandidates(directApiUrl, accelerator)) {
     try {
-      const res = await fetchImpl(`${apiBase}?_=${Date.now()}`, { cache: "no-store", headers: noCacheHeaders({ Accept: "application/vnd.github+json" }), signal: AbortSignal.timeout(4_500) });
+      const isDirectApi = apiBase === directApiUrl;
+      const reqUrl = isDirectApi ? `${apiBase}?_=${Date.now()}` : apiBase;
+      const res = await fetchImpl(reqUrl, { cache: "no-store", headers: noCacheHeaders({ Accept: "application/vnd.github+json" }), signal: AbortSignal.timeout(10_000) });
       lastRes = res;
       if (res.ok) {
         try {
@@ -165,11 +176,13 @@ export async function assertAgentReleaseAssetsReady(
     const sumsText = await fetchReleaseSha256Sums(tag, accelerator, null, fetchImpl);
     if (sumsText === null) {
       missingByUrl.push(AGENT_RELEASE_CHECKSUM_ASSET);
-      for (const name of AGENT_ASSET_NAMES) if (!await releaseAssetExists(tag, name, accelerator, fetchImpl)) missingByUrl.push(name);
+      const existsList = await Promise.all(AGENT_ASSET_NAMES.map((name) => releaseAssetExists(tag, name, accelerator, fetchImpl)));
+      AGENT_ASSET_NAMES.forEach((name, idx) => { if (!existsList[idx]) missingByUrl.push(name); });
     } else {
       for (const name of missingRequiredChecksumEntries(sumsText)) missingByUrl.push(`${AGENT_RELEASE_CHECKSUM_ASSET}:${name}`);
       const requiredAssets = resolveRequiredReleaseAssets(sumsText).filter((n) => n !== AGENT_RELEASE_CHECKSUM_ASSET);
-      for (const name of requiredAssets) if (!await releaseAssetExists(tag, name, accelerator, fetchImpl)) missingByUrl.push(name);
+      const existsList = await Promise.all(requiredAssets.map((name) => releaseAssetExists(tag, name, accelerator, fetchImpl)));
+      requiredAssets.forEach((name, idx) => { if (!existsList[idx]) missingByUrl.push(name); });
     }
     if (!missingByUrl.length) return;
     if (incomplete) throw new Error(`Agent v${normAgent} 所需的 Release ${tag} 资产还未构建完成，请稍后再试：${incomplete.join(", ")}`);

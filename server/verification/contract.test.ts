@@ -261,6 +261,31 @@ test("release assets readiness aligns with SHA256SUMS for modern and legacy rele
       }),
     /justforward-dataplane-linux-amd64/,
   );
+
+  // 5. Accelerator fallback must NOT append ?_= query strings to /releases/download/ URLs and must fall back from HEAD 403 to GET Range.
+  const seenUrls: string[] = [];
+  let rangeGets = 0;
+  await assertAgentReleaseAssetsReady("0.1.0", "0.1.0", {
+    accelerator: { enabled: true, url: "https://mirror.example.com" },
+    fetchImpl: (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      seenUrls.push(url);
+      if (url.includes("api.github.com")) return new Response("blocked", { status: 403 });
+      if (url.startsWith("https://mirror.example.com/https://github.com/")) {
+        assert.equal(url.includes("?_="), false, `accelerated release URL must not append cache-busting query string: ${url}`);
+        if (url.endsWith("/SHA256SUMS")) return new Response(modernSums, { status: 200 });
+        if ((init?.method || "GET") === "HEAD") return new Response("head forbidden", { status: 403 });
+        const hdrs = new Headers(init?.headers);
+        if (hdrs.get("range") === "bytes=0-0") {
+          rangeGets += 1;
+          return new Response("x", { status: 206 });
+        }
+      }
+      return new Response("", { status: 404 });
+    }) as typeof fetch,
+  });
+  assert.ok(rangeGets >= 8, `expected Range GET fallback for all 8 assets when mirror rejects HEAD with 403, got ${rangeGets}`);
+  assert.ok(seenUrls.some((u) => u === "https://mirror.example.com/https://github.com/retvyn/JustForward/releases/download/v0.1.0/SHA256SUMS"));
 });
 
 test("runtime boundary hardening: Zod env ports, Express agent payload schemas, request-ID ALS & Prometheus metrics", () => {

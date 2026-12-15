@@ -265,7 +265,17 @@ test("forwardGroup & forwardTypes: chain order immutability, failover active pri
 test("githubAccelerator: URL normalization, fallback candidates, Docker candidates & shell-injection safety", () => {
   assert.equal(normalizeGithubAcceleratorUrl("https://mirror.example.com///"), "https://mirror.example.com");
   assert.equal(normalizeGithubAcceleratorUrl("https://mirror.example.com/prefix/"), "https://mirror.example.com/prefix");
-  for (const bad of ["", "ftp://mirror.example.com", "javascript:alert(1)", "https://mirror.example.com?a=1", "https://mirror.example.com#frag", "https://u:p@mirror.example.com", "https://mirror.example.com/a b"]) {
+  for (const bad of [
+    "",
+    "ftp://mirror.example.com",
+    "javascript:alert(1)",
+    "https://mirror.example.com?a=1",
+    "https://mirror.example.com#frag",
+    "https://u:p@mirror.example.com",
+    "https://mirror.example.com/a b",
+    "https://mirror.example.com/https://github.com/retvyn/JustForward",
+    "https://mirror.example.com/http://github.com",
+  ]) {
     assert.equal(normalizeGithubAcceleratorUrl(bad), "", `must reject accelerator: ${bad}`);
   }
   assert.equal(isGithubDownloadUrl(AGENT_INSTALLER_RAW_URL), true);

@@ -15,6 +15,7 @@ export type EffectiveGithubAccelerator = {
 export const DEFAULT_GITHUB_REPO_SLUG = "retvyn/JustForward";
 export const GITHUB_REPO_URL = "https://github.com/retvyn/JustForward";
 export const GHCR_DOCKER_IMAGE = "ghcr.io/retvyn/justforward";
+export const PANEL_OVERLAY_ASSET_NAME = "justforward-panel-overlay.tar.gz";
 export const AGENT_INSTALLER_RAW_URL =
   "https://raw.githubusercontent.com/retvyn/JustForward/main/scripts/install-agent.sh";
 
@@ -25,6 +26,7 @@ export function normalizeGithubAcceleratorUrl(value: unknown): string {
     const parsed = new URL(url);
     if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || !parsed.hostname) return "";
     if (parsed.username || parsed.password || parsed.search || parsed.hash) return "";
+    if (/\/https?:\/?/i.test(parsed.pathname)) return "";
     return url;
   } catch {
     return "";

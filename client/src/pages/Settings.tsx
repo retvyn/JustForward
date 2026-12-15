@@ -166,6 +166,9 @@ function SystemInfoSection() {
   const saveGithubAcceleratorUrl = () => {
     const raw = accelUrlInput.trim();
     if (raw && !/^https?:\/\//i.test(raw)) return void toast.error(translateText("GitHub 加速地址必须以 http:// 或 https:// 开头"));
+    if (raw && /\/https?:\/?/i.test(raw.replace(/^https?:\/\//i, ""))) {
+      return void toast.error(translateText("GitHub 加速地址请填写加速站根地址（例如 https://mirror.example.com），不要附带完整 GitHub 链接"));
+    }
     const normalized = raw ? normalizeGithubAcceleratorUrl(raw) : "";
     if (raw && !normalized) return void toast.error(translateText("GitHub 加速地址必须是 HTTP(S) 基础地址，且不能包含查询参数或锚点"));
     saveKey("githubAccelerator", { githubAccelerator: { url: normalized } });
@@ -284,7 +287,27 @@ function SystemInfoSection() {
           <div className="grid gap-3 sm:grid-cols-2">
             <div className="flex items-center justify-between gap-3 rounded-lg border border-kumo-hairline bg-kumo-recessed p-3">
               <p className="min-w-0 text-sm font-medium">{translateText("启用 GitHub 加速地址")}</p>
-              <OptimisticSwitch className="shrink-0" aria-label={translateText("启用 GitHub 加速地址")} checked={accelEnabled} onCheckedChangeAsync={(c) => switchMut.mutateAsync({ githubAccelerator: { enabled: c } })} onToggleSuccess={(c) => { setAccelEnabled(c); invalidate(); void utils.system.upgradeStatus.invalidate(); void utils.hosts.getInstallCommand.invalidate(); toast.success(translateText("面板设置已保存")); }} onToggleError={(e) => toast.error(e instanceof Error ? e.message : translateText("保存失败"))} />
+              <OptimisticSwitch
+                className="shrink-0"
+                aria-label={translateText("启用 GitHub 加速地址")}
+                checked={accelEnabled}
+                onCheckedChangeAsync={async (c) => {
+                  const raw = accelUrlInput.trim();
+                  const savedUrl = String(settings?.githubAccelerator?.url || "");
+                  if (c && raw && raw !== savedUrl) {
+                    if (!/^https?:\/\//i.test(raw)) throw new Error(translateText("GitHub 加速地址必须以 http:// 或 https:// 开头"));
+                    if (/\/https?:\/?/i.test(raw.replace(/^https?:\/\//i, ""))) {
+                      throw new Error(translateText("GitHub 加速地址请填写加速站根地址（例如 https://mirror.example.com），不要附带完整 GitHub 链接"));
+                    }
+                    const normalized = normalizeGithubAcceleratorUrl(raw);
+                    if (!normalized) throw new Error(translateText("GitHub 加速地址必须是 HTTP(S) 基础地址，且不能包含查询参数或锚点"));
+                    return switchMut.mutateAsync({ githubAccelerator: { enabled: true, url: normalized } });
+                  }
+                  return switchMut.mutateAsync({ githubAccelerator: { enabled: c } });
+                }}
+                onToggleSuccess={(c) => { setAccelEnabled(c); invalidate(); void utils.system.upgradeStatus.invalidate(); void utils.hosts.getInstallCommand.invalidate(); toast.success(translateText("面板设置已保存")); }}
+                onToggleError={(e) => toast.error(e instanceof Error ? e.message : translateText("保存失败"))}
+              />
             </div>
             <div className="flex items-center justify-between gap-3 rounded-lg border border-kumo-hairline bg-kumo-recessed p-3">
               <p className="min-w-0 text-sm font-medium">{translateText("面板更新使用加速站")}</p>
@@ -298,6 +321,9 @@ function SystemInfoSection() {
               <Button onClick={saveGithubAcceleratorUrl} disabled={savingKey === "githubAccelerator" && updateMut.isPending}>{translateText("保存")}</Button>
             </div>
             <p className="text-xs text-muted-foreground">{translateText("格式示例：https://mirror.example.com。未填写或未开启对应开关时使用直连 GitHub。")}</p>
+            {!accelEnabled && accelUrlInput.trim() && (
+              <p className="text-xs text-amber-600 dark:text-amber-400">{translateText("当前尚未开启「启用 GitHub 加速地址」开关，开启后加速地址才会生效。")}</p>
+            )}
           </div>
         </CardContent>
       </Card>

@@ -148,6 +148,41 @@ jobs:
           JUSTFORWARD_LOG_DIR: ${{ runner.temp }}/justforward-test-logs
         run: pnpm test
 
+      - name: Package panel self-upgrade overlay bundle
+        shell: bash
+        env:
+          JUSTFORWARD_VERSION: ${{ needs.version.outputs.version_no_v }}
+          JUSTFORWARD_AGENT_VERSION: ${{ needs.version.outputs.version_no_v }}
+        run: |
+          set -euo pipefail
+          stage_dir="${RUNNER_TEMP}/jf-panel-overlay"
+          rm -rf "$stage_dir"
+          mkdir -p "$stage_dir/app/dist" "$stage_dir/app/client" dist/panel
+          cp -R dist/. "$stage_dir/app/dist/"
+          rm -rf "$stage_dir/app/dist/panel" "$stage_dir/app/dist/agent" "$stage_dir/app/dist/"*.map
+          cp -R client/dist "$stage_dir/app/client/dist"
+          rm -rf "$stage_dir/app/client/dist/.vite"
+          cp LICENSE package.json "$stage_dir/app/"
+          node -e '
+            const fs = require("node:fs");
+            fs.writeFileSync(process.argv[1], JSON.stringify({
+              version: process.env.JUSTFORWARD_VERSION,
+              agentVersion: process.env.JUSTFORWARD_AGENT_VERSION,
+            }, null, 2) + "\n", "utf8");
+          ' "$stage_dir/app/.justforward-overlay.json"
+          tar -czf dist/panel/justforward-panel-overlay.tar.gz -C "$stage_dir" app
+          test -s dist/panel/justforward-panel-overlay.tar.gz
+          ls -lh dist/panel/justforward-panel-overlay.tar.gz
+          rm -rf "$stage_dir"
+
+      - name: Upload panel overlay artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: justforward-panel-overlay
+          path: dist/panel/justforward-panel-overlay.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
   build-agent:
     needs: version
     runs-on: ubuntu-latest
@@ -458,6 +493,12 @@ jobs:
           name: justforward-agent-binaries
           path: dist/agent
 
+      - name: Download panel overlay bundle
+        uses: actions/download-artifact@v8
+        with:
+          name: justforward-panel-overlay
+          path: dist/panel
+
       - name: Verify and publish GitHub Release
         shell: bash
         env:
@@ -489,6 +530,15 @@ jobs:
             chmod 755 "$bin_file"
           done
 
+          if [ ! -s "dist/panel/justforward-panel-overlay.tar.gz" ]; then
+            echo "::error::Missing or empty panel overlay bundle: dist/panel/justforward-panel-overlay.tar.gz"
+            exit 1
+          fi
+          cp dist/panel/justforward-panel-overlay.tar.gz dist/agent/justforward-panel-overlay.tar.gz
+          if ! grep -Eq '(^|[[:space:]])\*?justforward-panel-overlay\.tar\.gz$' dist/agent/SHA256SUMS; then
+            (cd dist/agent && sha256sum justforward-panel-overlay.tar.gz) >> dist/agent/SHA256SUMS
+          fi
+
           (
             cd dist/agent
             sha256sum -c SHA256SUMS
@@ -504,6 +554,7 @@ jobs:
             "dist/agent/gost-arm64"
             "dist/agent/realm-amd64"
             "dist/agent/realm-arm64"
+            "dist/agent/justforward-panel-overlay.tar.gz"
             "dist/SHA256SUMS"
           )
 
@@ -607,6 +658,7 @@ jobs:
             "",
             "### 发布产物",
             `- 面板镜像（\`linux/amd64\` / \`linux/arm64\`）：\`${imageName}:${releaseVersion}\``,
+            "- 面板自升级包：`justforward-panel-overlay.tar.gz`",
             "- 节点程序：`justforward-agent-linux-amd64`、`justforward-agent-linux-arm64`、`justforward-dataplane-linux-amd64`、`justforward-dataplane-linux-arm64`、`gost-amd64`、`gost-arm64`、`realm-amd64`、`realm-arm64`、`SHA256SUMS`",
           );
           fs.writeFileSync(notesFile, `${lines.join("\n")}\n`, "utf8");

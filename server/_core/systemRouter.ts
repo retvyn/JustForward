@@ -14,7 +14,7 @@ import { AUTH_CAPTCHA_PROVIDERS } from "../../shared/authCaptcha";
 import { FORWARD_TYPES, TUNNEL_PROTOCOLS, normalizeForwardProtocolSettings } from "../../shared/forwardTypes";
 import { isValidBrandLogoValue } from "../../shared/avatar";
 import { AGENT_VERSION, APP_VERSION, isReleaseSemver } from "../../shared/versions";
-import { buildDockerComposePanelCommand, dockerImageCandidatesForVersion, effectiveGithubAccelerator, GITHUB_REPO_URL, githubDownloadCandidates, normalizeGithubAcceleratorUrl, panelUpdateGithubAccelerator, type GithubAcceleratorConfig } from "../../shared/githubAccelerator";
+import { buildDockerComposePanelCommand, dockerImageCandidatesForVersion, effectiveGithubAccelerator, GITHUB_REPO_URL, githubDownloadCandidates, normalizeGithubAcceleratorUrl, PANEL_OVERLAY_ASSET_NAME, panelUpdateGithubAccelerator, type GithubAcceleratorConfig } from "../../shared/githubAccelerator";
 import { compareVersions, normalizeVersion } from "../agentRouteUtils";
 import { clearPanelLogs, formatPanelLogsForExport, getPanelLogPage } from "./panelLogger";
 import { createPanelBackupEnvelope, decryptMigrationSnapshotBackup, exportMigrationSnapshot, getPanelDataSummary, importMigrationSnapshot, pruneMigrationSnapshotForPanelBackup, summarizeMigrationSnapshot } from "../migration";
@@ -30,7 +30,7 @@ import { clearAllHostOccupiedPorts } from "../hostOccupiedPorts";
 import { invalidateAgentAuthTokenCandidates } from "../repositories/tokenRepository";
 import { canManageListenPorts, getActiveDedicatedBackendPort, getBackendPortManagement, getPublicBackendPort, getPublicWebPort, getWebPortManagement, isDockerRuntime, syncBackendListener } from "../backendListener";
 import { withKeyedTaskLock } from "../keyedTaskLock";
-import { canRunDockerSelfUpgrade, installDockerPanelOverlayFromRegistry } from "../dockerSelfUpgrade";
+import { canRunDockerSelfUpgrade, installDockerPanelOverlayFromRegistry, parseSha256SumsAssetHash } from "../dockerSelfUpgrade";
 import { defaultSqlitePath, type DatabaseConfig } from "../dbRuntime";
 import { getDatabaseSwitchJob, getDatabaseSwitchStatus, startDatabaseSwitch, testDatabaseSwitchTarget } from "../databaseSwitch";
 
@@ -83,15 +83,16 @@ export const readGithubAccelerator = async () => effectiveGithubAcceleratorFromR
 export const readPanelUpdateAccelerator = async () => panelUpdateGithubAccelerator(githubAcceleratorSettingsFromRecord(await db.getAllSettings()));
 
 async function fetchNoCache(url: string, opts?: { timeoutMs?: number; accept?: string; appendNoCache?: boolean }) {
-  const res = await fetch(opts?.appendNoCache === false ? url : `${url}${url.includes("?") ? "&" : "?"}_=${Date.now()}`, { cache: "no-store", signal: AbortSignal.timeout(opts?.timeoutMs ?? 5_000), headers: noCacheHeaders(opts?.accept ? { Accept: opts.accept } : undefined) });
+  const res = await fetch(opts?.appendNoCache === false ? url : `${url}${url.includes("?") ? "&" : "?"}_=${Date.now()}`, { cache: "no-store", signal: AbortSignal.timeout(opts?.timeoutMs ?? 10_000), headers: noCacheHeaders(opts?.accept ? { Accept: opts.accept } : undefined) });
   if (!res.ok) throw new Error(`HTTP 请求失败：${res.status} ${res.statusText}`);
   return res;
 }
 async function fetchGithubJson<T>(url: string, accelerator?: GithubAcceleratorConfig | null, accept = "application/vnd.github+json"): Promise<T> {
   let lastError: unknown = null;
   for (const candidate of githubDownloadCandidates(url, accelerator)) {
+    const isDirect = candidate === url;
     try {
-      return await fetchNoCache(candidate, { timeoutMs: 4_500, accept }).then((r) => r.json() as Promise<T>);
+      return await fetchNoCache(candidate, { timeoutMs: 10_000, accept, appendNoCache: isDirect }).then((r) => r.json() as Promise<T>);
     } catch (err) {
       lastError = err;
     }
@@ -104,7 +105,7 @@ async function fetchGithubWebRelease(repoUrl: string, accelerator?: GithubAccele
   let lastError: unknown = null;
   for (const candidate of githubDownloadCandidates(`${base}/releases/latest`, accelerator)) {
     try {
-      const res = await fetch(candidate, { redirect: "manual", cache: "no-store", signal: AbortSignal.timeout(5_000), headers: noCacheHeaders({ Accept: "text/html,application/xhtml+xml" }) });
+      const res = await fetch(candidate, { redirect: "manual", cache: "no-store", signal: AbortSignal.timeout(10_000), headers: noCacheHeaders({ Accept: "text/html,application/xhtml+xml" }) });
       const directTag = tagFromUrl(res.headers.get("location")) || (res.ok ? tagFromUrl(res.url) : "");
       if (isReleaseSemver(directTag)) { cancelBody(res); return mk(directTag); }
       if (res.ok) {
@@ -117,7 +118,7 @@ async function fetchGithubWebRelease(repoUrl: string, accelerator?: GithubAccele
   }
   for (const candidate of githubDownloadCandidates(`${base}/releases.atom`, accelerator)) {
     try {
-      const xml = await (await fetchNoCache(candidate, { accept: "application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.8", appendNoCache: false })).text();
+      const xml = await (await fetchNoCache(candidate, { timeoutMs: 10_000, accept: "application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.8", appendNoCache: false })).text();
       if (!/<entry\b/i.test(xml)) throw new Error("返回内容格式不正确");
       let firstPre: GithubReleaseInfo | null = null;
       for (const m of xml.matchAll(/<entry\b[^>]*>([\s\S]*?)<\/entry>/gi)) {
@@ -141,18 +142,33 @@ async function fetchReleaseAgentVersion(panelVersion: string, accelerator?: Gith
     let headStatus = 0;
     for (const [method, extra] of [["HEAD", undefined], ["GET", { Range: "bytes=0-0" }]] as const) {
       if (method === "GET" && headStatus === 404) break;
-      try { const r = await fetch(url, { method, redirect: "manual", cache: "no-store", signal: AbortSignal.timeout(4_000), headers: noCacheHeaders(extra) }); if (method === "HEAD") headStatus = r.status; cancelBody(r); if (r.status === 200 || r.status === 206 || r.status === 302) return norm; } catch {}
+      try { const r = await fetch(url, { method, redirect: "manual", cache: "no-store", signal: AbortSignal.timeout(10_000), headers: noCacheHeaders(extra) }); if (method === "HEAD") headStatus = r.status; cancelBody(r); if (r.status === 200 || r.status === 206 || r.status === 302) return norm; } catch {}
     }
   }
   return "";
+}
+async function hasGithubReleasePanelOverlay(version: string, accelerator?: GithubAcceleratorConfig | null): Promise<boolean> {
+  const norm = normalizeVersion(version);
+  if (!isReleaseSemver(norm)) return false;
+  const direct = `${REPO_URL}/releases/download/${encodeURIComponent(`v${norm}`)}/SHA256SUMS`;
+  for (const candidate of githubDownloadCandidates(direct, accelerator)) {
+    try {
+      const res = await fetch(candidate, { cache: "no-store", redirect: "follow", signal: AbortSignal.timeout(10_000), headers: noCacheHeaders() });
+      if (!res.ok) { cancelBody(res); continue; }
+      const text = await res.text();
+      if (parseSha256SumsAssetHash(text, PANEL_OVERLAY_ASSET_NAME)) return true;
+    } catch {}
+  }
+  return false;
 }
 export function dockerImageReferenceForVersion(version: string) {
   const clean = (String(process.env.JUSTFORWARD_IMAGE || "").trim() || DEFAULT_DOCKER_IMAGE).replace(/^https?:\/\//i, "").trim().split("@")[0], colon = clean.lastIndexOf(":");
   return `${colon > clean.lastIndexOf("/") ? clean.slice(0, colon) : clean}:v${normalizeVersion(version)}`;
 }
-async function fetchRegistryJson<T>(url: string, accept: string, scope: string): Promise<T> {
-  const headers = noCacheHeaders({ Accept: accept }), opts = (h: Record<string, string>) => ({ cache: "no-store" as const, signal: AbortSignal.timeout(6_000), headers: h });
-  let res = await fetch(url, opts(headers));
+async function fetchRegistryJson<T>(url: string, accept: string, scope: string, accelerator?: GithubAcceleratorConfig | null): Promise<T> {
+  const headers = noCacheHeaders({ Accept: accept }), opts = (h: Record<string, string>, redirect: RequestRedirect = "manual") => ({ cache: "no-store" as const, redirect, signal: AbortSignal.timeout(15_000), headers: h });
+  let authHeader: string | undefined;
+  let res = await fetch(url, opts(headers, "manual"));
   if (res.status === 401) {
     const auth = res.headers.get("www-authenticate"), p: Record<string, string> = {};
     if (auth && /^Bearer\s+/i.test(auth)) for (const m of auth.matchAll(/(\w+)="([^"]*)"/g)) p[m[1]] = m[2];
@@ -161,37 +177,69 @@ async function fetchRegistryJson<T>(url: string, accept: string, scope: string):
       const tokenUrl = new URL(p.realm);
       if (p.service) tokenUrl.searchParams.set("service", p.service);
       tokenUrl.searchParams.set("scope", p.scope || scope);
-      const tRes = await fetch(tokenUrl, opts({ "User-Agent": `JustForward/${APP_VERSION}` }));
+      const tRes = await fetch(tokenUrl, opts({ "User-Agent": `JustForward/${APP_VERSION}` }, "follow"));
       if (!tRes.ok) throw new Error(`Docker 镜像令牌请求失败：${tRes.status} ${tRes.statusText}`);
       const tData = await tRes.json() as { token?: string; access_token?: string }, token = tData.token || tData.access_token;
       if (!token) throw new Error("Docker 镜像令牌为空");
-      res = await fetch(url, opts({ ...headers, Authorization: `Bearer ${token}` }));
+      authHeader = `Bearer ${token}`;
+      res = await fetch(url, opts({ ...headers, Authorization: authHeader }, "manual"));
     }
   }
-  if (!res.ok) throw new Error(`Docker 镜像信息请求失败：${res.status} ${res.statusText}`);
+  if (res.status >= 300 && res.status < 400) {
+    const loc = res.headers.get("location");
+    cancelBody(res);
+    if (loc) {
+      const prevParsed = new URL(url);
+      const nextParsed = new URL(loc, url);
+      if (prevParsed.protocol === "https:" && nextParsed.protocol !== "https:") throw new Error(`拒绝从 HTTPS 降级跳转至 ${nextParsed.protocol}`);
+      const nextUrl = nextParsed.toString();
+      const sameOrigin = nextParsed.origin === prevParsed.origin;
+      const redirHeaders = sameOrigin && authHeader ? { ...headers, Authorization: authHeader } : headers;
+      const candidates = sameOrigin ? [nextUrl] : githubDownloadCandidates(nextUrl, accelerator);
+      let lastErr: unknown = null;
+      for (const cand of candidates) {
+        try {
+          const r = await fetch(cand, opts(redirHeaders, "follow"));
+          if (!r.ok) { cancelBody(r); lastErr = new Error(`Docker 镜像信息请求失败：${r.status} ${r.statusText}`); continue; }
+          return await r.json() as T;
+        } catch (err) { lastErr = err; }
+      }
+      throw lastErr instanceof Error ? lastErr : new Error("Docker 镜像跳转信息请求失败");
+    }
+  }
+  if (!res.ok) { cancelBody(res); throw new Error(`Docker 镜像信息请求失败：${res.status} ${res.statusText}`); }
   return res.json() as Promise<T>;
 }
-async function probeDockerImages(expectedVersion: string) {
+async function probeDockerImages(expectedVersion: string, accelerator?: GithubAcceleratorConfig | null) {
   const expected = normalizeVersion(expectedVersion), manifestAccept = "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json";
+  const candidates = dockerImageCandidatesForVersion(expected, process.env.JUSTFORWARD_IMAGE);
+  const usesDefaultGhcr = candidates.some((ref) => ref.toLowerCase().startsWith("ghcr.io/"));
+  const effAccel = effectiveGithubAccelerator(accelerator);
+  if (usesDefaultGhcr && effAccel.enabled && await hasGithubReleasePanelOverlay(expected, effAccel)) {
+    return { ready: true as const, artifactVersion: `v${expected}`, expected };
+  }
   let lastMismatch: { imageRef: string; artifactVersion: string | null } | null = null, lastError: any = null;
-  for (const imageRef of dockerImageCandidatesForVersion(expected, process.env.JUSTFORWARD_IMAGE)) {
+  for (const imageRef of candidates) {
     try {
       const val = imageRef.replace(/^https?:\/\//i, "").split("@")[0], slash = val.indexOf("/"), registry = slash > 0 ? val.slice(0, slash) : "ghcr.io", rest = slash > 0 ? val.slice(slash + 1) : val;
       const colon = rest.lastIndexOf(":"), hasTag = colon > rest.lastIndexOf("/"), repo = hasTag ? rest.slice(0, colon) : rest, tag = hasTag ? rest.slice(colon + 1) : "latest";
       const scope = `repository:${repo}:pull`, base = `https://${registry}/v2/${repo}`;
-      let manifest = await fetchRegistryJson<any>(`${base}/manifests/${encodeURIComponent(tag)}`, manifestAccept, scope);
+      let manifest = await fetchRegistryJson<any>(`${base}/manifests/${encodeURIComponent(tag)}`, manifestAccept, scope, effAccel);
       if (Array.isArray(manifest.manifests)) {
         const pick = manifest.manifests.find((i: any) => i?.platform?.os === "linux" && i?.platform?.architecture === "amd64") || manifest.manifests.find((i: any) => i?.platform?.os === "linux") || manifest.manifests[0];
         if (!pick?.digest) throw new Error("Docker manifest list 中未找到可用镜像 digest");
-        manifest = await fetchRegistryJson<any>(`${base}/manifests/${pick.digest}`, manifestAccept, scope);
+        manifest = await fetchRegistryJson<any>(`${base}/manifests/${pick.digest}`, manifestAccept, scope, effAccel);
       }
       if (!manifest?.config?.digest) throw new Error("Docker 镜像配置 digest 为空");
-      const cfg = await fetchRegistryJson<any>(`${base}/blobs/${manifest.config.digest}`, "application/vnd.oci.image.config.v1+json, application/vnd.docker.container.image.v1+json, application/json", scope);
+      const cfg = await fetchRegistryJson<any>(`${base}/blobs/${manifest.config.digest}`, "application/vnd.oci.image.config.v1+json, application/vnd.docker.container.image.v1+json, application/json", scope, effAccel);
       const labels = cfg?.config?.Labels || cfg?.container_config?.Labels || {}, envVer = (Array.isArray(cfg?.config?.Env) ? cfg.config.Env as string[] : []).find((i) => i.startsWith("JUSTFORWARD_IMAGE_VERSION="))?.split("=").slice(1).join("=");
       const ver = normalizeVersion(labels["org.opencontainers.image.version"] || labels["org.justforward.version"] || labels["io.justforward.version"] || envVer || "") || null, artifactVersion = ver ? `v${ver}` : null;
       if (ver && compareVersions(ver, expected) >= 0) return { ready: true as const, artifactVersion, expected };
       lastMismatch ??= { imageRef, artifactVersion };
     } catch (error: any) { lastError = error; }
+  }
+  if (usesDefaultGhcr && !effAccel.enabled && await hasGithubReleasePanelOverlay(expected, effAccel)) {
+    return { ready: true as const, artifactVersion: `v${expected}`, expected };
   }
   return { ready: false as const, expected, lastMismatch, lastError };
 }
@@ -224,7 +272,7 @@ async function fetchLatestUpdateInfo(): Promise<UpdateInfo> {
       } catch {}
     }
     if (!out.latestVersion || !out.hasUpdate) return { ...out, deployable: out.hasUpdate || undefined };
-    const probe = await probeDockerImages(out.latestVersion);
+    const probe = await probeDockerImages(out.latestVersion, accelerator);
     return probe.ready ? { ...out, deployable: true, artifactVersion: probe.artifactVersion, pendingReason: null }
       : { ...out, deployable: false, artifactVersion: probe.lastMismatch?.artifactVersion ?? null, pendingReason: formatImagePending(probe, "check") };
   };
@@ -262,7 +310,7 @@ export async function checkPanelUpdateTask(force = false): Promise<UpdateInfo> {
 const appendUpgradeLog = (line: string) => { const t = line.trimEnd(); if (!t) return; upgradeJob.logs.push(t); if (upgradeJob.logs.length > 300) upgradeJob.logs = upgradeJob.logs.slice(-300); };
 const failUpgrade = (error: string, logLine: string) => {
   upgradeJob.status = "error"; upgradeJob.error = error; upgradeJob.finishedAt = new Date().toISOString();
-  appendUpgradeLog(logLine); appendUpgradeLog("[JustForward] Automatic upgrade failed. Run the Docker Compose upgrade command in your deployment directory:"); appendUpgradeLog(`[JustForward] ${buildDockerComposePanelCommand()}`);
+  appendUpgradeLog(logLine); appendUpgradeLog("[JustForward] Automatic upgrade failed. Run the Docker Compose upgrade command in your deployment directory:"); appendUpgradeLog(`[JustForward] ${buildDockerComposePanelCommand({ targetVersion: upgradeJob.targetVersion })}`);
 };
 export function normalizeUpgradeCommand(command: string) {
   const t = command.trim();
@@ -287,17 +335,17 @@ export async function startPanelUpgradeTask(targetVersionInput?: string | null):
       return { success: false, targetVersion, pendingReason: reason };
     };
     if (update.latestVersion && isReleaseSemver(APP_VERSION) && compareVersions(update.latestVersion, APP_VERSION) > 0 && !update.hasUpdate) return waitAssets(update.pendingReason || "新版本发布资产尚未构建完成，请稍后重试。");
-    const probe = await probeDockerImages(targetVersion);
-    if (!probe.ready) return waitAssets(formatImagePending(probe, "upgrade"));
     const accelerator = await readPanelUpdateAccelerator();
-    console.info(`[Upgrade] Starting panel upgrade current=v${APP_VERSION} target=${targetVersion} mode=${useDocker ? "docker-overlay" : "command"}`);
+    const probe = await probeDockerImages(targetVersion, accelerator);
+    if (!probe.ready) return waitAssets(formatImagePending(probe, "upgrade"));
+    console.info(`[Upgrade] Starting panel upgrade current=v${APP_VERSION} target=${targetVersion} mode=${useDocker ? "docker-overlay" : "command"} accelerator=${accelerator.enabled}`);
     upgradeJob = { status: "running", mode: "upgrade", startedAt: new Date().toISOString(), finishedAt: null, targetVersion, error: null, logs: [`[JustForward] Current version v${APP_VERSION}`, `[JustForward] Selected upgrade target ${targetVersion}`, `[JustForward] Starting panel upgrade to ${targetVersion}`] };
     if (useDocker) {
       const candidates = dockerImageCandidatesForVersion(targetVersion, process.env.JUSTFORWARD_IMAGE);
       void (async () => {
         let lastErr: unknown = null;
         for (let i = 0; i < candidates.length; i++) {
-          try { await installDockerPanelOverlayFromRegistry({ targetVersion, imageRef: candidates[i], onLog: appendUpgradeLog }); lastErr = null; break; }
+          try { await installDockerPanelOverlayFromRegistry({ targetVersion, imageRef: candidates[i], repoUrl: REPO_URL, accelerator, onLog: appendUpgradeLog }); lastErr = null; break; }
           catch (err) { lastErr = err; if (i + 1 < candidates.length) appendUpgradeLog(`[JustForward] Pull from ${candidates[i]} failed (${errMsg(err)}); falling back to ${candidates[i + 1]}`); }
         }
         if (lastErr) throw lastErr;
@@ -394,6 +442,9 @@ export const systemRouter = router({
       if (input.githubAccelerator.enabled !== undefined) next.githubAcceleratorEnabled = input.githubAccelerator.enabled ? "true" : "false";
       if (input.githubAccelerator.url !== undefined) {
         const rawUrl = input.githubAccelerator.url.trim(), normalizedUrl = normalizeGithubAcceleratorUrl(rawUrl);
+        if (rawUrl && /\/https?:\/?/i.test(rawUrl.replace(/^https?:\/\//i, ""))) {
+          throw new Error("GitHub 加速地址请填写加速站根地址（例如 https://mirror.example.com），不要附带完整 GitHub 链接");
+        }
         if (rawUrl && !normalizedUrl) throw new Error("GitHub 加速地址必须是 HTTP(S) 基础地址，且不能包含查询参数或锚点");
         next.githubAcceleratorUrl = normalizedUrl || null;
       }

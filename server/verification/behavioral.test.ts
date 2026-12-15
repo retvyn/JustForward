@@ -4,6 +4,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import http from "node:http";
+import crypto from "node:crypto";
+import zlib from "node:zlib";
 import { execFileSync } from "node:child_process";
 import * as db from "../db";
 import { closeDatabase, connectDatabase, executeRaw, insertAndGetId, nowDate, queryRaw } from "../dbRuntime";
@@ -14,6 +16,7 @@ import { agentTokenFingerprint, decryptPayload, encryptPayload, resetAgentCrypto
 import { resetAgentAuthChallengesForTests } from "../agentAuthChallenge";
 import { getHeartbeatFastPathStats, resetHeartbeatFastPathStats } from "../agentHeartbeatRoute";
 import { generateInstallScript } from "../agentInstallScripts";
+import { installDockerPanelOverlayFromRegistry } from "../dockerSelfUpgrade";
 import { AGENT_UPGRADE_REQUEST_TTL_MS, AgentUpgradeRolloutManager, planAgentUpgradeWaves } from "../agentUpgradeRollout";
 import { effectiveGithubAcceleratorFromRecord, githubAcceleratorSettingsFromRecord } from "../_core/systemRouter";
 import { buildLinkSpeedPlan } from "../linkSpeedPlan";
@@ -873,5 +876,242 @@ test("behavioral: canary rollout waits for verified target version, halts & clea
     ENV.databaseType = prevDbType;
     ENV.databaseConfigPath = prevDbCfg;
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+function buildOverlayTarGz(entries: Array<{ name: string; content: string }>): Buffer {
+  const blocks: Buffer[] = [];
+  for (const e of entries) {
+    const hdr = Buffer.alloc(512, 0);
+    const data = Buffer.from(e.content, "utf8");
+    hdr.write(e.name, 0, Math.min(100, Buffer.byteLength(e.name)), "utf8");
+    hdr.write("0000644\0", 100, 8, "ascii");
+    hdr.write("0000000\0", 108, 8, "ascii");
+    hdr.write("0000000\0", 116, 8, "ascii");
+    hdr.write(`${data.length.toString(8).padStart(11, "0")}\0`, 124, 12, "ascii");
+    hdr.write("00000000000\0", 136, 12, "ascii");
+    hdr.fill(0x20, 148, 156);
+    hdr.write("0", 156, 1, "ascii");
+    hdr.write("ustar\0", 257, 6, "ascii");
+    hdr.write("00", 263, 2, "ascii");
+    let sum = 0;
+    for (let i = 0; i < 512; i++) sum += hdr[i];
+    hdr.write(`${sum.toString(8).padStart(6, "0")}\0 `, 148, 8, "ascii");
+    blocks.push(hdr);
+    if (data.length > 0) {
+      blocks.push(data);
+      const rem = data.length % 512;
+      if (rem !== 0) blocks.push(Buffer.alloc(512 - rem, 0));
+    }
+  }
+  blocks.push(Buffer.alloc(1024, 0));
+  return zlib.gzipSync(Buffer.concat(blocks));
+}
+
+test("behavioral: panel overlay upgrade accelerates GitHub Release bundle, ghcr.io 307 blob redirects, strips Authorization, and resets stall timer on slow streams", async () => {
+  const makeRequiredEntries = (ver: string, includeMeta = false) => [
+    { name: "app/dist/index.js", content: `console.log("panel-${ver}");` },
+    { name: "app/dist/reset-admin-password.js", content: "console.log('reset');" },
+    { name: "app/dist/migrate-legacy.js", content: "console.log('migrate');" },
+    { name: "app/client/dist/index.html", content: `<html>v${ver}</html>` },
+    { name: "app/package.json", content: `{"name":"justforward","version":"${ver}"}` },
+    ...(includeMeta ? [{ name: "app/.justforward-overlay.json", content: JSON.stringify({ version: ver, agentVersion: ver }) }] : []),
+  ];
+  const shaHex = (b: Buffer) => crypto.createHash("sha256").update(b).digest("hex");
+
+  // Case 1: GitHub Release panel overlay bundle via accelerator succeeds with zero ghcr.io requests.
+  {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "jf-panel-rel-accel-"));
+    try {
+      const bundle = buildOverlayTarGz(makeRequiredEntries("0.0.4", true));
+      const bundleHex = shaHex(bundle);
+      const sumsText = `${bundleHex}  justforward-panel-overlay.tar.gz\n`;
+      let ghcrReqs = 0, accelBundleReqs = 0, directBundleReqs = 0;
+      const state = await installDockerPanelOverlayFromRegistry({
+        targetVersion: "0.0.4",
+        imageRef: "ghcr.io/retvyn/justforward:v0.0.4",
+        runtimeRoot: tmpRoot,
+        repoUrl: "https://github.com/retvyn/JustForward",
+        accelerator: { enabled: true, url: "https://mirror.example.com" },
+        connectTimeoutMs: 500,
+        stallTimeoutMs: 500,
+        fetchImpl: (async (input: string | URL | Request) => {
+          const u = String(input);
+          if (u.includes("ghcr.io")) { ghcrReqs += 1; return new Response("blocked", { status: 502 }); }
+          if (u === "https://github.com/retvyn/JustForward/releases/download/v0.0.4/SHA256SUMS") {
+            return new Response("blocked", { status: 502 });
+          }
+          if (u === "https://mirror.example.com/https://github.com/retvyn/JustForward/releases/download/v0.0.4/SHA256SUMS") {
+            return new Response(sumsText, { status: 200 });
+          }
+          if (u === "https://mirror.example.com/https://github.com/retvyn/JustForward/releases/download/v0.0.4/justforward-panel-overlay.tar.gz") {
+            accelBundleReqs += 1;
+            return new Response(new Uint8Array(bundle), { status: 200 });
+          }
+          if (u === "https://github.com/retvyn/JustForward/releases/download/v0.0.4/justforward-panel-overlay.tar.gz") {
+            directBundleReqs += 1;
+            return new Response(new Uint8Array(bundle), { status: 200 });
+          }
+          return new Response("not found", { status: 404 });
+        }) as typeof fetch,
+      });
+      assert.equal(state.version, "0.0.4");
+      assert.equal(ghcrReqs, 0, "Release bundle fast-path must avoid ghcr.io completely");
+      assert.equal(accelBundleReqs, 1);
+      assert.equal(directBundleReqs, 0);
+      assert.equal(fs.readFileSync(path.join(state.releaseDir, "dist/index.js"), "utf8"), 'console.log("panel-0.0.4");');
+      assert.equal(fs.existsSync(path.join(state.releaseDir, ".justforward-overlay.json")), false);
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  }
+
+  // Case 2: Corrupt mirror Release bundle falls back to direct GitHub Release bundle automatically.
+  {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "jf-panel-rel-fb-"));
+    try {
+      const bundle = buildOverlayTarGz(makeRequiredEntries("0.0.5", true));
+      const sumsText = `${shaHex(bundle)}  justforward-panel-overlay.tar.gz\n`;
+      let accelReqs = 0, directReqs = 0;
+      const state = await installDockerPanelOverlayFromRegistry({
+        targetVersion: "0.0.5",
+        imageRef: "ghcr.io/retvyn/justforward:v0.0.5",
+        runtimeRoot: tmpRoot,
+        repoUrl: "https://github.com/retvyn/JustForward",
+        accelerator: { enabled: true, url: "https://mirror.example.com" },
+        connectTimeoutMs: 500,
+        stallTimeoutMs: 500,
+        fetchImpl: (async (input: string | URL | Request) => {
+          const u = String(input);
+          if (u.endsWith("/SHA256SUMS")) return new Response(sumsText, { status: 200 });
+          if (u.startsWith("https://mirror.example.com/")) {
+            accelReqs += 1;
+            return new Response("<html>mirror tampered</html>", { status: 200 });
+          }
+          if (u.endsWith("/justforward-panel-overlay.tar.gz")) {
+            directReqs += 1;
+            return new Response(new Uint8Array(bundle), { status: 200 });
+          }
+          return new Response("not found", { status: 404 });
+        }) as typeof fetch,
+      });
+      assert.equal(state.version, "0.0.5");
+      assert.equal(accelReqs, 1);
+      assert.equal(directReqs, 1);
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  }
+
+  // Case 3: OCI Registry (ghcr.io) 307 -> pkg-containers.githubusercontent.com strips Authorization,
+  // falls back from rejected mirror to direct, and succeeds on slow chunked stream > stallTimeoutMs (while genuine stall aborts).
+  {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "jf-panel-oci-307-"));
+    try {
+      const layer = buildOverlayTarGz(makeRequiredEntries("0.0.3", false));
+      const layerDigest = `sha256:${shaHex(layer)}`;
+      const cfgBuf = Buffer.from(JSON.stringify({
+        config: { Labels: { "org.opencontainers.image.version": "0.0.3" }, Env: ["JUSTFORWARD_AGENT_VERSION=0.0.3"] },
+        history: [{ created_by: "COPY --from=builder /app/dist ./dist" }],
+      }), "utf8");
+      const cfgDigest = `sha256:${shaHex(cfgBuf)}`;
+      const manifestBuf = Buffer.from(JSON.stringify({
+        config: { digest: cfgDigest },
+        layers: [{ digest: layerDigest, size: layer.length }],
+      }), "utf8");
+      const blobSignedUrl = `https://pkg-containers.githubusercontent.com/ghcr1/blobs/${layerDigest}?se=2099&sig=abc`;
+
+      let sawAuthOnRedirect = false;
+      let mirrorBlobReqs = 0;
+      let directBlobReqs = 0;
+
+      const makeSlowChunkedResponse = (buf: Buffer, chunkCount: number, gapMs: number, hangAtChunk = -1) =>
+        new Response(new ReadableStream<Uint8Array>({
+          async start(controller) {
+            const step = Math.max(1, Math.ceil(buf.length / chunkCount));
+            for (let idx = 0, off = 0; off < buf.length; idx += 1, off += step) {
+              if (idx === hangAtChunk) {
+                await new Promise((r) => setTimeout(r, gapMs * 8));
+              } else if (idx > 0) {
+                await new Promise((r) => setTimeout(r, gapMs));
+              }
+              try {
+                controller.enqueue(new Uint8Array(buf.subarray(off, Math.min(buf.length, off + step))));
+              } catch {
+                return;
+              }
+            }
+            try { controller.close(); } catch {}
+          },
+        }), { status: 200 });
+
+      const buildFetch = (hangAtChunk: number) => (async (input: string | URL | Request, init?: RequestInit) => {
+        const u = String(input);
+        const hdrs = new Headers(init?.headers);
+        if (u.endsWith("/SHA256SUMS")) return new Response("legacy-no-overlay\n", { status: 200 });
+        if (u === "https://ghcr.io/v2/retvyn/justforward/manifests/v0.0.3") {
+          if (!hdrs.get("authorization")) {
+            return new Response("", { status: 401, headers: { "www-authenticate": 'Bearer realm="https://ghcr.io/token",service="ghcr.io",scope="repository:retvyn/justforward:pull"' } });
+          }
+          return new Response(new Uint8Array(manifestBuf), { status: 200 });
+        }
+        if (u.startsWith("https://ghcr.io/token")) {
+          return new Response(JSON.stringify({ token: "secret-ghcr-token" }), { status: 200 });
+        }
+        if (u === `https://ghcr.io/v2/retvyn/justforward/blobs/${encodeURIComponent(cfgDigest)}`) {
+          return new Response(new Uint8Array(cfgBuf), { status: 200 });
+        }
+        if (u === `https://ghcr.io/v2/retvyn/justforward/blobs/${encodeURIComponent(layerDigest)}`) {
+          return new Response("", { status: 307, headers: { location: blobSignedUrl } });
+        }
+        if (u === `https://mirror.example.com/${blobSignedUrl}`) {
+          if (hdrs.get("authorization")) sawAuthOnRedirect = true;
+          mirrorBlobReqs += 1;
+          return new Response("invalid input", { status: 403 });
+        }
+        if (u === blobSignedUrl) {
+          if (hdrs.get("authorization")) sawAuthOnRedirect = true;
+          directBlobReqs += 1;
+          // 6 chunks x 40ms = 200ms total > 110ms stallTimeoutMs -> must succeed when not hanging!
+          return makeSlowChunkedResponse(layer, 6, 40, hangAtChunk);
+        }
+        return new Response("not found", { status: 404 });
+      }) as typeof fetch;
+
+      const state = await installDockerPanelOverlayFromRegistry({
+        targetVersion: "0.0.3",
+        imageRef: "ghcr.io/retvyn/justforward:v0.0.3",
+        runtimeRoot: tmpRoot,
+        repoUrl: "https://github.com/retvyn/JustForward",
+        accelerator: { enabled: true, url: "https://mirror.example.com" },
+        connectTimeoutMs: 500,
+        stallTimeoutMs: 110,
+        maxTotalMs: 5_000,
+        fetchImpl: buildFetch(-1),
+      });
+      assert.equal(state.version, "0.0.3");
+      assert.equal(sawAuthOnRedirect, false, "Authorization header must never leak on cross-origin blob redirect");
+      assert.equal(mirrorBlobReqs, 1, "Must try accelerated pkg-containers redirect first");
+      assert.equal(directBlobReqs, 1, "Must fall back to direct pkg-containers after mirror 403 and complete slow chunked stream");
+
+      // Genuine mid-stream silence > stallTimeoutMs must abort cleanly with stall timeout error.
+      await assert.rejects(
+        () =>
+          installDockerPanelOverlayFromRegistry({
+            targetVersion: "0.0.3",
+            imageRef: "ghcr.io/retvyn/justforward:v0.0.3",
+            runtimeRoot: tmpRoot,
+            repoUrl: "https://github.com/retvyn/JustForward",
+            accelerator: { enabled: false, url: "" },
+            connectTimeoutMs: 500,
+            stallTimeoutMs: 80,
+            maxTotalMs: 5_000,
+            fetchImpl: buildFetch(2),
+          }),
+        /停滞超时|timeout/i,
+      );
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
   }
 });

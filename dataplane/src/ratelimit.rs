@@ -10,12 +10,12 @@ pub(crate) fn lock_unpoison<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 #[inline]
-fn read_unpoison<T>(rw: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+pub(crate) fn read_unpoison<T>(rw: &RwLock<T>) -> RwLockReadGuard<'_, T> {
     rw.read().unwrap_or_else(|e| e.into_inner())
 }
 
 #[inline]
-fn write_unpoison<T>(rw: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+pub(crate) fn write_unpoison<T>(rw: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
     rw.write().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -116,6 +116,11 @@ impl ShardedIpRateLimiter {
         Self { shards, rate: AtomicU64::new(rate_per_sec), burst: AtomicU64::new(burst), epoch: Instant::now() }
     }
 
+    #[inline]
+    pub fn rate(&self) -> u64 {
+        self.rate.load(Ordering::Relaxed)
+    }
+
     #[inline(always)]
     fn shard_and_slot(lo: u64, hi: u64) -> (usize, usize) {
         let h = lo.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ hi.wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -159,39 +164,60 @@ impl ShardedIpRateLimiter {
         self.allow_slow(slots, base, lo, hi, cost, now_ns)
     }
 
+    #[inline]
+    fn refill_locked_slot(slot: &AlignedSlot, rate: u64, burst: u64, cost: u64, now_ns: u64) -> bool {
+        let prev_ns = slot.last_ns.load(Ordering::Relaxed);
+        let dt = now_ns.saturating_sub(prev_ns);
+        let rem_ns = slot.rem_ns.load(Ordering::Relaxed);
+        loop {
+            let cur_tokens = slot.tokens.load(Ordering::Relaxed);
+            let (nt, nr, ok) = refill_and_take(cur_tokens, rem_ns, rate, burst, dt, cost);
+            if slot
+                .tokens
+                .compare_exchange_weak(cur_tokens, nt, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
+                slot.rem_ns.store(nr, Ordering::Relaxed);
+                if now_ns > prev_ns { slot.last_ns.store(now_ns, Ordering::Relaxed); }
+                slot.state.store(2, Ordering::Release);
+                return ok;
+            }
+        }
+    }
+
     #[cold]
     fn allow_slow(&self, slots: &[AlignedSlot; SLOTS_PER_SHARD], base: usize, lo: u64, hi: u64, cost: u64, now_ns: u64) -> bool {
         let (burst, rate) = (self.burst.load(Ordering::Relaxed), self.rate.load(Ordering::Relaxed));
         for step in 0..SLOTS_PER_SHARD {
             let slot = &slots[(base + step) & (SLOTS_PER_SHARD - 1)];
-            if slot.state.load(Ordering::Acquire) == 2
-                && slot.key_lo.load(Ordering::Relaxed) == lo
-                && slot.key_hi.load(Ordering::Relaxed) == hi
+            let st = slot.state.load(Ordering::Acquire);
+            if st == 0 { continue; }
+            if (st == 1 || (slot.key_lo.load(Ordering::Relaxed) == lo && slot.key_hi.load(Ordering::Relaxed) == hi))
                 && slot.lock_active()
             {
                 if slot.key_lo.load(Ordering::Relaxed) == lo && slot.key_hi.load(Ordering::Relaxed) == hi {
-                    let prev_ns = slot.last_ns.load(Ordering::Relaxed);
-                    let (nt, nr, ok) = refill_and_take(
-                        slot.tokens.load(Ordering::Relaxed), slot.rem_ns.load(Ordering::Relaxed),
-                        rate, burst, now_ns.saturating_sub(prev_ns), cost,
-                    );
-                    slot.tokens.store(nt, Ordering::Relaxed);
-                    slot.rem_ns.store(nr, Ordering::Relaxed);
-                    if now_ns > prev_ns { slot.last_ns.store(now_ns, Ordering::Relaxed); }
-                    slot.state.store(2, Ordering::Release);
-                    return ok;
+                    return Self::refill_locked_slot(slot, rate, burst, cost, now_ns);
                 }
                 slot.state.store(2, Ordering::Release);
             }
         }
         for step in 0..SLOTS_PER_SHARD {
             let slot = &slots[(base + step) & (SLOTS_PER_SHARD - 1)];
-            if slot.state.compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed).is_ok() {
-                let (nt, nr, ok) = refill_and_take(burst, 0, rate, burst, 0, cost);
-                slot.key_lo.store(lo, Ordering::Relaxed); slot.key_hi.store(hi, Ordering::Relaxed);
-                slot.tokens.store(nt, Ordering::Relaxed); slot.rem_ns.store(nr, Ordering::Relaxed);
-                slot.last_ns.store(now_ns, Ordering::Relaxed); slot.state.store(2, Ordering::Release);
-                return ok;
+            match slot.state.compare_exchange(0, 1, Ordering::Acquire, Ordering::Acquire) {
+                Ok(_) => {
+                    let (nt, nr, ok) = refill_and_take(burst, 0, rate, burst, 0, cost);
+                    slot.key_lo.store(lo, Ordering::Relaxed); slot.key_hi.store(hi, Ordering::Relaxed);
+                    slot.tokens.store(nt, Ordering::Relaxed); slot.rem_ns.store(nr, Ordering::Relaxed);
+                    slot.last_ns.store(now_ns, Ordering::Relaxed); slot.state.store(2, Ordering::Release);
+                    return ok;
+                }
+                Err(_) if slot.lock_active() => {
+                    if slot.key_lo.load(Ordering::Relaxed) == lo && slot.key_hi.load(Ordering::Relaxed) == hi {
+                        return Self::refill_locked_slot(slot, rate, burst, cost, now_ns);
+                    }
+                    slot.state.store(2, Ordering::Release);
+                }
+                Err(_) => {}
             }
         }
         let (mut victim, mut oldest) = (base, u64::MAX);

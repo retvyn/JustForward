@@ -97,7 +97,8 @@ impl<'a> JsonParser<'a> {
     }
 
     fn parse_hex4(&mut self) -> Result<u16, String> {
-        let slice = self.bytes.get(self.pos..self.pos + 4).ok_or_else(|| "truncated unicode escape".to_string())?;
+        let slice = self.pos.checked_add(4).and_then(|end| self.bytes.get(self.pos..end))
+            .ok_or_else(|| "truncated unicode escape".to_string())?;
         let s = std::str::from_utf8(slice).map_err(|_| "invalid utf8 in unicode escape".to_string())?;
         self.pos += 4;
         u16::from_str_radix(s, 16).map_err(|_| "invalid hex in unicode escape".to_string())

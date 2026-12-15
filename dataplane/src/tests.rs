@@ -7,7 +7,9 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::guard::GuardManager;
+use crate::guard::{
+    format_host_port, max_tcp_conns_for_mem_kib, parse_cgroup_mem_limit_kib, GuardManager,
+};
 use crate::inspect::{
     classify_first_bytes, detect_http_protocol, detect_tls_protocol, DetectedProtocol,
     ProtocolInspection, SAMPLE_MAX_BYTES,
@@ -266,9 +268,9 @@ fn safety_proxy_protocol_bounds_truncation_and_spoofing() {
         let mut rest = b"NOT_V2_SIG!!".to_vec(); rest.extend_from_slice(&[0xff, 0xff]);
         c.write_all(&rest).unwrap(); thread::sleep(Duration::from_millis(120));
     });
-    let (mut srv, _) = ln.accept().unwrap();
+    let (srv, _) = ln.accept().unwrap();
     let t0 = Instant::now();
-    let (_, rem, consumed) = consume_proxy_protocol_from_stream(&mut srv, b"\r\n", Duration::from_secs(2)).unwrap();
+    let (_, rem, consumed) = consume_proxy_protocol_from_stream(&srv, b"\r\n", Duration::from_secs(2)).unwrap();
     assert!(!consumed && rem == b"\r\nNOT_V2_SIG!!\xff\xff" && t0.elapsed() < Duration::from_secs(1));
     t.join().unwrap();
 }
@@ -651,4 +653,315 @@ fn behavioral_multiclient_udp_mux_and_pooled_tcp_burst() {
     stop_udp.store(true, Ordering::Release);
     tcp_stop.store(true, Ordering::Release);
     let _ = backend_t.join();
+}
+
+#[test]
+fn behavioral_tcp_conn_limit_cap_and_mem_sizing() {
+    assert_eq!(max_tcp_conns_for_mem_kib(512 * 1024), 256);
+    assert_eq!(max_tcp_conns_for_mem_kib(1024 * 1024), 512);
+    assert_eq!(max_tcp_conns_for_mem_kib(3 * 1024 * 1024), 1024);
+    assert_eq!(max_tcp_conns_for_mem_kib(8 * 1024 * 1024), 2048);
+
+    let (echo_port, stop_echo) = spawn_tcp_echo(b"p:");
+    let lp = free_tcp_port();
+    let mut mgr = GuardManager::with_max_tcp_conns(Arc::new(|_| {}), 2);
+    let (active, err) = mgr.apply(vec![base_rule(403, lp, echo_port, "tcp", "127.0.0.1")]);
+    assert!(err.is_none() && active.len() == 1);
+
+    // Open 2 persistent connections that occupy the entire concurrency budget.
+    let mut c1 = TcpStream::connect(("127.0.0.1", lp)).unwrap();
+    let mut c2 = TcpStream::connect(("127.0.0.1", lp)).unwrap();
+    c1.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    c2.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    c1.write_all(b"aa").unwrap();
+    c2.write_all(b"bb").unwrap();
+    let mut b1 = [0u8; 4];
+    let mut b2 = [0u8; 4];
+    c1.read_exact(&mut b1).unwrap();
+    c2.read_exact(&mut b2).unwrap();
+    assert_eq!(&b1, b"p:aa");
+    assert_eq!(&b2, b"p:bb");
+    assert_eq!(mgr.active_tcp_conns(), 2);
+
+    // A 3rd concurrent connection exceeds the cap and is dropped cleanly without deadlock.
+    let mut c3 = TcpStream::connect(("127.0.0.1", lp)).unwrap();
+    c3.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let _ = c3.write_all(b"cc");
+    let mut b3 = [0u8; 4];
+    assert!(c3.read_exact(&mut b3).is_err());
+
+    // Closing the active connections releases permits so new connections succeed again.
+    drop(c1);
+    drop(c2);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while mgr.active_tcp_conns() != 0 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(mgr.active_tcp_conns(), 0);
+
+    let mut c4 = TcpStream::connect(("127.0.0.1", lp)).unwrap();
+    c4.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    c4.write_all(b"dd").unwrap();
+    let mut b4 = [0u8; 4];
+    c4.read_exact(&mut b4).unwrap();
+    assert_eq!(&b4, b"p:dd");
+    drop(c4);
+
+    mgr.stop_all();
+    stop_echo.store(true, Ordering::Release);
+}
+
+#[test]
+fn behavioral_guard_stop_and_reconfig_unblocks_active_tcp_and_releases_permits() {
+    let (echo1, stop_e1) = spawn_tcp_echo(b"v1:");
+    let (echo2, stop_e2) = spawn_tcp_echo(b"v2:");
+    let lp = free_tcp_port();
+    let mut mgr = GuardManager::with_max_tcp_conns(Arc::new(|_| {}), 2);
+    let (active, err) = mgr.apply(vec![base_rule(501, lp, echo1, "tcp", "127.0.0.1")]);
+    assert!(err.is_none() && active.len() == 1);
+
+    // Fill all 2 ConnLimiter permits with idle persistent TCP connections.
+    let mut c1 = TcpStream::connect(("127.0.0.1", lp)).unwrap();
+    let mut c2 = TcpStream::connect(("127.0.0.1", lp)).unwrap();
+    c1.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    c2.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    c1.write_all(b"hi").unwrap();
+    c2.write_all(b"lo").unwrap();
+    let mut r1 = [0u8; 5];
+    let mut r2 = [0u8; 5];
+    c1.read_exact(&mut r1).unwrap();
+    c2.read_exact(&mut r2).unwrap();
+    assert_eq!(&r1, b"v1:hi");
+    assert_eq!(&r2, b"v1:lo");
+    assert_eq!(mgr.active_tcp_conns(), 2);
+
+    // Reconfigure target while BOTH connections remain open and idle.
+    let t0 = Instant::now();
+    let (active2, err2) = mgr.apply(vec![base_rule(501, lp, echo2, "tcp", "127.0.0.1")]);
+    assert!(err2.is_none() && active2.len() == 1);
+    assert!(t0.elapsed() < Duration::from_secs(2));
+
+    // Old idle connections must be cleanly torn down and release their ConnPermit slots.
+    let mut tail = [0u8; 8];
+    assert_eq!(c1.read(&mut tail).unwrap_or(0), 0);
+    assert_eq!(c2.read(&mut tail).unwrap_or(0), 0);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while mgr.active_tcp_conns() != 0 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(mgr.active_tcp_conns(), 0);
+
+    // New connection must succeed against the reconfigured target without permit starvation.
+    let mut c3 = TcpStream::connect(("127.0.0.1", lp)).unwrap();
+    c3.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    c3.write_all(b"ok").unwrap();
+    let mut r3 = [0u8; 5];
+    c3.read_exact(&mut r3).unwrap();
+    assert_eq!(&r3, b"v2:ok");
+    assert_eq!(mgr.active_tcp_conns(), 1);
+
+    // Removing the rule entirely must also tear down active idle connections and release permits.
+    let (active3, err3) = mgr.apply(vec![]);
+    assert!(err3.is_none() && active3.is_empty());
+    assert_eq!(c3.read(&mut tail).unwrap_or(0), 0);
+    let deadline2 = Instant::now() + Duration::from_secs(2);
+    while mgr.active_tcp_conns() != 0 && Instant::now() < deadline2 {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(mgr.active_tcp_conns(), 0);
+
+    // A client stalled mid-PROXY-header must also be unblocked immediately on rule removal.
+    let lp_pp = free_tcp_port();
+    let mut pp_rule = base_rule(505, lp_pp, echo1, "tcp", "127.0.0.1");
+    pp_rule.proxy_protocol_receive = true;
+    assert!(mgr.apply(vec![pp_rule]).1.is_none());
+    let mut stalled = TcpStream::connect(("127.0.0.1", lp_pp)).unwrap();
+    stalled.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    stalled.write_all(b"PROXY TCP4 1.2.3.4").unwrap();
+    let wait_accept = Instant::now() + Duration::from_secs(1);
+    while mgr.active_tcp_conns() != 1 && Instant::now() < wait_accept {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(mgr.active_tcp_conns(), 1);
+    let t_stop = Instant::now();
+    assert!(mgr.apply(vec![]).1.is_none());
+    let deadline3 = Instant::now() + Duration::from_secs(2);
+    while mgr.active_tcp_conns() != 0 && Instant::now() < deadline3 {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(mgr.active_tcp_conns(), 0);
+    assert!(t_stop.elapsed() < Duration::from_secs(2), "stop must unblock proxy_protocol_receive promptly");
+
+    drop(stalled);
+    drop(c1);
+    drop(c2);
+    drop(c3);
+    mgr.stop_all();
+    stop_e1.store(true, Ordering::Release);
+    stop_e2.store(true, Ordering::Release);
+}
+
+#[test]
+fn behavioral_half_close_silent_peer_releases_conn_permit() {
+    assert_eq!(crate::guard::idle_poll_slice_ms(Duration::from_millis(150), None), Some(150));
+    assert_eq!(crate::guard::idle_poll_slice_ms(Duration::from_secs(60), None), Some(5000));
+    assert_eq!(crate::guard::idle_poll_slice_ms(Duration::from_millis(150), Some(Duration::from_millis(120))), Some(30));
+    assert_eq!(crate::guard::idle_poll_slice_ms(Duration::from_millis(150), Some(Duration::from_millis(150))), None);
+
+    // Backend reads until client FIN, then stays completely silent and holds the socket open.
+    let ln = TcpListener::bind("127.0.0.1:0").unwrap();
+    let backend_port = ln.local_addr().unwrap().port();
+    let release_backend = Arc::new(AtomicBool::new(false));
+    let rel_c = release_backend.clone();
+    let backend_t = thread::spawn(move || {
+        let (mut srv, _) = ln.accept().unwrap();
+        let mut req = Vec::new();
+        let _ = srv.read_to_end(&mut req);
+        assert_eq!(req, b"half-close-probe");
+        let hold_until = Instant::now() + Duration::from_secs(5);
+        while !rel_c.load(Ordering::Acquire) && Instant::now() < hold_until {
+            thread::sleep(Duration::from_millis(10));
+        }
+    });
+
+    let lp = free_tcp_port();
+    let mut mgr = GuardManager::with_half_close_timeout(Arc::new(|_| {}), 2, Duration::from_millis(150));
+    let (active, err) = mgr.apply(vec![base_rule(502, lp, backend_port, "tcp", "127.0.0.1")]);
+    assert!(err.is_none() && active.len() == 1);
+
+    let mut cli = TcpStream::connect(("127.0.0.1", lp)).unwrap();
+    cli.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    cli.write_all(b"half-close-probe").unwrap();
+    // Wait briefly so the Out direction thread is already blocked reading from silent backend.
+    thread::sleep(Duration::from_millis(30));
+    cli.shutdown(Shutdown::Write).unwrap();
+
+    let t0 = Instant::now();
+    let mut buf = [0u8; 16];
+    let n = cli.read(&mut buf).unwrap_or(0);
+    assert_eq!(n, 0);
+    assert!(t0.elapsed() < Duration::from_secs(2), "half-close drain must abort silent peer promptly");
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while mgr.active_tcp_conns() != 0 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(mgr.active_tcp_conns(), 0);
+
+    release_backend.store(true, Ordering::Release);
+    let _ = backend_t.join();
+    mgr.stop_all();
+}
+
+#[test]
+fn behavioral_udp_hostname_target_and_nonblocking_stop_on_bad_dns() {
+    assert_eq!(format_host_port("[::1]", 443), "[::1]:443");
+    assert_eq!(format_host_port("::1", 443), "[::1]:443");
+    assert_eq!(format_host_port("127.0.0.1", 80), "127.0.0.1:80");
+
+    // 1. Hostname target ("localhost") resolves through cached async DNS without blocking UDP loop.
+    let backend = bind_udp_dual_stack(0).unwrap_or_else(|_| UdpSocket::bind("127.0.0.1:0").unwrap());
+    let backend_port = backend.local_addr().unwrap().port();
+    backend.set_read_timeout(Some(Duration::from_millis(80))).unwrap();
+    let stop_udp = Arc::new(AtomicBool::new(false));
+    let stop_c = stop_udp.clone();
+    let backend_t = thread::spawn(move || {
+        let mut b = [0u8; 256];
+        while !stop_c.load(Ordering::Acquire) {
+            if let Ok((n, peer)) = backend.recv_from(&mut b) {
+                let _ = backend.send_to(&b[..n], peer);
+            }
+        }
+    });
+
+    let lp = free_udp_port();
+    let mut mgr = GuardManager::new(Arc::new(|_| {}));
+    let mut rule = base_rule(503, lp, backend_port, "udp", "127.0.0.1");
+    rule.target_ip = "localhost".to_string();
+    assert!(mgr.apply(vec![rule]).1.is_none());
+
+    let cli = UdpSocket::bind("127.0.0.1:0").unwrap();
+    cli.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let mut got = false;
+    let mut rbuf = [0u8; 64];
+    for _ in 0..3 {
+        cli.send_to(b"dns-udp", ("127.0.0.1", lp)).unwrap();
+        if let Ok((n, _)) = cli.recv_from(&mut rbuf) {
+            assert_eq!(&rbuf[..n], b"dns-udp");
+            got = true;
+            break;
+        }
+    }
+    assert!(got, "localhost UDP target must forward packets");
+
+    // 2. Unreachable UDP target (ICMP ConnectionRefused) and unresolvable DNS must not spin or wedge stop_all().
+    let dead_udp_port = free_udp_port();
+    let dead_lp = free_udp_port();
+    let bad_lp = free_udp_port();
+    let mut bad_rule = base_rule(504, bad_lp, 9999, "udp", "127.0.0.1");
+    bad_rule.target_ip = "nonexistent.invalid".to_string();
+    assert!(mgr.apply(vec![
+        base_rule(506, dead_lp, dead_udp_port, "udp", "127.0.0.1"),
+        bad_rule,
+    ]).1.is_none());
+    for _ in 0..10 {
+        let _ = cli.send_to(b"icmp-probe", ("127.0.0.1", dead_lp));
+        let _ = cli.send_to(b"dns-probe", ("127.0.0.1", bad_lp));
+    }
+    thread::sleep(Duration::from_millis(50));
+    let t0 = Instant::now();
+    mgr.stop_all();
+    assert!(t0.elapsed() < Duration::from_secs(2), "stop_all must not hang on bad UDP DNS or ICMP errors");
+
+    stop_udp.store(true, Ordering::Release);
+    let _ = backend_t.join();
+}
+
+#[test]
+fn safety_cgroup_mem_parsing_sharded_ip_contention_and_v1_max_len() {
+    assert_eq!(parse_cgroup_mem_limit_kib("max\n"), None);
+    assert_eq!(parse_cgroup_mem_limit_kib(""), None);
+    assert_eq!(parse_cgroup_mem_limit_kib("0"), None);
+    assert_eq!(parse_cgroup_mem_limit_kib("9223372036854771712"), None);
+    assert_eq!(parse_cgroup_mem_limit_kib("536870912\n"), Some(524_288));
+    assert_eq!(max_tcp_conns_for_mem_kib(parse_cgroup_mem_limit_kib("536870912").unwrap()), 256);
+    assert_eq!(parse_cgroup_mem_limit_kib("2147483648"), Some(2_097_152));
+    assert_eq!(max_tcp_conns_for_mem_kib(parse_cgroup_mem_limit_kib("2147483648").unwrap()), 1024);
+
+    // 8 threads hammering the SAME cold IP simultaneously at t=0 must never exceed burst=100.
+    let lim = Arc::new(ShardedIpRateLimiter::new(100, 100));
+    let target_ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 42));
+    let barrier = Arc::new(std::sync::Barrier::new(8));
+    let mut ths = Vec::new();
+    for _ in 0..8 {
+        let l = lim.clone();
+        let b = barrier.clone();
+        ths.push(thread::spawn(move || {
+            b.wait();
+            let mut ok = 0usize;
+            for _ in 0..200 {
+                if l.allow_at_ns(target_ip, 1, 0) {
+                    ok += 1;
+                }
+            }
+            ok
+        }));
+    }
+    let total_admitted: usize = ths.into_iter().map(|h| h.join().unwrap()).sum();
+    assert_eq!(total_admitted, 100, "concurrent contention on single IP must not bypass burst");
+
+    // 107-byte PROXY v1 prefix without CRLF must fail immediately without waiting for byte 108.
+    let ln = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = ln.local_addr().unwrap();
+    let hold_cli = thread::spawn(move || {
+        let _c = TcpStream::connect(addr).unwrap();
+        thread::sleep(Duration::from_millis(800));
+    });
+    let (srv, _) = ln.accept().unwrap();
+    let mut exact_107 = b"PROXY TCP4 ".to_vec();
+    exact_107.resize(107, b'1');
+    let t0 = Instant::now();
+    assert!(consume_proxy_protocol_from_stream(&srv, &exact_107, Duration::from_secs(2)).is_err());
+    assert!(t0.elapsed() < Duration::from_millis(300));
+    hold_cli.join().unwrap();
 }

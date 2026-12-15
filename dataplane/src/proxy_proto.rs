@@ -243,7 +243,7 @@ fn remaining_timeout(deadline: Instant) -> Result<Duration, String> {
     deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()).ok_or_else(|| "proxy protocol header read timed out".to_string())
 }
 
-fn read_more(stream: &mut TcpStream, deadline: Instant, limit: usize, buf: &mut Vec<u8>) -> Result<(), String> {
+fn read_more(mut stream: &TcpStream, deadline: Instant, limit: usize, buf: &mut Vec<u8>) -> Result<(), String> {
     let mut tmp = [0u8; 256];
     loop {
         let _ = stream.set_read_timeout(Some(remaining_timeout(deadline)?));
@@ -260,15 +260,15 @@ fn read_more(stream: &mut TcpStream, deadline: Instant, limit: usize, buf: &mut 
     }
 }
 
-pub fn consume_proxy_protocol_from_stream(stream: &mut TcpStream, initial: &[u8], timeout: Duration) -> Result<(ProxyProtocolInfo, Vec<u8>, bool), String> {
+pub fn consume_proxy_protocol_from_stream(mut stream: &TcpStream, initial: &[u8], timeout: Duration) -> Result<(ProxyProtocolInfo, Vec<u8>, bool), String> {
     let mut buf = initial.to_vec();
     if buf.is_empty() { return Ok((ProxyProtocolInfo::default(), buf, false)); }
     let deadline = Instant::now() + timeout;
     if matches_prefix(&buf, b"PROXY ") {
-        let mut tmp = [0u8; 108];
-        while !buf.is_empty() && buf.len() < 108 && matches_prefix(&buf, b"PROXY ") && !buf.windows(2).any(|w| w == b"\r\n") {
+        let mut tmp = [0u8; PROXY_V1_MAX_LEN];
+        while !buf.is_empty() && buf.len() < PROXY_V1_MAX_LEN && matches_prefix(&buf, b"PROXY ") && !buf.windows(2).any(|w| w == b"\r\n") {
             let _ = stream.set_read_timeout(Some(remaining_timeout(deadline)?));
-            let res = stream.read(&mut tmp[..108 - buf.len()]);
+            let res = stream.read(&mut tmp[..PROXY_V1_MAX_LEN - buf.len()]);
             let _ = stream.set_read_timeout(None);
             match res {
                 Ok(0) => break,

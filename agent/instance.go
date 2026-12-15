@@ -34,6 +34,7 @@ const (
 	primaryAgentLogDir             = "/var/log/justforward-agent"
 	primaryAgentBinaryPath         = "/usr/local/bin/justforward-agent"
 	primaryRuntimeBinaryPath       = "/usr/local/bin/justforward-runtime"
+	primaryDataplaneBinaryPath     = "/usr/local/bin/justforward-dataplane"
 	primaryRealmBinaryPath         = "/usr/local/bin/realm"
 	primaryAgentServiceName        = "justforward-agent"
 	primaryAgentPidFilePath        = "/run/justforward-agent.pid"
@@ -50,7 +51,7 @@ type agentInstanceLayout struct {
 	ManagedRuntimeConfigDir, ManagedRealmConfigDir    string
 	StateDir, LogDir, RunDir, GostAPIDir, RealmAPIDir string
 	PidFilePath, AgentBinaryPath, RuntimeBinaryPath   string
-	RealmBinaryPath, ServiceName                      string
+	DataplaneBinaryPath, RealmBinaryPath, ServiceName string
 }
 type agentInstallationState struct {
 	ID         string `json:"id"`
@@ -215,11 +216,11 @@ func deriveAgentInstanceLayout(configPath, panelURL string) agentInstanceLayout 
 		l.ManagedRuntimeConfigDir, l.ManagedRealmConfigDir = filepath.Join(instDir, "runtime"), filepath.Join(instDir, "realm")
 		l.StateDir, l.LogDir = pref("/var/lib/justforward-agent-"+slotKey), pref("/var/log/justforward-agent-"+slotKey)
 		l.RunDir, l.PidFilePath = pref("/run/justforward-agent-"+slotKey), pref("/run/justforward-agent-"+slotKey+".pid")
-		l.AgentBinaryPath, l.RuntimeBinaryPath, l.ServiceName = filepath.Join(libRoot, slotKey, "justforward-agent"), filepath.Join(libRoot, slotKey, "justforward-runtime"), "justforward-agent-"+slotKey
+		l.AgentBinaryPath, l.RuntimeBinaryPath, l.DataplaneBinaryPath, l.ServiceName = filepath.Join(libRoot, slotKey, "justforward-agent"), filepath.Join(libRoot, slotKey, "justforward-runtime"), filepath.Join(libRoot, slotKey, "justforward-dataplane"), "justforward-agent-"+slotKey
 	} else {
 		l.ManagedRuntimeConfigDir, l.ManagedRealmConfigDir = filepath.Join(etcRoot, "runtime"), filepath.Join(etcRoot, "realm")
 		l.StateDir, l.LogDir, l.RunDir, l.PidFilePath = pref(primaryAgentStateDir), pref(primaryAgentLogDir), pref(primaryAgentRunDir), pref(primaryAgentPidFilePath)
-		l.AgentBinaryPath, l.RuntimeBinaryPath, l.ServiceName = pref(primaryAgentBinaryPath), pref(primaryRuntimeBinaryPath), primaryAgentServiceName
+		l.AgentBinaryPath, l.RuntimeBinaryPath, l.DataplaneBinaryPath, l.ServiceName = pref(primaryAgentBinaryPath), pref(primaryRuntimeBinaryPath), pref(primaryDataplaneBinaryPath), primaryAgentServiceName
 	}
 	for _, ov := range []struct {
 		env   string
@@ -234,6 +235,9 @@ func deriveAgentInstanceLayout(configPath, panelURL string) agentInstanceLayout 
 		if v := strings.TrimSpace(os.Getenv(ov.env)); v != "" {
 			*ov.dst = mapBool(ov.clean, filepath.Clean(v), v)
 		}
+	}
+	if dpEnv := strings.TrimSpace(os.Getenv("JUSTFORWARD_DATAPLANE_BIN")); dpEnv != "" && !slices.Contains([]string{"off", "0", "false", "disabled", "go"}, strings.ToLower(dpEnv)) {
+		l.DataplaneBinaryPath = filepath.Clean(dpEnv)
 	}
 	l.GostAPIDir, l.RealmAPIDir = filepath.Join(l.RunDir, "gost-api"), filepath.Join(l.RunDir, "realm-api")
 	return l
@@ -257,13 +261,13 @@ func applyAgentInstanceLayout(l agentInstanceLayout) {
 	agentStateDir, trafficStateDir, persistentRuntimeDir = l.StateDir, l.StateDir, l.StateDir
 	persistentFailoverDir, desiredStateRecordPath, desiredStateVersionPath = filepath.Join(l.StateDir, "failover"), filepath.Join(l.StateDir, "desired_state_records.json"), filepath.Join(l.StateDir, "desired_state_agent_version")
 	agentLogDir, agentLogPath = l.LogDir, filepath.Join(l.LogDir, "agent-go.log")
-	agentBinaryPath, runtimeBinaryPath, realmBinaryPath = l.AgentBinaryPath, l.RuntimeBinaryPath, l.RealmBinaryPath
-	upgradeBinaryDestPath, upgradeRuntimeDestPath = l.AgentBinaryPath, l.RuntimeBinaryPath
+	agentBinaryPath, runtimeBinaryPath, dataplaneBinaryPath, realmBinaryPath = l.AgentBinaryPath, l.RuntimeBinaryPath, l.DataplaneBinaryPath, l.RealmBinaryPath
+	upgradeBinaryDestPath, upgradeRuntimeDestPath, upgradeDataplaneDestPath = l.AgentBinaryPath, l.RuntimeBinaryPath, l.DataplaneBinaryPath
 	upgradeRealmDestPath = mapBool(!l.IsNamedSlot || strings.TrimSpace(os.Getenv("JUSTFORWARD_REALM_BIN")) != "", l.RealmBinaryPath, "")
 	agentServiceName = l.ServiceName
 	teardownManagedDirs = []string{managedRuntimeConfigDir, managedRealmConfigDir, l.RunDir}
 	uninstallAgentUnitFiles = []string{"/etc/systemd/system/" + agentServiceName + ".service", "/lib/systemd/system/" + agentServiceName + ".service", "/etc/init.d/" + agentServiceName, "/etc/conf.d/" + agentServiceName}
-	uninstallManagedFiles = []string{agentBinaryPath, agentBinaryPath + ".bak", runtimeBinaryPath, runtimeBinaryPath + ".bak", l.PidFilePath}
+	uninstallManagedFiles = []string{agentBinaryPath, agentBinaryPath + ".bak", runtimeBinaryPath, runtimeBinaryPath + ".bak", dataplaneBinaryPath, dataplaneBinaryPath + ".bak", l.PidFilePath}
 	uninstallManagedDirectories = mapBool(l.IsNamedSlot,
 		[]string{filepath.Join(l.EtcRootDir, "instances", l.SlotKey), l.StateDir, l.LogDir, l.RunDir},
 		[]string{l.EtcRootDir, "/etc/justforward-agent", "/etc/justforward-runtime", "/etc/justforward-tunnel-runtime", "/etc/justforward-gost", "/etc/justforward-tunnels", l.StateDir, l.LogDir, l.RunDir})

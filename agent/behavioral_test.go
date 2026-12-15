@@ -1506,3 +1506,180 @@ func TestBehavioralPingTCPFallbackAndStrictHostTraffic(t *testing.T) {
 		t.Fatalf("strict hostTrafficReportInterval = %v, want %v", got, steadyTrafficReportEvery)
 	}
 }
+
+func TestBehavioralGostServiceStatsFastPathAndDataplaneUpgrade(t *testing.T) {
+	// 1. gostNativeTrafficSnapshot prefers GET /config/service-stats over a pooled keep-alive Unix socket,
+	//    and transparently falls back to GET /config when /config/service-stats returns 404.
+	sockDir, err := os.MkdirTemp("/tmp", "jf-gstat-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+
+	origGostDir := gostAPIDir
+	gostAPIDir = sockDir
+	t.Cleanup(func() {
+		closePooledUnixClientsForSocket(filepath.Join(sockDir, runtimeServiceName+".sock"))
+		gostAPIDir = origGostDir
+	})
+
+	const snapPayload = `{"services":[{"name":"jf-77-tcp","addr":":19077","metadata":{"enableStats":true},"listener":{"type":"tcp"},"status":{"createTime":1700000100,"state":"ready","stats":{"inputBytes":1234,"outputBytes":5678,"totalConns":9}}}]}`
+	states := []localRuleState{{Port: "19077", RuleID: 77, ForwardType: "gost", Protocol: "tcp"}}
+
+	// Subcase 1a: /config/service-stats supported + keep-alive connection reuse.
+	sockPath := filepath.Join(sockDir, runtimeServiceName+".sock")
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fastReqs, fullReqs, acceptedConns atomic.Int32
+	srv := &http.Server{
+		ConnState: func(_ net.Conn, st http.ConnState) {
+			if st == http.StateNew {
+				acceptedConns.Add(1)
+			}
+		},
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/config/service-stats":
+				fastReqs.Add(1)
+				_, _ = w.Write([]byte(snapPayload))
+			case "/config":
+				fullReqs.Add(1)
+				_, _ = w.Write([]byte(snapPayload))
+			default:
+				http.NotFound(w, r)
+			}
+		}),
+	}
+	go func() { _ = srv.Serve(ln) }()
+
+	s1 := gostNativeTrafficSnapshot(states)
+	s2 := gostNativeTrafficSnapshot(states)
+	_ = srv.Close()
+	closePooledUnixClientsForSocket(sockPath)
+	_ = os.Remove(sockPath)
+
+	if len(s1) != 1 || s1["19077"].counters.In != 1234 || s1["19077"].counters.Out != 5678 || s1["19077"].counters.Connections != 9 {
+		t.Fatalf("unexpected fast-path GOST snapshot: %+v", s1)
+	}
+	if len(s2) != 1 || fastReqs.Load() != 2 || fullReqs.Load() != 0 {
+		t.Fatalf("expected 2 /config/service-stats calls and 0 /config calls, got fast=%d full=%d", fastReqs.Load(), fullReqs.Load())
+	}
+	if acceptedConns.Load() != 1 {
+		t.Fatalf("expected pooled Unix keep-alive transport to reuse 1 connection, got %d", acceptedConns.Load())
+	}
+
+	// Subcase 1b: Legacy runtime returning 404 on /config/service-stats falls back to /config and remembers unsupported status.
+	time.Sleep(5 * time.Millisecond)
+	ln2, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var legacyFastReqs, legacyFullReqs atomic.Int32
+	srv2 := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/config/service-stats":
+				legacyFastReqs.Add(1)
+				http.NotFound(w, r)
+			case "/config":
+				legacyFullReqs.Add(1)
+				_, _ = w.Write([]byte(snapPayload))
+			default:
+				http.NotFound(w, r)
+			}
+		}),
+	}
+	go func() { _ = srv2.Serve(ln2) }()
+	ls1 := gostNativeTrafficSnapshot(states)
+	ls2 := gostNativeTrafficSnapshot(states)
+	_ = srv2.Close()
+	closePooledUnixClientsForSocket(sockPath)
+
+	if len(ls1) != 1 || len(ls2) != 1 || ls1["19077"].counters.In != 1234 {
+		t.Fatalf("legacy /config fallback failed: ls1=%+v ls2=%+v", ls1, ls2)
+	}
+	if legacyFastReqs.Load() != 1 || legacyFullReqs.Load() != 2 {
+		t.Fatalf("expected 1 probe to /service-stats and 2 calls to /config, got fast=%d full=%d", legacyFastReqs.Load(), legacyFullReqs.Load())
+	}
+
+	// 2. performSelfUpgrade downloads, SHA-256 verifies, and swaps justforward-dataplane-linux-<arch> when present in SHA256SUMS.
+	arch := runtime.GOARCH
+	if arch != "amd64" && arch != "arm64" {
+		return
+	}
+	agentAsset := "justforward-agent-linux-" + arch
+	dpAsset := "justforward-dataplane-linux-" + arch
+	agentELF := makeTestLinuxELF(arch, 0xA1)
+	dpELF := makeTestLinuxELF(arch, 0xD2)
+	usingRealDataplaneELF := false
+	if runtime.GOOS == "linux" {
+		for _, candidate := range []string{
+			strings.TrimSpace(os.Getenv("JUSTFORWARD_DATAPLANE_BIN")),
+			filepath.Join("..", "dataplane", "target", "release", "justforward-dataplane"),
+		} {
+			if candidate == "" {
+				continue
+			}
+			if raw, rerr := os.ReadFile(candidate); rerr == nil && verifyLinuxELFBinary(raw, arch) == nil {
+				dpELF = raw
+				usingRealDataplaneELF = true
+				break
+			}
+		}
+	}
+	agentSum := sha256.Sum256(agentELF)
+	dpSum := sha256.Sum256(dpELF)
+	sumsText := fmt.Sprintf("%s  %s\n%s  %s\n", hex.EncodeToString(agentSum[:]), agentAsset, hex.EncodeToString(dpSum[:]), dpAsset)
+
+	tmp := t.TempDir()
+	agentDest := filepath.Join(tmp, "justforward-agent")
+	dpDest := filepath.Join(tmp, "justforward-dataplane")
+	_ = os.WriteFile(agentDest, []byte("old-agent"), 0755)
+	_ = os.WriteFile(dpDest, []byte("old-dp"), 0755)
+
+	ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/SHA256SUMS"):
+			_, _ = w.Write([]byte(sumsText))
+		case strings.HasSuffix(r.URL.Path, "/"+agentAsset):
+			_, _ = w.Write(agentELF)
+		case strings.HasSuffix(r.URL.Path, "/"+dpAsset):
+			_, _ = w.Write(dpELF)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ghSrv.Close()
+
+	prevRepo := upgradeReleaseRepoURL
+	prevDest, prevRt, prevRlm, prevDp := upgradeBinaryDestPath, upgradeRuntimeDestPath, upgradeRealmDestPath, upgradeDataplaneDestPath
+	prevRestart := upgradeServiceRestart
+	t.Cleanup(func() {
+		upgradeReleaseRepoURL = prevRepo
+		upgradeBinaryDestPath, upgradeRuntimeDestPath, upgradeRealmDestPath, upgradeDataplaneDestPath = prevDest, prevRt, prevRlm, prevDp
+		upgradeServiceRestart = prevRestart
+		clearSelfUpgradeRetryTimer()
+		releaseSelfUpgradeLock()
+		agentUpgradeHTTPTransport.CloseIdleConnections()
+	})
+	upgradeReleaseRepoURL = ghSrv.URL
+	upgradeBinaryDestPath, upgradeRuntimeDestPath, upgradeRealmDestPath, upgradeDataplaneDestPath = agentDest, "", "", dpDest
+	upgradeServiceRestart = func() error { return nil }
+
+	err = performSelfUpgrade(Config{}, &agentUpgrade{ReleaseVersion: "0.2.0"})
+	if runtime.GOOS == "linux" && !usingRealDataplaneELF {
+		if err == nil || !strings.Contains(err.Error(), "self-check failed for "+dpAsset) {
+			t.Fatalf("expected synthetic dataplane ELF to reach linux self-check, got err=%v", err)
+		}
+		return
+	}
+	if err != nil {
+		t.Fatalf("performSelfUpgrade with dataplane asset failed: %v", err)
+	}
+	gotDP, err := os.ReadFile(dpDest)
+	if err != nil || !bytes.Equal(gotDP, dpELF) {
+		t.Fatalf("expected upgraded dataplane ELF at %s, err=%v len=%d", dpDest, err, len(gotDP))
+	}
+}

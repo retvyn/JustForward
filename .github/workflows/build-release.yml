@@ -220,7 +220,7 @@ jobs:
           (cd dataplane && cargo clippy --all-targets --locked -- -D warnings && cargo test --release --locked && cargo build --release --locked)
           (cd agent && go vet ./... && go test -race -count=1 ./...)
 
-      - name: Build multi-arch Linux Agent, GOST and Realm binaries
+      - name: Build multi-arch Linux Agent, Dataplane, GOST and Realm binaries
         shell: bash
         env:
           JUSTFORWARD_VERSION: ${{ needs.version.outputs.version_no_v }}
@@ -475,6 +475,8 @@ jobs:
           for bin_file in \
             dist/agent/justforward-agent-linux-amd64 \
             dist/agent/justforward-agent-linux-arm64 \
+            dist/agent/justforward-dataplane-linux-amd64 \
+            dist/agent/justforward-dataplane-linux-arm64 \
             dist/agent/gost-amd64 \
             dist/agent/gost-arm64 \
             dist/agent/realm-amd64 \
@@ -495,6 +497,8 @@ jobs:
           files=(
             "dist/agent/justforward-agent-linux-amd64"
             "dist/agent/justforward-agent-linux-arm64"
+            "dist/agent/justforward-dataplane-linux-amd64"
+            "dist/agent/justforward-dataplane-linux-arm64"
             "dist/agent/gost-amd64"
             "dist/agent/gost-arm64"
             "dist/agent/realm-amd64"
@@ -602,7 +606,7 @@ jobs:
             "",
             "### 发布产物",
             `- 面板镜像（\`linux/amd64\` / \`linux/arm64\`）：\`${imageName}:${releaseVersion}\``,
-            "- 节点程序：`justforward-agent-linux-amd64`、`justforward-agent-linux-arm64`、`gost-amd64`、`gost-arm64`、`realm-amd64`、`realm-arm64`、`SHA256SUMS`",
+            "- 节点程序：`justforward-agent-linux-amd64`、`justforward-agent-linux-arm64`、`justforward-dataplane-linux-amd64`、`justforward-dataplane-linux-arm64`、`gost-amd64`、`gost-arm64`、`realm-amd64`、`realm-arm64`、`SHA256SUMS`",
           );
           fs.writeFileSync(notesFile, `${lines.join("\n")}\n`, "utf8");
           NODE

@@ -22,7 +22,7 @@ RELEASE_VERSION="${JUSTFORWARD_AGENT_RELEASE_VERSION:-}"
 FALLBACK_RELEASE_VERSION="${FALLBACK_RELEASE_VERSION:-}"
 GITHUB_ACCELERATOR_DEFAULT_ENABLED="${GITHUB_ACCELERATOR_DEFAULT_ENABLED:-false}"
 GITHUB_ACCELERATOR_DEFAULT_URL="${GITHUB_ACCELERATOR_DEFAULT_URL:-}"
-RUNTIME_VERSION="${JUSTFORWARD_RUNTIME_VERSION:-3.3.3-justforward.3}"
+RUNTIME_VERSION="${JUSTFORWARD_RUNTIME_VERSION:-3.3.3-justforward.4}"
 REALM_VERSION="${JUSTFORWARD_REALM_VERSION:-2.9.6-justforward.2}"
 # --- END JUSTFORWARD PANEL DEFAULTS ---
 
@@ -40,12 +40,13 @@ JUSTFORWARD_CURL_LOW_SPEED_TIME="${JUSTFORWARD_CURL_LOW_SPEED_TIME:-${JUSTFORWAR
 JUSTFORWARD_CURL_ASSET_LOW_SPEED_TIME="${JUSTFORWARD_CURL_ASSET_LOW_SPEED_TIME:-$JUSTFORWARD_CURL_LOW_SPEED_TIME}"
 
 SERVICE_NAME="${SERVICE_NAME:-justforward-agent}"; GO_AGENT_BIN="${GO_AGENT_BIN:-/usr/local/bin/justforward-agent}"
-RUNTIME_BIN="${RUNTIME_BIN:-/usr/local/bin/justforward-runtime}"; CONFIG_DIR="${CONFIG_DIR:-/etc/justforward/agent}"
+RUNTIME_BIN="${RUNTIME_BIN:-/usr/local/bin/justforward-runtime}"; DATAPLANE_BIN="${DATAPLANE_BIN:-/usr/local/bin/justforward-dataplane}"
+CONFIG_DIR="${CONFIG_DIR:-/etc/justforward/agent}"
 LEGACY_CONFIG_DIR="${LEGACY_CONFIG_DIR:-/etc/justforward-agent}"; RUNTIME_CONFIG_DIR="${RUNTIME_CONFIG_DIR:-/etc/justforward/runtime}"
 REALM_CONFIG_DIR="${REALM_CONFIG_DIR:-/etc/justforward/realm}"; AGENT_RUN_DIR="${AGENT_RUN_DIR:-/run/justforward-agent}"
 LOG_DIR="${LOG_DIR:-/var/log/justforward-agent}"; STATE_DIR="${STATE_DIR:-/var/lib/justforward-agent}"
 PID_FILE="${PID_FILE:-/run/justforward-agent.pid}"
-PRIMARY_SERVICE_NAME="$SERVICE_NAME"; PRIMARY_GO_AGENT_BIN="$GO_AGENT_BIN"; PRIMARY_RUNTIME_BIN="$RUNTIME_BIN"
+PRIMARY_SERVICE_NAME="$SERVICE_NAME"; PRIMARY_GO_AGENT_BIN="$GO_AGENT_BIN"; PRIMARY_RUNTIME_BIN="$RUNTIME_BIN"; PRIMARY_DATAPLANE_BIN="$DATAPLANE_BIN"
 PRIMARY_CONFIG_DIR="$CONFIG_DIR"; PRIMARY_LEGACY_CONFIG_DIR="$LEGACY_CONFIG_DIR"; PRIMARY_RUNTIME_CONFIG_DIR="$RUNTIME_CONFIG_DIR"
 PRIMARY_REALM_CONFIG_DIR="$REALM_CONFIG_DIR"; PRIMARY_AGENT_RUN_DIR="$AGENT_RUN_DIR"; PRIMARY_LOG_DIR="$LOG_DIR"
 PRIMARY_STATE_DIR="$STATE_DIR"; PRIMARY_PID_FILE="$PID_FILE"
@@ -606,7 +607,7 @@ fetch_expected_sha256() {
 
 restore_selinux_context() {
   if command -v restorecon >/dev/null 2>&1; then
-    for _rsc_path in "$GO_AGENT_BIN" "$RUNTIME_BIN" /usr/local/bin/realm "$CONFIG_DIR" "$LEGACY_CONFIG_DIR" "$LOG_DIR" "$STATE_DIR" "${JF_INSTANCES_DIR:-/etc/justforward/instances}" "${JF_LIB_BIN_ROOT:-/usr/local/lib/justforward}" "${JF_ETC_ROOT:-/etc/justforward}"; do
+    for _rsc_path in "$GO_AGENT_BIN" "$RUNTIME_BIN" "$DATAPLANE_BIN" /usr/local/bin/realm "$CONFIG_DIR" "$LEGACY_CONFIG_DIR" "$LOG_DIR" "$STATE_DIR" "${JF_INSTANCES_DIR:-/etc/justforward/instances}" "${JF_LIB_BIN_ROOT:-/usr/local/lib/justforward}" "${JF_ETC_ROOT:-/etc/justforward}"; do
       [ -e "$_rsc_path" ] && restorecon -RF "$_rsc_path" 2>/dev/null || true
     done
   fi
@@ -653,7 +654,7 @@ runtime_self_check() {
   _rsc_out="$("$_rsc_bin" -V 2>&1 || "$_rsc_bin" --version 2>&1 || true)"
   _rsc_help="$("$_rsc_bin" -h 2>&1 || true)"
   echo "$_rsc_help" | grep -qi -- "-l" && echo "$_rsc_help" | grep -qi -- "-f" || return 1
-  printf '%s\n' "$_rsc_out" | grep -Fq "justforward-runtime ${RUNTIME_VERSION:-3.3.3-justforward.3} ("
+  printf '%s\n' "$_rsc_out" | grep -Fq "justforward-runtime ${RUNTIME_VERSION:-3.3.3-justforward.4} ("
 }
 
 realm_self_check() {
@@ -662,6 +663,14 @@ realm_self_check() {
   _rlsc_help="$("$_rlsc_bin" -h 2>&1 || true)"
   printf '%s\n' "$_rlsc_help" | grep -Fq -- "-c" && printf '%s\n' "$_rlsc_help" | grep -Fq -- "--api-unix" || return 1
   printf '%s\n' "$_rlsc_out" | grep -Fq "justforward-realm ${REALM_VERSION:-2.9.6-justforward.2} "
+}
+
+dataplane_self_check() {
+  _dpsc_bin="$1"; [ -x "$_dpsc_bin" ] || return 1
+  _dpsc_out="$("$_dpsc_bin" --version 2>&1 || "$_dpsc_bin" -v 2>&1 || true)"
+  _dpsc_help="$("$_dpsc_bin" -h 2>&1 || true)"
+  printf '%s\n' "$_dpsc_help" | grep -Fq -- "--stdio" || return 1
+  printf '%s\n' "$_dpsc_out" | grep -Fq "justforward-dataplane "
 }
 
 install_go_agent() {
@@ -707,6 +716,29 @@ install_realm() {
     echo "[信息] Realm 运行时安装完成: ${_irl_dest}"; return 0
   fi
   rm -f "$_irl_staged"; echo "[错误] Realm 运行时安装或自检失败" >&2; return 1
+}
+
+install_dataplane() {
+  _idp_arch="$(detect_arch)" || { echo "[警告] 当前架构 $(uname -m 2>/dev/null || true) 不支持预编译 Rust Dataplane 二进制" >&2; return 1; }
+  mkdir -p "$(dirname "$DATAPLANE_BIN")"
+  ensure_release_version
+  if [ "$_idp_arch" = "amd64" ]; then _idp_env_hash="${JUSTFORWARD_DATAPLANE_AMD64_SHA256:-}"; else _idp_env_hash="${JUSTFORWARD_DATAPLANE_ARM64_SHA256:-}"; fi
+  _idp_staged="$(mktemp "${DATAPLANE_BIN}.candidate.XXXXXX")" || return 1; rm -f "$_idp_staged"
+  if download_release_binary "justforward-dataplane-linux-${_idp_arch}" "$_idp_staged" "Rust dataplane" "$_idp_env_hash" && dataplane_self_check "$_idp_staged" && mv -f "$_idp_staged" "$DATAPLANE_BIN"; then
+    chmod 0755 "$DATAPLANE_BIN" 2>/dev/null || true
+    command -v restore_selinux_context >/dev/null 2>&1 && restore_selinux_context
+    echo "[信息] Rust dataplane 安装完成: ${DATAPLANE_BIN}"; return 0
+  fi
+  rm -f "$_idp_staged"
+  if [ -n "${PRIMARY_DATAPLANE_BIN:-}" ] && [ "$DATAPLANE_BIN" != "$PRIMARY_DATAPLANE_BIN" ] && [ -x "$PRIMARY_DATAPLANE_BIN" ] && dataplane_self_check "$PRIMARY_DATAPLANE_BIN"; then
+    _idp_copy_tmp="$(mktemp "${DATAPLANE_BIN}.copy.XXXXXX")" || return 1
+    if cp -f "$PRIMARY_DATAPLANE_BIN" "$_idp_copy_tmp" && chmod 0755 "$_idp_copy_tmp" && dataplane_self_check "$_idp_copy_tmp" && mv -f "$_idp_copy_tmp" "$DATAPLANE_BIN"; then
+      command -v restore_selinux_context >/dev/null 2>&1 && restore_selinux_context
+      echo "[信息] Rust dataplane 已复制到隔离实例目录: ${DATAPLANE_BIN}"; return 0
+    fi
+    rm -f "$_idp_copy_tmp"
+  fi
+  echo "[警告] Rust dataplane 安装失败（将回退 Go 协议守卫）" >&2; return 1
 }
 
 is_alpine_host() { [ -f /etc/alpine-release ]; }
@@ -1040,13 +1072,14 @@ activate_slot() {
   _as_slot="${1:-primary}"
   if [ "$_as_slot" = "primary" ] || [ -z "$_as_slot" ]; then
     ACTIVE_SLOT_ID="primary"; ACTIVE_SLOT_KEY=""; SERVICE_NAME="$PRIMARY_SERVICE_NAME"
-    GO_AGENT_BIN="$PRIMARY_GO_AGENT_BIN"; RUNTIME_BIN="$PRIMARY_RUNTIME_BIN"; CONFIG_DIR="$PRIMARY_CONFIG_DIR"
+    GO_AGENT_BIN="$PRIMARY_GO_AGENT_BIN"; RUNTIME_BIN="$PRIMARY_RUNTIME_BIN"; DATAPLANE_BIN="$PRIMARY_DATAPLANE_BIN"; CONFIG_DIR="$PRIMARY_CONFIG_DIR"
     LEGACY_CONFIG_DIR="$PRIMARY_LEGACY_CONFIG_DIR"; RUNTIME_CONFIG_DIR="$PRIMARY_RUNTIME_CONFIG_DIR"
     REALM_CONFIG_DIR="$PRIMARY_REALM_CONFIG_DIR"; AGENT_RUN_DIR="$PRIMARY_AGENT_RUN_DIR"
     LOG_DIR="$PRIMARY_LOG_DIR"; STATE_DIR="$PRIMARY_STATE_DIR"; PID_FILE="$PRIMARY_PID_FILE"
   else
     ACTIVE_SLOT_ID="$_as_slot"; ACTIVE_SLOT_KEY="$_as_slot"; SERVICE_NAME="justforward-agent-${_as_slot}"
     GO_AGENT_BIN="${JF_LIB_BIN_ROOT}/${_as_slot}/justforward-agent"; RUNTIME_BIN="${JF_LIB_BIN_ROOT}/${_as_slot}/justforward-runtime"
+    DATAPLANE_BIN="${JF_LIB_BIN_ROOT}/${_as_slot}/justforward-dataplane"
     CONFIG_DIR="${JF_INSTANCES_DIR}/${_as_slot}/agent"; LEGACY_CONFIG_DIR="${JF_INSTANCES_DIR}/${_as_slot}/legacy-unused"
     RUNTIME_CONFIG_DIR="${JF_INSTANCES_DIR}/${_as_slot}/runtime"; REALM_CONFIG_DIR="${JF_INSTANCES_DIR}/${_as_slot}/realm"
     AGENT_RUN_DIR="${JF_RUN_ROOT}/justforward-agent-${_as_slot}"; LOG_DIR="${JF_VAR_LOG_ROOT}/justforward-agent-${_as_slot}"
@@ -1134,7 +1167,7 @@ find_forwarding_pids() {
   _ffp_other_count="$(count_other_installed_slots)"; _ffp_owned_ports="$(collect_slot_owned_ports)"
   _ffp_socat_bin="$(command -v socat 2>/dev/null || printf '/usr/bin/socat')"
   list_process_commands | awk -F '\t' -v self_pid="$$" -v parent_pid="${PPID:-0}" -v slot_id="${ACTIVE_SLOT_ID:-primary}" \
-    -v runtime_bin="$RUNTIME_BIN" -v runtime_cfg_dir="$RUNTIME_CONFIG_DIR" -v agent_run_dir="$AGENT_RUN_DIR" \
+    -v runtime_bin="$RUNTIME_BIN" -v dataplane_bin="$DATAPLANE_BIN" -v runtime_cfg_dir="$RUNTIME_CONFIG_DIR" -v agent_run_dir="$AGENT_RUN_DIR" \
     -v realm_bin="${REALM_BIN:-/usr/local/bin/realm}" -v realm_cfg_dir="$REALM_CONFIG_DIR" -v socat_bin="$_ffp_socat_bin" \
     -v instances_dir="$JF_INSTANCES_DIR" -v lib_bin_root="$JF_LIB_BIN_ROOT" -v other_count="$_ffp_other_count" -v owned_ports="$_ffp_owned_ports" '
     function is_shell(tok) { return tok ~ /(^|\/)(sh|bash|dash|ash|zsh)$/ }
@@ -1152,6 +1185,7 @@ find_forwarding_pids() {
       exe = $2; cmd = $3; sub(/^[[:space:]]+/, "", cmd); sub(/[[:space:]]+$/, "", cmd); if (cmd ~ /install-agent\.sh/) next
       bin = first_exec_tok(cmd); matched = 0
       is_rt = (exe == runtime_bin || exe ~ /\/justforward-runtime$/ || bin == runtime_bin || bin == "justforward-runtime" || bin ~ /\/justforward-runtime$/)
+      is_dp = (exe == dataplane_bin || exe ~ /\/justforward-dataplane$/ || bin == dataplane_bin || bin == "justforward-dataplane" || bin ~ /\/justforward-dataplane$/)
       is_gost = (exe ~ /\/gost$/ || bin == "gost" || bin ~ /\/gost$/)
       is_realm = (exe == realm_bin || bin == realm_bin || bin == "realm" || index(cmd, realm_cfg_dir "/") > 0 || index(cmd, agent_run_dir "/realm-api/") > 0)
       is_socat = (exe == socat_bin || bin == socat_bin || bin == "socat" || bin == "/usr/bin/socat" || bin == "/bin/socat" || bin == "/usr/local/bin/socat")
@@ -1159,12 +1193,14 @@ find_forwarding_pids() {
         in_named = ((lib_bin_root != "" && (index(exe, lib_bin_root "/") == 1 || index(cmd, lib_bin_root "/") > 0)) || (instances_dir != "" && index(cmd, instances_dir "/") > 0) || cmd ~ /justforward-agent-[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]+/)
         if (!in_named) {
           if (is_rt) matched = (exe == runtime_bin || bin == runtime_bin || index(cmd, runtime_cfg_dir "/") > 0 || index(cmd, agent_run_dir "/") > 0 || (runtime_cfg_dir == "/etc/justforward/runtime" && (index(cmd, "/etc/justforward-runtime") > 0 || index(cmd, "/etc/justforward-tunnel-runtime") > 0)))
+          else if (is_dp) matched = (exe == dataplane_bin || bin == dataplane_bin || other_count + 0 == 0)
           else if (is_gost) matched = (index(cmd, runtime_cfg_dir "/") > 0 || (runtime_cfg_dir == "/etc/justforward/runtime" && (index(cmd, "/etc/justforward-runtime") > 0 || index(cmd, "/etc/justforward-gost") > 0 || index(cmd, "/etc/justforward-tunnels") > 0)))
           else if (is_realm) matched = (index(cmd, realm_cfg_dir "/") > 0 || index(cmd, agent_run_dir "/realm-api/") > 0 || (other_count + 0 == 0 && cmd ~ /(^|[[:space:]])-l([[:space:]]|$)/))
           else if (is_socat) matched = match_socat(cmd, other_count + 0 != 0)
         }
       } else {
         if (is_rt || is_gost) matched = (exe == runtime_bin || bin == runtime_bin || index(cmd, runtime_cfg_dir "/") > 0 || index(cmd, agent_run_dir "/") > 0)
+        else if (is_dp) matched = (exe == dataplane_bin || bin == dataplane_bin)
         else if (is_realm) matched = (index(cmd, realm_cfg_dir "/") > 0 || index(cmd, agent_run_dir "/realm-api/") > 0)
         else if (is_socat) matched = match_socat(cmd, 1)
       }
@@ -1281,7 +1317,7 @@ uninstall_active_slot() {
   elif [ -f "$LEGACY_CONFIG_DIR/config.json" ]; then _uas_pc="$(canonical_panel_url "$(read_json_string_field "$LEGACY_CONFIG_DIR/config.json" "panelUrl" 2>/dev/null || true)")"; fi
   _uas_lk=""; if [ -n "${ACTIVE_SLOT_KEY:-}" ]; then _uas_lk="$ACTIVE_SLOT_KEY"; elif [ -n "$_uas_pc" ]; then _uas_lk="$(panel_url_key "$_uas_pc" 2>/dev/null || true)"; fi
   remove_service_by_name "$SERVICE_NAME"; stop_all_agent_processes; cleanup_previous_host_forwarding_state
-  rm -f "$GO_AGENT_BIN" "${GO_AGENT_BIN}.bak" "$RUNTIME_BIN" "${RUNTIME_BIN}.bak" "$PID_FILE"
+  rm -f "$GO_AGENT_BIN" "${GO_AGENT_BIN}.bak" "$RUNTIME_BIN" "${RUNTIME_BIN}.bak" "$DATAPLANE_BIN" "${DATAPLANE_BIN}.bak" "$PID_FILE"
   [ -n "$_uas_lk" ] && rm -f "${JF_RUN_ROOT}/justforward-agent-locks/panel-${_uas_lk}.lock" "/tmp/justforward-agent-locks/panel-${_uas_lk}.lock" 2>/dev/null || true
   if [ "${ACTIVE_SLOT_ID:-primary}" = "primary" ]; then
     rm -rf "$CONFIG_DIR" "$LEGACY_CONFIG_DIR" "$LOG_DIR" "$STATE_DIR" "$RUNTIME_CONFIG_DIR" "$REALM_CONFIG_DIR" "$AGENT_RUN_DIR"
@@ -1326,7 +1362,7 @@ do_install() {
     if [ -n "$_di_pt" ] || [ -n "$_di_pp" ]; then echo "[信息] 检测到面板地址或 Agent Token 变更 (${SERVICE_NAME})，正在清理当前实例的转发进程、规则与本地状态..."; fi
     cleanup_previous_host_forwarding_state
   fi
-  install_go_agent; install_realm || true; install_runtime
+  install_go_agent; install_dataplane || true; install_realm || true; install_runtime
   mkdir -p "$CONFIG_DIR" "$RUNTIME_CONFIG_DIR" "$REALM_CONFIG_DIR" "$STATE_DIR"
   [ "$_di_changed" = "true" ] && rm -rf "$CONFIG_DIR/installation.json" "$CONFIG_DIR/retired-installations"
   write_agent_config_json "$CONFIG_DIR/config.json" "$PANEL_URL" "$_di_token" "${JUSTFORWARD_AGENT_PROXY:-}"
@@ -1340,7 +1376,7 @@ upgrade_active_slot() {
   if [ "$PANEL_URL_EXPLICIT" = "true" ] && [ -n "${PANEL_URL:-}" ]; then _uas_panel="$(canonical_panel_url "$PANEL_URL")"; else _uas_panel="$(canonical_panel_url "${EXISTING_PANEL_URL:-}")"; fi
   if [ "$TOKEN_EXPLICIT" = "true" ] && [ -n "$_uas_cli_token" ]; then _uas_token="$_uas_cli_token"; else _uas_token="${EXISTING_TOKEN:-}"; fi
   [ -n "$_uas_panel" ] && [ -n "$_uas_token" ] || { echo "[错误] 未找到现有 Agent 配置 (${CONFIG_DIR}/config.json)" >&2; exit 1; }
-  install_go_agent; install_realm || true; install_runtime
+  install_go_agent; install_dataplane || true; install_realm || true; install_runtime
   _du_cfg="$CONFIG_DIR/config.json"
   if [ ! -f "$_du_cfg" ] && [ -f "$LEGACY_CONFIG_DIR/config.json" ]; then mkdir -p "$CONFIG_DIR"; cp -p "$LEGACY_CONFIG_DIR/config.json" "$_du_cfg"; chmod 600 "$_du_cfg" 2>/dev/null || true; fi
   if { [ "$PROXY_EXPLICIT" = "true" ] || [ "$PANEL_URL_EXPLICIT" = "true" ] || [ "$TOKEN_EXPLICIT" = "true" ]; } && [ -f "$_du_cfg" ]; then
@@ -1400,6 +1436,7 @@ do_install_tool() {
   case "$_dit_tool" in
     realm) install_realm ;;
     gost) install_runtime ;;
+    dataplane) install_dataplane ;;
     iptables|nftables|socat)
       if [ -f /etc/alpine-release ] && command -v apk >/dev/null 2>&1; then
         case "${JUSTFORWARD_AGENT_PROXY:-}" in socks*) echo "[错误] Alpine apk 不支持 SOCKS 代理，请改用 HTTP 代理或手动安装 $_dit_tool" >&2; return 1 ;; esac
@@ -1410,7 +1447,7 @@ do_install_tool() {
       elif command -v zypper >/dev/null 2>&1; then zypper --non-interactive install -y "$_dit_tool"
       elif command -v pacman >/dev/null 2>&1; then pacman -Sy --noconfirm --needed "$_dit_tool"
       else echo "[错误] 无法自动安装 $_dit_tool" >&2; return 1; fi ;;
-    *) echo "[错误] 不支持的转发组件: ${_dit_tool}（仅支持 iptables/nftables/realm/socat/gost）" >&2; return 1 ;;
+    *) echo "[错误] 不支持的转发组件: ${_dit_tool}（仅支持 iptables/nftables/realm/socat/gost/dataplane）" >&2; return 1 ;;
   esac
 }
 

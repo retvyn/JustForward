@@ -36,7 +36,42 @@ var (
 	realmDynamicSyncedGeneration               uint64
 	realmRehydrateInFlight, realmRehydratePend atomic.Bool
 	rustDataplane                              = &rustDataplaneClient{pending: map[uint64]chan rustDataplaneMessage{}, activeRules: map[string]guardRule{}}
+	unixClientPoolMu                           sync.Mutex
+	unixClientPool                             = map[unixClientPoolKey]pooledUnixClientEntry{}
 )
+
+type unixClientPoolKey struct {
+	sock        string
+	gost        bool
+	modTimeNano int64
+}
+
+type pooledUnixClientEntry struct {
+	api       unixAPIClient
+	transport *http.Transport
+	lastUsed  int64
+}
+
+func closePooledUnixClientsForSocket(sock string) {
+	cleanSock := filepath.Clean(strings.TrimSpace(sock))
+	if cleanSock == "" || cleanSock == "." {
+		return
+	}
+	var toClose []*http.Transport
+	unixClientPoolMu.Lock()
+	for k, entry := range unixClientPool {
+		if k.sock == cleanSock {
+			toClose = append(toClose, entry.transport)
+			delete(unixClientPool, k)
+		}
+	}
+	unixClientPoolMu.Unlock()
+	for _, tr := range toClose {
+		if tr != nil {
+			tr.CloseIdleConnections()
+		}
+	}
+}
 
 type unixAPIClient struct {
 	client     *http.Client
@@ -139,9 +174,70 @@ func normalizedGostManagedServiceName(s, p string) string {
 	s = strings.TrimSpace(s)
 	return mapBool(s != "", s, mapBool(p == runtimeConfigPath, runtimeServiceName, mapBool(p == tunnelRuntimeConfigPath, tunnelRuntimeServiceName, "")))
 }
-func unixClient(sock string, gost bool) (unixAPIClient, func()) {
+func newUnixTransport(sock string) *http.Transport {
 	d := &net.Dialer{Timeout: 3 * time.Second}
-	tr := &http.Transport{DialContext: func(c context.Context, _, _ string) (net.Conn, error) { return d.DialContext(c, "unix", sock) }}
+	return &http.Transport{
+		DialContext:         func(c context.Context, _, _ string) (net.Conn, error) { return d.DialContext(c, "unix", sock) },
+		MaxIdleConns:        4,
+		MaxIdleConnsPerHost: 4,
+		IdleConnTimeout:     60 * time.Second,
+	}
+}
+func unixClient(sock string, gost bool) (unixAPIClient, func()) {
+	cleanSock := filepath.Clean(strings.TrimSpace(sock))
+	if info, err := os.Stat(cleanSock); err == nil && info != nil && info.Mode()&os.ModeSocket != 0 {
+		key := unixClientPoolKey{sock: cleanSock, gost: gost, modTimeNano: info.ModTime().UnixNano()}
+		nowNano := time.Now().UnixNano()
+		unixClientPoolMu.Lock()
+		if entry, ok := unixClientPool[key]; ok {
+			entry.lastUsed = nowNano
+			unixClientPool[key] = entry
+			unixClientPoolMu.Unlock()
+			return entry.api, func() {}
+		}
+		var evicted []*http.Transport
+		for k, entry := range unixClientPool {
+			if k.sock == cleanSock && k.gost == gost {
+				evicted = append(evicted, entry.transport)
+				delete(unixClientPool, k)
+			}
+		}
+		for len(unixClientPool) >= 8 {
+			var oldestKey unixClientPoolKey
+			var oldestTS int64
+			first := true
+			for k, entry := range unixClientPool {
+				if first || entry.lastUsed < oldestTS {
+					oldestKey, oldestTS, first = k, entry.lastUsed, false
+				}
+			}
+			if !first {
+				evicted = append(evicted, unixClientPool[oldestKey].transport)
+				delete(unixClientPool, oldestKey)
+			} else {
+				break
+			}
+		}
+		tr := newUnixTransport(cleanSock)
+		api := unixAPIClient{
+			client: &http.Client{
+				Transport:     tr,
+				CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+			},
+			pfx:   mapBool(gost, "/config", ""),
+			label: mapBool(gost, "GOST", "Realm"),
+			gost:  gost,
+		}
+		unixClientPool[key] = pooledUnixClientEntry{api: api, transport: tr, lastUsed: nowNano}
+		unixClientPoolMu.Unlock()
+		for _, oldTr := range evicted {
+			if oldTr != nil {
+				oldTr.CloseIdleConnections()
+			}
+		}
+		return api, func() {}
+	}
+	tr := newUnixTransport(sock)
 	return unixAPIClient{&http.Client{Transport: tr, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, mapBool(gost, "/config", ""), mapBool(gost, "GOST", "Realm"), gost}, tr.CloseIdleConnections
 }
 func unixDo(sock string, gost bool, d time.Duration, fn func(context.Context, unixAPIClient) error) error {
@@ -722,7 +818,13 @@ func resolveRustDataplaneBinary() string {
 	}
 	exe, err := os.Executable()
 	cand := mapBool(err == nil && strings.TrimSpace(exe) != "", filepath.Join(filepath.Dir(exe), "justforward-dataplane"), "")
-	return mapBool(cand != "" && isExecutableFile(cand), cand, mapBool(isExecutableFile("/usr/local/bin/justforward-dataplane"), "/usr/local/bin/justforward-dataplane", ""))
+	if cand != "" && isExecutableFile(cand) {
+		return cand
+	}
+	if dp := strings.TrimSpace(dataplaneBinaryPath); dp != "" && isExecutableFile(dp) {
+		return dp
+	}
+	return mapBool(isExecutableFile(primaryDataplaneBinaryPath), primaryDataplaneBinaryPath, "")
 }
 func enableRustDataplaneIfAvailable() bool {
 	bin, c := resolveRustDataplaneBinary(), rustDataplane

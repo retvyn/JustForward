@@ -1825,24 +1825,32 @@ func (p *failoverProxy) handleConn(client net.Conn) {
 	lastActive.Store(time.Now().UnixNano())
 	copyDone := make(chan error, 2)
 	copyHalf := func(dst, src net.Conn) {
-		buf := getAgentByteBuffer(32 * 1024)
-		defer putAgentByteBuffer(buf)
 		var cErr error
-		for {
-			nr, rErr := src.Read(buf)
-			if nr > 0 {
-				lastActive.Store(time.Now().UnixNano())
-				if _, wErr := dst.Write(buf[:nr]); wErr != nil {
-					cErr = wErr
+		dstTCP, ok1 := dst.(*net.TCPConn)
+		srcTCP, ok2 := src.(*net.TCPConn)
+		handled := false
+		if ok1 && ok2 {
+			handled, cErr = spliceTCPConnHalf(dstTCP, srcTCP, p.done, &lastActive)
+		}
+		if !handled {
+			buf := getAgentByteBuffer(32 * 1024)
+			defer putAgentByteBuffer(buf)
+			for {
+				nr, rErr := src.Read(buf)
+				if nr > 0 {
+					lastActive.Store(time.Now().UnixNano())
+					if _, wErr := dst.Write(buf[:nr]); wErr != nil {
+						cErr = wErr
+						break
+					}
+					lastActive.Store(time.Now().UnixNano())
+				}
+				if rErr != nil {
+					if !errors.Is(rErr, io.EOF) {
+						cErr = rErr
+					}
 					break
 				}
-				lastActive.Store(time.Now().UnixNano())
-			}
-			if rErr != nil {
-				if !errors.Is(rErr, io.EOF) {
-					cErr = rErr
-				}
-				break
 			}
 		}
 		if cw, ok := dst.(interface{ CloseWrite() error }); cErr == nil && ok {

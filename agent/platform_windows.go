@@ -31,7 +31,7 @@ func lockBBRStateFile(file *os.File, write bool) error {
 	return windows.LockFileEx(windows.Handle(file.Fd()), mode, 0, 1, 0, new(windows.Overlapped))
 }
 
-func replaceTrafficStateFile(source, target, stateDir string) error {
+func replaceTrafficStateFileNoSync(source, target string) error {
 	from, err := windows.UTF16PtrFromString(source)
 	if err != nil {
 		return err
@@ -40,7 +40,11 @@ func replaceTrafficStateFile(source, target, stateDir string) error {
 	if err != nil {
 		return err
 	}
-	if err := windows.MoveFileEx(from, to, windows.MOVEFILE_REPLACE_EXISTING|windows.MOVEFILE_WRITE_THROUGH); err != nil {
+	return windows.MoveFileEx(from, to, windows.MOVEFILE_REPLACE_EXISTING|windows.MOVEFILE_WRITE_THROUGH)
+}
+
+func replaceTrafficStateFile(source, target, stateDir string) error {
+	if err := replaceTrafficStateFileNoSync(source, target); err != nil {
 		return err
 	}
 	return syncTrafficStateDirectoryAfterMutation(stateDir)

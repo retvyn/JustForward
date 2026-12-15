@@ -169,6 +169,7 @@ func readLocalRuntimeReadinessCached() localRuntimeReadiness {
 func invalidateLocalRuntimeReadinessCache() {
 	withLock(&localRuntimeReadinessCacheMu, func() { localRuntimeReadinessCacheInvalid = true })
 	withLock(&desiredRuntimeReadyMu, func() { desiredGostRuntimeReadyCache = map[string]desiredRuntimeReadyCacheEntry{} })
+	invalidateOccupiedPortsCache()
 	broadcastManagedRuntimeListenReady()
 }
 func (r *localRuntimeReadiness) gostReadyForPortInScope(port int, protocol, scope string) bool {
@@ -968,8 +969,32 @@ func managedRuntimeConfigUsesPort(p string, port int) bool {
 	ls, ok := readGostRuntimeServiceListens(p)
 	return ok && port > 0 && slices.ContainsFunc(ls, func(l runtimeListenConfig) bool { return addrPort(l.Addr) == port })
 }
+
+type gostRuntimeListensCacheEntry struct {
+	modTimeNano int64
+	size        int64
+	listens     []runtimeListenConfig
+}
+
+var (
+	gostRuntimeListensCacheMu sync.Mutex
+	gostRuntimeListensCache   = map[string]gostRuntimeListensCacheEntry{}
+)
+
 func readGostRuntimeServiceListens(path string) ([]runtimeListenConfig, bool) {
-	b, err := os.ReadFile(path)
+	cleanPath := filepath.Clean(path)
+	info, statErr := os.Stat(cleanPath)
+	if statErr == nil && info != nil {
+		modNano, size := info.ModTime().UnixNano(), info.Size()
+		gostRuntimeListensCacheMu.Lock()
+		if entry, ok := gostRuntimeListensCache[cleanPath]; ok && entry.modTimeNano == modNano && entry.size == size {
+			out := slices.Clone(entry.listens)
+			gostRuntimeListensCacheMu.Unlock()
+			return out, true
+		}
+		gostRuntimeListensCacheMu.Unlock()
+	}
+	b, err := os.ReadFile(cleanPath)
 	var cfg struct {
 		Services []struct {
 			Addr     string
@@ -982,6 +1007,18 @@ func readGostRuntimeServiceListens(path string) ([]runtimeListenConfig, bool) {
 	out := make([]runtimeListenConfig, len(cfg.Services))
 	for i, s := range cfg.Services {
 		out[i] = runtimeListenConfig{Addr: s.Addr, Protocol: cmp.Or(strings.TrimSpace(s.Listener.Type), pick(strings.HasPrefix(strings.ToLower(strings.TrimSpace(s.Addr)), "udp://"), "udp", "tcp"))}
+	}
+	if statErr == nil && info != nil {
+		gostRuntimeListensCacheMu.Lock()
+		if len(gostRuntimeListensCache) >= 16 {
+			clear(gostRuntimeListensCache)
+		}
+		gostRuntimeListensCache[cleanPath] = gostRuntimeListensCacheEntry{
+			modTimeNano: info.ModTime().UnixNano(),
+			size:        info.Size(),
+			listens:     slices.Clone(out),
+		}
+		gostRuntimeListensCacheMu.Unlock()
 	}
 	return out, true
 }

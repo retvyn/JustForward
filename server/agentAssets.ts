@@ -7,6 +7,11 @@ export const AGENT_ASSET_NAMES = [
   "realm-arm64",
 ] as const;
 
+export const AGENT_OPTIONAL_ASSET_NAMES = [
+  "justforward-dataplane-linux-amd64",
+  "justforward-dataplane-linux-arm64",
+] as const;
+
 export const AGENT_RELEASE_CHECKSUM_ASSET = "SHA256SUMS" as const;
 
 export const AGENT_RELEASE_REQUIRED_ASSETS = [
@@ -14,4 +19,7 @@ export const AGENT_RELEASE_REQUIRED_ASSETS = [
   AGENT_RELEASE_CHECKSUM_ASSET,
 ] as const;
 
-export const AGENT_ASSET_NAME_SET = new Set<string>(AGENT_ASSET_NAMES);
+export const AGENT_ASSET_NAME_SET = new Set<string>([
+  ...AGENT_ASSET_NAMES,
+  ...AGENT_OPTIONAL_ASSET_NAMES,
+]);

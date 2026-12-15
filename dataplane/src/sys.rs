@@ -7,8 +7,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[repr(C)]
 pub(crate) struct PollFd { pub fd: i32, pub events: i16, pub revents: i16 }
 pub(crate) const POLLIN: i16 = 0x0001;
-const POLLERR: i16 = 0x0008;
-const POLLHUP: i16 = 0x0010;
+pub(crate) const POLLERR: i16 = 0x0008;
+pub(crate) const POLLHUP: i16 = 0x0010;
 pub(crate) const POLLNVAL: i16 = 0x0020;
 
 #[cfg(target_os = "macos")] pub(crate) type NfdsT = u32;
@@ -113,7 +113,7 @@ pub fn bind_udp_dual_stack(port: u16) -> io::Result<UdpSocket> {
     Ok(unsafe { UdpSocket::from_raw_fd(guard.into_raw()) })
 }
 
-fn poll_retry(fds: &mut [PollFd], timeout_ms: i32) -> io::Result<i32> {
+pub(crate) fn poll_retry(fds: &mut [PollFd], timeout_ms: i32) -> io::Result<i32> {
     loop {
         // SAFETY: fds.as_mut_ptr() points to fds.len() initialized #[repr(C)] PollFd elements.
         let rc = unsafe { poll(fds.as_mut_ptr(), fds.len() as NfdsT, timeout_ms) };
@@ -130,6 +130,7 @@ impl WakePipe {
         let [read_fd, write_fd] = platform::create_nonblocking_cloexec_pipe()?;
         Ok(Self { read_fd, write_fd, woken: AtomicBool::new(false) })
     }
+    pub fn read_fd(&self) -> RawFd { self.read_fd }
     pub fn is_woken(&self) -> bool { self.woken.load(Ordering::Acquire) }
     pub fn wait_timeout(&self, timeout_ms: i32) -> bool {
         if self.is_woken() { return true; }
@@ -165,16 +166,80 @@ impl Drop for WakePipe {
 #[cfg(target_os = "linux")]
 pub(crate) mod platform {
     use super::*;
+    use std::cell::Cell;
     use std::os::unix::io::AsRawFd;
     const O_NONBLOCK: i32 = 0o4000;
     const O_CLOEXEC: i32 = 0o2000000;
     const SOCK_CLOEXEC: i32 = 0o2000000;
+    const F_SETPIPE_SZ: i32 = 1031;
+    const SPLICE_PIPE_CAPACITY: i32 = 256 * 1024;
     const SPLICE_F_MOVE: u32 = 1;
-    const SPLICE_CHUNK: usize = 64 * 1024;
+    const SPLICE_CHUNK: usize = 256 * 1024;
+    const EPOLL_CLOEXEC: i32 = 0o2000000;
+    const EPOLL_CTL_ADD: i32 = 1;
+    const EPOLL_CTL_DEL: i32 = 2;
+    pub(crate) const EPOLLIN: u32 = 0x001;
+    pub(crate) const EPOLLERR: u32 = 0x008;
+    pub(crate) const EPOLLHUP: u32 = 0x010;
+
+    #[cfg_attr(target_arch = "x86_64", repr(C, packed))]
+    #[cfg_attr(not(target_arch = "x86_64"), repr(C))]
+    #[derive(Clone, Copy)]
+    pub(crate) struct EpollEvent {
+        pub events: u32,
+        pub data: u64,
+    }
+    #[cfg(target_arch = "x86_64")]
+    const _: () = assert!(std::mem::size_of::<EpollEvent>() == 12);
+    #[cfg(target_arch = "aarch64")]
+    const _: () = assert!(std::mem::size_of::<EpollEvent>() == 16);
+
     extern "C" {
         fn pipe2(fds: *mut i32, flags: i32) -> i32;
+        fn fcntl(fd: i32, cmd: i32, ...) -> i32;
         fn splice(fd_in: i32, off_in: *mut i64, fd_out: i32, off_out: *mut i64, len: usize, flags: u32) -> isize;
+        fn epoll_create1(flags: i32) -> i32;
+        fn epoll_ctl(epfd: i32, op: i32, fd: i32, event: *mut EpollEvent) -> i32;
+        fn epoll_wait(epfd: i32, events: *mut EpollEvent, maxevents: i32, timeout: i32) -> i32;
     }
+
+    pub(crate) struct Epoll(RawFd);
+    impl Epoll {
+        pub(crate) fn new() -> io::Result<Self> {
+            // SAFETY: epoll_create1 with EPOLL_CLOEXEC requires no memory pointers.
+            let fd = unsafe { epoll_create1(EPOLL_CLOEXEC) };
+            if fd < 0 { Err(io::Error::last_os_error()) } else { Ok(Self(fd)) }
+        }
+        pub(crate) fn add(&self, fd: RawFd, events: u32, token: u64) -> io::Result<()> {
+            let mut ev = EpollEvent { events, data: token };
+            // SAFETY: self.0 is a valid epoll fd, fd is open, and &mut ev points to an initialized ABI-matched EpollEvent.
+            if unsafe { epoll_ctl(self.0, EPOLL_CTL_ADD, fd, &mut ev as *mut EpollEvent) } != 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        }
+        pub(crate) fn del(&self, fd: RawFd) {
+            // SAFETY: self.0 is a valid epoll fd and Linux >= 2.6.9 accepts a null event pointer for EPOLL_CTL_DEL.
+            unsafe { let _ = epoll_ctl(self.0, EPOLL_CTL_DEL, fd, std::ptr::null_mut()); }
+        }
+        pub(crate) fn wait(&self, events: &mut [EpollEvent], timeout_ms: i32) -> io::Result<usize> {
+            loop {
+                // SAFETY: events.as_mut_ptr() points to events.len() writable EpollEvent slots for epoll_wait.
+                let n = unsafe { epoll_wait(self.0, events.as_mut_ptr(), events.len().min(i32::MAX as usize) as i32, timeout_ms) };
+                if n >= 0 { return Ok(n as usize); }
+                let err = io::Error::last_os_error();
+                if err.kind() != io::ErrorKind::Interrupted { return Err(err); }
+            }
+        }
+    }
+    impl Drop for Epoll {
+        fn drop(&mut self) {
+            // SAFETY: Epoll uniquely owns self.0 and closes it once on drop.
+            unsafe { let _ = close(self.0); }
+        }
+    }
+
     pub fn create_cloexec_ipv6_socket(sock_type: i32) -> io::Result<RawFd> {
         // SAFETY: Standard POSIX socket(2) call with validated domain/type constants.
         let fd = unsafe { super::socket(super::AF_INET6, sock_type | SOCK_CLOEXEC, 0) };
@@ -186,13 +251,60 @@ pub(crate) mod platform {
         if unsafe { pipe2(fds.as_mut_ptr(), O_CLOEXEC | O_NONBLOCK) } != 0 { return Err(io::Error::last_os_error()); }
         Ok(fds)
     }
-    struct PipeGuard([i32; 2]);
-    impl Drop for PipeGuard {
+
+    struct CachedSplicePipe { fds: Cell<[i32; 2]> }
+    impl Drop for CachedSplicePipe {
         fn drop(&mut self) {
-            // SAFETY: PipeGuard uniquely owns both pipe fds and closes them once on drop.
-            unsafe { let _ = close(self.0[0]); let _ = close(self.0[1]); }
+            let fds = self.fds.get();
+            if fds[0] >= 0 {
+                // SAFETY: CachedSplicePipe uniquely owns both pipe descriptors when fds[0] >= 0.
+                unsafe { let _ = close(fds[0]); let _ = close(fds[1]); }
+            }
         }
     }
+    thread_local! {
+        static SPLICE_PIPE: CachedSplicePipe = const { CachedSplicePipe { fds: Cell::new([-1, -1]) } };
+    }
+
+    struct LeasePipe { fds: [i32; 2], clean: bool }
+    impl LeasePipe {
+        fn acquire() -> io::Result<Self> {
+            let cached = SPLICE_PIPE.with(|p| p.fds.replace([-1, -1]));
+            if cached[0] >= 0 {
+                return Ok(Self { fds: cached, clean: true });
+            }
+            let mut fds = [0i32; 2];
+            // SAFETY: fds is a valid 2-element i32 array writable by pipe2(2).
+            if unsafe { pipe2(fds.as_mut_ptr(), O_CLOEXEC) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: fds[1] is a valid pipe fd; F_SETPIPE_SZ takes a single c_int capacity hint (errors are safely ignored).
+            unsafe { let _ = fcntl(fds[1], F_SETPIPE_SZ, SPLICE_PIPE_CAPACITY); }
+            Ok(Self { fds, clean: true })
+        }
+    }
+    impl Drop for LeasePipe {
+        fn drop(&mut self) {
+            if self.clean {
+                let prev = SPLICE_PIPE.with(|p| {
+                    if p.fds.get()[0] < 0 {
+                        p.fds.set(self.fds);
+                        [-1, -1]
+                    } else {
+                        self.fds
+                    }
+                });
+                if prev[0] >= 0 {
+                    // SAFETY: Thread-local slot was already occupied; close excess pipe fds uniquely owned here.
+                    unsafe { let _ = close(prev[0]); let _ = close(prev[1]); }
+                }
+            } else {
+                // SAFETY: Pipe is dirty (unread bytes may remain); close both descriptors uniquely owned by self.
+                unsafe { let _ = close(self.fds[0]); let _ = close(self.fds[1]); }
+            }
+        }
+    }
+
     fn splice_retry(fd_in: i32, fd_out: i32, len: usize) -> io::Result<usize> {
         loop {
             // SAFETY: fd_in/fd_out are open socket/pipe fds; null offsets are valid for non-seekable streams.
@@ -203,10 +315,11 @@ pub(crate) mod platform {
         }
     }
     pub fn copy_fastpath<F: Fn() -> bool>(src: &mut TcpStream, dst: &mut TcpStream, counter: &AtomicU64, stop: &AtomicBool, should_pause: F) -> io::Result<bool> {
-        let mut fds = [0i32; 2];
-        // SAFETY: fds is a valid 2-element i32 array writable by pipe2(2).
-        if unsafe { pipe2(fds.as_mut_ptr(), O_CLOEXEC) } != 0 { return super::copy_buffered_fallback(src, dst, counter, stop, should_pause); }
-        let _pipe = PipeGuard(fds);
+        let mut pipe = match LeasePipe::acquire() {
+            Ok(p) => p,
+            Err(_) => return super::copy_buffered_fallback(src, dst, counter, stop, should_pause),
+        };
+        let fds = pipe.fds;
         let (src_fd, dst_fd) = (src.as_raw_fd(), dst.as_raw_fd());
         loop {
             if stop.load(Ordering::Acquire) { return Ok(true); }
@@ -217,6 +330,7 @@ pub(crate) mod platform {
                 Err(e) if matches!(e.raw_os_error(), Some(22 | 38 | 95)) => return super::copy_buffered_fallback(src, dst, counter, stop, should_pause),
                 Err(e) => return Err(e),
             };
+            pipe.clean = false;
             while rem > 0 {
                 match splice_retry(fds[0], dst_fd, rem) {
                     Ok(0) => return Err(io::Error::new(io::ErrorKind::WriteZero, "splice write zero")),
@@ -228,7 +342,7 @@ pub(crate) mod platform {
                         let mut tmp = [0u8; 16 * 1024];
                         while rem > 0 {
                             let want = rem.min(tmp.len());
-                            // SAFETY: fds[0] is an open pipe read end owned by _pipe, and tmp has at least want bytes.
+                            // SAFETY: fds[0] is an open pipe read end owned by pipe, and tmp has at least want bytes.
                             let rn = unsafe { super::read(fds[0], tmp.as_mut_ptr().cast::<c_void>(), want) };
                             if rn < 0 {
                                 let rerr = io::Error::last_os_error();
@@ -241,11 +355,13 @@ pub(crate) mod platform {
                             counter.fetch_add(rn as u64, Ordering::Relaxed);
                             rem -= rn;
                         }
+                        if rem == 0 { pipe.clean = true; }
                         return super::copy_buffered_fallback(src, dst, counter, stop, should_pause);
                     }
                     Err(e) => return Err(e),
                 }
             }
+            pipe.clean = true;
         }
     }
 }

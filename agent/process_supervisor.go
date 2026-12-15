@@ -5,11 +5,13 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"runtime"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -34,7 +36,45 @@ var (
 	orphanManagedRealmConfigDir, orphanRealmTunnelExitConfigPath = managedRealmConfigDir, realmTunnelExitConfigPath
 	protoBitMask, exactLaneBit                                   = map[string]uint8{"tcp": 1, "udp": 2, "both": 3}, map[string]uint8{"tcp": 1, "udp": 2, "both": 4}
 	listOSProcessesFn, killOrphanPIDFn, isOrphanPIDAliveFn       = listOSProcesses, killOSPID, isOSPIDAlive
+	osProcessCacheMu                                             sync.Mutex
+	osProcessCacheEntries                                        []osProcessEntry
+	osProcessCacheAt                                             time.Time
 )
+
+func invalidateOSProcessCache() {
+	osProcessCacheMu.Lock()
+	osProcessCacheEntries = nil
+	osProcessCacheAt = time.Time{}
+	osProcessCacheMu.Unlock()
+}
+
+func isCandidateManagedProcessExe(base string) bool {
+	switch base {
+	case "justforward-runtime", "gost", "realm", "socat", "justforward-dataplane", "sh", "bash", "dash", "ash", "zsh", "busybox":
+		return true
+	default:
+		return false
+	}
+}
+
+func cachedOSProcesses() []osProcessEntry {
+	if listOSProcessesFn != nil && reflect.ValueOf(listOSProcessesFn).Pointer() != reflect.ValueOf(listOSProcesses).Pointer() {
+		return listOSProcessesFn()
+	}
+	osProcessCacheMu.Lock()
+	if osProcessCacheEntries != nil && time.Since(osProcessCacheAt) < 1500*time.Millisecond {
+		out := slices.Clone(osProcessCacheEntries)
+		osProcessCacheMu.Unlock()
+		return out
+	}
+	osProcessCacheMu.Unlock()
+	entries := listOSProcesses()
+	osProcessCacheMu.Lock()
+	osProcessCacheEntries = slices.Clone(entries)
+	osProcessCacheAt = time.Now()
+	osProcessCacheMu.Unlock()
+	return entries
+}
 
 func allowSocat() bool               { return !isNamedAgentInstance() && !hostHasOtherAgentInstances() }
 func protoMask(p string) uint8       { return protoBitMask[normalizeRuntimeProtocol(p)] }
@@ -64,15 +104,19 @@ func listOSProcesses() []osProcessEntry {
 				if sawNum = true; int(pidU) != self && int(pidU) != parent {
 					dir := "/proc/" + d.Name()
 					exe, _ := os.Readlink(dir + "/exe")
-					args := strings.FieldsFunc(string(readBytes(dir+"/cmdline")), func(r rune) bool { return r == 0 })
-					if exe = strings.TrimSuffix(strings.TrimSpace(exe), " (deleted)"); exe != "" || len(args) > 0 {
-						raw, ppid := readBytes(dir+"/stat"), 0
-						if i := bytes.LastIndexByte(raw, ')'); i >= 0 {
-							_, p := nextTokenBytes(raw[i+1:], 0)
-							t, _ := nextTokenBytes(raw[i+1:], p)
-							v, _ := parseUint64Bytes(t)
-							ppid = int(v)
-						}
+					exe = strings.TrimSuffix(strings.TrimSpace(exe), " (deleted)")
+					raw, ppid := readBytes(dir+"/stat"), 0
+					if i := bytes.LastIndexByte(raw, ')'); i >= 0 {
+						_, p := nextTokenBytes(raw[i+1:], 0)
+						t, _ := nextTokenBytes(raw[i+1:], p)
+						v, _ := parseUint64Bytes(t)
+						ppid = int(v)
+					}
+					var args []string
+					if exe == "" || ppid == self || isCandidateManagedProcessExe(filepath.Base(exe)) {
+						args = strings.FieldsFunc(string(readBytes(dir+"/cmdline")), func(r rune) bool { return r == 0 })
+					}
+					if exe != "" || len(args) > 0 {
 						out = append(out, osProcessEntry{int(pidU), ppid, exe, args})
 					}
 				}
@@ -149,7 +193,7 @@ func classifyOrphanedManagedProcess(e osProcessEntry) (orphanedManagedProcess, b
 }
 func scanOrphanedManagedProcesses() []orphanedManagedProcess {
 	sup, out := processSupervisor.activePIDs(), make([]orphanedManagedProcess, 0, 8)
-	for _, e := range listOSProcessesFn() {
+	for _, e := range cachedOSProcesses() {
 		if m, ok := classifyOrphanedManagedProcess(e); ok && !sup[e.PID] && (e.PPID <= 0 || !sup[e.PPID]) {
 			out = append(out, m)
 		}
@@ -196,6 +240,9 @@ func terminateOrphanPIDs(pids []int, reason string) int {
 	if len(rem) > 0 {
 		send(syscall.SIGKILL, "escalating SIGKILL to orphaned managed forwarding process pid=%d reason=%s")
 		time.Sleep(50 * time.Millisecond)
+	}
+	if total > 0 {
+		invalidateOSProcessCache()
 	}
 	return total
 }
@@ -388,7 +435,7 @@ func parseManagedPerPortServiceName(name string) (kind, proto string, port int, 
 func instanceOwnedListenerPIDs() map[int]bool {
 	owned := processSupervisor.activePIDs()
 	owned[os.Getpid()] = true
-	for _, e := range listOSProcessesFn() {
+	for _, e := range cachedOSProcesses() {
 		if m, ok := classifyOrphanedManagedProcess(e); (e.PPID > 0 && owned[e.PPID]) || (ok && (m.Kind != "socat" || isPortTrackedByThisInstance(m.Port))) {
 			owned[e.PID] = true
 		}

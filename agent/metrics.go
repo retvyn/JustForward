@@ -16,6 +16,7 @@ import (
 	"io"
 	"maps"
 	"net"
+	"net/http"
 	"net/netip"
 	"os"
 	"os/exec"
@@ -395,6 +396,12 @@ func parseGostTrafficSnapshot(data []byte, states []localRuleState, runtimeEpoch
 	}
 	return out, nil
 }
+
+var (
+	gostServiceStatsUnsupportedMu sync.Mutex
+	gostServiceStatsUnsupported   = map[string]bool{}
+)
+
 func gostNativeTrafficSnapshot(states []localRuleState) map[string]nativeTrafficSample {
 	if !slices.ContainsFunc(states, func(s localRuleState) bool { return strings.ToLower(strings.TrimSpace(s.ForwardType)) == "gost" }) {
 		return nil
@@ -404,12 +411,37 @@ func gostNativeTrafficSnapshot(states []localRuleState) map[string]nativeTraffic
 	if err != nil || info.Mode()&os.ModeSocket == 0 {
 		return nil
 	}
+	epoch := strconv.FormatInt(info.ModTime().UnixNano(), 10)
+	sockKey := filepath.Clean(sock) + "@" + epoch
+	gostServiceStatsUnsupportedMu.Lock()
+	skipFast := gostServiceStatsUnsupported[sockKey]
+	gostServiceStatsUnsupportedMu.Unlock()
+
 	api, closeIdle := localGostAPI(sock)
 	defer closeIdle()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if data, err := api.request(ctx, "GET", "", nil); err == nil {
-		samples, _ := parseGostTrafficSnapshot(data, states, strconv.FormatInt(info.ModTime().UnixNano(), 10))
+
+	var data []byte
+	if !skipFast {
+		data, err = api.request(ctx, "GET", "/service-stats", nil)
+		if err != nil {
+			var apiErr *unixAPIError
+			if errors.As(err, &apiErr) && apiErr.status == http.StatusNotFound {
+				gostServiceStatsUnsupportedMu.Lock()
+				if len(gostServiceStatsUnsupported) >= 8 {
+					clear(gostServiceStatsUnsupported)
+				}
+				gostServiceStatsUnsupported[sockKey] = true
+				gostServiceStatsUnsupportedMu.Unlock()
+				data, err = api.request(ctx, "GET", "", nil)
+			}
+		}
+	} else {
+		data, err = api.request(ctx, "GET", "", nil)
+	}
+	if err == nil {
+		samples, _ := parseGostTrafficSnapshot(data, states, epoch)
 		return samples
 	}
 	return nil
@@ -443,6 +475,9 @@ func trafficReportIdentityForPanel(cfg Config, panelURL string) string {
 	return sha256Hex([]byte(strings.TrimRight(strings.TrimSpace(panelURL), "/") + "\x00" + cfg.Token))
 }
 func writeTrafficStateFile(path string, data []byte, mode os.FileMode) error {
+	return writeTrafficStateFileOpt(path, data, mode, true)
+}
+func writeTrafficStateFileOpt(path string, data []byte, mode os.FileMode, syncDir bool) error {
 	return runErr(
 		func() error { return ensureTrafficStateDirectoryDurable(trafficStateDir) },
 		func() error {
@@ -450,7 +485,12 @@ func writeTrafficStateFile(path string, data []byte, mode os.FileMode) error {
 			if err != nil {
 				return err
 			}
-			if err = replaceTrafficStateFile(tmp, path, trafficStateDir); err != nil {
+			if syncDir {
+				err = replaceTrafficStateFile(tmp, path, trafficStateDir)
+			} else {
+				err = replaceTrafficStateFileNoSync(tmp, path)
+			}
+			if err != nil {
 				_ = os.Remove(tmp)
 			}
 			return err
@@ -545,6 +585,7 @@ func completePendingTrafficReport(r pendingTrafficReport) error {
 	if err := runErr(func() error { return ensureTrafficStateDirectoryDurable(trafficStateDir) }, func() error { return validatePendingTrafficReport(r) }); err != nil {
 		return err
 	}
+	wroteAny := false
 	for _, b := range r.Baselines {
 		raw, err := os.ReadFile(trafficStateDir + "/port_" + b.Port + ".rule")
 		if os.IsNotExist(err) {
@@ -558,9 +599,18 @@ func completePendingTrafficReport(r pendingTrafficReport) error {
 			return fmt.Errorf("invalid current rule id for port %s", b.Port)
 		}
 		if curRID == b.RuleID {
-			if err := writePrevState(b.Port, trafficPrevState{b.RuleID, b.In, b.Out, b.Conns, normalizeTrafficConnectionSource(b.ConnSource), b.ByteSource, b.ByteEpoch}); err != nil {
+			written, err := writePrevStateOpt(b.Port, trafficPrevState{b.RuleID, b.In, b.Out, b.Conns, normalizeTrafficConnectionSource(b.ConnSource), b.ByteSource, b.ByteEpoch}, false)
+			if err != nil {
 				return err
 			}
+			if written {
+				wroteAny = true
+			}
+		}
+	}
+	if wroteAny {
+		if err := syncTrafficStateDirectoryAfterMutation(trafficStateDir); err != nil {
+			return err
 		}
 	}
 	if err := removeTrafficStateFile(pendingTrafficReportPath(), trafficStateDir); err != nil {
@@ -594,19 +644,25 @@ func readPrevState(port string) trafficPrevState {
 	return st
 }
 func writePrevState(port string, next trafficPrevState) error {
+	_, err := writePrevStateOpt(port, next, true)
+	return err
+}
+func writePrevStateOpt(port string, next trafficPrevState, syncDir bool) (bool, error) {
 	next.connSource = normalizeTrafficConnectionSource(next.connSource)
 	var prev trafficPrevState
 	var ok bool
 	withLock(&trafficPrevMu, func() { prev, ok = trafficPrevCache[port] })
+	wrote := false
 	if !ok || prev != next {
 		data := []byte(fmt.Sprintf("%d\n%d\n%d\n%d\n%s\n%s\n%s\n", next.ruleID, next.in, next.out, next.conns, next.connSource, next.byteSource, next.byteEpoch))
-		if err := writeTrafficStateFile(trafficStateDir+"/traffic_"+port+".prev", data, 0644); err != nil {
-			return err
+		if err := writeTrafficStateFileOpt(trafficStateDir+"/traffic_"+port+".prev", data, 0644, syncDir); err != nil {
+			return false, err
 		}
 		withLock(&trafficPrevMu, func() { trafficPrevCache[port] = next })
+		wrote = true
 	}
 	doIf(isPersistentProcessConnectionSource(next.connSource), func() { clearFreshProcessConnectionCounter(port, next.ruleID) })
-	return nil
+	return wrote, nil
 }
 func invalidateTrafficPrev(port string) {
 	withLock(&trafficPrevMu, func() { delete(trafficPrevCache, port) })
@@ -722,35 +778,61 @@ func collectTraffic(cfg Config) time.Duration {
 	defer trafficLocalSnapshotRunning.Store(false)
 	stats, baselines := []map[string]any{}, make([]persistedTrafficBaseline, 0, len(states))
 	if len(states) > 0 {
+		nativeSamples := gostNativeTrafficSnapshot(states)
+		if nativeSamples == nil {
+			nativeSamples = map[string]nativeTrafficSample{}
+		}
 		kernelUnavail, need := kernelTrafficUnavailable(), [4]bool{}
-		each(states, func(s localRuleState) { need[trafficCounterFamilyForForwardType(s.ForwardType)] = true })
+		for _, s := range states {
+			if _, covered := nativeSamples[s.Port]; !covered {
+				need[trafficCounterFamilyForForwardType(s.ForwardType)] = true
+			}
+		}
 		iptCnt, nftCnt, nftProcCnt := map[string]trafficCounters{}, map[int]trafficCounters{}, map[string]trafficCounters{}
 		diag := trafficDiagnosticsSnapshot{map[string]bool{}, map[string]bool{}, map[string]bool{}, map[int]bool{}}
 		if !kernelUnavail {
-			doIf(need[trafficCounterFamilyNativeNFT], func() { nftCnt, diag.nftMarkers = nftablesCounterSnapshotWithDiagnostics() })
-			doIf(need[trafficCounterFamilyProcess], func() { nftProcCnt, diag.nftProcessMarkers = nftProcessCounterSnapshotWithDiagnostics() })
-			doIf(need[trafficCounterFamilyIptables] || slices.ContainsFunc(states, func(s localRuleState) bool {
-				return trafficCounterFamilyForForwardType(s.ForwardType) == trafficCounterFamilyProcess && !hasCompleteProcessLayout(s, diag.nftProcessMarkers, "in", "out")
-			}), func() {
+			if need[trafficCounterFamilyNativeNFT] {
+				nftCnt, diag.nftMarkers = nftablesCounterSnapshotWithDiagnostics()
+			}
+			if need[trafficCounterFamilyProcess] {
+				nftProcCnt, diag.nftProcessMarkers = nftProcessCounterSnapshotWithDiagnostics()
+			}
+			needIpt := need[trafficCounterFamilyIptables]
+			if !needIpt && need[trafficCounterFamilyProcess] {
+				for _, s := range states {
+					if _, covered := nativeSamples[s.Port]; !covered && trafficCounterFamilyForForwardType(s.ForwardType) == trafficCounterFamilyProcess && !hasCompleteProcessLayout(s, diag.nftProcessMarkers, "in", "out") {
+						needIpt = true
+						break
+					}
+				}
+			}
+			if needIpt {
 				var id trafficDiagnosticsSnapshot
 				iptCnt, id = iptablesCounterSnapshotWithDiagnostics()
 				diag.iptablesMarkers, diag.ip6tablesMarkers = id.iptablesMarkers, id.ip6tablesMarkers
-			})
+			}
 		}
 		var fbStates, kernelStates, ctStates []localRuleState
-		each(states, func(s localRuleState) {
-			fbStates = appendIf(fbStates, kernelUnavail || !countingLayoutPresentForTrafficState(s, diag), s)
-		})
-		nativeSamples := gostNativeTrafficSnapshot(states)
-		doIf(nativeSamples == nil, func() { nativeSamples = map[string]nativeTrafficSample{} })
-		maps.Copy(nativeSamples, guardNativeTrafficSnapshot(fbStates))
+		for _, s := range states {
+			if _, covered := nativeSamples[s.Port]; !covered && (kernelUnavail || !countingLayoutPresentForTrafficState(s, diag)) {
+				fbStates = append(fbStates, s)
+			}
+		}
+		if len(fbStates) > 0 {
+			maps.Copy(nativeSamples, guardNativeTrafficSnapshot(fbStates))
+		}
 		for _, s := range states {
 			if _, ok := nativeSamples[s.Port]; !ok {
 				kernelStates = append(kernelStates, s)
-				ctStates = appendIf(ctStates, !kernelUnavail && processConnectionCounterSource(s, diag) == "", s)
+				if !kernelUnavail && processConnectionCounterSource(s, diag) == "" {
+					ctStates = append(ctStates, s)
+				}
 			}
 		}
-		connTotals := mapBool(!kernelUnavail, conntrackConnectionsSnapshot(ctStates), map[uint16]uint64{})
+		connTotals := map[uint16]uint64{}
+		if !kernelUnavail && len(ctStates) > 0 {
+			connTotals = conntrackConnectionsSnapshot(ctStates)
+		}
 		missing := repairMissingCountingLayouts(kernelStates, diag)
 		for _, s := range states {
 			ns, native := nativeSamples[s.Port]

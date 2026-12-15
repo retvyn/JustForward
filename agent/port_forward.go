@@ -308,6 +308,7 @@ func (p *supervisedProcess) stop() {
 }
 func (p *supervisedProcess) setStopped(err error) {
 	withLock(&p.mu, func() { p.running, p.pid = false, 0; doIf(err != nil, func() { p.lastErr = err.Error() }) })
+	invalidateOSProcessCache()
 }
 func (p *supervisedProcess) superviseLoop(ctx context.Context, firstStart chan<- error) {
 	defer close(p.done)
@@ -327,6 +328,7 @@ func (p *supervisedProcess) superviseLoop(ctx context.Context, firstStart chan<-
 		isRestart, gen := reported, uint64(0)
 		doIf(p.supervisor != nil, func() { gen = p.supervisor.nextGeneration.Add(1) })
 		withLock(&p.mu, func() { p.pid, p.generation, p.running, p.lastErr = cmd.Process.Pid, gen, true, "" })
+		invalidateOSProcessCache()
 		logf("supervised process started name=%s pid=%d binary=%s", p.name, cmd.Process.Pid, p.binary)
 		if isRestart {
 			invalidateLocalRuntimeReadinessCache()
@@ -425,6 +427,7 @@ func startOrRestartSupervisedService(svc, bin string, args []string, sig string,
 func stopSupervisedService(svc, sock string) {
 	processSupervisor.stop(svc)
 	reclaimOrphanedManagedServiceByName(svc)
+	closePooledUnixClientsForSocket(sock)
 	_ = os.Remove(sock)
 	cacheManagedServiceActivity(svc, false)
 }
@@ -1235,8 +1238,8 @@ func teardownAllManagedForwarding() {
 	stopActionWorkersAndWait(5 * time.Second)
 	processSupervisor.stopAll()
 	withLock(&realmRuntimeMu, func() { realmDynamicEndpoints = map[string]PortForwardSpec{} })
-	reclaimAllOrphanedManagedProcesses("agent-uninstall-teardown")
 	stopAllProtocolGuards()
+	reclaimAllOrphanedManagedProcesses("agent-uninstall-teardown")
 	stopAllFailoverProxies()
 	shutdownIperf3Server("Agent 卸载中，已停止 iperf3 服务端")
 	stopAllLinkSpeedSessions()

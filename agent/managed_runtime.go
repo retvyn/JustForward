@@ -10,7 +10,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -28,6 +30,9 @@ var (
 	nftProcessTrafficTable, loopbackRemapsLoadedDir, svcActCache                = "justforward_traffic", "", map[string]int64{}
 	stopManagedServiceProcessForHandoff, restartManagedServiceProcessForHandoff = stopManagedServiceProcess, restartManagedService
 	svcActMu, loopbackRemapMu                                                   sync.Mutex
+	occupiedPortsCacheMu                                                        sync.Mutex
+	occupiedPortsCachePayload                                                   *occupiedPortsPayload
+	occupiedPortsCacheAt                                                        time.Time
 	systemdManagedServiceBatcher                                                = newManagedServiceBatcher(20*time.Millisecond, 128, executeSystemdManagedServiceBatch)
 	guardBackendAssignments, failoverBackendAssignments                         = map[int]loopbackPortAssignment{}, map[int]loopbackPortAssignment{}
 	captureRuntimeListenSnapshotFn, loopbackPortProbeFn, runtimeProtoList       = newRuntimeListenSnapshot, isLoopbackPortFreeByBind, map[string][]string{"tcp": {"tcp"}, "udp": {"udp"}, "both": {"tcp", "udp"}}
@@ -89,6 +94,30 @@ func listenPortOwnerPIDsForProtocol(port int, proto string) []int {
 func netstatPort(t string) int {
 	p, q := addrPort(t), atoi(t[strings.LastIndexByte(t, '.')+1:])
 	return pick(validActionPort(p), p, pick(strings.Contains(t, ".") && validActionPort(q), q, 0))
+}
+func newProcNetListenSnapshot() *runtimeListenSnapshot {
+	s := &runtimeListenSnapshot{tcpPorts: map[int][]string{}, udpPorts: map[int][]string{}}
+	for i, p := range [4]string{"/proc/net/tcp", "/proc/net/tcp6", "/proc/net/udp", "/proc/net/udp6"} {
+		if raw, err := os.ReadFile(p); err == nil {
+			s.usable = true
+			proto := "tcp"
+			if i >= 2 {
+				proto = "udp"
+			}
+			scanProcNetListenBytes(raw, i >= 2, func(port uint16) {
+				if port > 0 {
+					s.add(proto, int(port), p)
+				}
+			})
+		}
+	}
+	return s
+}
+func invalidateOccupiedPortsCache() {
+	occupiedPortsCacheMu.Lock()
+	occupiedPortsCachePayload = nil
+	occupiedPortsCacheAt = time.Time{}
+	occupiedPortsCacheMu.Unlock()
 }
 func newRuntimeListenSnapshot() *runtimeListenSnapshot {
 	s := &runtimeListenSnapshot{tcpPorts: map[int][]string{}, udpPorts: map[int][]string{}}
@@ -643,7 +672,31 @@ func activeAgentGuardRules() []guardRule {
 	return out
 }
 func collectExternalOccupiedPorts() *occupiedPortsPayload {
-	snap := pick(captureRuntimeListenSnapshotFn != nil, captureRuntimeListenSnapshotFn, newRuntimeListenSnapshot)()
+	isDefaultSnapshotFn := captureRuntimeListenSnapshotFn == nil ||
+		reflect.ValueOf(captureRuntimeListenSnapshotFn).Pointer() == reflect.ValueOf(newRuntimeListenSnapshot).Pointer()
+	if isDefaultSnapshotFn {
+		occupiedPortsCacheMu.Lock()
+		if occupiedPortsCachePayload != nil && time.Since(occupiedPortsCacheAt) < 5*time.Second {
+			cached := &occupiedPortsPayload{
+				TCP: slices.Clone(occupiedPortsCachePayload.TCP),
+				UDP: slices.Clone(occupiedPortsCachePayload.UDP),
+			}
+			occupiedPortsCacheMu.Unlock()
+			return cached
+		}
+		occupiedPortsCacheMu.Unlock()
+	}
+	var snap *runtimeListenSnapshot
+	if isDefaultSnapshotFn {
+		if runtime.GOOS == "linux" {
+			snap = newProcNetListenSnapshot()
+		}
+		if snap == nil || !snap.usable {
+			snap = newRuntimeListenSnapshot()
+		}
+	} else {
+		snap = captureRuntimeListenSnapshotFn()
+	}
 	if snap == nil || !snap.usable {
 		return nil
 	}
@@ -658,8 +711,12 @@ func collectExternalOccupiedPorts() *occupiedPortsPayload {
 		t, u := processSupervisor.isActive(socatProcessName(p, "tcp")), processSupervisor.isActive(socatProcessName(p, "udp"))
 		rec(p, mapBool(t && !u, "tcp", mapBool(u && !t, "udp", "both")))
 	}
-	for _, dir := range [2]string{filepath.Clean(strings.TrimSpace(agentStateDir)), filepath.Clean(strings.TrimSpace(trafficStateDir))} {
-		for _, e := range pick(dir != "" && dir != ".", readDir, func(string) []os.DirEntry { return nil })(dir) {
+	stateDirs := [2]string{filepath.Clean(strings.TrimSpace(agentStateDir)), filepath.Clean(strings.TrimSpace(trafficStateDir))}
+	for i, dir := range stateDirs {
+		if dir == "" || dir == "." || (i == 1 && dir == stateDirs[0]) {
+			continue
+		}
+		for _, e := range readDir(dir) {
 			if n := e.Name(); !e.IsDir() {
 				if p, ok := strings.CutPrefix(n, "port_"); ok && strings.HasSuffix(p, ".rule") {
 					_, _, tp, ok := readTargetInfo(p[:len(p)-5])
@@ -733,7 +790,17 @@ func collectExternalOccupiedPorts() *occupiedPortsPayload {
 		slices.Sort(out)
 		return out[:min(len(out), 8192)]
 	}
-	return &occupiedPortsPayload{build(snap.tcpPorts, 1), build(snap.udpPorts, 2)}
+	res := &occupiedPortsPayload{build(snap.tcpPorts, 1), build(snap.udpPorts, 2)}
+	if isDefaultSnapshotFn {
+		occupiedPortsCacheMu.Lock()
+		occupiedPortsCachePayload = &occupiedPortsPayload{
+			TCP: slices.Clone(res.TCP),
+			UDP: slices.Clone(res.UDP),
+		}
+		occupiedPortsCacheAt = time.Now()
+		occupiedPortsCacheMu.Unlock()
+	}
+	return res
 }
 func isLoopbackPortFreeByBind(port int, proto string) bool {
 	return validActionPort(port) && !slices.ContainsFunc(runtimeProtocols(proto), func(p string) bool { return !canBindAddr(p, "127.0.0.1", port) })
@@ -795,16 +862,90 @@ func remapLB(guardPtr *[]guardRule, desired *desiredState, directActions []actio
 	each(gs, func(g guardRule) { reserved[g.ListenPort] = true })
 	each(slices.Concat(desActions, directActions), func(a action) { reserved[a.SourcePort] = true })
 	activeIDs, guardRemaps, outGuards := map[int]bool{}, map[int]loopbackPortAssignment{}, slices.Clone(gs)
+	activeGuards := activeAgentGuardRules()
+	var gostSvcsLoaded bool
+	var gostSvcsList []any
+	var gostActive bool
+	var orphansLoaded bool
+	var orphans []orphanedManagedProcess
+	checkGuardBackendOwned := func(ruleID, port int, ft, proto string) bool {
+		if ruleID <= 0 || !validActionPort(port) {
+			return false
+		}
+		proto = mapBool(strings.EqualFold(strings.TrimSpace(proto), "udp"), "udp", "tcp")
+		ft = strings.ToLower(strings.TrimSpace(ft))
+		for _, r := range activeGuards {
+			if r.RuleID == ruleID && (r.BackendPort == port || r.TargetPort == port) &&
+				((proto == "tcp" && guardTCPEnabled(r)) || (proto == "udp" && guardUDPEnabled(r))) {
+				return true
+			}
+		}
+		if ft == "gost" {
+			if !gostSvcsLoaded {
+				gostSvcsLoaded = true
+				gostActive = managedServiceActive(runtimeServiceName)
+				if gostActive {
+					var doc map[string]any
+					if unmarshalJSON(readBytes(runtimeConfigPath), &doc) {
+						gostSvcsList = gostSvcs(doc)
+					}
+				}
+			}
+			if !gostActive {
+				return false
+			}
+			pfx := fmt.Sprintf("jf-%d-", ruleID)
+			for _, raw := range gostSvcsList {
+				s := asMap(raw)
+				name := asStr(s["name"])
+				lt := strings.ToLower(strings.TrimSpace(asStr(asMap(s["listener"])["type"])))
+				if lt == "" {
+					if strings.Contains(strings.ToLower(name), "udp") {
+						lt = "udp"
+					} else {
+						lt = "tcp"
+					}
+				}
+				if strings.HasPrefix(name, pfx) && addrPort(asStr(s["addr"])) == port && lt == proto {
+					return true
+				}
+			}
+			return false
+		}
+		if ft == "realm" && (isDynamicRealmPortActive(port, proto) || processSupervisor.isActive(realmProcessName(port, proto)) || processSupervisor.isActive(realmProcessName(port, "both"))) {
+			return true
+		}
+		if ft == "socat" && processSupervisor.isActive(socatProcessName(port, proto)) {
+			return true
+		}
+		if ft == "realm" || (ft == "socat" && isPortTrackedByThisInstance(port)) {
+			if !orphansLoaded {
+				orphansLoaded = true
+				orphans = scanOrphanedManagedProcesses()
+			}
+			for _, o := range orphans {
+				if o.Kind == ft && o.Port == port && runtimeProtocolsOverlap(o.Protocol, proto) {
+					return true
+				}
+			}
+		}
+		return false
+	}
 	for i := range outGuards {
 		if g := &outGuards[i]; g.RuleID > 0 && g.BackendPort > 0 && g.BackendPort != g.ListenPort && strings.TrimSpace(g.TargetIP) == "127.0.0.1" {
 			activeIDs[g.RuleID] = true
 			desPort, proto, ft := g.BackendPort, normalizeRuntimeProtocol(g.Protocol), strings.ToLower(strings.TrimSpace(g.BackendForwardType))
 			when(!auth && guardBackendAssignments[g.RuleID].desiredPort > 0 && guardBackendAssignments[g.RuleID].actualPort == g.BackendPort, func() { desPort = guardBackendAssignments[g.RuleID].desiredPort })
 			asgn := allocLoopbackPort(guardBackendAssignments, g.RuleID, desPort, proto, ft, "protocol guard backend", reserved, func(port int) bool {
-				okP := func(p string) bool {
-					return !isGuardBackendProtoOwned(g.RuleID, port, ft, p) && (reserved[port] || !isLoopbackPortFree(port, p))
+				if !validActionPort(port) {
+					return false
 				}
-				return validActionPort(port) && !slices.ContainsFunc(runtimeProtocols(proto), okP)
+				for _, p := range runtimeProtocols(proto) {
+					if !checkGuardBackendOwned(g.RuleID, port, ft, p) && (reserved[port] || !isLoopbackPortFree(port, p)) {
+						return false
+					}
+				}
+				return true
 			})
 			tp := pick(g.TargetPort == desPort, asgn.actualPort, g.TargetPort)
 			when(asgn.actualPort != desPort, func() { guardRemaps[g.RuleID], g.BackendPort, g.TargetPort = asgn, asgn.actualPort, tp })

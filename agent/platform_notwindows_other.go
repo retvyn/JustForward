@@ -33,8 +33,12 @@ func unlockAgentStateFile(file *os.File) error {
 	return flockWithEINTR(int(file.Fd()), unix.LOCK_UN)
 }
 
+func replaceTrafficStateFileNoSync(source, target string) error {
+	return os.Rename(source, target)
+}
+
 func replaceTrafficStateFile(source, target, stateDir string) error {
-	if err := os.Rename(source, target); err != nil {
+	if err := replaceTrafficStateFileNoSync(source, target); err != nil {
 		return err
 	}
 	return syncTrafficStateDirectoryAfterMutation(stateDir)

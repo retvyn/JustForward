@@ -5,11 +5,16 @@ package main
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"os/exec"
+	"sync"
+	"sync/atomic"
 	"syscall"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -125,4 +130,155 @@ func (c *udpReplyPacketConn) WriteTo(buf []byte, addr net.Addr) (int, error) {
 	}
 	n, _, err := c.WriteMsgUDP(buf, oob, peer)
 	return n, err
+}
+
+const (
+	agentSpliceChunkSize = 256 * 1024
+	agentSplicePipeSize  = 256 * 1024
+)
+
+type agentSplicePipe struct {
+	r, w int
+}
+
+func (p *agentSplicePipe) close() {
+	if p == nil {
+		return
+	}
+	if p.r >= 0 {
+		_ = unix.Close(p.r)
+		p.r = -1
+	}
+	if p.w >= 0 {
+		_ = unix.Close(p.w)
+		p.w = -1
+	}
+}
+
+var agentSplicePipePool sync.Pool
+
+func acquireAgentSplicePipe() (*agentSplicePipe, error) {
+	if v := agentSplicePipePool.Get(); v != nil {
+		if p, ok := v.(*agentSplicePipe); ok && p != nil && p.r >= 0 && p.w >= 0 {
+			return p, nil
+		}
+	}
+	var fds [2]int
+	if err := unix.Pipe2(fds[:], unix.O_CLOEXEC|unix.O_NONBLOCK); err != nil {
+		return nil, err
+	}
+	_, _ = unix.FcntlInt(uintptr(fds[1]), unix.F_SETPIPE_SZ, agentSplicePipeSize)
+	return &agentSplicePipe{r: fds[0], w: fds[1]}, nil
+}
+
+func releaseAgentSplicePipe(p *agentSplicePipe, clean bool) {
+	if p == nil {
+		return
+	}
+	if !clean {
+		p.close()
+		return
+	}
+	agentSplicePipePool.Put(p)
+}
+
+func spliceTCPConnHalf(dst, src *net.TCPConn, done <-chan struct{}, lastActive *atomic.Int64) (bool, error) {
+	if dst == nil || src == nil {
+		return false, nil
+	}
+	srcRaw, err := src.SyscallConn()
+	if err != nil {
+		return false, nil
+	}
+	dstRaw, err := dst.SyscallConn()
+	if err != nil {
+		return false, nil
+	}
+	pipe, err := acquireAgentSplicePipe()
+	if err != nil {
+		return false, nil
+	}
+	clean := true
+	defer func() {
+		releaseAgentSplicePipe(pipe, clean)
+	}()
+
+	anyTransferred := false
+	for {
+		select {
+		case <-done:
+			return true, nil
+		default:
+		}
+		var inPipe int64
+		var spliceErr error
+		rawErr := srcRaw.Read(func(fd uintptr) bool {
+			for {
+				n, e := unix.Splice(int(fd), nil, pipe.w, nil, agentSpliceChunkSize, unix.SPLICE_F_NONBLOCK|unix.SPLICE_F_MOVE)
+				if e == unix.EINTR {
+					continue
+				}
+				if e == unix.EAGAIN {
+					return false
+				}
+				inPipe, spliceErr = n, e
+				return true
+			}
+		})
+		if rawErr != nil {
+			if errors.Is(rawErr, io.EOF) {
+				return true, nil
+			}
+			return true, rawErr
+		}
+		if spliceErr != nil {
+			if !anyTransferred && (spliceErr == unix.EINVAL || spliceErr == unix.ENOSYS || spliceErr == unix.EOPNOTSUPP) {
+				return false, nil
+			}
+			return true, spliceErr
+		}
+		if inPipe == 0 {
+			return true, nil
+		}
+
+		anyTransferred = true
+		clean = false
+		if lastActive != nil {
+			lastActive.Store(time.Now().UnixNano())
+		}
+		rem := inPipe
+		for rem > 0 {
+			var written int64
+			var werr error
+			wRawErr := dstRaw.Write(func(fd uintptr) bool {
+				for {
+					n, e := unix.Splice(pipe.r, nil, int(fd), nil, int(rem), unix.SPLICE_F_NONBLOCK|unix.SPLICE_F_MOVE)
+					if e == unix.EINTR {
+						continue
+					}
+					if e == unix.EAGAIN {
+						return false
+					}
+					written, werr = n, e
+					return true
+				}
+			})
+			if wRawErr != nil {
+				return true, wRawErr
+			}
+			if written > 0 {
+				rem -= written
+			}
+			if werr != nil {
+				return true, werr
+			}
+			if written == 0 {
+				return true, io.ErrShortWrite
+			}
+		}
+		clean = true
+		if lastActive != nil {
+			lastActive.Store(time.Now().UnixNano())
+		}
+	}
 }

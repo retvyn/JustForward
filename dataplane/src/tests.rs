@@ -578,3 +578,77 @@ fn stability_fifo_ratelimit_cancel_and_protocol_parity() {
     assert!(!t_cancel.join().unwrap());
     assert!(t_next.join().unwrap());
 }
+
+#[test]
+fn behavioral_multiclient_udp_mux_and_pooled_tcp_burst() {
+    // 1. Multi-client UDP multiplexing on single-threaded event loop (no per-session thread explosion).
+    let backend = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let backend_port = backend.local_addr().unwrap().port();
+    backend.set_read_timeout(Some(Duration::from_millis(80))).unwrap();
+    let stop_udp = Arc::new(AtomicBool::new(false));
+    let stop_udp_c = stop_udp.clone();
+    let backend_t = thread::spawn(move || {
+        let mut buf = [0u8; 512];
+        while !stop_udp_c.load(Ordering::Acquire) {
+            if let Ok((n, peer)) = backend.recv_from(&mut buf) {
+                let mut reply = Vec::with_capacity(n + 3);
+                reply.extend_from_slice(b"ok:");
+                reply.extend_from_slice(&buf[..n]);
+                let _ = backend.send_to(&reply, peer);
+            }
+        }
+    });
+
+    let udp_lp = free_udp_port();
+    let (tcp_echo_port, tcp_stop) = spawn_tcp_echo(b"r:");
+    let tcp_lp = free_tcp_port();
+    let mut mgr = GuardManager::new(Arc::new(|_| {}));
+    let (active, err) = mgr.apply(vec![
+        base_rule(401, udp_lp, backend_port, "udp", "127.0.0.1"),
+        base_rule(402, tcp_lp, tcp_echo_port, "tcp", "127.0.0.1"),
+    ]);
+    assert!(err.is_none() && active.len() == 2);
+
+    let mut clients = Vec::with_capacity(16);
+    for i in 0..16u8 {
+        let cli = UdpSocket::bind("127.0.0.1:0").unwrap();
+        cli.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let msg = format!("cli-{}", i);
+        cli.send_to(msg.as_bytes(), ("127.0.0.1", udp_lp)).unwrap();
+        clients.push((cli, msg));
+    }
+    let mut rbuf = [0u8; 128];
+    for (cli, msg) in &clients {
+        let (n, _) = cli.recv_from(&mut rbuf).unwrap();
+        assert_eq!(&rbuf[..n], format!("ok:{}", msg).as_bytes());
+        // Reuse existing session slot for a second round-trip.
+        let msg2 = format!("{}-2", msg);
+        cli.send_to(msg2.as_bytes(), ("127.0.0.1", udp_lp)).unwrap();
+        let (n2, _) = cli.recv_from(&mut rbuf).unwrap();
+        assert_eq!(&rbuf[..n2], format!("ok:{}", msg2).as_bytes());
+    }
+
+    // 2. Burst of short-lived TCP connections reusing pooled workers.
+    for i in 0..32u32 {
+        let mut c = TcpStream::connect(("127.0.0.1", tcp_lp)).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let msg = format!("burst-{:02}", i);
+        c.write_all(msg.as_bytes()).unwrap();
+        let mut out = vec![0u8; msg.len() + 2];
+        c.read_exact(&mut out).unwrap();
+        assert_eq!(out, format!("r:{}", msg).as_bytes());
+    }
+
+    let snap = mgr.snapshot();
+    let udp_stat = snap.iter().find(|s| s.rule_id == 401).unwrap();
+    let tcp_stat = snap.iter().find(|s| s.rule_id == 402).unwrap();
+    assert_eq!(udp_stat.connections, 16);
+    assert!(udp_stat.bytes_in > 0 && udp_stat.bytes_out > 0);
+    assert_eq!(tcp_stat.connections, 32);
+    assert!(tcp_stat.bytes_in > 0 && tcp_stat.bytes_out > 0);
+
+    mgr.stop_all();
+    stop_udp.store(true, Ordering::Release);
+    tcp_stop.store(true, Ordering::Release);
+    let _ = backend_t.join();
+}

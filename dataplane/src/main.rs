@@ -21,6 +21,10 @@ fn main() {
         println!("justforward-dataplane {}", VERSION);
         return;
     }
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        println!("Usage: justforward-dataplane [--stdio | --version]");
+        return;
+    }
     if !args.iter().any(|a| a == "--stdio") {
         eprintln!("Usage: justforward-dataplane [--stdio | --version]");
         std::process::exit(2);

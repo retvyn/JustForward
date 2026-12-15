@@ -47,6 +47,7 @@ type swappedExecutable struct {
 var (
 	agentBinaryPath               = "/usr/local/bin/justforward-agent"
 	runtimeBinaryPath             = "/usr/local/bin/justforward-runtime"
+	dataplaneBinaryPath           = primaryDataplaneBinaryPath
 	agentServiceName              = "justforward-agent"
 	safeReleaseVersionPattern     = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
 	uninstallLegacyServicePattern = regexp.MustCompile(`^justforward-(runtime|tunnel-runtime|gost|tunnels|(?:socat|realm|gost)-[A-Za-z0-9_.-]+)$`)
@@ -55,6 +56,7 @@ var (
 	upgradeReleaseRepoURL         = defaultAgentReleaseRepoURL
 	upgradeBinaryDestPath         = agentBinaryPath
 	upgradeRuntimeDestPath        = runtimeBinaryPath
+	upgradeDataplaneDestPath      = dataplaneBinaryPath
 	upgradeRealmDestPath          = primaryRealmBinaryPath
 	upgradeServiceRestart         = restartAgentServiceNative
 	upgradeFetchSumsTimeout       = 20 * time.Second
@@ -70,7 +72,7 @@ var (
 	foregroundReexecTriggered     bool
 	pendingForegroundRollback     []swappedExecutable
 	uninstallAgentUnitFiles       = []string{"/etc/systemd/system/justforward-agent.service", "/lib/systemd/system/justforward-agent.service", "/etc/init.d/justforward-agent", "/etc/conf.d/justforward-agent"}
-	uninstallManagedFiles         = []string{agentBinaryPath, agentBinaryPath + ".bak", runtimeBinaryPath, runtimeBinaryPath + ".bak", "/run/justforward-agent.pid"}
+	uninstallManagedFiles         = []string{agentBinaryPath, agentBinaryPath + ".bak", runtimeBinaryPath, runtimeBinaryPath + ".bak", dataplaneBinaryPath, dataplaneBinaryPath + ".bak", "/run/justforward-agent.pid"}
 	uninstallManagedDirectories   = []string{"/etc/justforward", "/etc/justforward-agent", "/etc/justforward-runtime", "/etc/justforward-tunnel-runtime", "/etc/justforward-gost", "/etc/justforward-tunnels", "/var/lib/justforward-agent", "/var/log/justforward-agent", "/run/justforward-agent"}
 )
 
@@ -106,7 +108,7 @@ func cleanupStaleUpgradeBackupsOnce() {
 	cleanupStaleUpgradeBackupsGate.Do(cleanupStaleUpgradeBackups)
 }
 func cleanupStaleUpgradeBackups() {
-	for _, base := range []string{resolveAgentUpgradeDestPath(), agentBinaryPath, runtimeBinaryPath, upgradeRuntimeDestPath, realmBinaryPath, upgradeRealmDestPath} {
+	for _, base := range []string{resolveAgentUpgradeDestPath(), agentBinaryPath, runtimeBinaryPath, upgradeRuntimeDestPath, dataplaneBinaryPath, upgradeDataplaneDestPath, realmBinaryPath, upgradeRealmDestPath} {
 		if base = strings.TrimSpace(base); base != "" {
 			_ = os.Remove(base + ".bak")
 		}
@@ -297,7 +299,7 @@ func performSelfUpgrade(cfg Config, up *agentUpgrade) error {
 	if arch != "amd64" && arch != "arm64" {
 		return fmt.Errorf("unsupported agent architecture %q", arch)
 	}
-	esc, agentAsset, rtAsset, realmAsset := url.PathEscape("v"+strings.TrimPrefix(ver, "v")), "justforward-agent-linux-"+arch, "gost-"+arch, "realm-"+arch
+	esc, agentAsset, rtAsset, realmAsset, dpAsset := url.PathEscape("v"+strings.TrimPrefix(ver, "v")), "justforward-agent-linux-"+arch, "gost-"+arch, "realm-"+arch, "justforward-dataplane-linux-"+arch
 	repo := strings.TrimRight(strings.TrimSpace(upgradeReleaseRepoURL), "/")
 	if repo == "" {
 		repo = defaultAgentReleaseRepoURL
@@ -318,7 +320,7 @@ func performSelfUpgrade(cfg Config, up *agentUpgrade) error {
 		for _, spec := range []struct {
 			name string
 			req  bool
-		}{{agentAsset, true}, {rtAsset, false}, {realmAsset, false}} {
+		}{{agentAsset, true}, {rtAsset, false}, {realmAsset, false}, {dpAsset, false}} {
 			h, perr := parseSHA256SumsEntryWithRequired(raw, spec.name, spec.req)
 			if perr != nil {
 				return nil, perr
@@ -424,9 +426,9 @@ func performSelfUpgrade(cfg Config, up *agentUpgrade) error {
 		}
 		return data, nil
 	}
-	var binBytes, rtBytes, realmBytes []byte
+	var binBytes, rtBytes, realmBytes, dpBytes []byte
 	var binHash string
-	rtDest, realmDest := strings.TrimSpace(upgradeRuntimeDestPath), strings.TrimSpace(upgradeRealmDestPath)
+	rtDest, realmDest, dpDest := strings.TrimSpace(upgradeRuntimeDestPath), strings.TrimSpace(upgradeRealmDestPath), strings.TrimSpace(upgradeDataplaneDestPath)
 	destPath := resolveAgentUpgradeDestPath()
 	if err := runErr(
 		func() (e error) {
@@ -451,6 +453,10 @@ func performSelfUpgrade(cfg Config, up *agentUpgrade) error {
 			realmBytes, e = dlOptional(realmDest, realmAsset, "-v", "justforward-realm ", false, "-c", "--api-unix")
 			return e
 		},
+		func() (e error) {
+			dpBytes, e = dlOptional(dpDest, dpAsset, "--version", "justforward-dataplane ", false, "--stdio")
+			return e
+		},
 	); err != nil {
 		return err
 	}
@@ -458,7 +464,7 @@ func performSelfUpgrade(cfg Config, up *agentUpgrade) error {
 	for _, it := range []struct {
 		dest, label string
 		data        []byte
-	}{{rtDest, "runtime", rtBytes}, {realmDest, "realm", realmBytes}, {destPath, "binary", binBytes}} {
+	}{{rtDest, "runtime", rtBytes}, {realmDest, "realm", realmBytes}, {dpDest, "dataplane", dpBytes}, {destPath, "binary", binBytes}} {
 		if len(it.data) == 0 {
 			continue
 		}
@@ -814,8 +820,8 @@ func performAgentUninstall() {
 		_ = os.Remove(resolveUninstallPath(filepath.Join(defaultPanelRunLockRootDir, ln)))
 		_ = os.Remove(resolveUninstallPath(filepath.Join(defaultPanelTmpLockRootDir, ln)))
 	}
-	each([]string{strings.TrimSpace(upgradeBinaryDestPath), strings.TrimSpace(upgradeRuntimeDestPath)}, func(p string) {
-		doIf(p != "" && p != agentBinaryPath && p != runtimeBinaryPath, func() { _ = os.Remove(p); _ = os.Remove(p + ".bak") })
+	each([]string{strings.TrimSpace(upgradeBinaryDestPath), strings.TrimSpace(upgradeRuntimeDestPath), strings.TrimSpace(upgradeDataplaneDestPath)}, func(p string) {
+		doIf(p != "" && p != agentBinaryPath && p != runtimeBinaryPath && p != dataplaneBinaryPath, func() { _ = os.Remove(p); _ = os.Remove(p + ".bak") })
 	})
 	if kind == serviceManagerNone {
 		if exe, ok := resolvedSelfExecutablePath(); ok && filepath.Base(exe) == "justforward-agent" && !(isNamedAgentInstance() && (exe == filepath.Clean(primaryAgentBinaryPath) || exe == filepath.Clean(resolveUninstallPath(primaryAgentBinaryPath)))) {

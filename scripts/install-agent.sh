@@ -89,9 +89,12 @@ github_url() {
   _gu_raw="$1"
   if is_enabled_value "${GITHUB_ACCELERATOR_ENABLED:-false}" && [ -n "${GITHUB_ACCELERATOR_URL:-}" ]; then
     _gu_accel="$(trim_trailing_slashes "$GITHUB_ACCELERATOR_URL")"
+    _gu_repo="$(trim_trailing_slashes "${GITHUB_REPO:-$DEFAULT_GITHUB_REPO}")"
     case "$_gu_raw" in
       "${_gu_accel}"|"${_gu_accel}"/*) printf '%s' "$_gu_raw" ;;
-      *) printf '%s/%s' "$_gu_accel" "$_gu_raw" ;;
+      "${_gu_repo}"/*|http://github.com/*|https://github.com/*|http://*.github.com/*|https://*.github.com/*|http://githubusercontent.com/*|https://githubusercontent.com/*|http://*.githubusercontent.com/*|https://*.githubusercontent.com/*)
+        printf '%s/%s' "$_gu_accel" "$_gu_raw" ;;
+      *) printf '%s' "$_gu_raw" ;;
     esac
   else
     printf '%s' "$_gu_raw"
@@ -127,10 +130,10 @@ run_wget() {
 }
 
 http_get_stdout() {
-  _hgs_url="$1"; _hgs_accept="${2:-}"
+  _hgs_url="$1"; _hgs_accept="${2:-}"; _hgs_max="${JUSTFORWARD_CURL_META_MAX_TIME:-20}"
   if command -v curl >/dev/null 2>&1; then
-    if [ -n "$_hgs_accept" ]; then curl -fsSL --retry 3 --connect-timeout "$JUSTFORWARD_CURL_CONNECT_TIMEOUT" -H "Accept: $_hgs_accept" "$_hgs_url" 2>/dev/null
-    else curl -fsSL --retry 3 --connect-timeout "$JUSTFORWARD_CURL_CONNECT_TIMEOUT" "$_hgs_url" 2>/dev/null; fi
+    if [ -n "$_hgs_accept" ]; then curl -fsSL --retry 2 --connect-timeout "$JUSTFORWARD_CURL_CONNECT_TIMEOUT" --max-time "$_hgs_max" -H "Accept: $_hgs_accept" "$_hgs_url" 2>/dev/null
+    else curl -fsSL --retry 2 --connect-timeout "$JUSTFORWARD_CURL_CONNECT_TIMEOUT" --max-time "$_hgs_max" "$_hgs_url" 2>/dev/null; fi
     return $?
   fi
   if command -v wget >/dev/null 2>&1; then
@@ -142,9 +145,9 @@ http_get_stdout() {
 }
 
 http_get_effective_url() {
-  _hge_url="$1"
+  _hge_url="$1"; _hge_max="${JUSTFORWARD_CURL_META_MAX_TIME:-20}"
   if command -v curl >/dev/null 2>&1; then
-    curl -fsSLI --connect-timeout "$JUSTFORWARD_CURL_CONNECT_TIMEOUT" -o /dev/null -w '%{url_effective}' "$_hge_url" 2>/dev/null || true
+    curl -fsSLI --connect-timeout "$JUSTFORWARD_CURL_CONNECT_TIMEOUT" --max-time "$_hge_max" -o /dev/null -w '%{url_effective}' "$_hge_url" 2>/dev/null || true
     return 0
   fi
   if command -v wget >/dev/null 2>&1; then
@@ -224,8 +227,15 @@ release_tag_from_redirect_url() {
   case "$_rtfr_eff" in
     */releases/tag/*)
       _rtfr_tag="$(printf '%s' "${_rtfr_eff##*/releases/tag/}" | sed -E 's/[?#\/].*$//')"
-      is_valid_release_version "$_rtfr_tag" && printf '%s' "${_rtfr_tag#[vV]}" || true ;;
+      if is_valid_release_version "$_rtfr_tag"; then printf '%s' "${_rtfr_tag#[vV]}"; return 0; fi ;;
   esac
+  # Fallback for proxy mirrors that reject HEAD or follow 302 redirects server-side without exposing /releases/tag/ in url_effective.
+  _rtfr_html="$(http_get_stdout "$1" "text/html,application/xhtml+xml" || true)"
+  if [ -n "$_rtfr_html" ]; then
+    _rtfr_tag="$(printf '%s\n' "$_rtfr_html" | sed -nE 's/.*\/releases\/tag\/(v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?).*/\1/p' | head -n 1 || true)"
+    if is_valid_release_version "$_rtfr_tag"; then printf '%s' "${_rtfr_tag#[vV]}"; return 0; fi
+  fi
+  return 0
 }
 
 resolve_latest_release_version() {
@@ -428,7 +438,7 @@ configure_options_and_proxy() {
   PANEL_URL="$(trim_trailing_slashes "${PANEL_URL:-}")"; GITHUB_REPO="$(trim_trailing_slashes "${GITHUB_REPO:-}")"
   if is_enabled_value "${GITHUB_ACCELERATOR_ENABLED:-false}" && [ -n "${GITHUB_ACCELERATOR_URL:-}" ]; then
     GITHUB_ACCELERATOR_URL="$(trim_trailing_slashes "$GITHUB_ACCELERATOR_URL")"
-    if ! am_is_valid_http_url "$GITHUB_ACCELERATOR_URL"; then echo "[ERROR] Invalid GitHub accelerator URL: $GITHUB_ACCELERATOR_URL" >&2; return 1; fi
+    if ! is_valid_accel_url "$GITHUB_ACCELERATOR_URL"; then echo "[ERROR] Invalid GitHub accelerator URL: $GITHUB_ACCELERATOR_URL" >&2; return 1; fi
   else
     GITHUB_ACCELERATOR_URL="$(trim_trailing_slashes "${GITHUB_ACCELERATOR_URL:-}")"
   fi
@@ -1575,6 +1585,15 @@ am_trim() {
   printf '%s' "$_am_s"
 }
 
+is_valid_accel_url() {
+  am_is_valid_http_url "${1:-}" || return 1
+  _iva_rest="$(printf '%s' "${1#*://}" | tr '[:upper:]' '[:lower:]')"
+  case "$_iva_rest" in
+    */http://*|*/https://*|*/http:/*|*/https:/*) return 1 ;;
+  esac
+  return 0
+}
+
 am_is_valid_http_url() {
   _am_u="${1:-}"
   case "$_am_u" in http://*|https://*) ;; *) return 1 ;; esac
@@ -1774,7 +1793,7 @@ am_prompt_github_accelerator() {
       off|OFF|none|NONE|direct|DIRECT|clear|CLEAR) AM_ACCEL_URL=""; AM_ACCEL_ENABLED="false"; return 0 ;;
       '') AM_ACCEL_URL="${_AM_DEFAULT_ACCEL_URL:-}"; AM_ACCEL_ENABLED="${_AM_DEFAULT_ACCEL_ENABLED:-false}"; return 0 ;;
     esac
-    if am_is_valid_http_url "$_am_pa_in"; then AM_ACCEL_URL="$(trim_trailing_slashes "$_am_pa_in")"; AM_ACCEL_ENABLED="true"; return 0; fi
+    if is_valid_accel_url "$_am_pa_in"; then AM_ACCEL_URL="$(trim_trailing_slashes "$_am_pa_in")"; AM_ACCEL_ENABLED="true"; return 0; fi
     am_tty_println "[错误] GitHub 加速地址必须以 http:// 或 https:// 开头且格式有效，请重新输入、直接回车、输入 off 或输入 q 返回。"
   done
 }

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"debug/elf"
 	"encoding/hex"
 	"errors"
@@ -59,9 +60,10 @@ var (
 	upgradeDataplaneDestPath      = dataplaneBinaryPath
 	upgradeRealmDestPath          = primaryRealmBinaryPath
 	upgradeServiceRestart         = restartAgentServiceNative
-	upgradeFetchSumsTimeout       = 20 * time.Second
+	upgradeFetchSumsTimeout       = 30 * time.Second
 	upgradeDirectSumsTimeout      = 6 * time.Second
-	upgradeReadStallTimeout       = 20 * time.Second
+	upgradeReadStallTimeout       = 30 * time.Second
+	upgradeAssetMaxTimeout        = 15 * time.Minute
 	upgradeRetryBaseDelay         = 15 * time.Second
 	upgradeRetryTarget            = ""
 	upgradeRetryCount             = 0
@@ -260,6 +262,10 @@ func normalizeUpgradeGithubAccelerator(raw string) string {
 	if parsed.Host == "" || parsed.Hostname() == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
 		return ""
 	}
+	lowerPath := strings.ToLower(parsed.Path)
+	if strings.Contains(lowerPath, "/http://") || strings.Contains(lowerPath, "/https://") || strings.Contains(lowerPath, "/http:/") || strings.Contains(lowerPath, "/https:/") {
+		return ""
+	}
 	return trimmed
 }
 func applyUpgradeGithubAccelerator(targetURL, accel string) string {
@@ -312,8 +318,6 @@ func performSelfUpgrade(cfg Config, up *agentUpgrade) error {
 	directBase := repo + "/releases/download/" + esc
 	accel := normalizeUpgradeGithubAccelerator(up.GithubAccelerator)
 	logf("self-upgrade starting version=%s asset=%s repo=%s accelerator=%t", ver, agentAsset, repo, accel != "")
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
-	defer cancel()
 	defer agentUpgradeHTTPTransport.CloseIdleConnections()
 
 	fetchSums := func(fctx context.Context, targetURL string) (map[string]string, error) {
@@ -336,12 +340,16 @@ func performSelfUpgrade(cfg Config, up *agentUpgrade) error {
 	}
 	sumsTimeout := upgradeFetchSumsTimeout
 	if sumsTimeout <= 0 {
-		sumsTimeout = 20 * time.Second
+		sumsTimeout = 30 * time.Second
+	}
+	assetTimeout := upgradeAssetMaxTimeout
+	if assetTimeout <= 0 {
+		assetTimeout = 15 * time.Minute
 	}
 	directSumsURL := directBase + "/SHA256SUMS"
 	var sums map[string]string
 	if accel == "" {
-		sctx, scancel := context.WithTimeout(ctx, sumsTimeout)
+		sctx, scancel := context.WithTimeout(context.Background(), sumsTimeout)
 		sums, err = fetchSums(sctx, directSumsURL)
 		scancel()
 		if err != nil {
@@ -352,7 +360,7 @@ func performSelfUpgrade(cfg Config, up *agentUpgrade) error {
 		if directTimeout <= 0 || directTimeout > sumsTimeout {
 			directTimeout = sumsTimeout
 		}
-		dctx, dcancel := context.WithTimeout(ctx, directTimeout)
+		dctx, dcancel := context.WithTimeout(context.Background(), directTimeout)
 		sums, err = fetchSums(dctx, directSumsURL)
 		dcancel()
 		if err != nil {
@@ -361,7 +369,7 @@ func performSelfUpgrade(cfg Config, up *agentUpgrade) error {
 				return err
 			}
 			logf("self-upgrade direct SHA256SUMS failed (%v); falling back to github accelerator", err)
-			actx, acancel := context.WithTimeout(ctx, sumsTimeout)
+			actx, acancel := context.WithTimeout(context.Background(), sumsTimeout)
 			accelSums, aerr := fetchSums(actx, accelSumsURL)
 			acancel()
 			if aerr != nil {
@@ -371,11 +379,20 @@ func performSelfUpgrade(cfg Config, up *agentUpgrade) error {
 		}
 	}
 
+	var stagedToClean []string
+	defer func() {
+		for _, p := range stagedToClean {
+			if p != "" {
+				_ = os.Remove(p)
+			}
+		}
+	}()
+
 	accelFailed := false
-	dlVerify := func(asset string) ([]byte, string, error) {
+	dlVerifyToFile := func(dest, asset string) (string, string, error) {
 		h := sums[asset]
 		if h == "" {
-			return nil, "", fmt.Errorf("checksum entry for %s not found in SHA256SUMS", asset)
+			return "", "", fmt.Errorf("checksum entry for %s not found in SHA256SUMS", asset)
 		}
 		directURL := directBase + "/" + url.PathEscape(asset)
 		activeAccel := accel
@@ -385,81 +402,94 @@ func performSelfUpgrade(cfg Config, up *agentUpgrade) error {
 		candidates := buildReleaseDownloadCandidates(directURL, activeAccel)
 		var lastErr error
 		for i, candidateURL := range candidates {
-			data, derr := downloadReleaseAsset(ctx, candidateURL, 128<<20)
-			if derr == nil && !strings.EqualFold(sha256Hex(data), h) {
-				derr = fmt.Errorf("SHA-256 mismatch for %s", asset)
+			attempts := 1
+			if i == len(candidates)-1 && upgradeReadStallTimeout >= time.Second {
+				attempts = 2
 			}
-			if derr == nil {
-				derr = verifyLinuxELFBinary(data, arch)
+			var tmpPath, gotHash string
+			var derr error
+			for attempt := 0; attempt < attempts; attempt++ {
+				if attempt > 0 {
+					time.Sleep(500 * time.Millisecond)
+				}
+				actx, acancel := context.WithTimeout(context.Background(), assetTimeout)
+				tmpPath, gotHash, derr = downloadReleaseAssetToFile(actx, candidateURL, filepath.Dir(dest), ".justforward-upgrade-stage-*", 128<<20)
+				acancel()
+				if derr == nil && !strings.EqualFold(gotHash, h) {
+					derr = fmt.Errorf("SHA-256 mismatch for %s", asset)
+				}
+				if derr == nil {
+					derr = verifyLinuxELFFile(tmpPath, arch)
+				}
+				if derr == nil {
+					break
+				}
+				if tmpPath != "" {
+					_ = os.Remove(tmpPath)
+					tmpPath = ""
+				}
 			}
 			if derr == nil {
 				if i > 0 && activeAccel != "" {
 					accelFailed = true
 					logf("self-upgrade switched subsequent downloads to direct GitHub after accelerator fallback")
 				}
-				return data, h, nil
+				stagedToClean = append(stagedToClean, tmpPath)
+				return tmpPath, h, nil
 			}
 			lastErr = derr
 			if i+1 < len(candidates) {
 				logf("self-upgrade download failed via accelerator asset=%s err=%v; falling back to direct GitHub", asset, derr)
 			}
 		}
-		return nil, "", lastErr
+		return "", "", lastErr
 	}
-	dlOptional := func(dest, asset, verFlag, needle string, lowerHelp bool, flags ...string) ([]byte, error) {
+	dlOptional := func(dest, asset, verFlag, needle string, lowerHelp bool, flags ...string) (string, error) {
 		if dest == "" {
-			return nil, nil
+			return "", nil
 		}
 		h := sums[asset]
 		if h == "" {
-			return nil, nil
+			return "", nil
 		}
-		if cur, rerr := os.ReadFile(dest); rerr == nil && strings.EqualFold(sha256Hex(cur), h) {
-			return nil, nil
+		if curHash, rerr := fileSHA256Hex(dest); rerr == nil && strings.EqualFold(curHash, h) {
+			return "", nil
 		}
-		data, _, err := dlVerify(asset)
+		tmpPath, _, err := dlVerifyToFile(dest, asset)
 		if err != nil || runtime.GOOS != "linux" {
-			return data, err
+			return tmpPath, err
 		}
-		tmp, err := writeTempFile(filepath.Dir(dest), ".justforward-runtime-verify-*", data, 0755, 0755, false)
-		if err != nil {
-			return nil, err
+		if err := verifyStagedBin(tmpPath, verFlag, needle, lowerHelp, flags...); err != nil {
+			return "", fmt.Errorf("self-check failed for %s: %w", asset, err)
 		}
-		defer os.Remove(tmp)
-		if err := verifyStagedBin(tmp, verFlag, needle, lowerHelp, flags...); err != nil {
-			return nil, fmt.Errorf("self-check failed for %s: %w", asset, err)
-		}
-		return data, nil
+		return tmpPath, nil
 	}
-	var binBytes, rtBytes, realmBytes, dpBytes []byte
+	var binStaged, rtStaged, realmStaged, dpStaged string
 	var binHash string
 	rtDest, realmDest, dpDest := strings.TrimSpace(upgradeRuntimeDestPath), strings.TrimSpace(upgradeRealmDestPath), strings.TrimSpace(upgradeDataplaneDestPath)
 	destPath := resolveAgentUpgradeDestPath()
 	if err := runErr(
 		func() (e error) {
-			binBytes, binHash, e = dlVerify(agentAsset)
-			if e == nil && runtime.GOOS == "linux" && len(binBytes) >= 65536 {
-				tmp, te := writeTempFile(filepath.Dir(destPath), ".justforward-agent-verify-*", binBytes, 0755, 0755, false)
-				if te != nil {
-					return te
-				}
-				defer os.Remove(tmp)
-				if ve := verifyStagedAgentBin(tmp); ve != nil {
-					return fmt.Errorf("self-check failed for %s: %w", agentAsset, ve)
+			binStaged, binHash, e = dlVerifyToFile(destPath, agentAsset)
+			if e == nil && runtime.GOOS == "linux" {
+				if fi, serr := os.Stat(binStaged); serr == nil && fi.Size() >= 65536 {
+					if ve := verifyStagedAgentBin(binStaged); ve != nil {
+						return fmt.Errorf("self-check failed for %s: %w", agentAsset, ve)
+					}
 				}
 			}
 			return e
 		},
 		func() (e error) {
-			rtBytes, e = dlOptional(rtDest, rtAsset, "-V", "justforward-runtime ", true, "-l", "-f")
+			rtStaged, e = dlOptional(rtDest, rtAsset, "-V", "justforward-runtime ", true, "-l", "-f")
 			return e
 		},
 		func() (e error) {
-			realmBytes, e = dlOptional(realmDest, realmAsset, "-v", "justforward-realm ", false, "-c", "--api-unix")
+			realmStaged, e = dlOptional(realmDest, realmAsset, "-v", "justforward-realm ", false, "-c", "--api-unix")
 			return e
 		},
 		func() (e error) {
-			dpBytes, e = dlOptional(dpDest, dpAsset, "--version", "justforward-dataplane ", false, "--stdio")
+			dpStaged, e = dlOptional(dpDest, dpAsset, "--version", "justforward-dataplane ", false, "--stdio")
 			return e
 		},
 	); err != nil {
@@ -467,10 +497,9 @@ func performSelfUpgrade(cfg Config, up *agentUpgrade) error {
 	}
 	var swapped []swappedExecutable
 	for _, it := range []struct {
-		dest, label string
-		data        []byte
-	}{{rtDest, "runtime", rtBytes}, {realmDest, "realm", realmBytes}, {dpDest, "dataplane", dpBytes}, {destPath, "binary", binBytes}} {
-		if len(it.data) == 0 {
+		dest, label, staged string
+	}{{rtDest, "runtime", rtStaged}, {realmDest, "realm", realmStaged}, {dpDest, "dataplane", dpStaged}, {destPath, "binary", binStaged}} {
+		if it.staged == "" {
 			continue
 		}
 		bak, had := it.dest+".bak", false
@@ -479,7 +508,7 @@ func performSelfUpgrade(cfg Config, up *agentUpgrade) error {
 				rollbackSwappedSlice(swapped)
 				return fmt.Errorf("%s is not a regular file", it.dest)
 			}
-			if existing, rerr := os.ReadFile(it.dest); rerr != nil || writeTempFileAtomic(bak, ".justforward-agent-upgrade-*", existing, 0755, 0755, true) != nil {
+			if copyRegularFileAtomic(it.dest, bak, 0755) != nil {
 				rollbackSwappedSlice(swapped)
 				return fmt.Errorf("backup %s failed", it.dest)
 			}
@@ -488,10 +517,18 @@ func performSelfUpgrade(cfg Config, up *agentUpgrade) error {
 			rollbackSwappedSlice(swapped)
 			return serr
 		}
-		if err := writeTempFileAtomic(it.dest, ".justforward-agent-upgrade-*", it.data, 0755, 0755, true); err != nil {
-			_ = os.Remove(bak)
-			rollbackSwappedSlice(swapped)
-			return fmt.Errorf("swap %s %s: %w", it.label, it.dest, err)
+		if err := os.Rename(it.staged, it.dest); err != nil {
+			if cerr := copyRegularFileAtomic(it.staged, it.dest, 0755); cerr != nil {
+				_ = os.Remove(bak)
+				rollbackSwappedSlice(swapped)
+				return fmt.Errorf("swap %s %s: %w", it.label, it.dest, err)
+			}
+			_ = os.Remove(it.staged)
+		}
+		for idx := range stagedToClean {
+			if stagedToClean[idx] == it.staged {
+				stagedToClean[idx] = ""
+			}
 		}
 		swapped = append(swapped, swappedExecutable{it.dest, bak, had})
 	}
@@ -567,6 +604,155 @@ func writeTempFileAtomic(destPath, pattern string, data []byte, dirMode, fileMod
 	}
 	return nil
 }
+func fileSHA256Hex(filePath string) (string, error) {
+	f, err := os.Open(filePath)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+func copyRegularFileAtomic(srcPath, destPath string, mode os.FileMode) error {
+	src, err := os.Open(srcPath)
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+	dir := filepath.Dir(destPath)
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".justforward-agent-copy-*")
+	if err != nil {
+		return err
+	}
+	tp := tmp.Name()
+	if err = tmp.Chmod(mode); err == nil {
+		_, err = io.CopyBuffer(tmp, src, make([]byte, 32<<10))
+	}
+	if err == nil {
+		err = tmp.Sync()
+	}
+	if cerr := tmp.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		_ = os.Remove(tp)
+		return err
+	}
+	if err := os.Rename(tp, destPath); err != nil {
+		_ = os.Remove(tp)
+		return err
+	}
+	return nil
+}
+func downloadReleaseAssetToFile(ctx context.Context, targetURL, destDir, pattern string, maxBytes int64) (string, string, error) {
+	if err := os.MkdirAll(destDir, 0755); err != nil {
+		return "", "", err
+	}
+	reqCtx, reqCancel := context.WithCancel(ctx)
+	defer reqCancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, targetURL, nil)
+	if err != nil {
+		return "", "", err
+	}
+	req.Header.Set("User-Agent", "JustForward-Agent/"+Version)
+	resp, err := (&http.Client{Transport: agentUpgradeHTTPTransport, CheckRedirect: checkReleaseUpgradeRedirect}).Do(req)
+	if err != nil {
+		return "", "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", "", fmt.Errorf("HTTP %d from %s", resp.StatusCode, targetURL)
+	}
+	tmp, err := os.CreateTemp(destDir, pattern)
+	if err != nil {
+		return "", "", err
+	}
+	tp := tmp.Name()
+	cleanupTmp := func() {
+		_ = tmp.Close()
+		_ = os.Remove(tp)
+	}
+	if err := tmp.Chmod(0755); err != nil {
+		cleanupTmp()
+		return "", "", err
+	}
+	stallTimeout := mapBool(upgradeReadStallTimeout > 0, upgradeReadStallTimeout, 30*time.Second)
+	var stalled atomic.Bool
+	stallTimer := time.AfterFunc(stallTimeout, func() {
+		stalled.Store(true)
+		reqCancel()
+	})
+	defer stallTimer.Stop()
+	lr := io.LimitReader(resp.Body, maxBytes+1)
+	hasher := sha256.New()
+	buf := make([]byte, 32<<10)
+	var written int64
+	for {
+		n, rerr := lr.Read(buf)
+		if n > 0 {
+			stallTimer.Reset(stallTimeout)
+			written += int64(n)
+			if written > maxBytes {
+				cleanupTmp()
+				return "", "", fmt.Errorf("invalid asset size %d", written)
+			}
+			if _, werr := tmp.Write(buf[:n]); werr != nil {
+				cleanupTmp()
+				return "", "", werr
+			}
+			_, _ = hasher.Write(buf[:n])
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			cleanupTmp()
+			if stalled.Load() {
+				return "", "", fmt.Errorf("download stalled after %s from %s", stallTimeout, targetURL)
+			}
+			return "", "", rerr
+		}
+	}
+	if written == 0 {
+		cleanupTmp()
+		return "", "", errors.New("invalid asset size 0")
+	}
+	if err := tmp.Sync(); err != nil {
+		cleanupTmp()
+		return "", "", err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tp)
+		return "", "", err
+	}
+	return tp, hex.EncodeToString(hasher.Sum(nil)), nil
+}
+func verifyLinuxELFFile(filePath, expectedArch string) error {
+	f, err := os.Open(filePath)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	var magic [4]byte
+	if _, err := io.ReadFull(f, magic[:]); err != nil || !bytes.Equal(magic[:], []byte{0x7f, 'E', 'L', 'F'}) {
+		return errors.New("not a valid ELF binary")
+	}
+	ef, err := elf.NewFile(f)
+	if err != nil {
+		return fmt.Errorf("parse ELF header: %w", err)
+	}
+	want := map[string]elf.Machine{"amd64": elf.EM_X86_64, "arm64": elf.EM_AARCH64}[expectedArch]
+	if (ef.Type != elf.ET_EXEC && ef.Type != elf.ET_DYN) || want == 0 || ef.Machine != want {
+		return fmt.Errorf("ELF mismatch type=%v machine=%v want=%v", ef.Type, ef.Machine, want)
+	}
+	return nil
+}
 func downloadReleaseAsset(ctx context.Context, targetURL string, maxBytes int64) ([]byte, error) {
 	reqCtx, reqCancel := context.WithCancel(ctx)
 	defer reqCancel()
@@ -583,7 +769,7 @@ func downloadReleaseAsset(ctx context.Context, targetURL string, maxBytes int64)
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("HTTP %d from %s", resp.StatusCode, targetURL)
 	}
-	stallTimeout := mapBool(upgradeReadStallTimeout > 0, upgradeReadStallTimeout, 20*time.Second)
+	stallTimeout := mapBool(upgradeReadStallTimeout > 0, upgradeReadStallTimeout, 30*time.Second)
 	var stalled atomic.Bool
 	stallTimer := time.AfterFunc(stallTimeout, func() {
 		stalled.Store(true)

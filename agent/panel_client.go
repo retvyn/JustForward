@@ -81,9 +81,9 @@ var (
 	agentPublicHTTPClient     = &http.Client{Timeout: 5 * time.Second, Transport: newAgentHTTPTransport()}
 	agentUpgradeHTTPTransport = func() *http.Transport {
 		t := newAgentHTTPTransport()
-		t.DialContext = (&net.Dialer{Timeout: 8 * time.Second, KeepAlive: 30 * time.Second}).DialContext
-		t.TLSHandshakeTimeout = 8 * time.Second
-		t.ResponseHeaderTimeout = 12 * time.Second
+		t.DialContext = (&net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}).DialContext
+		t.TLSHandshakeTimeout = 15 * time.Second
+		t.ResponseHeaderTimeout = 30 * time.Second
 		t.IdleConnTimeout = 30 * time.Second
 		return t
 	}()

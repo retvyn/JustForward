@@ -33,7 +33,7 @@ func mapBool[T any](ok bool, yes, no T) T {
 }
 
 const (
-	selfUpgradeLockTimeout, encryptedResponseReplayWindow, encryptedResponseClockMaxOffset                      = 10 * time.Minute, 5 * time.Minute, 24 * time.Hour
+	selfUpgradeLockTimeout, encryptedResponseReplayWindow, encryptedResponseClockMaxOffset                      = 30 * time.Minute, 5 * time.Minute, 24 * time.Hour
 	encryptedResponseReplayCacheLimit, encryptedResponseClockHeader                                             = 4096, "X-JustForward-Panel-Time"
 	iperf3IdleTimeout, selfTestIdlePollInterval, selfTestActivePollInterval, selfTestActiveWindow               = 3 * time.Minute, 60 * time.Second, 2 * time.Second, 2 * time.Minute
 	heartbeatStaticReportInterval, trafficCollectInterval, trafficCollectMaxInterval                            = 10 * time.Minute, 3 * time.Second, 30 * time.Second

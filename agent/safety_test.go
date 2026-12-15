@@ -475,7 +475,7 @@ func TestSafetyBoundedCachesAndGoroutineLeakFreedom(t *testing.T) {
 	if normalizeUpgradeGithubAccelerator("https://mirror.example.com///") != "https://mirror.example.com" {
 		t.Fatal("expected trailing slashes trimmed for valid accelerator")
 	}
-	for _, badAccel := range []string{"", "ftp://mirror.example.com", "https://u:p@mirror.example.com", "https://mirror.example.com/?a=1", "https://mirror.example.com/#x", "https://mirror.example.com/a b"} {
+	for _, badAccel := range []string{"", "ftp://mirror.example.com", "https://u:p@mirror.example.com", "https://mirror.example.com/?a=1", "https://mirror.example.com/#x", "https://mirror.example.com/a b", "https://mirror.example.com/https://github.com/retvyn/JustForward", "https://mirror.example.com/http://github.com"} {
 		if got := normalizeUpgradeGithubAccelerator(badAccel); got != "" {
 			t.Fatalf("expected invalid accelerator %q to be rejected, got %q", badAccel, got)
 		}

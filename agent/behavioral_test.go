@@ -1155,7 +1155,52 @@ func TestBehavioralAgentUpgradeGithubAcceleratorFallbackAndRetry(t *testing.T) {
 		}
 	})
 
-	// Subcase 5: Transient upgrade failure releases lock and triggers retry heartbeat wake.
+	// Subcase 5: Slow multi-chunk stream whose total duration exceeds upgradeReadStallTimeout succeeds because each chunk resets stall timer.
+	t.Run("MultiChunkSlowStreamExceedingStallWindowSucceeds", func(t *testing.T) {
+		tmp := t.TempDir()
+		dest := filepath.Join(tmp, "justforward-agent")
+		_ = os.WriteFile(dest, []byte("old-agent"), 0755)
+		elfBin := makeTestLinuxELF(arch, 0xE1)
+		sum := sha256.Sum256(elfBin)
+		sumsText := hex.EncodeToString(sum[:]) + "  " + agentAsset + "\n"
+
+		ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, "/SHA256SUMS") {
+				_, _ = w.Write([]byte(sumsText))
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			flusher, _ := w.(http.Flusher)
+			chunks := 6
+			step := max(1, (len(elfBin)+chunks-1)/chunks)
+			for off := 0; off < len(elfBin); off += step {
+				if off > 0 {
+					time.Sleep(25 * time.Millisecond)
+				}
+				end := min(len(elfBin), off+step)
+				_, _ = w.Write(elfBin[off:end])
+				if flusher != nil {
+					flusher.Flush()
+				}
+			}
+		}))
+		defer ghSrv.Close()
+
+		prevStall := upgradeReadStallTimeout
+		upgradeReadStallTimeout = 80 * time.Millisecond
+		defer func() { upgradeReadStallTimeout = prevStall }()
+
+		upgradeReleaseRepoURL = ghSrv.URL
+		upgradeBinaryDestPath, upgradeRuntimeDestPath, upgradeRealmDestPath, upgradeDataplaneDestPath = dest, "", "", ""
+		if err := performSelfUpgrade(Config{}, &agentUpgrade{ReleaseVersion: "0.1.0"}); err != nil {
+			t.Fatalf("expected slow multi-chunk stream exceeding stall window to succeed, got err=%v", err)
+		}
+		if got, _ := os.ReadFile(dest); !bytes.Equal(got, elfBin) {
+			t.Fatalf("swapped binary does not match slow-streamed ELF")
+		}
+	})
+
+	// Subcase 6: Transient upgrade failure releases lock and triggers retry heartbeat wake.
 	t.Run("FailureSchedulesRetryHeartbeatWake", func(t *testing.T) {
 		failSrv := httptest.NewServer(http.NotFoundHandler())
 		defer failSrv.Close()

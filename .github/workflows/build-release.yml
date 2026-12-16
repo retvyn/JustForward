@@ -573,7 +573,6 @@ jobs:
           fi
 
           notes_file="${RUNNER_TEMP}/release-summary.md"
-          IMAGE_NAME="${{ needs.version.outputs.image_name }}" \
           RELEASE_VERSION="$RELEASE_VERSION" \
           TAG_SHA="$TAG_SHA" \
           NOTES_FILE="$notes_file" \
@@ -583,7 +582,6 @@ jobs:
 
           const releaseVersion = process.env.RELEASE_VERSION || "v0.0.0";
           const tagSha = process.env.TAG_SHA || "HEAD";
-          const imageName = process.env.IMAGE_NAME || "ghcr.io/retvyn/justforward";
           const notesFile = process.env.NOTES_FILE;
 
           const git = (args) => {
@@ -605,62 +603,87 @@ jobs:
             .map((s) => s.trim())
             .filter(Boolean);
 
+          const tagObjectType = git(["for-each-ref", `refs/tags/${releaseVersion}`, "--format=%(objecttype)"]);
+          const rawTagAnnotation = tagObjectType === "tag"
+            ? git(["for-each-ref", `refs/tags/${releaseVersion}`, "--format=%(contents)"])
+                .split(/\r?\n/)
+                .map((line) => line.replace(/^\s*[-*•]\s*/, "").trim())
+                .filter((line) => line && !/^-----BEGIN PGP SIGNATURE-----/.test(line))
+                .join("")
+            : "";
+
           const isInitial = !prevTag && (rawSubjects.length <= 1 || rawSubjects.every((s) => /^initial commit$/i.test(s)));
-          const lines = [];
+          const features = [];
+          const improvements = [];
+          const fixes = [];
 
           if (isInitial) {
-            lines.push(
-              "### 新增功能",
-              "- **极简 Docker Compose 双端口部署**：默认独立监听 Web 管理端（`54321`）与 Agent 通信端（`54322`），本地数据统一持久化至 `./data`，开箱自动初始化 SQLite 并提供面板内在线迁移至 MySQL / PostgreSQL。",
-              "- **面板后台热升级**：支持 Docker 部署免挂载 `docker.sock` 在后台拉取并 SHA-256 校验新版镜像应用层自动更新重启，同步提供节点 Go Agent 批量在线升级。",
-              "- **多引擎转发与加密隧道**：支持加固 GOST（`v3.3.3`）与 Realm（`v2.9.6`）多入口/多出口隧道及故障切换组，支持 `iptables` / `nftables` / `Realm` / `socat` / `GOST` 端口转发与 Looking Glass 网络诊断。",
-              "- **可视化运维与快捷引导**：内置实时流量/延迟监控、运维看板、无密码或 AES-256-GCM 加密备份恢复、仪表盘分步快速开始引导与精细化用户配额限制。",
-              "",
-              "### 安全加固与漏洞修复",
-              "- **双端口攻击面隔离**：Web 端口（`54321`）屏蔽所有 Agent 接口，Agent 端口（`54322`）屏蔽所有 Web 页面与管理 API，数据库异常期间仍严格维持 `404` 隔离，便于 WAF 与防火墙分层防护。",
-              "- **认证与传输加固**：Agent 通信启用 `challenge-v2` 握手与 AES-256-CTR 加密，内置本地图形验证码与 Cloudflare Turnstile；首次启动自动生成 `0600` 持久化会话密钥并强制修改初始默认密码，封堵首次改密接口重复调用越权风险。",
+            features.push(
+              "极简 Docker Compose 双端口部署，默认隔离 Web 管理端（`54321`）与 Agent 通信端（`54322`），内置 SQLite 并支持在线迁移至 MySQL / PostgreSQL",
+              "面板后台热升级与节点 Go Agent 批量在线升级，内置 SHA-256 校验与版本回滚保护",
+              "多引擎转发与加密隧道（加固 GOST `v3.3.3`、Realm `v2.9.6`、`iptables`/`nftables`/`socat`）及实时流量/延迟监控",
+            );
+            improvements.push(
+              "双端口攻击面隔离与 `challenge-v2` 加密通信，首次启动自动生成持久化会话密钥并强制修改初始默认密码",
             );
           } else {
-            const security = [];
-            const features = [];
-            const fixes = [];
-            const improvements = [];
+            const seen = new Set();
             for (const subject of rawSubjects) {
               if (/^(?:merge|chore\(release\)|release\b|bump\b)/i.test(subject)) continue;
-              const clean = subject.replace(/^(?:feat|fix|security|sec|perf|refactor|docs|chore)(?:\([^)]+\))?:\s*/i, "").trim();
-              if (!clean) continue;
-              if (/^(?:sec|security)(?:\([^)]+\))?:/i.test(subject) || /漏洞|越权|注入|安全|cve|xss|csrf|ssrf|bypass|privilege/i.test(subject)) {
-                security.push(clean);
-              } else if (/^feat(?:\([^)]+\))?:/i.test(subject) || /^(?:新增|支持|加入|添加)/.test(clean)) {
+              const clean = subject.replace(/^(?:feat|fix|security|sec|perf|refactor|docs|chore|ci|build|style)(?:\([^)]+\))?:\s*/i, "").trim();
+              if (!clean || seen.has(clean)) continue;
+              seen.add(clean);
+              if (/^feat(?:\([^)]+\))?:/i.test(subject)) {
                 features.push(clean);
-              } else if (/^fix(?:\([^)]+\))?:/i.test(subject) || /^(?:修复|修正|解决)/.test(clean)) {
+              } else if (/^(?:perf|refactor|docs|chore|ci|build|style)(?:\([^)]+\))?:/i.test(subject)) {
+                improvements.push(clean);
+              } else if (/^(?:fix|sec|security)(?:\([^)]+\))?:/i.test(subject)) {
+                fixes.push(clean);
+              } else if (/^(?:新增|支持|加入|添加)/.test(clean)) {
+                features.push(clean);
+              } else if (/^(?:修复|修正|解决|根治|消除)|漏洞|越权|注入|cve|xss|csrf|ssrf/i.test(clean)) {
                 fixes.push(clean);
               } else {
                 improvements.push(clean);
               }
             }
-            const pushSection = (title, items) => {
-              if (items.length === 0) return;
-              if (lines.length > 0) lines.push("");
-              lines.push(`### ${title}`);
-              for (const item of items.slice(0, 12)) lines.push(`- ${item}`);
-            };
-            pushSection("安全与漏洞修复", security);
-            pushSection("新增功能", features);
-            pushSection("问题修复", fixes);
-            pushSection("优化与改进", improvements);
-            if (lines.length === 0) {
-              lines.push("### 更新说明", "- 例行维护、稳定性改进与依赖更新。");
-            }
           }
 
-          lines.push(
-            "",
-            "### 发布产物",
-            `- 面板镜像（\`linux/amd64\` / \`linux/arm64\`）：\`${imageName}:${releaseVersion}\``,
-            "- 面板自升级包：`justforward-panel-overlay.tar.gz`",
-            "- 节点程序：`justforward-agent-linux-amd64`、`justforward-agent-linux-arm64`、`justforward-dataplane-linux-amd64`、`justforward-dataplane-linux-arm64`、`gost-amd64`、`gost-arm64`、`realm-amd64`、`realm-arm64`、`SHA256SUMS`",
-          );
+          const trimPunct = (text) => text.replace(/[。；;，,\s]+$/u, "").trim();
+          const buildAutoSummary = () => {
+            if (rawTagAnnotation) return rawTagAnnotation;
+            if (isInitial) {
+              return `本次 ${releaseVersion} 为 JustForward 首个正式版本，提供双端口隔离的轻量级面板、多引擎加密隧道与端口转发能力，以及面向生产环境的认证加密与在线运维体验。`;
+            }
+            const clauses = [];
+            if (features.length > 0) {
+              clauses.push(`新增${features.slice(0, 2).map((s) => trimPunct(s).replace(/^(?:新增|支持|加入|添加)/, "")).join("、")}`);
+            }
+            if (improvements.length > 0) {
+              clauses.push(`优化${improvements.slice(0, 2).map((s) => trimPunct(s).replace(/^(?:优化|改进|增强|调整|重构)/, "")).join("、")}`);
+            }
+            if (fixes.length > 0) {
+              clauses.push(`修复${fixes.slice(0, 2).map((s) => trimPunct(s).replace(/^(?:修复|修正|解决|根治|消除)/, "")).join("、")}`);
+            }
+            if (clauses.length === 0) {
+              return `本次 ${releaseVersion} 版本聚焦于例行维护、稳定性增强与细节打磨，进一步提升面板与节点运行的可靠性。`;
+            }
+            const summaryBody = clauses.length === 1
+              ? clauses[0]
+              : `${clauses.slice(0, -1).join("，")}，并${clauses[clauses.length - 1]}`;
+            return `本次 ${releaseVersion} 版本主要${summaryBody}，进一步提升了节点运维稳定性与转发链路体验。`;
+          };
+
+          const lines = ["### 简述", "", buildAutoSummary()];
+          const pushSection = (title, items) => {
+            if (items.length === 0) return;
+            lines.push("", `### ${title}`);
+            for (const item of items.slice(0, 12)) lines.push(`- ${item}`);
+          };
+          pushSection("新增功能", features);
+          pushSection("优化改进", improvements);
+          pushSection("Bug修复", fixes);
+
           fs.writeFileSync(notesFile, `${lines.join("\n")}\n`, "utf8");
           NODE
 

@@ -50,7 +50,18 @@ export function rowBool(value: unknown, fallback = false) {
   return s === "1" || s === "true";
 }
 
-export const rowDate = (value: unknown) => value instanceof Date ? value : new Date((Number(value) || 0) * 1000);
+export function rowDate(value: unknown): Date {
+  if (value instanceof Date) return Number.isFinite(value.getTime()) ? value : new Date(0);
+  if (value === undefined || value === null || value === "") return new Date(0);
+  if (typeof value === "number") return Number.isFinite(value) ? new Date(Math.abs(value) >= 1e12 ? value : value * 1000) : new Date(0);
+  const s = String(value).trim();
+  if (!s) return new Date(0);
+  const n = Number(s);
+  if (Number.isFinite(n)) return new Date(Math.abs(n) >= 1e12 ? n : n * 1000);
+  const ms = Date.parse(s);
+  return Number.isFinite(ms) ? new Date(ms) : new Date(0);
+}
+export const rowEpochSec = (value: unknown) => Math.floor(rowDate(value).getTime() / 1000);
 export const escapeLike = (s: string) => s.replace(/!/g, "!!").replace(/%/g, "!%").replace(/_/g, "!_");
 export const likePattern = (token: string) => `%${escapeLike(token)}%`;
 export const searchTokens = (raw: unknown) => String(raw || "").trim().toLowerCase().split(/\s+/).filter(Boolean);

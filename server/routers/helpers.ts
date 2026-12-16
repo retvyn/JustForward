@@ -93,8 +93,10 @@ export async function refreshUserForwardEndpoints(userId: number, reason: string
   const hostIds = new Set<number>(), tunnelIds = new Set<number>();
   for (const r of rules) { hostIds.add(Number(r.hostId)); if (r.tunnelId) tunnelIds.add(Number(r.tunnelId)); }
   for (const hid of hostIds) if (hid > 0) pushAgentRefresh(hid, reason, { urgent: options.urgent === true });
-  for (const tid of tunnelIds) {
-    const tunnel = await db.getTunnelById(tid); if (!tunnel) continue;
+  const tids = Array.from(tunnelIds).filter((id) => Number.isInteger(id) && id > 0);
+  const tunnelById = new Map<number, any>((tids.length ? await db.getTunnelsByIds(tids) as any[] : []).map((t) => [Number(t.id), t]));
+  for (const tid of tids) {
+    const tunnel = tunnelById.get(tid); if (!tunnel) continue;
     await db.updateTunnel(tid, { isRunning: false } as any);
     await pushTunnelEndpointRefresh(tunnel, reason, { urgent: options.urgent === true });
   }

@@ -1,24 +1,50 @@
+import { performance } from "node:perf_hooks";
+import { registerDatabaseCloseHook } from "./dbRuntime";
+
 export type HopTestResult = { success: boolean; latencyMs: number | null; message: string | null; hopLabel: string; routeLabel?: string | null; method?: "tcp" | "ping" | string | null; groupKey?: string | null; groupLabel?: string | null };
 export type HopTestAggregate = { ownerId: number; success: boolean; latencyMs: number | null; message: string; details: HopTestResult[] };
 export type HopTestLatencyMode = "sum" | "max" | "multi-source" | "remaining-path" | "multi-source-remaining-path";
-type HopTestBatch = { ownerId: number; expected: number; createdAt: number; byTestId: Map<number, HopTestResult | null> };
+type HopTestBatch = { ownerId: number; expected: number; createdMono: number; byTestId: Map<number, HopTestResult | null> };
 type HopTestOptions = { successPrefix: string; failurePrefix: string; totalLabel?: string; latencyMode?: HopTestLatencyMode; successMode?: "all" | "any" | "multi-source" };
 
-const batches = new Map<string, HopTestBatch>(), testToBatch = new Map<number, string>(), BATCH_TTL_MS = 600_000, MAX_BATCHES = 4096;
-function deleteBatch(id: string) { const b = batches.get(id); if (!b) return; for (const tid of b.byTestId.keys()) testToBatch.delete(tid); batches.delete(id); }
-function cleanupBatches() {
-  const now = Date.now(); for (const [id, b] of batches) if (now - b.createdAt > BATCH_TTL_MS) deleteBatch(id);
-  while (batches.size >= MAX_BATCHES) { const o = batches.keys().next().value; if (o === undefined) break; deleteBatch(o); }
+const batches = new Map<string, HopTestBatch>(), testToBatch = new Map<number, string>();
+const BATCH_TTL_MS = 600_000, MAX_BATCHES = 4096, MAX_TESTS_PER_BATCH = 512;
+let sweepTimer: ReturnType<typeof setInterval> | null = null;
+const stopSweepTimer = () => { if (sweepTimer) { clearInterval(sweepTimer); sweepTimer = null; } };
+const ensureSweepTimer = () => {
+  if (sweepTimer) return;
+  sweepTimer = setInterval(() => cleanupBatches(), 60_000);
+  sweepTimer.unref?.();
+};
+function deleteBatch(id: string) {
+  const b = batches.get(id); if (!b) return;
+  for (const tid of b.byTestId.keys()) if (testToBatch.get(tid) === id) testToBatch.delete(tid);
+  batches.delete(id);
+  if (batches.size === 0 && testToBatch.size === 0) stopSweepTimer();
 }
+function cleanupBatches(nowMono = performance.now()) {
+  for (const [id, b] of batches) if (nowMono - b.createdMono > BATCH_TTL_MS) deleteBatch(id);
+  while (batches.size >= MAX_BATCHES) { const o = batches.keys().next().value; if (o === undefined) break; deleteBatch(o); }
+  if (batches.size === 0 && testToBatch.size === 0) stopSweepTimer();
+}
+export function clearHopTestState() { batches.clear(); testToBatch.clear(); stopSweepTimer(); }
+export const getHopTestStateStats = () => ({ batches: batches.size, tests: testToBatch.size, sweepTimerActive: sweepTimer !== null });
+registerDatabaseCloseHook(clearHopTestState);
 export function createHopTestBatch(prefix: string, ownerId: number) {
-  cleanupBatches();
+  const nowMono = performance.now();
+  cleanupBatches(nowMono);
   const safe = String(prefix || "hb").replace(/[^a-z0-9_-]/gi, "").slice(0, 16) || "hb";
   const batchId = `${safe}-${ownerId}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-  batches.set(batchId, { ownerId, expected: 0, createdAt: Date.now(), byTestId: new Map() }); return batchId;
+  batches.set(batchId, { ownerId, expected: 0, createdMono: nowMono, byTestId: new Map() });
+  ensureSweepTimer();
+  return batchId;
 }
 export function registerHopTest(batchId: string, testId: number) {
-  const b = batches.get(batchId); if (!b) return;
-  b.expected += 1; b.byTestId.set(testId, null); testToBatch.set(testId, batchId);
+  const b = batches.get(batchId); if (!b || b.byTestId.size >= MAX_TESTS_PER_BATCH) return;
+  const prevBatchId = testToBatch.get(testId);
+  if (prevBatchId && prevBatchId !== batchId) batches.get(prevBatchId)?.byTestId.delete(testId);
+  if (!b.byTestId.has(testId)) b.expected += 1;
+  b.byTestId.set(testId, null); testToBatch.set(testId, batchId);
 }
 const cleanLabel = (v: unknown) => String(v || "").replace(/^第\s*\d+\s*跳\s*/, "").replace(/\s+/g, " ").trim();
 function parseEndpoints(d: HopTestResult, i: number) {
@@ -47,7 +73,7 @@ export function recordHopTestResult(testId: number, result: HopTestResult, optio
   if (!batch.byTestId.has(testId)) return null;
   batch.byTestId.set(testId, result); testToBatch.delete(testId);
   const values = Array.from(batch.byTestId.values()); if (!values.every((v) => v !== null)) return null;
-  batches.delete(batchId); if (batches.size > MAX_BATCHES / 2) cleanupBatches();
+  deleteBatch(batchId); if (batches.size > MAX_BATCHES / 2) cleanupBatches();
   return aggregateHopTestResults(batch.ownerId, values as HopTestResult[], options);
 }
 export function aggregateHopTestResults(ownerId: number, rawDetails: HopTestResult[], options: HopTestOptions): HopTestAggregate {

@@ -11,9 +11,18 @@ const MAC_PREFIX = Buffer.from("justforward-agent-challenge-v2\n");
 const challengeSecret = crypto.createSecretKey(crypto.randomBytes(32));
 const consumed = new Map<string, number>();
 let cleanupAt = 0;
+let sweepTimer: ReturnType<typeof setInterval> | null = null;
 
-const pruneExpired = (nowMs: number) => { for (const [k, exp] of consumed) if (exp <= nowMs) consumed.delete(k); };
-setInterval(() => pruneExpired(performance.now()), 60_000).unref?.();
+const stopSweepTimer = () => { if (sweepTimer) { clearInterval(sweepTimer); sweepTimer = null; } };
+const pruneExpired = (nowMs: number) => {
+  for (const [k, exp] of consumed) if (exp <= nowMs) consumed.delete(k);
+  if (consumed.size === 0) stopSweepTimer();
+};
+const ensureSweepTimer = () => {
+  if (sweepTimer) return;
+  sweepTimer = setInterval(() => pruneExpired(performance.now()), 60_000);
+  sweepTimer.unref?.();
+};
 
 const challengeMac = (payload: Buffer) => crypto.createHmac("sha256", challengeSecret).update(MAC_PREFIX).update(payload).digest();
 
@@ -51,17 +60,19 @@ export function validateAgentAuthChallenge(challenge: string, nowMs = performanc
 export function consumeAgentAuthChallenge(challenge: string, nowMs = performance.now()) {
   const issuedAt = parseValidChallengeIssuedAt(challenge, nowMs);
   if (issuedAt === null) return false;
-  if (nowMs >= cleanupAt) { cleanupAt = nowMs + CLEANUP_INTERVAL_MS; pruneExpired(nowMs); }
+  if (nowMs >= cleanupAt || cleanupAt - nowMs > CLEANUP_INTERVAL_MS) { cleanupAt = nowMs + CLEANUP_INTERVAL_MS; pruneExpired(nowMs); }
   if ((consumed.get(challenge) || 0) > nowMs) return false;
   if (consumed.size >= MAX_ENTRIES) {
     cleanupAt = nowMs + CLEANUP_INTERVAL_MS; pruneExpired(nowMs);
     if (consumed.size >= MAX_ENTRIES) return false;
   }
   consumed.set(challenge, Math.max(nowMs, issuedAt) + VALIDITY_MS + 1);
+  ensureSweepTimer();
   return true;
 }
 
 export const issueAgentAuthChallenges = (countValue: unknown) =>
   Array.from({ length: Math.min(32, Math.max(1, Number.parseInt(String(countValue || "16"), 10) || 16)) }, () => issueAgentAuthChallenge());
 
-export function resetAgentAuthChallengesForTests() { consumed.clear(); cleanupAt = 0; }
+export const getAgentAuthChallengeStats = () => ({ consumed: consumed.size, sweepTimerActive: sweepTimer !== null });
+export function resetAgentAuthChallengesForTests() { consumed.clear(); cleanupAt = 0; stopSweepTimer(); }

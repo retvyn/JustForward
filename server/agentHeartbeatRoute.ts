@@ -7,8 +7,8 @@ import { agentHeartbeatBodySchema, agentPresenceBodySchema, parseAgentBody } fro
 import { AGENT_VERSION } from "./_core/systemRouter";
 import { isReleaseSemver } from "../shared/versions";
 import { appendPanelLog } from "./_core/panelLogger";
-import { isDatabaseBusyError } from "./databaseHealthState";
-import { SERVICE_BUSY_MESSAGE } from "../shared/databaseHealth";
+import { databaseHealth, isDatabaseBusyError } from "./databaseHealthState";
+import { DATABASE_UNAVAILABLE_MESSAGE, SERVICE_BUSY_MESSAGE } from "../shared/databaseHealth";
 import { FORWARD_TYPES, forwardRuleProtocols, isForwardProtocolEnabled, normalizeForwardRuleProtocol, normalizeForwardProtocolSettings, type ForwardType } from "@shared/forwardTypes";
 import { isTunnelProtocolEnabled } from "./forwardProtocolSettings";
 import { buildPortForwardSpec, gostRuntimeApiConfig, sanitizeStructuredAgentAction } from "./agentActionCommands";
@@ -28,11 +28,11 @@ import { getHostExternallyOccupiedPorts, pruneHostOccupiedPorts, updateHostOccup
 import { hostNetworkLive } from "./hostNetworkLive";
 import { handleHostAddressChanged, refreshAgentsAffectedByHostAddress } from "./hostAddressRuntime";
 import { clearTunnelRuntimeStatusForHost } from "./tunnelRuntimeStatus";
-import { recordAuthenticatedAgentActivity } from "./agentActivity";
+import { pruneAuthenticatedAgentActivity, recordAuthenticatedAgentActivity } from "./agentActivity";
 import { observePresenceCapableHostActivity, registerPresenceCapableHost } from "./agentFastLiveness";
 import { runAgentRuntimeRecovery } from "./agentRuntimeRecovery";
 import { pruneMapEntries, setBoundedMapValue } from "./boundedCache";
-import { gostMuxKeepaliveMetadata, gostTunnelHandlerMetadata, planGostTunnelExitRelay, planGostTunnelRuleProtocol } from "./gostTunnelProtocol";
+import { gostMuxKeepaliveMetadata, gostTunnelHandlerMetadata, planGostTunnelExitRelay } from "./gostTunnelProtocol";
 import { gostProxyProtocolMetadata, gostTunnelProxyProtocolPlan, planGuardAndBackendProxyProtocol, resolveRuleProxyProtocolOptions } from "./gostProxyProtocol";
 import { formatRealmBalance, isRealmTunnelMode, planRealmTunnelTransport, realmTunnelSupportsUdp, renderRealmTunnelExitToml, type RealmTunnelExitEndpoint } from "./realmTunnelProtocol";
 import { gostTunnelTransportType } from "./tunnelRuntimePlan";
@@ -89,6 +89,7 @@ registerDatabaseCloseHook(() => {
 
 export const getHeartbeatFastPathStats = () => ({ ...fastPathStats });
 export function resetHeartbeatFastPathStats() { fastPathStats.hits = 0; fastPathStats.misses = 0; }
+export const getSteadyHostAuthCachePersistedAt = (token: string, installId = "") => steadyHostAuthCache.get(`${token}:${installId}`)?.persistedAt ?? null;
 
 export const buildGostRuleListener = (protocol: "tcp" | "udp") =>
   protocol === "udp" ? { type: protocol, metadata: { ...GOST_UDP_META } } : { type: protocol };
@@ -101,29 +102,95 @@ export function normalizeAgentRuntimeBoolean(v: unknown): unknown {
 }
 const runtimeBool = (v: unknown, fb = false) => { const n = normalizeAgentRuntimeBoolean(v); return typeof n === "boolean" ? n : fb; };
 
+const SIMPLE_KEY_RE = /^[A-Za-z0-9_.-]+$/;
+
 function canonicalJsonString(v: any, omit?: ReadonlySet<string>): string | undefined {
   if (v === undefined) return undefined;
-  if (v === null || typeof v !== "object") return JSON.stringify(v);
+  if (v === null) return "null";
+  const t = typeof v;
+  if (t === "boolean") return v ? "true" : "false";
+  if (t === "number") return Number.isFinite(v) ? String(v) : "null";
+  if (t === "string") return JSON.stringify(v);
+  if (t !== "object") return JSON.stringify(v);
   if (Array.isArray(v)) {
-    const items = v.map((item) => { const s = canonicalJsonString(item); return s === undefined ? { k: "", s: "null" } : { k: s, s }; })
-      .sort((a, b) => (a.k < b.k ? -1 : a.k > b.k ? 1 : 0));
-    return `[${items.map((i) => i.s).join(",")}]`;
+    const len = v.length;
+    if (len === 0) return "[]";
+    if (len === 1) {
+      const s = canonicalJsonString(v[0]);
+      return s === undefined ? "[null]" : `[${s}]`;
+    }
+    const strs = new Array<string>(len);
+    let hasUndef = false;
+    for (let i = 0; i < len; i += 1) {
+      const s = canonicalJsonString(v[i]);
+      if (s === undefined) { hasUndef = true; strs[i] = ""; }
+      else strs[i] = s;
+    }
+    strs.sort();
+    if (hasUndef) {
+      for (let i = 0; i < len && strs[i] === ""; i += 1) strs[i] = "null";
+    }
+    return `[${strs.join(",")}]`;
   }
   if (typeof v.toJSON === "function") return JSON.stringify(v);
-  const parts: string[] = [];
-  for (const key of Object.keys(v).sort()) {
+  const keys = Object.keys(v);
+  const kLen = keys.length;
+  if (kLen === 0) return "{}";
+  if (kLen === 2) {
+    if (keys[0] > keys[1]) { const tmp = keys[0]; keys[0] = keys[1]; keys[1] = tmp; }
+  } else if (kLen > 2) {
+    keys.sort();
+  }
+  let out = "{";
+  let first = true;
+  for (let i = 0; i < kLen; i += 1) {
+    const key = keys[i];
     if (omit?.has(key)) continue;
     const s = canonicalJsonString(v[key]);
-    if (s !== undefined) parts.push(`${JSON.stringify(key)}:${s}`);
+    if (s === undefined) continue;
+    if (first) first = false; else out += ",";
+    out += SIMPLE_KEY_RE.test(key) ? `"${key}":${s}` : `${JSON.stringify(key)}:${s}`;
   }
-  return `{${parts.join(",")}}`;
+  return `${out}}`;
+}
+
+function hashSortedCanonicalArray(items: string[], hasUndef = false): string {
+  items.sort();
+  const h = crypto.createHash("sha256");
+  h.update("[");
+  for (let i = 0; i < items.length; i += 1) {
+    if (i > 0) h.update(",");
+    const s = items[i];
+    h.update(hasUndef && s === "" ? "null" : s);
+  }
+  h.update("]");
+  return h.digest("hex").slice(0, 24);
 }
 
 const sha256Short = (text: string) => crypto.createHash("sha256").update(text).digest("hex").slice(0, 24);
-export const stableStateSignature = (v: any) => sha256Short(canonicalJsonString(v) ?? "null");
+export function stableStateSignature(v: any): string {
+  if (Array.isArray(v)) {
+    const len = v.length;
+    if (len === 0) return sha256Short("[]");
+    const items = new Array<string>(len);
+    let hasUndef = false;
+    for (let i = 0; i < len; i += 1) {
+      const s = canonicalJsonString(v[i]);
+      if (s === undefined) { hasUndef = true; items[i] = ""; }
+      else items[i] = s;
+    }
+    return hashSortedCanonicalArray(items, hasUndef);
+  }
+  return sha256Short(canonicalJsonString(v) ?? "null");
+}
 export function stableDesiredStateHash(actions: any[]) {
-  const items = (actions || []).map((a) => canonicalJsonString(a || {}, OMITTED_ACTION_KEYS) ?? "{}").sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-  return sha256Short(`[${items.join(",")}]`);
+  const list = actions || [];
+  if (list.length === 0) return sha256Short("[]");
+  const items = new Array<string>(list.length);
+  for (let i = 0; i < list.length; i += 1) {
+    items[i] = canonicalJsonString(list[i] || {}, OMITTED_ACTION_KEYS) ?? "{}";
+  }
+  return hashSortedCanonicalArray(items);
 }
 
 export function invalidateAgentDesiredStateCache(hostId: number, _options: { preserveLocalRuntimeState?: boolean } = {}) {
@@ -143,6 +210,7 @@ export function pruneAgentHeartbeatCaches(now = Date.now()) {
   pruneMapEntries(hostMetricsLastInsertAt, (ts) => now - ts > 3_600_000);
   pruneMapEntries(steadyHostAuthCache, (e) => now - e.persistedAt > 600_000);
   pruneHostOccupiedPorts(now);
+  pruneAuthenticatedAgentActivity(now);
 }
 setInterval(() => pruneAgentHeartbeatCaches(), 600_000).unref?.();
 
@@ -208,9 +276,15 @@ function buildStateSections(sections: Record<SectionName, any[]>, rawClient: any
 }
 
 function respondBusy(err: unknown, res: Response): boolean {
-  if (!isDatabaseBusyError(err)) return false;
-  res.status(503).setHeader("Retry-After", "5").json({ success: false, error: SERVICE_BUSY_MESSAGE });
-  return true;
+  if (isDatabaseBusyError(err)) {
+    res.status(503).setHeader("Retry-After", "5").json({ success: false, error: SERVICE_BUSY_MESSAGE });
+    return true;
+  }
+  if (databaseHealth.unavailable(err)) {
+    res.status(503).setHeader("Retry-After", "15").json({ success: false, error: DATABASE_UNAVAILABLE_MESSAGE, code: "DATABASE_UNAVAILABLE" });
+    return true;
+  }
+  return false;
 }
 
 export async function resetAgentRuntimeStateForRecovery(hostId: number, reason: string, force = false) {
@@ -438,14 +512,14 @@ export function registerAgentHeartbeatRoute(agentRouter: Router) {
       const reportedRecHash = normalizeAgentText(req.body?.agentLastReceivedHash, 128) || "";
       const reportedAppHash = normalizeAgentText(req.body?.agentLastAppliedHash, 128) || "";
       const reportedPanelUrl = typeof req.body?.panelUrl === "string" ? req.body.panelUrl.trim() : "";
-      const reportedDnsChanged = new Set<string>();
-      if (Array.isArray(req.body?.dnsChanged)) {
+      let reportedDnsChanged: Set<string> | null = null;
+      if (Array.isArray(req.body?.dnsChanged) && req.body.dnsChanged.length > 0) {
         for (const item of req.body.dnsChanged) {
           const h = cleanHost(typeof item === "string" ? item : item?.host).replace(/\.$/, "").toLowerCase();
-          if (h) reportedDnsChanged.add(h);
+          if (h) (reportedDnsChanged ||= new Set<string>()).add(h);
         }
       }
-      const hasDnsChanges = reportedDnsChanged.size > 0;
+      const hasDnsChanges = !!reportedDnsChanged && reportedDnsChanged.size > 0;
       const reportedAddress = mergeAgentReportedAddress(req.body, host);
       const addressChanged = (["ip", "ipv4", "ipv6"] as const).some((k) => String((reportedAddress as any)[k] || "") !== String((host as any)[k] || ""));
       const hostEpoch = getHostTopologyEpoch(logHostId);
@@ -457,8 +531,9 @@ export function registerAgentHeartbeatRoute(agentRouter: Router) {
         && (!(Number(memoryTotal) > 0) || Number(memoryTotal) === Number((host as any).memoryTotal || 0))
         && (!reportedAgentVersion || reportedAgentVersion === String((host as any).agentVersion || ""));
 
-      // O(1) Steady-State Heartbeat Fast Path: zero DB queries, zero JSON canonicalization/hashing!
-      if (wasOnline && metadataUnchanged && !forceReconcile && !metricsDue && (taskQueueFlags & ~1) === 0 && (authCacheValid || !shouldPersistAgentPresence({ wasOnline, lastHeartbeat: (host as any).lastHeartbeat, nowMs: now }))) {
+      // O(1) Steady-State Heartbeat Fast Path: skips all topology DB queries, config compilation, and hashing.
+      // Also handles periodic metricsDue (5s watched / 30s normal) and 90s presence persistence directly.
+      if (wasOnline && metadataUnchanged && !forceReconcile && (taskQueueFlags & ~1) === 0) {
         const steady = evaluateSteadyHeartbeatFastPath(logHostId, {
           now, topologyEpoch: hostEpoch, taskQueueFlags, forceReconcile: false, hasBlockingWork: false, addressChanged: false, hasDnsChanges: false,
           stateSignatures: req.body?.stateSignatures,
@@ -468,6 +543,34 @@ export function registerAgentHeartbeatRoute(agentRouter: Router) {
           agentLastReceivedHash: reportedRecHash, agentLastAppliedHash: reportedAppHash,
         });
         if (steady?.steadyAckPayload) {
+          const dbRecRev = normRev((host as any).agentLastReceivedRevision), dbAppRev = normRev((host as any).agentLastAppliedRevision);
+          const revPatch: Record<string, any> = {
+            ...(reportedRecRev > 0 && reportedRecRev !== dbRecRev ? { agentLastReceivedRevision: reportedRecRev } : {}),
+            ...(reportedAppRev > 0 && reportedAppRev !== dbAppRev ? { agentLastAppliedRevision: reportedAppRev } : {}),
+            ...(reportedRecHash && reportedRecHash !== String((host as any).agentLastReceivedHash || "") ? { agentLastReceivedHash: reportedRecHash } : {}),
+            ...(reportedAppHash && reportedAppHash !== String((host as any).agentLastAppliedHash || "") ? { agentLastAppliedHash: reportedAppHash } : {}),
+          };
+          const hasRevPatch = Object.keys(revPatch).length > 0;
+          const needsPresencePersist = !authCacheValid && shouldPersistAgentPresence({ wasOnline, lastHeartbeat: (host as any).lastHeartbeat, nowMs: now });
+          if (hasRevPatch) {
+            await db.updateHostHeartbeat(logHostId, revPatch as any);
+            if (cacheKey) setBoundedMapValue(steadyHostAuthCache, cacheKey, { host: { ...host, ...revPatch, isOnline: true, lastHeartbeat: new Date(now) }, epoch: hostEpoch, persistedAt: now }, HOST_CACHE_MAX);
+          } else if (needsPresencePersist) {
+            await db.touchHostHeartbeat(logHostId);
+            if (cacheKey) setBoundedMapValue(steadyHostAuthCache, cacheKey, { host: { ...host, isOnline: true, lastHeartbeat: new Date(now) }, epoch: hostEpoch, persistedAt: now }, HOST_CACHE_MAX);
+          } else if (!authCacheValid && cacheKey) {
+            const dbHbMs = (host as any).lastHeartbeat ? new Date((host as any).lastHeartbeat).getTime() : 0;
+            const persistedAt = Number.isFinite(dbHbMs) && dbHbMs > 0 ? Math.min(dbHbMs, now) : now;
+            setBoundedMapValue(steadyHostAuthCache, cacheKey, { host, epoch: hostEpoch, persistedAt }, HOST_CACHE_MAX);
+          }
+          if (metricsDue) {
+            setBoundedMapValue(hostMetricsLastInsertAt, logHostId, now, HOST_CACHE_MAX);
+            await db.insertHostMetric({
+              hostId: logHostId, cpuUsage: cpuUsage != null ? Number(cpuUsage) : null, memoryUsage: memoryUsage != null ? Number(memoryUsage) : null,
+              memoryUsed: memoryUsed != null ? Number(memoryUsed) : null, networkIn: networkIn != null ? Math.max(0, Number(networkIn) || 0) : null,
+              networkOut: networkOut != null ? Math.max(0, Number(networkOut) || 0) : null, uptime: uptime != null ? Math.max(0, Math.floor(Number(uptime) || 0)) : null,
+            } as any).catch((e) => console.warn(`[AgentMetrics] insert failed host=${logHostId}:`, e instanceof Error ? e.message : String(e)));
+          }
           if (steady.steadyAckJson && typeof (res as any).sendPreSerializedAgentJson === "function") {
             (res as any).sendPreSerializedAgentJson(steady.steadyAckJson);
           } else {
@@ -549,7 +652,7 @@ export function registerAgentHeartbeatRoute(agentRouter: Router) {
       const [extraExitRows, hopRows, entryGroupRows] = await Promise.all([
         hostTunnelIds.length > 0 ? db.getTunnelExitNodesByTunnelIds(hostTunnelIds) : Promise.resolve([] as any[]),
         hostTunnelIds.length > 0 ? db.getTunnelHopsByTunnelIds(hostTunnelIds) : Promise.resolve([] as any[]),
-        entryGroupIds.length > 0 ? db.getForwardGroups(undefined, { includeRuntime: false, ids: entryGroupIds }) as Promise<any[]> : Promise.resolve([] as any[]),
+        entryGroupIds.length > 0 ? db.getForwardGroups(undefined, { includeRuntime: false, full: false, ids: entryGroupIds }) as Promise<any[]> : Promise.resolve([] as any[]),
       ]);
 
       const entryGroupById = new Map<number, any>((entryGroupRows as any[]).map((g) => [Number(g.id), g]));
@@ -582,14 +685,15 @@ export function registerAgentHeartbeatRoute(agentRouter: Router) {
         isOnline: true,
         lastHeartbeat: new Date(now),
       };
+      peerIds.delete(logHostId);
       const hostById = new Map<number, any>((peerIds.size > 0 ? await db.getHostsByIds(Array.from(peerIds)) as any[] : []).map((h) => [Number(h.id), h]));
       hostById.set(logHostId, updatedHost);
 
-      const groupsById = new Map<number, any>();
+      const groupsById = new Map<number, any>(entryGroupById);
       const loadGroups = async (ids: number[]) => {
         const miss = ids.filter((id) => id > 0 && !groupsById.has(id));
         if (!miss.length) return;
-        for (const g of await Promise.all(miss.map((id) => db.getForwardGroupById(id).catch(() => null)))) if (g) groupsById.set(Number((g as any).id), g);
+        for (const g of await db.getForwardGroupsBasicByIds(miss).catch(() => [] as any[])) if (g) groupsById.set(Number((g as any).id), g);
       };
       await loadGroups(Array.from(new Set((hostRulesRaw as any[]).map((r) => Number(r.forwardGroupId || 0)).filter((id) => id > 0))));
 
@@ -599,7 +703,9 @@ export function registerAgentHeartbeatRoute(agentRouter: Router) {
 
       const ownerIds = Array.from(new Set(gatedRules.map((r) => Number(r.userId || 0)).filter((id) => id > 0)));
       const ownerById = new Map<number, any>();
-      await Promise.all(ownerIds.map(async (uid) => { const u = await db.getUserById(uid).catch(() => null); if (u) ownerById.set(uid, u); }));
+      if (ownerIds.length > 0) {
+        for (const u of await db.getUsersRuntimeLimitsByIds(ownerIds).catch(() => [] as any[])) if (u) ownerById.set(Number(u.id), u);
+      }
 
       const rawActions: any[] = [], gostServices: any[] = [], gostChains: any[] = [], gostLimiters: any[] = [], tunnelGostServices: any[] = [];
       const runningRules: any[] = [], ruleLatencyProbes: any[] = [], tunnelProbes: any[] = [], guardRules: any[] = [], activeRulesForLimits: any[] = [];
@@ -628,6 +734,33 @@ export function registerAgentHeartbeatRoute(agentRouter: Router) {
         if (probe) { emittedProbeRids.add(rid); ruleLatencyProbes.push(probe); }
       };
 
+      const realmTpByTid = new Map<number, ReturnType<typeof planRealmTunnelTransport>>();
+      const getRealmTp = (tunnel: any) => {
+        const tid = Number(tunnel.id);
+        let tp = realmTpByTid.get(tid);
+        if (!tp) { tp = planRealmTunnelTransport(tunnel, tunnelSecretSeed(tunnel)); realmTpByTid.set(tid, tp); }
+        return tp;
+      };
+      const gostTunnelPlanByTid = new Map<number, { mode: ReturnType<typeof gostTunnelTransportType>; mux: Record<string, string | number> | undefined; relay: ReturnType<typeof planGostTunnelExitRelay>; dialTargets: Array<{ addr: string }> }>();
+      const getGostTunnelPlan = (tunnel: any, exits: Array<{ hostId: number; listenPort: number; connectHost: string | null; primary: boolean }>) => {
+        const tid = Number(tunnel.id);
+        let cached = gostTunnelPlanByTid.get(tid);
+        if (!cached) {
+          const mode = gostTunnelTransportType(tunnel.mode), mux = gostMuxKeepaliveMetadata(mode);
+          const relay = planGostTunnelExitRelay({ tunnelId: tid, secretSeed: tunnelSecretSeed(tunnel), mode });
+          const dialTargets: Array<{ addr: string }> = [];
+          for (const ep of exits) {
+            const a = selectTunnelDialAddress(ep.primary ? tunnel : { ...tunnel, connectHost: ep.connectHost }, hostById.get(ep.hostId)), p = Number(ep.listenPort || 0);
+            if (!a || p <= 0) continue;
+            if (isHostname(a)) dnsWatches.set(`tunnel:${tid}:${a}`, { host: a, scope: "tunnel", refId: tid });
+            dialTargets.push({ addr: hostPort(a, p) });
+          }
+          cached = { mode, mux, relay, dialTargets };
+          gostTunnelPlanByTid.set(tid, cached);
+        }
+        return cached;
+      };
+
       const orderedGatedRules = [...(gatedRules as any[])].sort((a, b) => Number(a?.id || 0) - Number(b?.id || 0));
       for (const rule of orderedGatedRules) {
         if (rule.isForwardGroupTemplate) continue;
@@ -637,9 +770,10 @@ export function registerAgentHeartbeatRoute(agentRouter: Router) {
         const group = Number(rule.forwardGroupId || 0) > 0 ? groupsById.get(Number(rule.forwardGroupId)) : null;
         const owner = ownerById.get(Number(rule.userId || 0));
         const isPendingDelete = runtimeBool(rule.pendingDelete), isRuleEnabled = runtimeBool(rule.isEnabled) && !isPendingDelete;
+        if (!isRuleEnabled && !isPendingDelete && !runtimeBool(rule.isRunning)) continue;
 
         const rawTip = cleanHost(rule.targetIp);
-        const ruleDnsRefresh = forceReconcile || (hasDnsChanges && (reportedDnsChanged.has(rawTip.replace(/\.$/, "").toLowerCase()) || (runtimeBool(rule.failoverEnabled) && parseExtraTargets(rule.failoverTargets).some((t) => reportedDnsChanged.has(t.targetIp.replace(/\.$/, "").toLowerCase())))));
+        const ruleDnsRefresh = forceReconcile || (hasDnsChanges && (reportedDnsChanged!.has(rawTip.replace(/\.$/, "").toLowerCase()) || (runtimeBool(rule.failoverEnabled) && parseExtraTargets(rule.failoverTargets).some((t) => reportedDnsChanged!.has(t.targetIp.replace(/\.$/, "").toLowerCase())))));
         const targetEps = await resolveRuleTargets(ruleId, rule, ruleDnsRefresh, dnsWatches, isRuleEnabled);
         const resTip = targetEps[0]?.resolvedIp || (rawTip ? await resolveTargetIpCached(ruleId, rawTip, ruleDnsRefresh) : "");
         const effTip = resTip || rawTip;
@@ -679,7 +813,7 @@ export function registerAgentHeartbeatRoute(agentRouter: Router) {
               dials.push({ addr: a, port: p });
             }
             if (!dials.length) continue;
-            const tp = planRealmTunnelTransport(tunnel, tunnelSecretSeed(tunnel)), effProto = realmTunnelSupportsUdp(tunnel.mode) ? protocol : "tcp";
+            const tp = getRealmTp(tunnel), effProto = realmTunnelSupportsUdp(tunnel.mode) ? protocol : "tcp";
             const useGuard = (rHttp || rSocks || rTls) && effProto !== "udp", gPort = useGuard ? allocateGuardBackendPort(ruleId, reservedPorts) : 0;
             const gp = planGuardAndBackendProxyProtocol({ useGuard, hasLocalBackend: useGuard, receive: proxyOpts.proxyProtocolReceive, send: proxyOpts.proxyProtocolSend, version: proxyOpts.proxyProtocolVersion });
             const extraRemotes = dials.slice(1).map((d) => hostPort(d.addr, d.port));
@@ -699,14 +833,10 @@ export function registerAgentHeartbeatRoute(agentRouter: Router) {
             continue;
           }
 
-          const mode = gostTunnelTransportType(tunnel.mode), mux = gostMuxKeepaliveMetadata(mode);
-          const pPlan = planGostTunnelRuleProtocol({ protocol, tunnelId, ruleId, secretSeed: tunnelSecretSeed(tunnel), mode });
+          const gPlan = getGostTunnelPlan(tunnel, exits);
           const exitNodes: any[] = [];
-          for (const [idx, ep] of exits.entries()) {
-            const a = selectTunnelDialAddress(ep.primary ? tunnel : { ...tunnel, connectHost: ep.connectHost }, hostById.get(ep.hostId)), p = Number(ep.listenPort || 0);
-            if (!a || p <= 0) continue;
-            if (isHostname(a)) dnsWatches.set(`tunnel:${tunnelId}:${a}`, { host: a, scope: "tunnel", refId: tunnelId });
-            exitNodes.push({ name: `exit-${ruleId}-${idx}`, addr: hostPort(a, p), connector: pPlan.chainConnector, dialer: { type: mode, ...(mux ? { metadata: mux } : {}) } });
+          for (let idx = 0; idx < gPlan.dialTargets.length; idx += 1) {
+            exitNodes.push({ name: `exit-${ruleId}-${idx}`, addr: gPlan.dialTargets[idx].addr, connector: gPlan.relay, dialer: { type: gPlan.mode, ...(gPlan.mux ? { metadata: gPlan.mux } : {}) } });
           }
           if (!exitNodes.length) continue;
           const useGuard = (rHttp || rSocks || rTls) && protocol !== "udp", gPort = useGuard ? allocateGuardBackendPort(ruleId, reservedPorts) : 0;
@@ -722,7 +852,7 @@ export function registerAgentHeartbeatRoute(agentRouter: Router) {
               name: `jf-${ruleId}-${proto}`, addr: listenAddr,
               handler: { type: proto, chain: chainName, ...(retries > 0 ? { retries } : {}), metadata: gostTunnelHandlerMetadata(Object.keys(hBase).length ? hBase : undefined) },
               listener: buildGostRuleListener(proto), forwarder: buildGostForwarder(ruleId, proto, targets, rule.failoverStrategy),
-              metadata: { ...(proto === "tcp" && tp.entryListener ? tp.entryListener : {}), ...(fastFail ? { dialTimeout: "10s" } : {}), enableStats: true, "observer.resetTraffic": false },
+              metadata: { ...(proto === "tcp" && tp.entryListener ? tp.entryListener : {}), ...(fastFail ? { dialTimeout: "10s" } : {}), ...(limName ? { "limiter.scope": "service" } : {}), enableStats: true, "observer.resetTraffic": false },
               ...(limName ? { limiter: limName } : {}),
             });
           }
@@ -764,7 +894,7 @@ export function registerAgentHeartbeatRoute(agentRouter: Router) {
             gostServices.push({
               name: `jf-${ruleId}-${proto}`, addr, handler: { type: proto, ...(Object.keys(hMeta).length ? { metadata: hMeta } : {}) },
               listener: buildGostRuleListener(proto), forwarder: buildGostForwarder(ruleId, proto, targets, rule.failoverStrategy),
-              metadata: { ...(proto === "tcp" && gp.backendReceive ? gostProxyProtocolMetadata(gp.version) : {}), ...(targets.length > 1 ? { dialTimeout: "8s" } : {}), enableStats: true, "observer.resetTraffic": false },
+              metadata: { ...(proto === "tcp" && gp.backendReceive ? gostProxyProtocolMetadata(gp.version) : {}), ...(targets.length > 1 ? { dialTimeout: "8s" } : {}), ...(limName ? { "limiter.scope": "service" } : {}), enableStats: true, "observer.resetTraffic": false },
               ...(limName ? { limiter: limName } : {}),
             });
           }
@@ -798,9 +928,8 @@ export function registerAgentHeartbeatRoute(agentRouter: Router) {
         if (next) return next.hostId;
         return exits[0]?.hostId ?? 0;
       };
-      const emitExitRuleProbes = async (tunnel: any, exits: Array<{ hostId: number; primary: boolean }>, gatedExitRules: any[]) => {
+      const emitExitRuleProbes = (tunnel: any, exits: Array<{ hostId: number; primary: boolean }>, gatedExitRules: any[]) => {
         if (!exits.length || electProbeExit(tunnel, exits) !== logHostId) return;
-        await loadGroups(Array.from(new Set(gatedExitRules.map((r) => Number(r?.forwardGroupId || 0)))));
         const allowed = exits.map((e) => e.hostId);
         for (const r of gatedExitRules) {
           if (r.isForwardGroupTemplate || !runtimeBool(r.isEnabled) || runtimeBool(r.pendingDelete)) continue;
@@ -808,6 +937,12 @@ export function registerAgentHeartbeatRoute(agentRouter: Router) {
         }
       };
 
+      const activeHostTunnels: Array<{
+        tunnel: any; tid: number;
+        exits: Array<{ hostId: number; listenPort: number; connectHost: string | null; primary: boolean; exitNodeId: number; origIdx: number }>;
+        localExits: Array<{ hostId: number; listenPort: number; connectHost: string | null; primary: boolean; exitNodeId: number; origIdx: number }>;
+        isEntry: boolean; isMultiExit: boolean; topoKey: string; isGost: boolean; isRealm: boolean; needExitRules: boolean;
+      }> = [];
       for (const tunnel of hostTunnels as any[]) {
         if (isReverseTunnel(tunnel) || !runtimeBool(tunnel.isEnabled) || !isTunnelProtocolEnabled(protoSettings, tunnel)) continue;
         const tid = Number(tunnel.id), eIds = entryIdsByTid.get(tid) || [Number(tunnel.entryHostId || 0)];
@@ -817,32 +952,54 @@ export function registerAgentHeartbeatRoute(agentRouter: Router) {
         const isEntry = eIds.includes(logHostId) && !localTrafficExcluded;
         const isMultiExit = runtimeBool(tunnel.loadBalanceEnabled) && exitGroupUsesMultipleExits(tunnel.loadBalanceStrategy) && rawExits.length > 1;
         const topoKey = tunnelProbeTopologyKey(tunnel, hopsByTid.get(tid) || [], rawExtraExitsByTid.get(tid) || []);
-        if (isGostMode(tunnel)) {
+        const isGost = isGostMode(tunnel), isRealm = !isGost && isRealmTunnelMode(tunnel.mode);
+        if (!isGost && !isRealm) continue;
+        const needExitRules = localExits.length > 0 && (isRealm || electProbeExit(tunnel, exits) === logHostId);
+        activeHostTunnels.push({ tunnel, tid, exits, localExits, isEntry, isMultiExit, topoKey, isGost, isRealm, needExitRules });
+      }
+
+      const exitRuleTunnelIds = activeHostTunnels.filter((t) => t.needExitRules).map((t) => t.tid);
+      const rawExitRules = exitRuleTunnelIds.length > 0 ? await db.getForwardRulesByTunnelIds(exitRuleTunnelIds) as any[] : [];
+      const gatedExitRulesAll = rawExitRules.length > 0 ? await gateForwardRulesForRuntime(rawExitRules) : [];
+      const gatedExitRulesByTid = groupByKey(gatedExitRulesAll, (r) => r.tunnelId);
+      if (gatedExitRulesAll.length > 0) {
+        await loadGroups(Array.from(new Set(gatedExitRulesAll.map((r: any) => Number(r?.forwardGroupId || 0)))));
+      }
+      const realmExitRuleIds: number[] = [];
+      for (const item of activeHostTunnels) {
+        if (!item.isRealm || !item.localExits.length) continue;
+        for (const r of gatedExitRulesByTid.get(item.tid) || []) {
+          const id = Number(r?.id || 0);
+          if (id > 0) realmExitRuleIds.push(id);
+        }
+      }
+      const realmExitMap = new Map<string, number>((realmExitRuleIds.length > 0 ? await db.getForwardRuleTunnelExitsByRuleIds(realmExitRuleIds) as any[] : []).map((m) => [`${Number(m.ruleId)}:${Number(m.exitHostId)}`, Number(m.tunnelExitPort || 0)]));
+
+      for (const { tunnel, tid, exits, localExits, isEntry, isMultiExit, topoKey, isGost, isRealm } of activeHostTunnels) {
+        if (isGost) {
           const mode = gostTunnelTransportType(tunnel.mode), mux = gostMuxKeepaliveMetadata(mode);
           for (const ep of localExits) if (ep.listenPort > 0) tunnelGostServices.push({ name: `jf-tunnel-exit-${tid}-${ep.listenPort}`, addr: `:${ep.listenPort}`, handler: planGostTunnelExitRelay({ tunnelId: tid, secretSeed: tunnelSecretSeed(tunnel), mode }), listener: { type: mode, ...(mux ? { metadata: mux } : {}) }, metadata: { dialTimeout: "6s" } });
-          if (localExits.length > 0 && electProbeExit(tunnel, exits) === logHostId) await emitExitRuleProbes(tunnel, exits, await gateForwardRulesForRuntime(await db.getForwardRulesByTunnel(tid) as any[]));
+          if (localExits.length > 0 && electProbeExit(tunnel, exits) === logHostId) emitExitRuleProbes(tunnel, exits, gatedExitRulesByTid.get(tid) || []);
           if (isEntry && exits.length > 0) emitTunnelLatProbes(tunnel, exits, topoKey, isMultiExit);
           continue;
         }
-        if (isRealmTunnelMode(tunnel.mode)) {
-          const tp = planRealmTunnelTransport(tunnel, tunnelSecretSeed(tunnel));
+        if (isRealm) {
+          const tp = getRealmTp(tunnel);
           if (localExits.length > 0) {
             for (const ep of localExits) if (ep.listenPort > 0) realmExitEps.push({ listenPort: ep.listenPort, remoteAddr: "127.0.0.1:9", listenTransport: tp.exitListenTransport, useUdp: tp.supportsUdp });
-            const gatedExitRules = await gateForwardRulesForRuntime(await db.getForwardRulesByTunnel(tid) as any[]);
-            await emitExitRuleProbes(tunnel, exits, gatedExitRules);
-            const rIds = gatedExitRules.map((r: any) => Number(r.id)).filter((id: number) => id > 0);
-            const exitMap = new Map<string, number>((rIds.length ? await db.getForwardRuleTunnelExitsByRuleIds(rIds) as any[] : []).map((m) => [`${Number(m.ruleId)}:${Number(m.exitHostId)}`, Number(m.tunnelExitPort || 0)]));
+            const gatedExitRules = gatedExitRulesByTid.get(tid) || [];
+            emitExitRuleProbes(tunnel, exits, gatedExitRules);
             for (const er of gatedExitRules as any[]) {
               if (er.isForwardGroupTemplate || !runtimeBool(er.isEnabled) || runtimeBool(er.pendingDelete)) continue;
               const erRawTip = cleanHost(er.targetIp);
-              const erDnsRefresh = forceReconcile || (hasDnsChanges && (reportedDnsChanged.has(erRawTip.replace(/\.$/, "").toLowerCase()) || (runtimeBool(er.failoverEnabled) && parseExtraTargets(er.failoverTargets).some((t) => reportedDnsChanged.has(t.targetIp.replace(/\.$/, "").toLowerCase())))));
+              const erDnsRefresh = forceReconcile || (hasDnsChanges && (reportedDnsChanged!.has(erRawTip.replace(/\.$/, "").toLowerCase()) || (runtimeBool(er.failoverEnabled) && parseExtraTargets(er.failoverTargets).some((t) => reportedDnsChanged!.has(t.targetIp.replace(/\.$/, "").toLowerCase())))));
               const tgs = await resolveRuleTargets(Number(er.id), er, erDnsRefresh, dnsWatches, true);
               if (!tgs.length) continue;
               const extras = tgs.slice(1).map((t) => t.addr);
               const erProxy = resolveRuleProxyProtocolOptions(er, tunnel);
               const erProxySend = Boolean(erProxy.proxyProtocolSend);
               for (const ep of localExits) {
-                const port = ep.primary ? Number(er.tunnelExitPort || 0) : Number(exitMap.get(`${Number(er.id)}:${logHostId}`) || 0);
+                const port = ep.primary ? Number(er.tunnelExitPort || 0) : Number(realmExitMap.get(`${Number(er.id)}:${logHostId}`) || 0);
                 if (port <= 0 || port === ep.listenPort) continue;
                 realmExitEps.push({
                   listenPort: port, remoteAddr: tgs[0].addr,
@@ -858,13 +1015,16 @@ export function registerAgentHeartbeatRoute(agentRouter: Router) {
         }
       }
 
-      const byName = (a: { name?: string }, b: { name?: string }) => String(a?.name || "").localeCompare(String(b?.name || ""));
+      const byName = (a: { name?: string }, b: { name?: string }) => {
+        const na = String(a?.name || ""), nb = String(b?.name || "");
+        return na < nb ? -1 : na > nb ? 1 : 0;
+      };
       gostServices.sort(byName); gostChains.sort(byName); gostLimiters.sort(byName); tunnelGostServices.sort(byName);
       const gostSync = {
         op: "apply", statusType: "runtime", ruleId: 0, forwardType: "gost-runtime-sync", reportStatus: true, forceRuntimeSync: false,
         managedConfigs: [
-          managedCfg(RUNTIME_CONFIG_PATH, JSON.stringify({ services: gostServices, chains: gostChains, limiters: gostLimiters, api: gostRuntimeApiConfig(GOST_SVC) }, null, 2), "json", GOST_SVC),
-          managedCfg(TUNNEL_RUNTIME_CONFIG_PATH, JSON.stringify({ services: tunnelGostServices, api: gostRuntimeApiConfig(TUNNEL_GOST_SVC) }, null, 2), "json", TUNNEL_GOST_SVC),
+          managedCfg(RUNTIME_CONFIG_PATH, JSON.stringify({ services: gostServices, chains: gostChains, limiters: gostLimiters, api: gostRuntimeApiConfig(GOST_SVC) }), "json", GOST_SVC),
+          managedCfg(TUNNEL_RUNTIME_CONFIG_PATH, JSON.stringify({ services: tunnelGostServices, api: gostRuntimeApiConfig(TUNNEL_GOST_SVC) }), "json", TUNNEL_GOST_SVC),
         ],
       };
       const realmSync = { op: "apply", statusType: "runtime", ruleId: 0, forwardType: "realm-tunnel-sync", reportStatus: true, forceRuntimeSync: false, managedConfigs: [managedCfg(REALM_TUNNEL_EXIT_CONFIG_PATH, renderRealmTunnelExitToml(realmExitEps), "toml", REALM_EXIT_SVC)] };
@@ -881,7 +1041,8 @@ export function registerAgentHeartbeatRoute(agentRouter: Router) {
       const configRevision = nextHostConfigRevision(logHostId, desiredStateHash, { floorRevision: revisionFloor, reportedReceivedRevision: reportedRecRev, reportedReceivedHash: reportedRecHash, reportedAppliedHash: reportedAppHash });
       const orderedActions = sanitized.map((a) => ({ ...a, issuedAt, configRevision, configHash: desiredStateHash }));
 
-      const selfTests = await claimPendingSelfTestsForAgent({ pendingTests: pendingTests as any[], markRunning: (id) => db.markForwardTestRunning(id), resolveRule: async (id) => gatedRules.find((r: any) => Number(r.id) === id) || await db.getForwardRuleById(id) });
+      const gatedRuleById = (pendingTests as any[]).length > 0 ? new Map<number, any>(gatedRules.map((r: any) => [Number(r.id), r])) : null;
+      const selfTests = await claimPendingSelfTestsForAgent({ pendingTests: pendingTests as any[], markRunning: (id) => db.markForwardTestRunning(id), resolveRule: async (id) => gatedRuleById?.get(id) || await db.getForwardRuleById(id) });
       const lookingGlassTests = takeLookingGlassAgentTasks(logHostId), iperf3Tasks = takeIperf3AgentTasks(logHostId), linkSpeedTasks = takeLinkSpeedTasks(logHostId);
       const tcpingRequested = hasHostTcpingRequest(logHostId); if (tcpingRequested) clearHostTcpingRequest(logHostId);
       const hasInteractive = !!(lookingGlassTests.length || iperf3Tasks.length || linkSpeedTasks.length || selfTests.length || tcpingRequested || hasQueuedLookingGlassAgentTasks(logHostId) || hasQueuedIperf3AgentTasks(logHostId) || hasQueuedLinkSpeedTasks(logHostId));

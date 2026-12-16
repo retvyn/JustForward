@@ -20,6 +20,7 @@ import { settleManualTunnelProbeBatch } from "./tunnelManualProbe";
 import { settleRuleTunnelProbeBatch } from "./ruleTunnelManualProbe";
 import { settleForwardChainProbeBatch } from "./forwardChainManualProbe";
 import { resolveEnabledTunnelEntryHostIds } from "./userAgentRefresh";
+import { respondIfDatabaseUnavailable } from "./databaseHealthRoutes";
 
 async function loadTunnelTopology(tunnel: any) {
   const tunnelId = Number(tunnel?.id || 0);
@@ -188,7 +189,7 @@ export function registerAgentSelfTestRoutes(agentRouter: Router) {
         appendPanelLog(success ? "info" : "warn", `[SelfTest] rule=${t.ruleId} direct test=${testId} host=${host.id} success=${success} latency=${success && cleanLatency !== null ? `${cleanLatency}ms` : "-"}${cleanMessage ? ` message=${cleanMessage}` : ""}`);
       }
       res.json({ success: true });
-    } catch (e) { console.error("[Agent SelfTest] Error:", e); res.status(500).json({ error: "Internal server error" }); }
+    } catch (e) { if (respondIfDatabaseUnavailable(e, res)) return; console.error("[Agent SelfTest] Error:", e); res.status(500).json({ error: "Internal server error" }); }
   });
 
   agentRouter.post("/api/agent/selftest-pull", async (req: Request, res: Response) => {
@@ -197,6 +198,6 @@ export function registerAgentSelfTestRoutes(agentRouter: Router) {
       if (!host) { res.status(401).json({ error: "Invalid token" }); return; }
       const selfTests = await claimPendingSelfTestsForAgent({ pendingTests: await db.getPendingForwardTestsByHost(host.id), markRunning: (id) => db.markForwardTestRunning(id), resolveRule: (id) => db.getForwardRuleById(id) });
       res.json({ success: true, selfTests });
-    } catch (e) { console.error("[Agent SelfTest Pull] Error:", e); res.status(500).json({ error: "Internal server error" }); }
+    } catch (e) { if (respondIfDatabaseUnavailable(e, res)) return; console.error("[Agent SelfTest Pull] Error:", e); res.status(500).json({ error: "Internal server error" }); }
   });
 }

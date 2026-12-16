@@ -21,7 +21,7 @@ const HOST_BADGES: Record<HostRolloutStatus, { label: string; variant: BadgeVari
 export default function AgentPanelUrlSection({ panelUrlInput, configuredPanelUrl, onPanelUrlInputChange, onSave, saving, startedRolloutId = null }: AgentPanelUrlSectionProps) {
   const utils = trpc.useUtils(), prevConfiguredRef = useRef(configuredPanelUrl);
   const trackRef = useRef({ lastStarted: null as string | null, sawRunning: null as string | null, pendingToast: null as string | null, toastedKey: null as string | null });
-  const { data: rolloutStatus } = trpc.system.panelUrlRolloutStatus.useQuery(undefined, { refetchInterval: (q) => (isAuthenticationFailure(q.state.error) ? false : q.state.data?.status === "running" ? 1500 : false), refetchOnWindowFocus: true, retry: false });
+  const { data: rolloutStatus } = trpc.system.panelUrlRolloutStatus.useQuery(undefined, { refetchInterval: (q) => (isAuthenticationFailure(q.state.error) ? false : q.state.data?.status === "running" ? 1500 : false), refetchIntervalInBackground: false, refetchOnWindowFocus: true, retry: false });
   const triggerRolloutMutation = trpc.system.triggerPanelUrlRollout.useMutation({
     onSuccess: (next) => { trackRef.current.pendingToast = next.rolloutId; trackRef.current.toastedKey = null; utils.system.panelUrlRolloutStatus.setData(undefined, next); void utils.system.panelUrlRolloutStatus.invalidate(); toast.info(translateText("已重新下发 Agent 连接地址并开始通信测试")); },
     onError: (e) => toast.error(e.message || translateText("下发失败")),

@@ -8,21 +8,44 @@ import http from "node:http";
 import express from "express";
 import jwt from "jsonwebtoken";
 import { createPanelWebApp } from "../index";
-import { closeBackendListener, configureBackendListenerRuntime, syncBackendListener } from "../backendListener";
-import { agentTokenFingerprint, decryptPayload, encryptPayload, rememberEncryptedEnvelope, resetAgentCryptoCaches, signAgentAuthProof, signAgentChallengeAuthProof, verifyAgentAuthProofDetails } from "../agentCrypto";
-import { consumeAgentAuthChallenge, issueAgentAuthChallenge, resetAgentAuthChallengesForTests } from "../agentAuthChallenge";
+import { closeBackendListener, configureBackendListenerRuntime, isAgentRoutePath, normalizeRoutePath, syncBackendListener } from "../backendListener";
+import { databaseUnavailableApiGuard, respondIfDatabaseUnavailable } from "../databaseHealthRoutes";
+import { decryptMigrationSnapshotBackup, encryptMigrationSnapshot, createPlaintextPanelBackup, importMigrationSnapshot } from "../migration";
+import { rowDate, rowEpochSec } from "../repositories/repositoryUtils";
+import { refreshUserForwardEndpoints } from "../routers/helpers";
+import { agentFastLivenessTracker, registerPresenceCapableHost } from "../agentFastLiveness";
+import { getLastAuthenticatedAgentActivity, recordAuthenticatedAgentActivity } from "../agentActivity";
+import { getAgentToolInventory, updateAgentToolInventory } from "../agentToolInventory";
+import { SelfTestSweepActivity, startSelfTestSweepTimer } from "../selfTestTiming";
+import { agentTokenFingerprint, decryptPayload, encryptPayload, getAgentCryptoCacheStats, rememberEncryptedEnvelope, resetAgentCryptoCaches, signAgentAuthProof, signAgentChallengeAuthProof, verifyAgentAuthProofDetails } from "../agentCrypto";
+import { consumeAgentAuthChallenge, getAgentAuthChallengeStats, issueAgentAuthChallenge, resetAgentAuthChallengesForTests } from "../agentAuthChallenge";
+import { resolveAgentTokenFromAuthorization } from "../agentAuth";
+import { authCaptcha, AuthCaptchaService } from "../authCaptcha";
+import { AgentHeartbeatGate } from "../agentHeartbeatGate";
+import { agentProbeCounterReportGate, AgentProbeCounterReportGate } from "../agentProbeCounterReportGate";
+import { agentUpgradeRolloutManager, AgentUpgradeRolloutManager, planAgentUpgradeWaves } from "../agentUpgradeRollout";
 import { assertSafeOutboundHost, assertSafeOutboundUrl, isRestrictedIp } from "../ssrf";
 import { DatabaseNetworkTimeoutError, guardDatabasePool } from "../databaseNetworkGuard";
 import { createBoundedBodyParser } from "../requestBodyParser";
 import { buildPortForwardSpec, sanitizeStructuredAgentAction } from "../agentActionCommands";
-import { extractOciAppLayerTarGz } from "../dockerSelfUpgrade";
+import { extractOciAppLayerTarGz, fetchBufferWithStallTimeout } from "../dockerSelfUpgrade";
 import { serveClient } from "../clientStatic";
 import { setBoundedMapValue } from "../boundedCache";
 import { AgentStatusOrderGuard } from "../agentStatusOrdering";
 import { AgentTcpingReportGate } from "../agentTcpingReportGate";
-import { authRateLimitState, authRateLimitStoreSizesForTests, clearAuthRateLimitStateForTests, recordAuthFailure } from "../authRateLimit";
-import { withKeyedTaskLock, withTrafficBillingUserLock } from "../keyedTaskLock";
-import { closeDatabase, connectDatabase, insertAndGetId, nowDate } from "../dbRuntime";
+import { authRateLimitState, authRateLimitStoreSizesForTests, clearAuthRateLimitStateForTests, getAuthAttemptKey, hasAuthRateLimitPruneTimerForTests, pruneAuthRateLimitState, recordAuthFailure } from "../authRateLimit";
+import { keyedTaskDepth, keyedTaskMapSize, withKeyedTaskLock, withTrafficBillingUserLock } from "../keyedTaskLock";
+import { createQueryCache } from "../queryCache";
+import { createBackgroundSummaryCache, dashboardSummaries, operationsSummaries } from "../backgroundSummaryCache";
+import { isDashboardSummaryRefreshTimerArmed, startDashboardSummaryRefresh } from "../dashboardSummaryRefresh";
+import { RuleTaskQueue } from "../ruleTaskQueue";
+import { queuedRuleTasks } from "../routers/rules";
+import { HostNetworkLive, hostNetworkLive } from "../hostNetworkLive";
+import { deleteExpiredHistoryRows } from "../repositories/historyRetention";
+import { closeDatabase, connectDatabase, executeRaw, insertAndGetId, nowDate } from "../dbRuntime";
+import { parseForwardGroupFailoverTargets } from "../routers/forwardGroups";
+import { getAgentReportLogCacheStats } from "../agentReportRoutes";
+import { agentRouter } from "../agentRoutes";
 import { ensureDatabaseSchema } from "../dbSchema";
 import { hashPassword } from "../password";
 import { appRouter } from "../routers";
@@ -31,6 +54,37 @@ import { createLoginAuthSession } from "../loginSessionService";
 import { ENV } from "../env";
 import * as db from "../db";
 import { COOKIE_NAME, SESSION_REPLACED_ERR_MSG } from "../../shared/const";
+import { bumpTunnelRuntimeGeneration, getTunnelRuntimeCacheStats, recordTunnelRuntimeHostStatus } from "../tunnelRuntimeStatus";
+import { cancelLinkSpeedJob, createLinkSpeedJob, getLinkSpeedCacheStats, pruneLinkSpeedTasks, recordLinkSpeedCapability, reportLinkSpeedTask, takeLinkSpeedTasks } from "../linkSpeedTasks";
+import { clearHostPortReservationsForTest, reservedHostPorts, tryReserveHostPort } from "../portReservations";
+import { startDatabaseHealthMonitor } from "../databaseHealthMonitor";
+import { clearPanelUrlRollout, getPanelUrlFailureBackoffSize, getPanelUrlRolloutStatus, recordPanelUrlStatus, startPanelUrlRollout } from "../agentPanelUrlRollout";
+import { clearLinkAccessScopeCache, gateForwardRulesForRuntime, getLinkAccessScope, loadLinkAccessScopesBatch } from "../linkAccessView";
+import { completeLookingGlassAgentTask, enqueueLookingGlassAgentTask, getLookingGlassAgentTaskStatus, getLookingGlassCacheStats, hasQueuedLookingGlassAgentTasks, pruneLookingGlassAgentTaskStates } from "../lookingGlassAgentTasks";
+import { clearAllAgentUninstallTombstones, clearHostTcpingRequest, closeAllAgentEventClients, getAgentEventHeartbeatTimerCount, getAgentEventQueueStats, isAgentEventMaintenanceTimerActive, registerAgentEventClient, requestHostTcping, setAgentEventLimitsForTest } from "../agentEvents";
+import { createHopTestBatch, getHopTestStateStats, recordHopTestResult, registerHopTest } from "../hopTestState";
+import { getTunnelMultiEntryLatencyStats, recordTunnelMultiEntryLatency } from "../tunnelMultiEntryLatencyState";
+import { getForwardGroupAutoLatencyStats, recordForwardGroupAutoHopLatency } from "../forwardGroupAutoLatencyState";
+import { getTunnelAutoLatencyStats, recordTunnelAutoHopLatency } from "../tunnelAutoLatencyState";
+import { completeIperf3AgentTask, enqueueIperf3AgentTask, getIperf3CacheStats, getIperf3Status, hasQueuedIperf3AgentTasks, pruneIperf3AgentTaskStates } from "../iperf3AgentTasks";
+import { getCachedTrafficRuleContext, getTrafficRuleContextCacheStats, resolveTrafficRuleContextsCached, shouldAccountForwardRuleTraffic } from "../trafficIngestPipeline";
+import { databaseHealth } from "../databaseHealthState";
+import { getProbeCounterStatistics } from "../repositories/probeCounterRepository";
+import { queryLatencyChartBuckets } from "../repositories/latencyHistoryRepository";
+import { getHostTrafficBaselineCacheSize } from "../repositories/hostMetricsRepository";
+import { getPendingRuleQuotaReservationCount, reserveRuleCreateQuota } from "../ruleQuotaReservations";
+import { computeNextMidnightDelayMs, isSchedulerRunning, startScheduler, stopScheduler } from "../scheduler";
+import { startBackgroundServices, stopBackgroundServices } from "../backgroundServices";
+import { selectResolvedTargetIp } from "../dnsTargetResolution";
+import { cachedAddressCountry, clearHostGeoCache, getHostGeoCacheStats, lookupAddressGeo } from "../hostGeo";
+import { createRequestWorkPool } from "../requestWorkPool";
+import { ForwardGroupEvaluationQueue, ForwardGroupHealthRecheckScheduler, ForwardGroupHostSilenceScheduler, isActivityFreshAt } from "../forwardGroupHealthRecheck";
+import { getForwardGroupFailoverRuntime } from "../repositories/forwardGroupRepository";
+import { AgentRuntimeRecoveryCoordinator, agentRuntimeRecoveryCoordinator } from "../agentRuntimeRecovery";
+import { appendJsonLog, flushJsonLogWrites, getLogFileStoreStats, pruneJsonLogFile } from "../logFileStore";
+import { computeNextPanelLogRetentionDelayMs, isPanelLoggerRetentionActive, stopPanelLoggerRetention } from "../_core/panelLogger";
+import { readBoundedResponseText } from "../_core/systemRouter";
+import { resolveCookieSecret } from "../cookieSecret";
 
 function listenTemp(app: express.Express): Promise<{ server: http.Server; port: number }> {
   return new Promise((resolve, reject) => {
@@ -479,4 +533,1731 @@ test("safety [BUG-015, BUG-021]: bounded-cache adversarial flood bounds & concur
   // Re-entrant billing lock does not deadlock.
   const reentrant = await withTrafficBillingUserLock(77, () => withTrafficBillingUserLock(77, async () => "ok"));
   assert.equal(reentrant, "ok");
+});
+
+test("safety: decryptPayload validates iv/mac even with supplied ctBuffer and module caches stay bounded under 12k+ churn", () => {
+  resetAgentCryptoCaches();
+  const token = "a".repeat(48);
+  const nowMs = Date.now();
+  const env = encryptPayload({ hello: "world" }, token, { timestampMs: nowMs });
+  const ctBuffer = Buffer.from(env.ct, "hex");
+
+  // Valid envelope with supplied ctBuffer succeeds.
+  assert.deepEqual(decryptPayload(env, token, { ctBuffer, nowMs, rememberReplay: false }), { hello: "world" });
+
+  // Defense-in-depth: supplied ctBuffer without skipEnvelopeValidation must still reject malformed iv and mac.
+  assert.throws(
+    () => decryptPayload({ ...env, iv: `zz${env.iv.slice(2)}` }, token, { ctBuffer, nowMs, rememberReplay: false }),
+    /Invalid IV format/,
+  );
+  assert.throws(
+    () => decryptPayload({ ...env, iv: env.iv.slice(0, 16) }, token, { ctBuffer, nowMs, rememberReplay: false }),
+    /Invalid IV format/,
+  );
+  assert.throws(
+    () => decryptPayload({ ...env, mac: `zz${env.mac.slice(2)}` }, token, { ctBuffer, nowMs, rememberReplay: false }),
+    /Invalid MAC format/,
+  );
+  assert.throws(
+    () => decryptPayload({ ...env, mac: env.mac.slice(0, 16) }, token, { ctBuffer, nowMs, rememberReplay: false }),
+    /Invalid MAC format/,
+  );
+  // Even with skipEnvelopeValidation: true, short/non-32-byte MAC must fail MAC_SCRATCH_A.write length check.
+  assert.throws(
+    () => decryptPayload({ ...env, mac: "aa".repeat(8) }, token, { ctBuffer, nowMs, rememberReplay: false, skipEnvelopeValidation: true }),
+    /Invalid MAC format/,
+  );
+
+  // Bounded caches stay strictly capped under high-cardinality host/tunnel churn.
+  for (let i = 1; i <= 12_500; i += 1) {
+    recordTunnelRuntimeHostStatus(i, (i % 64) + 1, true);
+    bumpTunnelRuntimeGeneration(i);
+  }
+  const rtStats = getTunnelRuntimeCacheStats();
+  assert.ok(rtStats.tunnels <= 10_000, `tunnelRuntimeStatus exceeded cap: ${rtStats.tunnels}`);
+  assert.ok(rtStats.generations <= 10_000, `tunnelRuntimeGeneration exceeded cap: ${rtStats.generations}`);
+
+  for (let i = 1; i <= 21_000; i += 1) recordLinkSpeedCapability(i, true);
+  assert.ok(getLinkSpeedCacheStats().capabilities <= 20_000, `linkSpeed capabilities exceeded cap: ${getLinkSpeedCacheStats().capabilities}`);
+
+  clearPanelUrlRollout();
+  try {
+    for (let i = 1; i <= 21_000; i += 1) {
+      recordPanelUrlStatus({
+        host: { id: i, name: `h-${i}` },
+        status: "failed",
+        targetPanelUrl: "https://panel.example.com:54322",
+        error: "dial timeout",
+        now: nowMs,
+        log: () => {},
+      });
+    }
+    assert.ok(getPanelUrlFailureBackoffSize() <= 20_000, `panelUrl failureBackoff exceeded cap: ${getPanelUrlFailureBackoffSize()}`);
+  } finally {
+    clearPanelUrlRollout();
+  }
+});
+
+test("safety: SQLite >999-parameter batch queries chunk cleanly without SQLITE_ERROR: too many SQL variables", async () => {
+  const prevSqlite = ENV.sqlitePath, prevDbType = ENV.databaseType, prevDbCfg = ENV.databaseConfigPath;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "jf-sqlite-999-"));
+  try {
+    await closeDatabase();
+    ENV.databaseType = "sqlite";
+    ENV.sqlitePath = path.join(tmpDir, "panel.sqlite");
+    ENV.databaseConfigPath = path.join(tmpDir, "db.json");
+    await db.initDatabase();
+
+    const admin = await db.getUserByUsername(db.DEFAULT_ADMIN_USERNAME);
+    assert.ok(admin);
+    const ids1150 = Array.from({ length: 1150 }, (_, i) => i + 1);
+    const ids350 = Array.from({ length: 350 }, (_, i) => i + 1);
+
+    // Seed real host, rule, rule traffic & host traffic rows so chunked summary queries prove NON-EMPTY accuracy (not silently swallowed []).
+    const hostId = await db.createHost({ name: "ChunkHost", ip: "198.51.100.99", entryIp: "198.51.100.99", userId: admin!.id, agentToken: "c".repeat(48) } as any);
+    const ruleId = await db.createForwardRule({ name: "ChunkRule", userId: admin!.id, hostId, forwardType: "gost", protocol: "tcp", sourcePort: 23456, targetIp: "1.1.1.1", targetPort: 443, isEnabled: true } as any);
+    await db.insertTrafficStatsBatch([{ stat: { ruleId, hostId, bytesIn: 12345, bytesOut: 67890, connections: 7 }, userId: admin!.id }]);
+    await db.recordHostTrafficSample(hostId, { bytesIn: 1000, bytesOut: 2000 });
+    await db.recordHostTrafficSample(hostId, { bytesIn: 1000 + 99999, bytesOut: 2000 + 55555 });
+
+    const ruleIds1150 = [ruleId, ...ids1150.map((n) => n + 50_000)];
+    const hostIds1150 = [hostId, ...ids1150.map((n) => n + 50_000)];
+
+    // Every batch query below exceeded SQLite's 999 bind-parameter limit before chunking.
+    assert.deepEqual(await db.getForwardRuleTunnelExitsByRuleIds(ids1150), []);
+    assert.deepEqual(await db.getTunnelHopsByTunnelIds(ids1150), []);
+    assert.deepEqual(await db.getTunnelExitNodesByTunnelIds(ids1150), []);
+    assert.deepEqual(await db.getForwardGroups(undefined, { ids: ids1150, includeRuntime: true, full: true }), []);
+    assert.equal((await db.getForwardGroupTrafficSummaries(ids350)).size, 350);
+
+    const counterSummary = await db.getTrafficCounterSummaryByRule({ ruleIds: ruleIds1150, includeLatency: true });
+    const counterHit = counterSummary.find((r) => r.ruleId === ruleId);
+    assert.equal(counterHit?.bytesIn, 12345, "chunked getTrafficCounterSummaryByRule must preserve real traffic above 999 ruleIds");
+    assert.equal(counterHit?.bytesOut, 67890);
+
+    const periodSummary = await db.getTrafficSummaryByRule({ ruleIds: ruleIds1150, includeLatency: true });
+    const periodHit = periodSummary.find((r) => r.ruleId === ruleId);
+    assert.equal(periodHit?.bytesIn, 12345, "chunked getTrafficSummaryByRule must preserve real traffic above 999 ruleIds");
+
+    const hostTrafficSummary = await db.getHostTrafficSummary(hostIds1150);
+    assert.equal(hostTrafficSummary.length, hostIds1150.length);
+    const hostHit = hostTrafficSummary.find((r) => r.hostId === hostId);
+    assert.equal(hostHit?.bytesIn, 99999, "chunked getHostTrafficSummary must preserve real host counters above 999 hostIds");
+    assert.equal(hostHit?.bytesOut, 55555);
+    assert.ok(getHostTrafficBaselineCacheSize() >= 1);
+
+    assert.equal((await db.getLatestTunnelLatencies(ids1150)).size, 0);
+    assert.equal((await db.getLatestTunnelLatencySeries(ids1150)).size, 0);
+    assert.equal((await getProbeCounterStatistics("rule", ids1150, new Date(Date.now() - 3600_000))).available, false);
+    assert.deepEqual(await queryLatencyChartBuckets("tcping_stats", "ruleId", ids1150, new Date(Date.now() - 3600_000), 60), []);
+    assert.equal((await db.getHostStatusRows({ hostIds: hostIds1150 })).some((h) => h.id === hostId), true);
+    assert.equal(await db.markHostsOffline(ids1150), 1150);
+
+    // gateForwardRulesForRuntime with 1,150 distinct userIds must chunk users IN (...) lookup.
+    const gated = await gateForwardRulesForRuntime(
+      ids1150.map((uid) => ({ id: uid, userId: uid, hostId: 1, isEnabled: true })),
+    );
+    assert.equal(gated.length, 1150);
+    // Admin user (id=admin.id) remains enabled while nonexistent users are fail-closed.
+    assert.equal(gated.find((r) => r.userId === admin!.id)?.isEnabled, true);
+    assert.equal(gated.find((r) => r.userId === 1150)?.isEnabled, false);
+  } finally {
+    await closeDatabase();
+    ENV.sqlitePath = prevSqlite;
+    ENV.databaseType = prevDbType;
+    ENV.databaseConfigPath = prevDbCfg;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("safety: SSE destroyed/sync-error cleanup, replay cleanup wedge resistance, chain single-billing & DB-outage 503 helper", () => {
+  // 1. SSE registration on an already-destroyed response must not leak client entries or heartbeat timers.
+  const clientsBefore = getAgentEventQueueStats().clients;
+  const timersBefore = getAgentEventHeartbeatTimerCount();
+  let closedCalled = false;
+  const deadRes = { destroyed: true, writableEnded: true, write: () => false, end: () => undefined, once: () => undefined, off: () => undefined } as any;
+  const deadHandle = registerAgentEventClient(990_001, "tok-dead", deadRes, { heartbeatIntervalMs: 1234 });
+  deadHandle.onClose(() => { closedCalled = true; });
+  assert.equal(closedCalled, true);
+  assert.equal(deadHandle.writeEvent("ping", {}), false);
+  assert.equal(getAgentEventQueueStats().clients, clientsBefore);
+  assert.equal(getAgentEventHeartbeatTimerCount(), timersBefore);
+
+  // 2. SSE synchronous write() error must NOT attach a leaked 'drain' listener after closeClient runs.
+  const listeners = new Map<string, Set<Function>>();
+  const syncErrRes: any = {
+    destroyed: false, writableEnded: false,
+    once(ev: string, fn: Function) { (listeners.get(ev) || (listeners.set(ev, new Set()), listeners.get(ev)!)).add(fn); },
+    off(ev: string, fn: Function) { listeners.get(ev)?.delete(fn); },
+    write() {
+      this.destroyed = true;
+      for (const fn of Array.from(listeners.get("error") || [])) fn(new Error("EPIPE"));
+      return false;
+    },
+    destroy() { this.destroyed = true; },
+    end() { this.writableEnded = true; },
+  };
+  const hErr = registerAgentEventClient(990_002, "tok-err", syncErrRes, { heartbeatIntervalMs: 25_000 });
+  assert.equal(hErr.writeEvent("agent-refresh", { reason: "test" }), false);
+  assert.equal(listeners.get("drain")?.size || 0, 0, "synchronous write error must not attach orphan drain listener");
+  assert.equal(getAgentEventQueueStats().clients, clientsBefore);
+
+  // 3. Slow/backpressured SSE client hitting 16-frame backlog cap is destroyed with zero pendingBytes leak.
+  const bpListeners = new Map<string, Set<Function>>();
+  let bpDestroyed = false;
+  const bpRes: any = {
+    destroyed: false, writableEnded: false,
+    once(ev: string, fn: Function) { (bpListeners.get(ev) || (bpListeners.set(ev, new Set()), bpListeners.get(ev)!)).add(fn); },
+    off(ev: string, fn: Function) { bpListeners.get(ev)?.delete(fn); },
+    write() { return false; },
+    destroy() { bpDestroyed = true; this.destroyed = true; },
+    end() { this.writableEnded = true; },
+  };
+  const hBp = registerAgentEventClient(990_003, "tok-bp", bpRes, { heartbeatIntervalMs: 25_000 });
+  assert.equal(hBp.writeEvent("e0", { n: 0 }), true);
+  for (let i = 1; i <= 16; i += 1) assert.equal(hBp.writeEvent(`e${i}`, { n: i }), true);
+  assert.equal(hBp.writeEvent("e17-overflow", { n: 17 }), false, "17th queued frame must trigger backlog eviction");
+  assert.equal(bpDestroyed, true);
+  assert.equal(getAgentEventQueueStats().pendingBytes, 0);
+  assert.equal(getAgentEventQueueStats().clients, clientsBefore);
+
+  // 4. Wall-clock rememberEncryptedEnvelope call must not wedge performance.now() replay cleanup sweeps.
+  resetAgentCryptoCaches();
+  const tok = "r".repeat(48);
+  const env1 = encryptPayload({ seq: 1 }, tok);
+  const env2 = encryptPayload({ seq: 2 }, tok);
+  rememberEncryptedEnvelope(env1, 1_750_000_000_000);
+  const sweepsAfterWall = getAgentCryptoCacheStats().replayCleanupSweeps;
+  assert.deepEqual(decryptPayload(env2, tok), { seq: 2 });
+  assert.ok(getAgentCryptoCacheStats().replayCleanupSweeps > sweepsAfterWall, "subsequent monotonic decrypt must not have cleanup wedged by future wall-clock timestamp");
+
+  // 5. Multi-hop chain with external entry group bills ONLY the first enabled chain hop (never entry hosts or downstream hops).
+  const chainGroup = {
+    groupMode: "chain",
+    members: [
+      { id: 10, hostId: 101, priority: 1, isEnabled: true },
+      { id: 11, hostId: 102, priority: 2, isEnabled: true },
+    ],
+  };
+  assert.equal(shouldAccountForwardRuleTraffic({ forwardGroupId: 5, forwardGroupRuleId: 50, forwardGroupMemberId: 10, hostId: 101 }, chainGroup), true, "first chain hop must be billed");
+  assert.equal(shouldAccountForwardRuleTraffic({ forwardGroupId: 5, forwardGroupRuleId: 50, forwardGroupMemberId: 10, hostId: 999 }, chainGroup), false, "external entry-group host sharing memberId=10 must not be double-billed");
+  assert.equal(shouldAccountForwardRuleTraffic({ forwardGroupId: 5, forwardGroupRuleId: 50, forwardGroupMemberId: 11, hostId: 102 }, chainGroup), false, "downstream chain hop must not be double-billed");
+
+  // 6. respondIfDatabaseUnavailable classifies SQLITE_BUSY (Retry-After: 5) and DB outage (Retry-After: 15) as 503.
+  const mkMockRes = () => {
+    const headers: Record<string, string> = {};
+    let statusCode = 200, body: any = null;
+    return {
+      headersSent: false,
+      setHeader(k: string, v: string) { headers[k] = v; },
+      status(c: number) { statusCode = c; return this; },
+      json(b: any) { body = b; return this; },
+      destroy() {},
+      snap: () => ({ statusCode, headers, body }),
+    } as any;
+  };
+  try {
+    const rBusy = mkMockRes();
+    assert.equal(respondIfDatabaseUnavailable(Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" }), rBusy), true);
+    assert.equal(rBusy.snap().statusCode, 503);
+    assert.equal(rBusy.snap().headers["Retry-After"], "5");
+
+    const rOutage = mkMockRes();
+    assert.equal(respondIfDatabaseUnavailable(Object.assign(new Error("connect ECONNREFUSED 127.0.0.1:5432"), { code: "ECONNREFUSED" }), rOutage), true);
+    assert.equal(rOutage.snap().statusCode, 503);
+    assert.equal(rOutage.snap().headers["Retry-After"], "15");
+    assert.equal(rOutage.snap().body?.code, "DATABASE_UNAVAILABLE");
+
+    const rOther = mkMockRes();
+    assert.equal(respondIfDatabaseUnavailable(new Error("ordinary validation error"), rOther), false);
+  } finally {
+    databaseHealth.healthy();
+  }
+});
+
+test("safety: Wave 6 dual-port case/slash isolation, HS256 JWT pinning, DB-close hooks, backup validation & sweep error containment", async () => {
+  // 1. Route path normalization closes case-variant & double-slash bypasses on Web port, Agent port, SPA fallback, and DB outage guard.
+  assert.equal(normalizeRoutePath("//API///Agent/Auth-Challenge?x=1"), "/api/agent/auth-challenge");
+  for (const p of ["/API/agent/auth-challenge", "//api/sync", "/Api/Stream", "///API/agent/heartbeat"]) {
+    assert.equal(isAgentRoutePath(p), true, `expected agent route match for ${p}`);
+  }
+  for (const p of ["/API/trpc/auth.me", "//api/trpc/auth.me", "/hosts", "/"]) {
+    assert.equal(isAgentRoutePath(p), false, `expected non-agent route for ${p}`);
+  }
+
+  const webApp = createPanelWebApp();
+  const web = await listenTemp(webApp);
+  configureBackendListenerRuntime({ webPort: web.port, listenHost: "127.0.0.1" });
+  try {
+    // Pick an ephemeral free port for dedicated backend listener
+    const probe = await listenTemp(express());
+    const backendPort = probe.port;
+    await new Promise<void>((r) => probe.server.close(() => r()));
+    await syncBackendListener(backendPort);
+
+    for (const p of ["/API/agent/auth-challenge", "//api/sync", "/Api/Stream", "/API/unknown", "//api/unknown", "/ASSETS/missing.js"]) {
+      const res = await httpRequest(web.port, p);
+      assert.equal(res.status, 404, `Web port must return 404 (not SPA 200) for ${p}`);
+    }
+    for (const p of ["/API/trpc/auth.me", "//api/trpc/auth.me", "/"]) {
+      const res = await httpRequest(backendPort, p);
+      assert.equal(res.status, 404, `Agent port must return 404 for ${p}`);
+    }
+  } finally {
+    await closeBackendListener();
+    await new Promise<void>((r) => web.server.close(() => r()));
+  }
+
+  // databaseUnavailableApiGuard blocks case/double-slash API paths with 503 during DB outage.
+  try {
+    databaseHealth.unavailable(Object.assign(new Error("connect ECONNREFUSED 127.0.0.1:5432"), { code: "ECONNREFUSED" }));
+    for (const reqPath of ["/API/agent/heartbeat", "//api/sync"]) {
+      let status = 200, nextCalled = false;
+      const headers: Record<string, string> = {};
+      const res: any = { setHeader: (k: string, v: string) => { headers[k] = v; }, status: (c: number) => { status = c; return res; }, json: () => res };
+      databaseUnavailableApiGuard({ path: reqPath } as any, res, () => { nextCalled = true; });
+      assert.equal(nextCalled, false, `databaseUnavailableApiGuard must block ${reqPath}`);
+      assert.equal(status, 503);
+      assert.equal(headers["Retry-After"], "15");
+    }
+  } finally {
+    databaseHealth.healthy();
+  }
+
+  // 2. JWT verification strictly pins HS256 (rejects HS384 even when signed with ENV.cookieSecret).
+  const prevSecret = ENV.cookieSecret;
+  ENV.cookieSecret = "wave6-jwt-pinning-test-secret-0123456789";
+  try {
+    const hs384Token = jwt.sign({ userId: 1, sid: "sid-hs384", kind: "web" }, ENV.cookieSecret, { algorithm: "HS384", expiresIn: 300 });
+    const req: any = { headers: { authorization: `Bearer ${hs384Token}`, host: "127.0.0.1:54321" }, cookies: {}, protocol: "http", secure: false };
+    const res: any = { clearCookie: () => undefined };
+    const ctx = await createContext({ req, res } as any);
+    assert.equal(ctx.user, null, "HS384 token must be rejected by HS256-pinned verifier");
+  } finally {
+    ENV.cookieSecret = prevSecret;
+  }
+
+  // 3. closeDatabase() clears agentFastLivenessTracker timers/hosts, agentActivity, and agentToolInventory.
+  const now = Date.now();
+  registerPresenceCapableHost(770_001, now);
+  recordAuthenticatedAgentActivity(770_001, now);
+  updateAgentToolInventory(770_001, { gost: true, realm: true }, now, now);
+  assert.equal(agentFastLivenessTracker.hasHost(770_001), true);
+  assert.ok(getLastAuthenticatedAgentActivity(770_001) !== null);
+  assert.equal(getAgentToolInventory(770_001, now)?.gost, true);
+  await closeDatabase();
+  assert.equal(agentFastLivenessTracker.hasHost(770_001), false, "closeDatabase must clear fast liveness hosts/timers");
+  assert.equal(getLastAuthenticatedAgentActivity(770_001), null, "closeDatabase must clear authenticated agent activity cache");
+  assert.equal(getAgentToolInventory(770_001, now), undefined, "closeDatabase must clear agent tool inventory cache");
+
+  // 4. startSelfTestSweepTimer catches synchronous/async sweep throws without unhandled rejections and re-arms.
+  let sweepCalls = 0;
+  const scheduled: Array<() => void | Promise<void>> = [];
+  const activity = new SelfTestSweepActivity(() => 1000, true);
+  const stopSweep = startSelfTestSweepTimer(async () => {
+    sweepCalls += 1;
+    if (sweepCalls === 1) throw new Error("transient sweep boom");
+  }, {
+    activity,
+    intervalMs: 10,
+    timers: { setTimeout: (cb) => { scheduled.push(cb); return 1; }, clearTimeout: () => { scheduled.length = 0; } },
+  });
+  try {
+    assert.equal(scheduled.length, 1, "sweep timer must arm initially");
+    const first = scheduled.shift()!;
+    await first();
+    assert.equal(sweepCalls, 1);
+    assert.equal(scheduled.length, 1, "sweep timer must re-arm after catching sweep error");
+  } finally {
+    stopSweep();
+  }
+
+  // 5. decryptMigrationSnapshotBackup rejects malformed/prototype-polluting/oversized backup structures cleanly.
+  const validSnap = { version: 1 as const, exportedAt: now, tables: { users: [{ id: 1, username: "admin" }] } };
+  const plainRaw = JSON.stringify(createPlaintextPanelBackup(validSnap));
+  assert.equal(decryptMigrationSnapshotBackup(plainRaw).tables.users?.length, 1);
+  const encRaw = JSON.stringify(encryptMigrationSnapshot(validSnap, "StrongPass#2026"));
+  assert.equal(decryptMigrationSnapshotBackup(encRaw, "StrongPass#2026").tables.users?.length, 1);
+
+  assert.throws(() => decryptMigrationSnapshotBackup(""), /备份文件过大或格式无效/);
+  assert.throws(() => decryptMigrationSnapshotBackup('{"format":"justforward-panel-backup","version":1,"encrypted":false,"snapshot":{"version":1,"exportedAt":1,"tables":{"__proto__":[]}}}'), /备份内容无效/);
+  assert.throws(() => decryptMigrationSnapshotBackup('{"format":"justforward-panel-backup","version":1,"encrypted":false,"snapshot":{"version":1,"exportedAt":1,"tables":{"users":"not-an-array"}}}'), /备份内容无效/);
+  assert.throws(() => decryptMigrationSnapshotBackup('{"format":"justforward-panel-backup","version":1,"encrypted":false,"snapshot":{"version":1,"exportedAt":1,"tables":{"users":[null]}}}'), /备份内容无效/);
+  assert.throws(() => decryptMigrationSnapshotBackup(JSON.stringify({ format: "justforward-panel-backup", version: 1, encrypted: true, cipher: "aes-256-gcm", kdf: { name: "scrypt", salt: "A".repeat(128) }, iv: "AAAAAAAAAAAAAAAA", tag: "AAAAAAAAAAAAAAAAAAAAAA==", data: "AA==" }), "StrongPass#2026"), /备份密码错误或备份文件已损坏/);
+});
+
+test("safety: Wave 7 corrupt forwardGroup failoverTargets resilience, batched router lookups & agentReportRoutes DB-close hook", async () => {
+  // 1. parseForwardGroupFailoverTargets handles corrupt JSON, primitives, and malformed items safely.
+  assert.deepEqual(parseForwardGroupFailoverTargets("{corrupt-json"), []);
+  assert.deepEqual(parseForwardGroupFailoverTargets("null"), []);
+  assert.deepEqual(parseForwardGroupFailoverTargets("{}"), []);
+  assert.deepEqual(
+    parseForwardGroupFailoverTargets(JSON.stringify([
+      null,
+      123,
+      { targetIp: " 1.1.1.1 ", targetPort: 443 },
+      { targetIp: "2.2.2.2", targetPort: 70000 },
+      { targetIp: "", targetPort: 80 },
+    ])),
+    [{ targetIp: "1.1.1.1", targetPort: 443 }],
+  );
+
+  // 2. End-to-end SQLite test for corrupt failoverTargets recovery, batched router lookups, and agentReportRoutes DB-close hook.
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "jf-wave7-"));
+  const prevSqlite = ENV.sqlitePath, prevDbType = ENV.databaseType, prevDbCfg = ENV.databaseConfigPath;
+  ENV.sqlitePath = path.join(tmpDir, "wave7.sqlite");
+  ENV.databaseType = "sqlite";
+  ENV.databaseConfigPath = path.join(tmpDir, "db-config.json");
+  await closeDatabase();
+  try {
+    await connectDatabase();
+    await ensureDatabaseSchema();
+    const adminId = await insertAndGetId("users", {
+      username: "wave7admin",
+      password: hashPassword("Wave7Pass#2026"),
+      role: "admin",
+      accountEnabled: true,
+      canAddRules: true,
+      createdAt: nowDate(),
+      updatedAt: nowDate(),
+    } as any);
+    const admin = await db.getUserById(adminId);
+    const caller = appRouter.createCaller({
+      user: admin as any,
+      req: { headers: { host: "127.0.0.1:54321" }, cookies: {}, protocol: "http", secure: false } as any,
+      res: { setHeader: () => undefined, clearCookie: () => undefined } as any,
+      authSession: { sid: "wave7-sid", kind: "browser", cookieName: COOKIE_NAME },
+    } as any);
+
+    const token1 = "w".repeat(48);
+    const h1 = await insertAndGetId("hosts", {
+      userId: adminId, name: "W7-Entry", ip: "198.51.100.11", ipv4: "198.51.100.11", agentToken: token1,
+      agentVersion: "2.2.210", isOnline: true, lastHeartbeat: nowDate(), createdAt: nowDate(), updatedAt: nowDate(),
+    } as any);
+    const h2 = await insertAndGetId("hosts", {
+      userId: adminId, name: "W7-Exit", ip: "198.51.100.12", ipv4: "198.51.100.12", agentToken: "x".repeat(48),
+      agentVersion: "2.2.210", isOnline: true, lastHeartbeat: nowDate(), createdAt: nowDate(), updatedAt: nowDate(),
+    } as any);
+
+    // 2a. forwardGroups.toolPreflight & create/updateFields with corrupt failoverTargets row in DB.
+    const preflight = await caller.forwardGroups.toolPreflight({ hostIds: [h1, h2], forwardType: "gost" });
+    assert.equal(preflight.length, 2);
+    assert.equal(preflight.every((item) => item.forwardType === "gost"), true);
+
+    const { id: groupId } = await caller.forwardGroups.create({
+      name: "W7-Group",
+      groupMode: "port",
+      groupType: "host",
+      protocol: "tcp",
+      forwardType: "gost",
+      members: [{ memberType: "host", hostId: h1, priority: 0, isEnabled: true }],
+    });
+    await executeRaw(`UPDATE "forward_groups" SET "failoverTargets" = ? WHERE "id" = ?`, ["{corrupt-json", groupId]);
+    const updated = await caller.forwardGroups.updateFields({ id: groupId, name: "W7-Group-Recovered" });
+    assert.equal(updated.success, true);
+    assert.equal((updated.group as any)?.name, "W7-Group-Recovered");
+
+    // 2b. Tunnel rule startSelfTest uses batched getHostsByIds cleanly across entry + exit hosts.
+    const tunnelId = await insertAndGetId("tunnels", {
+      userId: adminId, name: "W7-Tunnel", mode: "tls", entryHostId: h1, exitHostId: h2, listenPort: 24443,
+      isEnabled: true, isRunning: true, createdAt: nowDate(), updatedAt: nowDate(),
+    } as any);
+    const ruleId = await insertAndGetId("forward_rules", {
+      userId: adminId, hostId: h1, tunnelId, name: "W7-Rule", forwardType: "gost", protocol: "tcp",
+      sourcePort: 18080, targetIp: "1.1.1.1", targetPort: 443, isEnabled: true, isRunning: true,
+      createdAt: nowDate(), updatedAt: nowDate(),
+    } as any);
+    const selfTest = await caller.rules.startSelfTest({ ruleId });
+    assert.ok(Number(selfTest.id) > 0, "batched tunnel startSelfTest must queue test cleanly");
+
+    // 2c. agentReportRoutes traffic summary populates reportLogTimes and closeDatabase() clears it via hook.
+    const app = express();
+    app.use(express.json());
+    app.use(agentRouter);
+    const srv = await listenTemp(app);
+    try {
+      const env = encryptPayload({ stats: [{ ruleId, bytesIn: 512, bytesOut: 1024, connections: 1 }] }, token1);
+      const res = await httpRequest(srv.port, "/api/agent/traffic", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(env),
+      });
+      assert.equal(res.status, 200);
+      assert.ok(getAgentReportLogCacheStats().reportLogTimes >= 1, "traffic report must populate reportLogTimes");
+    } finally {
+      await new Promise<void>((r) => srv.server.close(() => r()));
+    }
+
+    await closeDatabase();
+    assert.deepEqual(getAgentReportLogCacheStats(), { trafficLogBuckets: 0, reportLogTimes: 0 }, "closeDatabase must clear agentReportRoutes log caches");
+  } finally {
+    await closeDatabase();
+    ENV.sqlitePath = prevSqlite;
+    ENV.databaseType = prevDbType;
+    ENV.databaseConfigPath = prevDbCfg;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("safety: Wave 8 multi-dialect rowDate/rowEpochSec, >400-rule getLatestForwardGroupTest sort, batched tunnel refresh & essential backup export", async () => {
+  // 1. rowDate & rowEpochSec handle SQLite epoch sec, epoch ms, Date, PostgreSQL/MySQL ISO strings, and malformed inputs cleanly.
+  const iso = "2026-12-16T04:00:00.000Z";
+  const isoMs = Date.parse(iso);
+  assert.equal(rowDate(iso).getTime(), isoMs, "ISO timestamp string must parse cleanly (not coerce via Number() to 0)");
+  assert.equal(rowEpochSec(iso), Math.floor(isoMs / 1000));
+  assert.equal(rowDate(1_700_000_000).getTime(), 1_700_000_000_000);
+  assert.equal(rowDate("1700000000").getTime(), 1_700_000_000_000);
+  assert.equal(rowDate(1_700_000_000_123).getTime(), 1_700_000_000_123);
+  assert.equal(rowDate(new Date(isoMs)).getTime(), isoMs);
+  assert.equal(rowDate(null).getTime(), 0);
+  assert.equal(rowDate("not-a-date").getTime(), 0);
+  assert.equal(rowDate(new Date(Number.NaN)).getTime(), 0);
+
+  // 2. Live SQLite verification for >400-template getLatestForwardGroupTest, batched refreshUserForwardEndpoints, exportPanelBackup essential scope, and direct importMigrationSnapshot validation.
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "jf-wave8-"));
+  const prevSqlite = ENV.sqlitePath, prevDbType = ENV.databaseType, prevDbCfg = ENV.databaseConfigPath;
+  ENV.sqlitePath = path.join(tmpDir, "wave8.sqlite");
+  ENV.databaseType = "sqlite";
+  ENV.databaseConfigPath = path.join(tmpDir, "db-config.json");
+  await closeDatabase();
+  try {
+    await connectDatabase();
+    await ensureDatabaseSchema();
+    const adminId = await insertAndGetId("users", {
+      username: "wave8admin",
+      password: hashPassword("Wave8Pass#2026"),
+      role: "admin",
+      accountEnabled: true,
+      canAddRules: true,
+      createdAt: nowDate(),
+      updatedAt: nowDate(),
+    } as any);
+    const admin = await db.getUserById(adminId);
+    const caller = appRouter.createCaller({
+      user: admin as any,
+      req: { headers: { host: "127.0.0.1:54321" }, cookies: {}, protocol: "http", secure: false } as any,
+      res: { setHeader: () => undefined, clearCookie: () => undefined } as any,
+      authSession: { sid: "wave8-sid", kind: "browser", cookieName: COOKIE_NAME },
+    } as any);
+
+    const h1 = await insertAndGetId("hosts", {
+      userId: adminId, name: "W8-H1", ip: "198.51.100.21", ipv4: "198.51.100.21", agentToken: "a".repeat(48),
+      agentVersion: "2.2.210", isOnline: true, lastHeartbeat: nowDate(), createdAt: nowDate(), updatedAt: nowDate(),
+    } as any);
+    const h2 = await insertAndGetId("hosts", {
+      userId: adminId, name: "W8-H2", ip: "198.51.100.22", ipv4: "198.51.100.22", agentToken: "b".repeat(48),
+      agentVersion: "2.2.210", isOnline: true, lastHeartbeat: nowDate(), createdAt: nowDate(), updatedAt: nowDate(),
+    } as any);
+    const t1 = await insertAndGetId("tunnels", {
+      userId: adminId, name: "W8-T1", mode: "tls", entryHostId: h1, exitHostId: h2, listenPort: 24501,
+      isEnabled: true, isRunning: true, createdAt: nowDate(), updatedAt: nowDate(),
+    } as any);
+    const t2 = await insertAndGetId("tunnels", {
+      userId: adminId, name: "W8-T2", mode: "tls", entryHostId: h1, exitHostId: h2, listenPort: 24502,
+      isEnabled: true, isRunning: true, createdAt: nowDate(), updatedAt: nowDate(),
+    } as any);
+    await insertAndGetId("forward_rules", {
+      userId: adminId, hostId: h1, tunnelId: t1, name: "W8-R1", forwardType: "gost", protocol: "tcp",
+      sourcePort: 19001, targetIp: "1.1.1.1", targetPort: 443, isEnabled: true, isRunning: true, createdAt: nowDate(), updatedAt: nowDate(),
+    } as any);
+    await insertAndGetId("forward_rules", {
+      userId: adminId, hostId: h1, tunnelId: t2, name: "W8-R2", forwardType: "gost", protocol: "tcp",
+      sourcePort: 19002, targetIp: "1.1.1.1", targetPort: 443, isEnabled: true, isRunning: true, createdAt: nowDate(), updatedAt: nowDate(),
+    } as any);
+
+    // 2a. Batched refreshUserForwardEndpoints clears isRunning across all user tunnels.
+    await refreshUserForwardEndpoints(adminId, "wave8-batch-refresh");
+    assert.equal(Boolean((await db.getTunnelById(t1))?.isRunning), false);
+    assert.equal(Boolean((await db.getTunnelById(t2))?.isRunning), false);
+
+    // 2b. getLatestForwardGroupTest with >400 template rules picks newest updatedAt across chunks.
+    const fgId = await insertAndGetId("forward_groups", {
+      userId: adminId, name: "W8-BigGroup", groupMode: "port", groupType: "host", forwardType: "gost", protocol: "tcp",
+      sourcePort: 1, targetIp: "0.0.0.0", targetPort: 1, isEnabled: true, createdAt: nowDate(), updatedAt: nowDate(),
+    } as any);
+    let firstTplId = 0, lastTplId = 0;
+    await db.withDatabaseTransaction(async () => {
+      for (let i = 0; i < 405; i += 1) {
+        const rid = await insertAndGetId("forward_rules", {
+          userId: adminId, hostId: h1, forwardGroupId: fgId, isForwardGroupTemplate: true,
+          name: `W8-Tpl-${i}`, forwardType: "gost", protocol: "tcp", sourcePort: 20000 + i,
+          targetIp: "1.1.1.1", targetPort: 443, isEnabled: true, pendingDelete: false, createdAt: nowDate(), updatedAt: nowDate(),
+        } as any);
+        if (i === 0) firstTplId = rid;
+        lastTplId = rid;
+      }
+    });
+    const olderSec = Math.floor(Date.now() / 1000) - 120;
+    const newerSec = olderSec + 60;
+    await insertAndGetId("forward_tests", {
+      ruleId: firstTplId, hostId: h1, userId: adminId, status: "success", listenOk: true, targetReachable: true, forwardOk: true,
+      message: "older-chunk1", createdAt: olderSec, updatedAt: olderSec,
+    } as any);
+    const newerTestId = await insertAndGetId("forward_tests", {
+      ruleId: lastTplId, hostId: h1, userId: adminId, status: "success", listenOk: true, targetReachable: true, forwardOk: true,
+      message: "newer-chunk2", createdAt: newerSec, updatedAt: newerSec,
+    } as any);
+    const latestTest = await db.getLatestForwardGroupTest(fgId, { includeActive: false });
+    assert.equal(Number(latestTest?.id), newerTestId, "multi-chunk getLatestForwardGroupTest must return newest test across >400 templates");
+
+    // 2c. exportPanelBackup exports essential scope directly without loading/retaining omitted history tables.
+    await insertAndGetId("host_metrics", { hostId: h1, cpuUsage: 12, memoryUsage: 34, recordedAt: nowDate() } as any);
+    const backup = await caller.system.exportPanelBackup({ password: "" });
+    const parsedBackup = JSON.parse(backup.content);
+    assert.equal(parsedBackup.snapshot.dataScope, "essential");
+    assert.equal(parsedBackup.snapshot.tables.host_metrics, undefined);
+    assert.equal(parsedBackup.snapshot.tables.traffic_stats, undefined);
+
+    // 2d. Direct importMigrationSnapshot rejects malformed & prototype-polluting snapshots before writing to DB.
+    await assert.rejects(() => importMigrationSnapshot({ version: 1, exportedAt: Date.now(), tables: { users: "bad" as any } }), /迁移数据格式无效/);
+    await assert.rejects(() => importMigrationSnapshot({ version: 1, exportedAt: Date.now(), tables: JSON.parse('{"__proto__":[]}') }), /迁移数据格式无效/);
+  } finally {
+    await closeDatabase();
+    ENV.sqlitePath = prevSqlite;
+    ENV.databaseType = prevDbType;
+    ENV.databaseConfigPath = prevDbCfg;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("safety: Wave 9 batched multi-user linkAccessView scope isolation, batched /api/agent/tcping & bounded LookingGlass report caps", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "jf-wave9-"));
+  const prevSqlite = ENV.sqlitePath, prevDbType = ENV.databaseType, prevDbCfg = ENV.databaseConfigPath;
+  ENV.sqlitePath = path.join(tmpDir, "wave9.sqlite");
+  ENV.databaseType = "sqlite";
+  ENV.databaseConfigPath = path.join(tmpDir, "db-config.json");
+  await closeDatabase();
+  try {
+    await connectDatabase();
+    await ensureDatabaseSchema();
+    const adminId = await insertAndGetId("users", {
+      username: "wave9admin", password: hashPassword("Wave9Pass#2026"), role: "admin", accountEnabled: true, canAddRules: true, createdAt: nowDate(), updatedAt: nowDate(),
+    } as any);
+    const u1 = await insertAndGetId("users", {
+      username: "wave9u1", password: hashPassword("Wave9Pass#2026"), role: "user", accountEnabled: true, canAddRules: true, createdAt: nowDate(), updatedAt: nowDate(),
+    } as any);
+    const u2 = await insertAndGetId("users", {
+      username: "wave9u2", password: hashPassword("Wave9Pass#2026"), role: "user", accountEnabled: true, canAddRules: true, createdAt: nowDate(), updatedAt: nowDate(),
+    } as any);
+
+    const token1 = "q".repeat(48);
+    const h1 = await insertAndGetId("hosts", {
+      userId: adminId, name: "W9-H1", ip: "198.51.100.31", ipv4: "198.51.100.31", agentToken: token1,
+      agentVersion: "2.2.210", isOnline: true, lastHeartbeat: nowDate(), createdAt: nowDate(), updatedAt: nowDate(),
+    } as any);
+    const h2 = await insertAndGetId("hosts", {
+      userId: adminId, name: "W9-H2", ip: "198.51.100.32", ipv4: "198.51.100.32", agentToken: "z".repeat(48),
+      agentVersion: "2.2.210", isOnline: true, lastHeartbeat: nowDate(), createdAt: nowDate(), updatedAt: nowDate(),
+    } as any);
+    await db.setUserHostPermissions(u1, [h1]);
+    await db.setUserHostPermissions(u2, [h2]);
+
+    const t1 = await insertAndGetId("tunnels", {
+      userId: adminId, name: "W9-T1", mode: "tls", entryHostId: h1, exitHostId: h2, listenPort: 24601,
+      isEnabled: true, isRunning: true, createdAt: nowDate(), updatedAt: nowDate(),
+    } as any);
+    const t2 = await insertAndGetId("tunnels", {
+      userId: adminId, name: "W9-T2", mode: "tls", entryHostId: h1, exitHostId: h2, listenPort: 24602,
+      isEnabled: true, isRunning: true, createdAt: nowDate(), updatedAt: nowDate(),
+    } as any);
+    const tRev = await insertAndGetId("tunnels", {
+      userId: u1, name: "W9-TRev", mode: "tls", entryHostId: h1, exitHostId: h2, listenPort: 24603,
+      connectionDirection: "reverse", isEnabled: true, isRunning: true, createdAt: nowDate(), updatedAt: nowDate(),
+    } as any);
+    await db.setUserTunnelPermissions(u1, [t1]);
+    await db.setUserTunnelPermissions(u2, [t2]);
+
+    // 1. Batched loadLinkAccessScopesBatch matches single-user scopes with zero cross-tenant leakage & reverse-tunnel exclusion.
+    clearLinkAccessScopeCache();
+    const batched = await loadLinkAccessScopesBatch([u1, u2]);
+    const singleU1 = await getLinkAccessScope({ id: u1, role: "user" });
+    const singleU2 = await getLinkAccessScope({ id: u2, role: "user" });
+    assert.deepEqual([...batched.get(u1)!.hostIds].sort(), [...singleU1!.hostIds].sort());
+    assert.deepEqual([...batched.get(u2)!.hostIds].sort(), [...singleU2!.hostIds].sort());
+    assert.equal(batched.get(u1)!.useHostIds?.has(h1), true);
+    assert.equal(batched.get(u1)!.useHostIds?.has(h2), false, "u1 must not inherit u2's host permission");
+    assert.equal(batched.get(u1)!.useTunnelIds?.has(t1), true);
+    assert.equal(batched.get(u1)!.useTunnelIds?.has(t2), false, "u1 must not inherit u2's tunnel permission");
+    assert.equal(batched.get(u1)!.useTunnelIds?.has(tRev), false, "reverse tunnel must be excluded for non-admin scope");
+    assert.equal(batched.get(u2)!.useHostIds?.has(h2), true);
+    assert.equal(batched.get(u2)!.useHostIds?.has(h1), false, "u2 must not inherit u1's host permission");
+
+    // 2. gateForwardRulesForRuntime batches multi-user + >1,000 userIds cleanly without SQLite param overflow.
+    clearLinkAccessScopeCache();
+    const extraRules = Array.from({ length: 1050 }, (_, i) => ({ id: 1000 + i, userId: 5000 + i, hostId: h1, isEnabled: true }));
+    const gated = await gateForwardRulesForRuntime([
+      { id: 1, userId: u1, hostId: h1, isEnabled: true },
+      { id: 2, userId: u1, hostId: h2, isEnabled: true },
+      { id: 3, userId: u2, hostId: h2, isEnabled: true },
+      { id: 4, userId: u2, hostId: h1, isEnabled: true },
+      { id: 5, userId: u1, hostId: h1, tunnelId: t1, isEnabled: true },
+      { id: 6, userId: u1, hostId: h1, tunnelId: t2, isEnabled: true },
+      ...extraRules,
+    ]);
+    assert.equal(gated.find((r) => r.id === 1)?.isEnabled, true);
+    assert.equal(gated.find((r) => r.id === 2)?.isEnabled, false);
+    assert.equal(gated.find((r) => r.id === 3)?.isEnabled, true);
+    assert.equal(gated.find((r) => r.id === 4)?.isEnabled, false);
+    assert.equal(gated.find((r) => r.id === 5)?.isEnabled, true);
+    assert.equal(gated.find((r) => r.id === 6)?.isEnabled, false);
+    assert.equal(gated.find((r) => r.id === 1000)?.isEnabled, false);
+
+    // 3. Batched /api/agent/tcping & bounded /api/agent/looking-glass-result payload caps.
+    const r1 = await insertAndGetId("forward_rules", {
+      userId: adminId, hostId: h1, tunnelId: t1, name: "W9-R1", forwardType: "gost", protocol: "tcp",
+      sourcePort: 21001, targetIp: "1.1.1.1", targetPort: 443, isEnabled: true, isRunning: true, createdAt: nowDate(), updatedAt: nowDate(),
+    } as any);
+    const r2 = await insertAndGetId("forward_rules", {
+      userId: adminId, hostId: h1, tunnelId: t2, name: "W9-R2", forwardType: "gost", protocol: "tcp",
+      sourcePort: 21002, targetIp: "8.8.8.8", targetPort: 443, isEnabled: true, isRunning: true, createdAt: nowDate(), updatedAt: nowDate(),
+    } as any);
+
+    const app = express();
+    app.use(express.json({ limit: "2mb" }));
+    app.use(agentRouter);
+    const srv = await listenTemp(app);
+    try {
+      const tcpingEnv = encryptPayload({
+        force: true,
+        tunnels: [
+          { tunnelId: t1, latencyMs: 18, isTimeout: false, targetPort: 24601 },
+          { tunnelId: t2, latencyMs: 26, isTimeout: false, targetPort: 24602 },
+        ],
+        results: [
+          { ruleId: r1, latencyMs: 22, isTimeout: false, method: "tcp", sourcePort: 21001, targetPort: 443 },
+          { ruleId: r2, latencyMs: 31, isTimeout: false, method: "tcp", sourcePort: 21002, targetPort: 443 },
+        ],
+      }, token1);
+      const tcpingRes = await httpRequest(srv.port, "/api/agent/tcping", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(tcpingEnv),
+      });
+      assert.equal(tcpingRes.status, 200);
+      const latestTunnels = await db.getLatestTunnelLatencies([t1, t2]);
+      assert.equal(latestTunnels.get(t1)?.latencyMs, 18);
+      assert.equal(latestTunnels.get(t2)?.latencyMs, 26);
+
+      const { task: lgTask } = enqueueLookingGlassAgentTask(h1, {
+        method: "ping",
+        target: "1.1.1.1",
+        resolvedAddress: "1.1.1.1",
+        resolvedAddresses: ["1.1.1.1"],
+        family: 4,
+      });
+      const lgEnv = encryptPayload({
+        result: {
+          taskId: lgTask.taskId,
+          method: "ping",
+          target: "1.1.1.1",
+          resolvedAddresses: Array.from({ length: 100 }, (_, i) => `203.0.113.${i + 1}`),
+          output: "A".repeat(300_000),
+          exitCode: 0,
+          durationMs: 12,
+        },
+      }, token1);
+      const lgRes = await httpRequest(srv.port, "/api/agent/looking-glass-result", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(lgEnv),
+      });
+      assert.equal(lgRes.status, 200);
+      const lgState = getLookingGlassAgentTaskStatus(h1, lgTask.taskId);
+      assert.ok(lgState, "looking-glass task state must exist");
+      assert.ok((lgState!.resolvedAddresses?.length ?? 0) <= 64, "resolvedAddresses must be capped at 64");
+      assert.ok((lgState!.output?.length ?? 0) <= 256 * 1024, "looking-glass output must be capped at 256 KiB");
+    } finally {
+      await new Promise<void>((r) => srv.server.close(() => r()));
+    }
+  } finally {
+    await closeDatabase();
+    ENV.sqlitePath = prevSqlite;
+    ENV.databaseType = prevDbType;
+    ENV.databaseConfigPath = prevDbCfg;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("safety: Wave 10 SSE caps/slow-client eviction, task-map timer & DB close cleanup, lazy crypto sweep, and DB health monitor stop guard", async () => {
+  const mkRes = (backpressured = false) => {
+    const listeners = new Map<string, Set<Function>>();
+    return {
+      destroyed: false,
+      writableEnded: false,
+      ended: false,
+      once(ev: string, fn: Function) { (listeners.get(ev) || (listeners.set(ev, new Set()), listeners.get(ev)!)).add(fn); },
+      removeListener(ev: string, fn: Function) { listeners.get(ev)?.delete(fn); },
+      write() { return !backpressured; },
+      destroy() { this.destroyed = true; },
+      end() { this.ended = true; this.writableEnded = true; },
+      listenerCount(ev: string) { return listeners.get(ev)?.size || 0; },
+    } as any;
+  };
+
+  // 1. SSE global client cap, slow-client backlog eviction, heartbeat bucket ceiling, and close cleanup.
+  closeAllAgentEventClients();
+  setAgentEventLimitsForTest({ maxClients: 2, maxPendingBytes: 1200 });
+  try {
+    const r1 = mkRes(false), r2 = mkRes(false), r3 = mkRes(false);
+    const h1 = registerAgentEventClient(810_001, "tok-1", r1, { heartbeatIntervalMs: 25_000 });
+    const h2 = registerAgentEventClient(810_002, "tok-2", r2, { heartbeatIntervalMs: 25_000 });
+    const h3 = registerAgentEventClient(810_003, "tok-3", r3, { heartbeatIntervalMs: 25_000 });
+    assert.equal(getAgentEventQueueStats().clients, 2, "global SSE client cap must reject overflow when all clients are healthy");
+    assert.equal(h3.writeEvent("ping", {}), false);
+    assert.equal(r3.ended, true);
+    h1.close(); h2.close();
+
+    // Slow backpressured hog is evicted to make room for a healthy client's queued frame under global backlog cap.
+    const slowRes = mkRes(true), peerRes = mkRes(true);
+    const slowH = registerAgentEventClient(810_010, "tok-slow", slowRes, { heartbeatIntervalMs: 25_000 });
+    const peerH = registerAgentEventClient(810_011, "tok-peer", peerRes, { heartbeatIntervalMs: 25_000 });
+    assert.equal(slowH.writeEvent("init", { pad: "x" }), true);
+    assert.equal(slowH.writeEvent("hog", { pad: "A".repeat(450) }), true);
+    assert.equal(peerH.writeEvent("init", { pad: "y" }), true);
+    assert.equal(peerH.writeEvent("ok", { pad: "B".repeat(200) }), true, "innocent peer must survive by evicting slower backpressured hog");
+    assert.equal(slowRes.destroyed, true, "slow backlog hog must be destroyed");
+    assert.equal(peerRes.destroyed, false);
+    peerH.close();
+    assert.equal(getAgentEventQueueStats().pendingBytes, 0);
+
+    // Heartbeat bucket count stays strictly bounded at <= 64 even with 80 distinct requested intervals.
+    setAgentEventLimitsForTest({ maxClients: 200, maxPendingBytes: 32 * 1024 * 1024 });
+    for (let i = 0; i < 80; i += 1) registerAgentEventClient(820_000 + i, `tok-hb-${i}`, mkRes(false), { heartbeatIntervalMs: 5_000 + i * 17 });
+    assert.ok(getAgentEventHeartbeatTimerCount() <= 64, `heartbeat buckets must be bounded at <= 64 (got ${getAgentEventHeartbeatTimerCount()})`);
+    await closeDatabase();
+    assert.equal(getAgentEventQueueStats().clients, 0, "DB close hook must close active SSE clients");
+    assert.equal(getAgentEventHeartbeatTimerCount(), 0, "DB close hook must stop SSE heartbeat timers");
+    assert.equal(getAgentEventQueueStats().pendingBytes, 0);
+  } finally {
+    setAgentEventLimitsForTest();
+    closeAllAgentEventClients();
+  }
+
+  // 2. LookingGlass task queue cleanup, duplicate completion rejection, and lazy sweep timer stop.
+  const { task: lgTask } = enqueueLookingGlassAgentTask(830_001, {
+    method: "ping", target: "1.1.1.1", resolvedAddress: "1.1.1.1", resolvedAddresses: ["1.1.1.1"], family: 4,
+  });
+  assert.equal(getLookingGlassCacheStats().sweepTimerActive, true);
+  assert.equal(hasQueuedLookingGlassAgentTasks(830_001), true);
+  const donePayload = {
+    taskId: lgTask.taskId, method: "ping" as const, target: "1.1.1.1", resolvedAddress: "1.1.1.1", resolvedAddresses: ["1.1.1.1"],
+    output: "ok", exitCode: 0, timedOut: false, durationMs: 5, startedAt: new Date().toISOString(), finishedAt: new Date().toISOString(),
+  };
+  assert.equal(completeLookingGlassAgentTask(830_001, donePayload), true);
+  assert.equal(hasQueuedLookingGlassAgentTasks(830_001), false, "completing a task must remove it from pending host queue");
+  assert.equal(completeLookingGlassAgentTask(830_001, { ...donePayload, output: "mutated" }), false, "duplicate terminal completion must be rejected");
+  assert.equal(getLookingGlassAgentTaskStatus(830_001, lgTask.taskId)?.output, "ok");
+  assert.ok(pruneLookingGlassAgentTaskStates(Date.now() + 20 * 60_000) >= 1);
+  assert.equal(getLookingGlassCacheStats().states, 0);
+  assert.equal(getLookingGlassCacheStats().sweepTimerActive, false);
+
+  // 3. LinkSpeed tracked cleanupTimer cancellation on early stop & lazy sweep stop after TTL prune.
+  clearHostPortReservationsForTest();
+  const portRes = tryReserveHostPort(840_001, 45123, "tcp");
+  assert.ok(portRes);
+  const lsJob = createLinkSpeedJob(1, {
+    resourceType: "tunnel", resourceId: 1, name: "W10-LS", protocol: "tcp", duration: 5, rateMbps: 100,
+  }, {
+    sourceHostId: 840_001, target: "127.0.0.1:45123",
+    route: [{ hostId: 840_001, name: "H1", transport: "tcp", agentVersion: "2.3.0" }],
+    hosts: new Map([[840_001, []]]),
+    reservations: [portRes!],
+    limitMbps: 100,
+  }, "ls-tok-w10");
+  assert.equal(getLinkSpeedCacheStats().sweepTimerActive, true);
+  assert.deepEqual(reservedHostPorts(840_001, "tcp"), [45123]);
+  cancelLinkSpeedJob(lsJob.id, { id: 1, role: "admin" });
+  const stopTasks = takeLinkSpeedTasks(840_001).filter((t) => t.op === "stop");
+  assert.equal(stopTasks.length, 1);
+  assert.equal(reportLinkSpeedTask(840_001, { jobId: lsJob.id, taskId: stopTasks[0].taskId, state: "stopped" }), true);
+  assert.deepEqual(reservedHostPorts(840_001, "tcp"), [], "stopped link-speed job must release reserved ports immediately");
+  pruneLinkSpeedTasks(Date.now() + 2 * 3_600_000);
+  assert.equal(getLinkSpeedCacheStats().jobs, 0);
+  assert.equal(getLinkSpeedCacheStats().sweepTimerActive, false);
+
+  // 4. agentCrypto lazy sweep timer starts on replay insert and stops on cache reset.
+  resetAgentCryptoCaches();
+  assert.equal(getAgentCryptoCacheStats().sweepTimerActive, false);
+  const cryptoEnv = encryptPayload({ wave: 10 }, "k".repeat(48));
+  rememberEncryptedEnvelope(cryptoEnv);
+  assert.equal(getAgentCryptoCacheStats().sweepTimerActive, true);
+  resetAgentCryptoCaches();
+  assert.equal(getAgentCryptoCacheStats().sweepTimerActive, false);
+
+  // 5. startDatabaseHealthMonitor guards against post-stop onReady and handles invalid intervalMs safely.
+  let resolveInit!: (v: { ready: boolean }) => void;
+  let onReadyCalled = 0;
+  const mon = startDatabaseHealthMonitor({
+    initialized: false,
+    intervalMs: -10,
+    readConfig: () => ({ type: "sqlite", sqlite: { path: ":memory:" } } as any),
+    probe: async () => undefined,
+    initialize: () => new Promise((r) => { resolveInit = r; }),
+    onReady: () => { onReadyCalled += 1; },
+  });
+  const checkPromise = mon.check();
+  await new Promise((r) => setTimeout(r, 10));
+  mon.stop();
+  resolveInit({ ready: true });
+  await checkPromise;
+  assert.equal(onReadyCalled, 0, "stop() while initialize() is in flight must suppress post-stop onReady()");
+});
+
+test("safety: Wave 11 auth/captcha/gate flood bounds, lazy timers, DB close hooks, and rollout concurrency/halt", async () => {
+  // 1. authRateLimit & authCaptcha lazy timers, bounded username keys, and DB close cleanup.
+  clearAuthRateLimitStateForTests();
+  authCaptcha.clearForTest();
+  assert.equal(hasAuthRateLimitPruneTimerForTests(), false);
+  assert.equal(authCaptcha.hasActivePruneTimerForTest(), false);
+
+  const hugeUser = "u".repeat(16_384);
+  const key = getAuthAttemptKey("203.0.113.9", hugeUser);
+  assert.ok(key.length < 128, `oversized username key must be hashed/bounded (got len=${key.length})`);
+  const t0 = Date.now();
+  for (let i = 0; i < 8; i += 1) recordAuthFailure("203.0.113.9", hugeUser, t0 + i);
+  assert.equal(hasAuthRateLimitPruneTimerForTests(), true);
+  assert.equal(authRateLimitState("203.0.113.9", hugeUser, t0 + 100).limited, true);
+  pruneAuthRateLimitState(t0 + 60 * 60_000);
+  assert.equal(authRateLimitStoreSizesForTests().failures, 0);
+  assert.equal(hasAuthRateLimitPruneTimerForTests(), false, "empty authRateLimit must stop lazy prune timer");
+
+  const capSvc = new AuthCaptchaService({ maxChallenges: 4, maxRateLimitKeys: 8, maxTurnstileReplayKeys: 4 });
+  for (let i = 0; i < 10; i += 1) capSvc.createLocalChallenge("slider", `198.51.100.${i + 1}`, "login", "slider", t0);
+  assert.ok(capSvc.stateSizesForTest().challenges <= 4);
+  assert.ok(capSvc.stateSizesForTest().refreshTimestamps <= 8);
+  assert.equal(capSvc.hasActivePruneTimerForTest(), true);
+  capSvc.pruneExpired(t0 + 60 * 60_000);
+  assert.equal(capSvc.hasActivePruneTimerForTest(), false, "empty AuthCaptchaService must stop lazy prune timer");
+
+  authCaptcha.recordLoginFailure("198.51.100.1", hugeUser, t0);
+  assert.equal(authCaptcha.hasActivePruneTimerForTest(), true);
+  await closeDatabase();
+  assert.equal(authCaptcha.stateSizesForTest().loginFailures, 0, "DB close hook must clear authCaptcha state");
+  assert.equal(authCaptcha.hasActivePruneTimerForTest(), false);
+
+  // 2. agentAuthChallenge lazy timer & future-timestamp cleanupAt anti-wedge guard.
+  resetAgentAuthChallengesForTests();
+  assert.equal(getAgentAuthChallengeStats().sweepTimerActive, false);
+  const futureT = 500_000_000;
+  const chFuture = issueAgentAuthChallenge(futureT);
+  assert.equal(consumeAgentAuthChallenge(chFuture, futureT), true);
+  assert.equal(getAgentAuthChallengeStats().sweepTimerActive, true);
+  const chEarly = issueAgentAuthChallenge(10_000);
+  assert.equal(consumeAgentAuthChallenge(chEarly, 10_000), true);
+  // Advancing past VALIDITY_MS + CLEANUP_INTERVAL_MS from 10_000 must still prune chEarly even though futureT was seen earlier!
+  const chLater = issueAgentAuthChallenge(700_000);
+  assert.equal(consumeAgentAuthChallenge(chLater, 700_000), true);
+  assert.equal(getAgentAuthChallengeStats().consumed, 2, "future timestamp must not wedge monotonic challenge cleanup");
+  resetAgentAuthChallengesForTests();
+  assert.equal(getAgentAuthChallengeStats().sweepTimerActive, false);
+
+  // 3. agentAuth oversized credential fast rejection before any DB scan.
+  await assert.rejects(
+    () => resolveAgentTokenFromAuthorization({ method: "POST", path: "/api/sync", headers: { authorization: `Bearer ${"x".repeat(300)}` } } as any),
+    /Invalid Agent auth proof/,
+  );
+  const hugeSigned = await resolveAgentTokenFromAuthorization({ method: "POST", path: "/api/sync", headers: { authorization: `Bearer v2.${"a".repeat(600)}` } } as any);
+  assert.equal(hugeSigned, null);
+
+  // 4. AgentHeartbeatGate waiting queue hard cap & expired waiter pruning.
+  let gateNow = 100_000;
+  const hbGate = new AgentHeartbeatGate(5_000, () => gateNow, 1, 10_000, 3);
+  const rel1 = hbGate.tryAcquire(1);
+  assert.ok(rel1);
+  for (let id = 2; id <= 10; id += 1) assert.equal(hbGate.tryAcquire(id), null);
+  assert.equal(hbGate.waitingSize(), 3, "waiting queue must stay strictly capped at maxWaiting");
+  gateNow += 15_000;
+  assert.equal(hbGate.tryAcquire(99), null);
+  assert.equal(hbGate.waitingSize(), 1, "expired waiters must be pruned cleanly when full");
+  rel1!();
+
+  // 5. AgentProbeCounterReportGate inline TTL expiry, idempotent commit, and DB close cleanup.
+  const pcGate = new AgentProbeCounterReportGate(16, 1_000);
+  const rowA = { hostId: 1, kind: "rule" as const, refId: 10, probeKey: "k".repeat(300), epoch: "ep-1", totalCount: 5, totalSuccesses: 5, batchCount: 5, batchSuccesses: 5 };
+  const p1 = pcGate.plan([rowA], false, 10_000);
+  assert.equal(p1.rows.length, 1);
+  p1.commit();
+  p1.commit();
+  assert.equal(pcGate.size(), 1);
+  // Within TTL: same count suppressed.
+  assert.equal(pcGate.plan([rowA], false, 10_500).rows.length, 0);
+  // Past TTL (even before 60s periodic prune): inline expiry must NOT resurrect expired entry!
+  assert.equal(pcGate.plan([rowA], false, 12_000).rows.length, 1);
+  agentProbeCounterReportGate.plan([rowA], false, 10_000).commit();
+  assert.ok(agentProbeCounterReportGate.size() >= 1);
+  await closeDatabase();
+  assert.equal(agentProbeCounterReportGate.size(), 0, "DB close hook must clear agentProbeCounterReportGate");
+
+  // 6. AgentUpgradeRolloutManager: concurrent startRollout dedup, persistent wave error halt (no infinite loop), per-host error isolation, and DB close cleanup.
+  {
+    const mgr = new AgentUpgradeRolloutManager();
+    let accelRelease!: () => void;
+    let accelCalls = 0;
+    const timers: Array<{ cb: () => void; cleared: boolean }> = [];
+    const setTimer = ((cb: () => void) => { const h = { cb, cleared: false }; timers.push(h); return h as any; }) as typeof setTimeout;
+    const clearTimer = ((h: any) => { if (h) h.cleared = true; }) as typeof clearTimeout;
+    const baseHosts = [1, 2, 3].map((id) => ({ id, name: `n-${id}`, isOnline: true, agentVersion: "0.0.7", agentUpgradeRequested: false }));
+    const planned = planAgentUpgradeWaves(baseHosts, 1_000, 2, 1_000);
+
+    // Concurrent startRollout calls overlapping on the same hosts must NOT stack two active rollouts.
+    const r1Promise = mgr.startRollout({
+      planned, targetVersion: "0.0.8", releaseVersion: "0.0.8",
+      deps: {
+        getHostById: async (id) => ({ ...baseHosts[id - 1], agentVersion: "0.0.8" }),
+        requestHostAgentUpgrade: async () => undefined,
+        clearHostAgentUpgradeRequest: async () => undefined,
+        pushAgentUpgrade: () => true,
+        readGithubAccelerator: () => new Promise((res) => { accelCalls += 1; accelRelease = () => res({ enabled: false, url: "" }); }),
+        setTimer, clearTimer, pollIntervalMs: 100, canaryTimeoutMs: 1_000, waveIntervalMs: 100,
+      },
+    });
+    await new Promise((r) => setImmediate(r));
+    assert.equal(accelCalls, 1);
+    await mgr.startRollout({
+      planned, targetVersion: "0.0.9", releaseVersion: "0.0.9",
+      deps: {
+        getHostById: async (id) => ({ ...baseHosts[id - 1], agentVersion: "0.0.9" }),
+        requestHostAgentUpgrade: async () => undefined,
+        clearHostAgentUpgradeRequest: async () => undefined,
+        pushAgentUpgrade: () => true,
+        readGithubAccelerator: async () => ({ enabled: false, url: "" }),
+        setTimer, clearTimer, pollIntervalMs: 100, canaryTimeoutMs: 1_000, waveIntervalMs: 100,
+      },
+    });
+    accelRelease();
+    await r1Promise;
+    assert.equal(mgr.activeCount(), 1, "concurrent overlapping startRollout calls must leave at most 1 active rollout");
+    mgr.clearAll();
+
+    // Persistent readGithubAccelerator failure during dispatching-waves must halt after 5 consecutive errors instead of spinning forever.
+    const errTimers: Array<{ cb: () => void; cleared: boolean }> = [];
+    const haltedCleared: number[] = [];
+    let readCount = 0;
+    await mgr.startRollout({
+      planned, targetVersion: "0.0.8", releaseVersion: "0.0.8",
+      deps: {
+        getHostById: async (id) => ({ id, name: `n-${id}`, isOnline: true, agentVersion: id === 1 ? "0.0.8" : "0.0.7", agentUpgradeRequested: false }),
+        requestHostAgentUpgrade: async () => undefined,
+        clearHostAgentUpgradeRequest: async (id) => { haltedCleared.push(id); },
+        pushAgentUpgrade: () => true,
+        readGithubAccelerator: async () => { readCount += 1; if (readCount > 1) throw new Error("db-down"); return { enabled: false, url: "" }; },
+        setTimer: ((cb: () => void) => { const h = { cb, cleared: false }; errTimers.push(h); return h as any; }) as typeof setTimeout,
+        clearTimer: ((h: any) => { if (h) h.cleared = true; }) as typeof clearTimeout,
+        pollIntervalMs: 100, canaryTimeoutMs: 60_000, waveIntervalMs: 100,
+      },
+    });
+    for (let step = 0; step < 10; step += 1) {
+      const next = errTimers.find((t) => !t.cleared);
+      if (!next) break;
+      next.cleared = true;
+      next.cb();
+      await new Promise((r) => setImmediate(r));
+      await new Promise((r) => setImmediate(r));
+    }
+    assert.equal(mgr.activeCount(), 0, "persistent wave dispatch errors must halt rollout instead of looping infinitely");
+    assert.ok(haltedCleared.includes(2) && haltedCleared.includes(3), "halted wave hosts must have upgrade flags cleared");
+
+    // Per-host error inside a wave must not abort the remaining healthy host in that wave.
+    const waveTimers: Array<{ cb: () => void; cleared: boolean }> = [];
+    const pushedWave: number[] = [];
+    await mgr.startRollout({
+      planned, targetVersion: "0.0.8", releaseVersion: "0.0.8",
+      deps: {
+        getHostById: async (id) => ({ id, name: `n-${id}`, isOnline: true, agentVersion: id === 1 ? "0.0.8" : "0.0.7", agentUpgradeRequested: false }),
+        requestHostAgentUpgrade: async (id) => { if (id === 2) throw new Error("host-2-db-err"); },
+        clearHostAgentUpgradeRequest: async () => undefined,
+        pushAgentUpgrade: (id) => { pushedWave.push(id); return true; },
+        readGithubAccelerator: async () => ({ enabled: false, url: "" }),
+        setTimer: ((cb: () => void) => { const h = { cb, cleared: false }; waveTimers.push(h); return h as any; }) as typeof setTimeout,
+        clearTimer: ((h: any) => { if (h) h.cleared = true; }) as typeof clearTimeout,
+        pollIntervalMs: 100, canaryTimeoutMs: 60_000, waveIntervalMs: 100,
+      },
+    });
+    const wNext = waveTimers.find((t) => !t.cleared)!;
+    wNext.cleared = true; wNext.cb();
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+    assert.ok(pushedWave.includes(3), "failure on host 2 must not drop healthy host 3 in the same wave");
+
+    // Global agentUpgradeRolloutManager clears active rollouts on DB close.
+    await agentUpgradeRolloutManager.startRollout({
+      planned, targetVersion: "0.0.8", releaseVersion: "0.0.8",
+      deps: {
+        getHostById: async (id) => baseHosts[id - 1],
+        requestHostAgentUpgrade: async () => undefined,
+        clearHostAgentUpgradeRequest: async () => undefined,
+        pushAgentUpgrade: () => true,
+        readGithubAccelerator: async () => ({ enabled: false, url: "" }),
+        pollIntervalMs: 60_000, canaryTimeoutMs: 120_000, waveIntervalMs: 60_000,
+      },
+    });
+    assert.equal(agentUpgradeRolloutManager.activeCount(), 1);
+    await closeDatabase();
+    assert.equal(agentUpgradeRolloutManager.activeCount(), 0, "DB close hook must clear active upgrade rollouts");
+  }
+
+  // 7. startPanelUrlRollout concurrent invocation: slower older call must NOT clobber newer rollout.
+  clearPanelUrlRollout();
+  const pushedTargets: string[] = [];
+  let releaseFirst!: (hosts: any[]) => void;
+  try {
+    const slowFirst = startPanelUrlRollout({
+      targetPanelUrl: "https://stale.example.com",
+      loadHosts: () => new Promise((res) => { releaseFirst = res; }),
+      timeoutMs: 30_000,
+      pushPanelUrl: (_hid, p) => { pushedTargets.push(p.targetPanelUrl); return true; },
+      pushRefresh: () => true,
+      log: () => {},
+    });
+    await new Promise((r) => setImmediate(r));
+    const fastSecond = await startPanelUrlRollout({
+      targetPanelUrl: "https://fresh.example.com",
+      hosts: [{ id: 1, name: "H1", isOnline: true }],
+      timeoutMs: 30_000,
+      pushPanelUrl: (_hid, p) => { pushedTargets.push(p.targetPanelUrl); return true; },
+      pushRefresh: () => true,
+      log: () => {},
+    });
+    assert.equal(fastSecond.targetPanelUrl, "https://fresh.example.com");
+    releaseFirst([{ id: 1, name: "H1", isOnline: true }]);
+    await slowFirst;
+    assert.equal(getPanelUrlRolloutStatus().targetPanelUrl, "https://fresh.example.com", "slower stale startPanelUrlRollout must not overwrite newer rollout");
+    assert.deepEqual(pushedTargets, ["https://fresh.example.com"], "slower stale startPanelUrlRollout must not push stale URL to agents");
+  } finally {
+    clearPanelUrlRollout();
+  }
+});
+
+test("safety: Wave 12 queryCache/summary clock-jump & bytes, keyedTaskLock exact depth, RuleTaskQueue/HostNetworkLive DB close, and retention guards", async () => {
+  // 1. queryCache: backward clock jump does not wedge nextPruneAt or retryAt; NaN/negative sizeOf never corrupts bytes.
+  let qcNow = 100_000;
+  const qc = createQueryCache({
+    maxEntries: 10, maxBytes: 1024, retryMs: 500, now: () => qcNow,
+    sizeOf: (v) => (v === "nan" ? Number.NaN : v === "neg" ? -50 : 20),
+  });
+  await qc.get("k-nan", { ttlMs: 100, staleMs: 100 }, async () => "nan");
+  await qc.get("k-neg", { ttlMs: 100, staleMs: 100 }, async () => "neg");
+  assert.ok(Number.isFinite(qc.bytes()) && qc.bytes() >= 0, "NaN/negative sizeOf must never corrupt bytes()");
+  // Trigger nextPruneAt at qcNow=100_000 (+1000 => 101_000), then jump clock backward to 10_000 and verify stale pruning still works.
+  qcNow = 100_500;
+  await qc.get("k-expire", { ttlMs: 100, staleMs: 100 }, async () => "ok");
+  qcNow = 50_000;
+  await qc.get("k-other", { ttlMs: 500, staleMs: 500 }, async () => "ok2");
+  // Set retryAt at 50_000, jump backward to 10_000, and verify stale retry is NOT wedged.
+  qcNow = 50_600;
+  let retryCalls = 0;
+  await qc.get("k-other", { ttlMs: 500, staleMs: 500 }, async () => { retryCalls += 1; throw new Error("boom"); });
+  await new Promise((r) => setImmediate(r));
+  qcNow = 10_000;
+  await qc.get("k-other", { ttlMs: 500, staleMs: 500 }, async () => { retryCalls += 1; return "recovered"; });
+  await new Promise((r) => setImmediate(r));
+  assert.ok(retryCalls >= 2, "backward clock jump must not wedge stale retryAt");
+  qc.clear();
+  assert.equal(qc.size(), 0);
+  assert.equal(qc.bytes(), 0);
+
+  // 2. backgroundSummaryCache & dashboardSummaryRefresh: backward clock jump recovery + clear() disarms timer cleanly.
+  let bgNow = 500_000;
+  let loads = 0;
+  const bg = createBackgroundSummaryCache({ now: () => bgNow, refreshMs: 10_000, idleMs: 60_000 });
+  await bg.get("1:stats", async () => ({ n: ++loads }));
+  // Jump clock backward 1 hour: nextWakeDelayMs must stay bounded (<= refreshMs) and refreshDue must still refresh!
+  bgNow = 100_000;
+  const delayAfterJump = bg.nextWakeDelayMs();
+  assert.ok(delayAfterJump !== null && delayAfterJump <= 10_000, `backward clock jump must not inflate nextWakeDelayMs (got ${delayAfterJump})`);
+  const res = await bg.refreshDue(50);
+  assert.equal(res.refreshed, 1, "backward clock jump must not wedge backgroundSummaryCache refreshDue");
+  bg.clear();
+  assert.equal(bg.nextWakeDelayMs(), null, "clear() must reset completed/failed counters so nextWakeDelayMs returns null");
+
+  const stopRefresh = startDashboardSummaryRefresh();
+  try {
+    dashboardSummaries.clear(); operationsSummaries.clear();
+    await dashboardSummaries.get("99:test", async () => ({ ok: true }));
+    assert.equal(isDashboardSummaryRefreshTimerArmed(), true);
+    await closeDatabase();
+    assert.equal(isDashboardSummaryRefreshTimerArmed(), false, "DB close must disarm dashboardSummaryRefresh timer");
+  } finally {
+    stopRefresh();
+  }
+
+  // 3. keyedTaskLock: exact live depth across continuous overlapping waves & clean map removal.
+  const lockKey = "wave12-depth-key";
+  let maxObservedDepth = 0;
+  let prevDone: Promise<void> = Promise.resolve();
+  for (let i = 0; i < 10; i += 1) {
+    let releaseStep!: () => void;
+    const stepReady = new Promise<void>((r) => { releaseStep = r; });
+    const cur = withKeyedTaskLock(lockKey, async () => {
+      maxObservedDepth = Math.max(maxObservedDepth, keyedTaskDepth(lockKey));
+      releaseStep();
+      await new Promise((r) => setImmediate(r));
+    });
+    await prevDone;
+    await stepReady;
+    prevDone = cur;
+  }
+  await prevDone;
+  assert.ok(maxObservedDepth <= 2, `overlapping sequential tasks must keep exact live depth <= 2 (got ${maxObservedDepth})`);
+  assert.equal(keyedTaskDepth(lockKey), 0);
+  assert.equal(keyedTaskMapSize(), 0);
+  await withKeyedTaskLock("k".repeat(1000), async () => "ok");
+  assert.equal(keyedTaskMapSize(), 0);
+
+  // 4. RuleTaskQueue: clear() mid-drain never throws & stops lazy prune timer; DB close clears queuedRuleTasks.
+  let releaseAction!: () => void;
+  let startedAction!: () => void;
+  const actionStarted = new Promise<void>((r) => { startedAction = r; });
+  const rtq = new RuleTaskQueue(async () => {
+    startedAction();
+    await new Promise<void>((r) => { releaseAction = r; });
+    return { id: 1 };
+  });
+  const actor = { userId: 1, sid: null, kind: "browser" as const, dev: false, requestId: "req-w12" };
+  rtq.enqueue(actor, {
+    requestId: "req-w12", title: "W12",
+    actions: [
+      { operation: "delete", input: { id: 1 } } as any,
+      { operation: "delete", input: { id: 2 } } as any,
+    ],
+  });
+  assert.equal(rtq.hasPruneTimer(), true);
+  await actionStarted;
+  rtq.clear();
+  releaseAction();
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(rtq.size(), 0);
+  assert.equal(rtq.hasPruneTimer(), false);
+
+  queuedRuleTasks.clear();
+  await closeDatabase();
+  assert.equal(queuedRuleTasks.size(), 0);
+
+  // 5. HostNetworkLive: maxHosts cap, expired eviction, backward clock guard, and DB close hook.
+  let netNow = 500_000;
+  const live = new HostNetworkLive(() => netNow, 3);
+  for (let h = 1; h <= 5; h += 1) live.record(h, { networkIn: 100 * h, networkOut: 50 * h, uptime: 1000 }, "b".repeat(300));
+  assert.equal(live.size(), 3, "HostNetworkLive must enforce maxHosts cap");
+  netNow = 10_000;
+  assert.equal(live.snapshots(5), null, "HostNetworkLive must discard future-skewed sample on backward clock jump");
+  hostNetworkLive.record(777, { networkIn: 10, networkOut: 20, uptime: 100 }, "boot-1");
+  assert.ok(hostNetworkLive.size() >= 1);
+  await closeDatabase();
+  assert.equal(hostNetworkLive.size(), 0, "DB close hook must clear hostNetworkLive");
+
+  // 6. deleteExpiredHistoryRows: non-finite cutoff safely no-ops without executing SQL.
+  assert.equal(await deleteExpiredHistoryRows("traffic_logs", "recordedAt", Number.NaN), 0);
+  assert.equal(await deleteExpiredHistoryRows("traffic_logs", "recordedAt", Number.POSITIVE_INFINITY), 0);
+});
+
+test("safety: Wave 13 hop/latency state bounds, monotonic/lazy timers, DB close hooks, iperf3 queue/output caps, and SSE lazy maintenance timer", async () => {
+  await closeDatabase();
+
+  // 1. hopTestState: per-batch cap, lazy sweep timer start/stop on completion & DB close.
+  const b1 = createHopTestBatch("w13", 42);
+  assert.equal(getHopTestStateStats().sweepTimerActive, true);
+  for (let i = 1; i <= 600; i += 1) registerHopTest(b1, i);
+  assert.equal(getHopTestStateStats().tests, 512, "hopTestState must cap tests per batch at 512");
+  await closeDatabase();
+  assert.equal(getHopTestStateStats().batches, 0);
+  assert.equal(getHopTestStateStats().tests, 0);
+  assert.equal(getHopTestStateStats().sweepTimerActive, false);
+
+  const b2 = createHopTestBatch("w13", 43);
+  registerHopTest(b2, 9001);
+  const agg = recordHopTestResult(9001, { success: true, latencyMs: 12, message: null, hopLabel: "A -> B" }, { successPrefix: "OK", failurePrefix: "FAIL" });
+  assert.ok(agg?.success);
+  assert.equal(getHopTestStateStats().sweepTimerActive, false, "completing last hop batch must stop lazy sweep timer");
+
+  // 2. Multi-entry / forwardGroup / tunnel auto-latency states: hopCount bounds, lazy timers, and DB close cleanup.
+  assert.equal(recordForwardGroupAutoHopLatency({ groupId: 1.5, hopIndex: 0, hopCount: 2, latencyMs: 10, isTimeout: false }), null);
+  assert.equal(recordForwardGroupAutoHopLatency({ groupId: 1, hopIndex: 0, hopCount: 500, latencyMs: 10, isTimeout: false }), null);
+  recordForwardGroupAutoHopLatency({ groupId: 10, hopIndex: 0, hopCount: 2, latencyMs: 15, isTimeout: false });
+  assert.equal(getForwardGroupAutoLatencyStats().groups, 1);
+  assert.equal(getForwardGroupAutoLatencyStats().sweepTimerActive, true);
+
+  assert.equal(recordTunnelAutoHopLatency({ tunnelId: 1, hopIndex: 0, hopCount: 500, latencyMs: 10, isTimeout: false }), null);
+  recordTunnelAutoHopLatency({ tunnelId: 20, hopIndex: 0, hopCount: 2, latencyMs: 18, isTimeout: false, pathKey: "p".repeat(500) });
+  assert.equal(getTunnelAutoLatencyStats().paths, 1);
+  assert.equal(getTunnelAutoLatencyStats().sweepTimerActive, true);
+
+  assert.equal(recordTunnelMultiEntryLatency({ tunnelId: 30, sourceHostId: 1, expectedEntryHostIds: [1, 2], hopIndex: 0, hopCount: 500, latencyMs: 12, isTimeout: false }), null);
+  recordTunnelMultiEntryLatency({ tunnelId: 30, sourceHostId: 1, expectedEntryHostIds: [1, 2], hopIndex: 0, hopCount: 2, latencyMs: 12, isTimeout: false, pathKey: "q".repeat(500) });
+  assert.equal(getTunnelMultiEntryLatencyStats().states, 1);
+  assert.equal(getTunnelMultiEntryLatencyStats().sweepTimerActive, true);
+
+  await closeDatabase();
+  assert.equal(getForwardGroupAutoLatencyStats().groups, 0);
+  assert.equal(getForwardGroupAutoLatencyStats().sweepTimerActive, false);
+  assert.equal(getTunnelAutoLatencyStats().paths, 0);
+  assert.equal(getTunnelAutoLatencyStats().sweepTimerActive, false);
+  assert.equal(getTunnelMultiEntryLatencyStats().states, 0);
+  assert.equal(getTunnelMultiEntryLatencyStats().sweepTimerActive, false);
+
+  // 3. iperf3AgentTasks: timeout removes queued task, completion caps output & clears queue, prune stops sweep timer.
+  const { task: ipTimeoutTask } = enqueueIperf3AgentTask(9101, { op: "start", port: 5201 }, 50);
+  assert.equal(getIperf3CacheStats().sweepTimerActive, true);
+  assert.equal(hasQueuedIperf3AgentTasks(9101), true);
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(getIperf3Status(9101).state, "error");
+  assert.equal(hasQueuedIperf3AgentTasks(9101), false, "timed-out iperf3 task must be removed from pending host queue");
+
+  const { task: ipDoneTask } = enqueueIperf3AgentTask(9102, { op: "start", port: 5202 }, 10_000);
+  assert.equal(completeIperf3AgentTask(9102, { taskId: ipDoneTask.taskId, op: "start", port: 5202, status: "stopped", output: "Z".repeat(300_000) }), true);
+  assert.equal(hasQueuedIperf3AgentTasks(9102), false, "completed iperf3 task must be removed from pending host queue");
+  assert.ok(getIperf3Status(9102).output.length <= 256 * 1024, "iperf3 output must be capped at 256 KiB");
+  assert.ok(ipTimeoutTask.taskId !== ipDoneTask.taskId);
+  assert.equal(pruneIperf3AgentTaskStates(performance.now() + 31 * 60_000), 2);
+  assert.equal(getIperf3CacheStats().states, 0);
+  assert.equal(getIperf3CacheStats().sweepTimerActive, false);
+
+  // 4. agentEvents lazy maintenance timer & linkSpeedTasks capability-delete timer stop.
+  closeAllAgentEventClients();
+  clearAllAgentUninstallTombstones();
+  assert.equal(isAgentEventMaintenanceTimerActive(), false);
+  requestHostTcping(9201, 60_000);
+  assert.equal(isAgentEventMaintenanceTimerActive(), true);
+  clearHostTcpingRequest(9201);
+  assert.equal(isAgentEventMaintenanceTimerActive(), false, "emptying all agentEvents maps must stop lazy maintenance timer");
+
+  recordLinkSpeedCapability(9202, true);
+  assert.equal(getLinkSpeedCacheStats().sweepTimerActive, true);
+  recordLinkSpeedCapability(9202, false);
+  assert.equal(getLinkSpeedCacheStats().sweepTimerActive, false, "deleting last linkSpeed capability must stop lazy sweep timer");
+});
+
+test("safety: Wave 14 reservation DB-close/quota guards, stoppable scheduler, IPv6 DNS stickiness, bounded hostGeo, and requestWorkPool shutdown", async () => {
+  await closeDatabase();
+
+  // 1. portReservations: DB close hook clears in-memory host port reservations and makes stale release a safe no-op.
+  const portRes = tryReserveHostPort(9401, 40401, "tcp");
+  assert.ok(portRes);
+  assert.deepEqual(reservedHostPorts(9401, "tcp"), [40401]);
+  await closeDatabase();
+  assert.deepEqual(reservedHostPorts(9401, "tcp"), [], "closeDatabase must clear in-memory port reservations");
+  const postClosePortRes = tryReserveHostPort(9401, 40401, "tcp");
+  assert.ok(postClosePortRes);
+  portRes.release();
+  assert.deepEqual(reservedHostPorts(9401, "tcp"), [40401], "stale pre-close port release must not release post-close reservation");
+  postClosePortRes.release();
+  assert.deepEqual(reservedHostPorts(9401, "tcp"), []);
+
+  // 2. ruleQuotaReservations: invalid userId rejected, non-finite count fails closed, DB close clears & fences stale release.
+  const invalidRes = await reserveRuleCreateQuota({ userId: 0, maxRules: 5, maxPorts: 5, getRuleCount: async () => 0, getPortCount: async () => 0 });
+  assert.equal(getPendingRuleQuotaReservationCount(), 0);
+  await invalidRes.release();
+  await assert.rejects(
+    () => reserveRuleCreateQuota({ userId: 9402, maxRules: 5, maxPorts: 0, getRuleCount: async () => Number.NaN, getPortCount: async () => 0 }),
+    /无法校验规则配额/,
+    "non-finite rule count must fail closed",
+  );
+  await assert.rejects(
+    () => reserveRuleCreateQuota({ userId: 9402, maxRules: 0, maxPorts: 5, getRuleCount: async () => 0, getPortCount: async () => Number.POSITIVE_INFINITY }),
+    /无法校验规则配额/,
+    "non-finite port count must fail closed",
+  );
+  const preCloseQuota = await reserveRuleCreateQuota({ userId: 9402, maxRules: 1, maxPorts: 1, getRuleCount: async () => 0, getPortCount: async () => 0 });
+  assert.equal(getPendingRuleQuotaReservationCount(), 1);
+  await closeDatabase();
+  assert.equal(getPendingRuleQuotaReservationCount(), 0, "closeDatabase must clear pending rule quota reservations");
+  const postCloseQuota = await reserveRuleCreateQuota({ userId: 9402, maxRules: 1, maxPorts: 1, getRuleCount: async () => 0, getPortCount: async () => 0 });
+  assert.equal(getPendingRuleQuotaReservationCount(), 1);
+  await preCloseQuota.release();
+  assert.equal(getPendingRuleQuotaReservationCount(), 1, "stale pre-close quota release must not decrement post-close reservation");
+  await postCloseQuota.release();
+  assert.equal(getPendingRuleQuotaReservationCount(), 0);
+
+  // 3. scheduler & backgroundServices: idempotent start/stop and bounded midnight delay.
+  stopBackgroundServices();
+  stopScheduler();
+  assert.equal(isSchedulerRunning(), false);
+  const midnightDelay = computeNextMidnightDelayMs(Date.UTC(2026, 5, 1, 15, 59, 59, 500));
+  assert.ok(midnightDelay >= 1_000 && midnightDelay <= 86_460_000, `unexpected midnight delay: ${midnightDelay}`);
+  const nanDelay = computeNextMidnightDelayMs(Number.NaN);
+  assert.ok(nanDelay >= 1_000 && nanDelay <= 86_460_000);
+  const stop1 = startScheduler();
+  const stop2 = startScheduler();
+  assert.equal(stop1, stop2, "startScheduler must be idempotent while running");
+  assert.equal(isSchedulerRunning(), true);
+  stop1();
+  stop1();
+  assert.equal(isSchedulerRunning(), false);
+  startBackgroundServices();
+  stopBackgroundServices();
+  assert.equal(isSchedulerRunning(), false);
+
+  // 4. dnsTargetResolution: sticky IPv6 across case/brackets and multi-dot hostnames.
+  assert.equal(
+    selectResolvedTargetIp("CDN.Example.COM..", ["2001:db8::2", "[2001:db8::1]"], { raw: "cdn.example.com.", ip: "[2001:DB8::1]" }),
+    "2001:DB8::1",
+    "IPv6 target selection must stay sticky across case, brackets, and trailing dots",
+  );
+  assert.equal(
+    selectResolvedTargetIp("cdn.example.com", ["[2001:db8::9]"], { raw: "other.example.com", ip: "2001:db8::1" }),
+    "2001:db8::9",
+  );
+
+  // 5. hostGeo: oversized & private addresses never pollute cache; DB-backed cache hit clears on closeDatabase.
+  clearHostGeoCache();
+  assert.equal(await lookupAddressGeo("a".repeat(254)), null);
+  assert.equal(await lookupAddressGeo("127.0.0.1"), null);
+  assert.equal(getHostGeoCacheStats().entries, 0, "oversized and private addresses must not pollute hostGeo cache");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "jf-w14-geo-"));
+  try {
+    await connectDatabase({ type: "sqlite", sqlite: { path: path.join(tmpDir, "geo.sqlite") } });
+    await ensureDatabaseSchema();
+    const nowSec = Math.floor(Date.now() / 1000);
+    await executeRaw(
+      `INSERT INTO "ip_geo_cache" ("address", "resolvedAddress", "geoCountryCode", "geoCountryName", "geoRegion", "geoEmoji", "geoLatitudeMicro", "geoLongitudeMicro", "provider", "fetchedAt", "expiresAt") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ["1.1.1.1", "1.1.1.1", "AU", "Australia", "NSW", "🇦🇺", -33868800, 151209300, "test", nowSec, nowSec + 86_400],
+    );
+    const geo = await lookupAddressGeo("1.1.1.1");
+    assert.equal(geo?.geoCountryCode, "AU");
+    assert.equal(getHostGeoCacheStats().entries, 1);
+    assert.equal(cachedAddressCountry("[1.1.1.1]"), "AU");
+    await closeDatabase();
+    assert.equal(getHostGeoCacheStats().entries, 0, "closeDatabase must clear hostGeo memory cache");
+    assert.equal(cachedAddressCountry("1.1.1.1"), null);
+  } finally {
+    await closeDatabase();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  // 6. requestWorkPool: clamped concurrency, clear() cancels queued waiters, close() drains active work cleanly.
+  const pool = createRequestWorkPool({ concurrency: 0, maxQueued: 4, queueTimeoutMs: 10_000 });
+  let releaseFirst!: () => void;
+  const firstDone = pool.run(() => new Promise<string>((resolve) => { releaseFirst = () => resolve("first-ok"); }));
+  const queuedDuringClear = pool.run(async () => "never");
+  assert.deepEqual(pool.stats(), { active: 1, queued: 1, closed: false });
+  pool.clear();
+  assert.deepEqual(pool.stats(), { active: 1, queued: 0, closed: false });
+  await assert.rejects(() => queuedDuringClear, (err: any) => err?.code === "SERVICE_UNAVAILABLE");
+
+  const queuedDuringClose = pool.run(async () => "never-2");
+  let drained = false;
+  const closePromise = pool.close().then(() => { drained = true; });
+  assert.equal(pool.stats().closed, true);
+  assert.equal(pool.stats().queued, 0);
+  await assert.rejects(() => queuedDuringClose, (err: any) => err?.code === "SERVICE_UNAVAILABLE");
+  await assert.rejects(() => pool.run(async () => "after-close"), (err: any) => err?.code === "SERVICE_UNAVAILABLE");
+  await Promise.resolve();
+  assert.equal(drained, false, "close() must wait until active in-flight work finishes");
+  releaseFirst();
+  assert.equal(await firstDone, "first-ok");
+  await closePromise;
+  assert.equal(drained, true);
+  assert.deepEqual(pool.stats(), { active: 0, queued: 0, closed: true });
+});
+
+test("safety: Wave 15 forwardGroupHealthRecheck bounds/DB-close/clock-jump, agentRuntimeRecovery, dockerSelfUpgrade, databaseHealthMonitor, and trafficIngestPipeline cache", async () => {
+  await closeDatabase();
+
+  // 1. forwardGroupHealthRecheck: clock-jump guard, bounded maps, clear() fences in-flight failures, DB close hook clears runtime rechecks.
+  assert.equal(isActivityFreshAt(100_000, 30_000, 110_000), true);
+  assert.equal(isActivityFreshAt(250_000, 30_000, 110_000), false, "far-future lastSeen after backward clock jump must not stay fresh forever");
+
+  let rejectEval!: (e: Error) => void;
+  const evalQueue = new ForwardGroupEvaluationQueue(
+    () => new Promise<void>((_, reject) => { rejectEval = reject; }),
+    { debounceMs: 0, retryBaseMs: 50, retryMaxMs: 200, maxGroups: 3 },
+  );
+  evalQueue.enqueue([1, 2, 3, 4, 5]);
+  assert.equal(evalQueue.stats().pending, 3, "ForwardGroupEvaluationQueue must bound pending groups to maxGroups");
+  await new Promise((r) => setTimeout(r, 15));
+  evalQueue.clear();
+  rejectEval(new Error("transient eval error"));
+  await new Promise((r) => setTimeout(r, 15));
+  assert.deepEqual(evalQueue.stats(), { pending: 0, retryTimers: 0, consecutiveFailures: 0 }, "clear() during in-flight failure must suppress retry timers");
+
+  let clearedTimers = 0;
+  let lastDelay = -1;
+  const fakeHandles = new Set<object>();
+  const fakeSetTimer = ((_cb: () => void, ms: number) => {
+    lastDelay = ms;
+    const h = { unref() {} };
+    fakeHandles.add(h);
+    return h as unknown as ReturnType<typeof setTimeout>;
+  });
+  const fakeClearTimer = ((h: ReturnType<typeof setTimeout>) => {
+    if (fakeHandles.delete(h as unknown as object)) clearedTimers += 1;
+  });
+  const recheckSched = new ForwardGroupHealthRecheckScheduler(() => undefined, () => 1_000, fakeSetTimer, fakeClearTimer, () => undefined, 2);
+  recheckSched.replace(10, 1_000 + 9_000_000_000);
+  assert.equal(lastDelay, 2_147_483_647, "recheck timer delay must clamp to 32-bit signed max");
+  recheckSched.replace(11, 2_000);
+  recheckSched.replace(12, 3_000);
+  assert.equal(recheckSched.stats().pending, 2, "ForwardGroupHealthRecheckScheduler must bound pending entries and evict oldest timer");
+  assert.equal(clearedTimers, 1);
+  recheckSched.clear();
+  assert.equal(recheckSched.stats().pending, 0);
+  assert.equal(fakeHandles.size, 0);
+
+  // DB close hook clears repository singleton healthRechecks.
+  getForwardGroupFailoverRuntime().forwardGroupHealthRechecks.replace(9501, Date.now() + 60_000);
+  assert.ok(getForwardGroupFailoverRuntime().forwardGroupHealthRechecks.dueAt(9501) !== null);
+  await closeDatabase();
+  assert.equal(getForwardGroupFailoverRuntime().forwardGroupHealthRechecks.dueAt(9501), null, "closeDatabase must clear forwardGroupHealthRechecks");
+
+  // ForwardGroupHostSilenceScheduler: backward clock-jump acceptance, stale out-of-order rejection, host/deadline bounds & dispose fence.
+  let silenceNow = 100_000;
+  let silenceErrors = 0;
+  const silence = new ForwardGroupHostSilenceScheduler(
+    async () => [{ groupId: 1, timeoutMs: 10 }, { groupId: 2, timeoutMs: 20 }, { groupId: 3, timeoutMs: 30 }],
+    async () => { throw new Error("trigger failed"); },
+    { silenceMs: 1_000, retryMs: 500, maxHosts: 2, maxDeadlines: 2, now: () => silenceNow, setTimer: fakeSetTimer, clearTimer: fakeClearTimer, onError: () => { silenceErrors += 1; } },
+  );
+  assert.equal(silence.observe(1, 100_000), true);
+  assert.equal(silence.observe(1, 99_000), false, "normal stale out-of-order observation must be rejected");
+  silenceNow = 10_000; // simulate 90s backward wall-clock jump (cur.seenAt=100_000 > now+60_000=70_000)
+  assert.equal(silence.observe(1, 10_000), true, "fresh observation after backward clock jump must be accepted");
+  assert.equal(silence.observe(2, 10_000), true);
+  assert.equal(silence.observe(3, 10_000), true);
+  assert.equal(silence.stats().hosts, 2, "ForwardGroupHostSilenceScheduler must cap hosts at maxHosts");
+  silence.dispose();
+  assert.deepEqual(silence.stats(), { hosts: 0, groupDeadlines: 0 });
+  assert.equal(silenceErrors, 0);
+  assert.equal(fakeHandles.size, 0);
+
+  // 2. agentRuntimeRecovery: invalid hostId, failed first-run cleanup, maxStates cap, backward clock-jump guard, DB close hook.
+  let recNow = 100_000;
+  const recCoord = new AgentRuntimeRecoveryCoordinator({ cooldownMs: 60_000, maxStates: 2, now: () => recNow });
+  assert.equal(await recCoord.run(1.5, {}, () => undefined), false);
+  assert.equal(recCoord.size(), 0);
+  await assert.rejects(() => recCoord.run(1, {}, () => { throw new Error("boom"); }), /boom/);
+  assert.equal(recCoord.size(), 0, "failed first recovery must not leak idle state");
+  assert.equal(await recCoord.run(1, {}, () => undefined), true);
+  assert.equal(await recCoord.run(1, {}, () => undefined), false, "within cooldown must coalesce");
+  recNow = 10_000; // backward wall-clock jump
+  assert.equal(await recCoord.run(1, {}, () => undefined), true, "backward clock jump must not block recovery");
+  assert.equal(await recCoord.run(2, {}, () => undefined), true);
+  assert.equal(await recCoord.run(3, {}, () => undefined), true);
+  assert.ok(recCoord.size() <= 2, "AgentRuntimeRecoveryCoordinator must cap states at maxStates");
+
+  assert.equal(await agentRuntimeRecoveryCoordinator.run(9502, { force: true }, () => undefined), true);
+  assert.ok(agentRuntimeRecoveryCoordinator.size() >= 1);
+  await closeDatabase();
+  assert.equal(agentRuntimeRecoveryCoordinator.size(), 0, "closeDatabase must clear singleton agentRuntimeRecoveryCoordinator");
+
+  // 3. dockerSelfUpgrade: fetchBufferWithStallTimeout bounds & unref'd timers + extractOciAppLayerTarGz entry count cap.
+  const okFetch = await fetchBufferWithStallTimeout("https://example.invalid/ok", {
+    maxTotalMs: 9_000_000_000,
+    maxBytes: 16,
+    fetchImpl: (async () => ({
+      status: 200,
+      statusText: "OK",
+      ok: true,
+      headers: new Headers(),
+      arrayBuffer: async () => Buffer.from("hello-world"),
+    })) as unknown as typeof fetch,
+  });
+  assert.equal(okFetch.body.toString("utf8"), "hello-world");
+  await assert.rejects(
+    () => fetchBufferWithStallTimeout("https://example.invalid/huge", {
+      maxBytes: 4,
+      fetchImpl: (async () => ({
+        status: 200,
+        statusText: "OK",
+        ok: true,
+        headers: new Headers(),
+        arrayBuffer: async () => Buffer.from("too-big-payload"),
+      })) as unknown as typeof fetch,
+    }),
+    /体积超限/,
+  );
+
+  // Tar bomb protection (>10,000 entries rejected).
+  const manyEntries = Array.from({ length: 10_002 }, (_, i) => ({ name: `other/f${i}`, content: "" }));
+  const bombGz = buildTarGz(manyEntries);
+  const bombDir = fs.mkdtempSync(path.join(os.tmpdir(), "jf-w15-tarbomb-"));
+  try {
+    assert.throws(() => extractOciAppLayerTarGz(bombGz, bombDir), /maximum entry count/);
+  } finally {
+    fs.rmSync(bombDir, { recursive: true, force: true });
+  }
+
+  // 4. databaseHealthMonitor: monotonic lastWarn across backward Date.now() jump, 32-bit interval clamp, and overlap suppression.
+  const warnings: string[] = [];
+  let probeCalls = 0;
+  let releaseProbe!: () => void;
+  databaseHealth.configure("sqlite");
+  databaseHealth.healthy();
+  const mon = startDatabaseHealthMonitor({
+    initialized: true,
+    intervalMs: 9_000_000_000,
+    failureThreshold: 5,
+    readConfig: () => ({ type: "sqlite", sqlite: { path: ":memory:" } } as any),
+    probe: async () => {
+      probeCalls += 1;
+      if (probeCalls === 1) await new Promise<void>((r) => { releaseProbe = r; });
+      const err: any = new Error("SQLITE_BUSY");
+      err.code = "SQLITE_BUSY";
+      throw err;
+    },
+    initialize: async () => ({ ready: true }),
+    onReady: () => undefined,
+    logger: { warn: (msg: string) => warnings.push(String(msg)) },
+  });
+  const origDateNow = Date.now;
+  try {
+    const p1 = mon.check();
+    const p2 = mon.check(); // overlaps p1 -> must be ignored
+    releaseProbe();
+    await Promise.all([p1, p2]);
+    assert.equal(probeCalls, 1, "overlapping databaseHealthMonitor.check() calls must not double-probe");
+    assert.equal(warnings.length, 1);
+    // Jump Date.now() backward by 1 hour: monotonic throttle must still suppress duplicate warn within 60s.
+    Date.now = () => origDateNow() - 3_600_000;
+    await mon.check();
+    assert.equal(warnings.length, 1, "monotonic warn throttle must ignore wall-clock jumps");
+  } finally {
+    Date.now = origDateNow;
+    mon.stop();
+    mon.stop();
+  }
+
+  // 5. trafficIngestPipeline: ruleContextCache strictly bounds negative entries (<=4096), preserves live entries, and clears on closeDatabase.
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "jf-w15-tip-"));
+  try {
+    await connectDatabase({ type: "sqlite", sqlite: { path: path.join(tmpDir, "tip.sqlite") } });
+    await ensureDatabaseSchema();
+    const now = nowDate();
+    const userId = await insertAndGetId("users", { username: "w15-tip", password: await hashPassword("Passw0rd!123"), role: "user", createdAt: now, updatedAt: now });
+    const hostId = await insertAndGetId("hosts", { name: "w15-host", ip: "198.51.100.55", agentToken: "w15-tok", userId, isOnline: true, createdAt: now, updatedAt: now });
+    const liveRuleId = await insertAndGetId("forward_rules", { name: "w15-rule", hostId, userId, forwardType: "gost", protocol: "tcp", sourcePort: 31501, targetIp: "198.51.100.99", targetPort: 443, isEnabled: true, createdAt: now, updatedAt: now });
+
+    const liveRes = await resolveTrafficRuleContextsCached([liveRuleId]);
+    assert.equal(liveRes.get(liveRuleId)?.rule.id, liveRuleId);
+    const missingIds = Array.from({ length: 4_500 }, (_, i) => 500_000 + i);
+    await resolveTrafficRuleContextsCached(missingIds);
+    const cacheStats = getTrafficRuleContextCacheStats();
+    assert.ok(cacheStats.negative <= 4_096, `negative ruleContextCache entries must be bounded <=4096 (got ${cacheStats.negative})`);
+    assert.ok(cacheStats.size <= 16_384, `total ruleContextCache entries must be bounded <=16384 (got ${cacheStats.size})`);
+    assert.equal(getCachedTrafficRuleContext(liveRuleId)?.rule.id, liveRuleId, "negative cache flood must not evict live cached rule context");
+
+    await closeDatabase();
+    assert.deepEqual(getTrafficRuleContextCacheStats(), { size: 0, negative: 0 }, "closeDatabase must clear ruleContextCache");
+  } finally {
+    await closeDatabase();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("safety: Wave 16 requestBodyParser clock-jump/reuse, logFileStore bounds/temp cleanup, panelLogger retention, systemRouter body cap, ssrf zone/length, and cookieSecret atomic replace", async () => {
+  // 1. requestBodyParser: backward clock jump unblocks large-body window & hoisted parsers work across JSON/agent/urlencoded requests.
+  let bodyNow = 200_000;
+  const app = express();
+  app.use(createBoundedBodyParser({ jsonLimitBytes: 2 * 1024 * 1024, largeBodyLimit: 1, globalLargeBodyLimit: 10, now: () => bodyNow }));
+  app.post("/api/echo", (req, res) => res.json({ ok: true, len: String((req.body as any)?.pad || "").length }));
+  app.post("/api/sync/raw", (req, res) => res.json({ rawLen: Buffer.isBuffer((req as any).rawBodyBuffer) ? (req as any).rawBodyBuffer.length : 0 }));
+  const { server, port } = await listenTemp(app);
+  try {
+    const bigPayload = JSON.stringify({ pad: "x".repeat(1024 * 1024 + 64) });
+    const r1 = await httpRequest(port, "/api/echo", { method: "POST", headers: { "content-type": "application/json", "content-length": String(Buffer.byteLength(bigPayload)) }, body: bigPayload });
+    assert.equal(r1.status, 200);
+    const r2 = await httpRequest(port, "/api/echo", { method: "POST", headers: { "content-type": "application/json", "transfer-encoding": "chunked" }, body: '{"pad":"x"}' });
+    assert.equal(r2.status, 429, "second large/chunked body within 60s window must be rate-limited");
+    bodyNow = 10_000; // simulate backward clock jump
+    const r3 = await httpRequest(port, "/api/echo", { method: "POST", headers: { "content-type": "application/json", "content-length": String(Buffer.byteLength(bigPayload)) }, body: bigPayload });
+    assert.equal(r3.status, 200, "backward clock jump must reset large-body rate window instead of sticking");
+    const rSync = await httpRequest(port, "/api/sync/raw", { method: "POST", headers: { "content-type": "application/json", "content-length": "12" }, body: '{"ping":123}' });
+    assert.equal(rSync.status, 200);
+    assert.equal(JSON.parse(rSync.body).rawLen, 12, "hoisted jsonParser verify hook must still populate rawBodyBuffer for agent bypass paths");
+  } finally {
+    await new Promise<void>((r) => server.close(() => r()));
+  }
+
+  // 2. logFileStore: bounded tracking sets/maps & clean prune temp-file lifecycle.
+  const logTmp = fs.mkdtempSync(path.join(os.tmpdir(), "jf-w16-log-"));
+  try {
+    const logFile = path.join(logTmp, "test.jsonl");
+    const nowIso = new Date().toISOString();
+    const oldIso = new Date(Date.now() - 10 * 86_400_000).toISOString();
+    appendJsonLog(logFile, { id: "old", level: "info", message: "stale", createdAt: oldIso });
+    appendJsonLog(logFile, { id: "new", level: "info", message: "fresh", createdAt: nowIso });
+    await flushJsonLogWrites(logFile);
+    await pruneJsonLogFile(logFile);
+    const remainingFiles = fs.readdirSync(logTmp);
+    assert.equal(remainingFiles.some((f) => f.endsWith(".tmp")), false, "pruneJsonLogFile must leave zero temp files behind");
+    const prunedText = fs.readFileSync(logFile, "utf8");
+    assert.ok(prunedText.includes("fresh") && !prunedText.includes("stale"));
+    const logStats = getLogFileStoreStats();
+    assert.ok(logStats.ensuredLogDirs <= 256 && logStats.pendingAppendDrops <= 256 && logStats.pendingAppendDropLoggedAt <= 256);
+  } finally {
+    fs.rmSync(logTmp, { recursive: true, force: true });
+  }
+
+  // 3. panelLogger: bounded next retention delay & clean stop.
+  const retDelay = computeNextPanelLogRetentionDelayMs(Number.NaN);
+  assert.ok(retDelay >= 1_000 && retDelay <= 86_460_000);
+  stopPanelLoggerRetention();
+  assert.equal(isPanelLoggerRetentionActive(), false);
+
+  // 4. systemRouter: readBoundedResponseText enforces header & stream size caps.
+  const smallResp = new Response("ok-body", { headers: { "content-length": "7" } });
+  assert.equal(await readBoundedResponseText(smallResp, 16), "ok-body");
+  const headerTooBig = new Response("x".repeat(32), { headers: { "content-length": "32" } });
+  await assert.rejects(() => readBoundedResponseText(headerTooBig, 16), /超过大小上限/);
+  const streamTooBig = new Response(new ReadableStream({
+    start(ctrl) {
+      ctrl.enqueue(new TextEncoder().encode("0123456789"));
+      ctrl.enqueue(new TextEncoder().encode("0123456789"));
+      ctrl.close();
+    },
+  }));
+  await assert.rejects(() => readBoundedResponseText(streamTooBig, 16), /超过大小上限/);
+
+  // 5. ssrf: rejects >253-char hostnames & IPv6 zone-ID literals immediately.
+  await assert.rejects(() => assertSafeOutboundHost(`${"a".repeat(250)}.com`, { purpose: "w16" }), /不允许访问受限地址/);
+  await assert.rejects(() => assertSafeOutboundHost("[fe80::1%eth0]", { purpose: "w16" }), /不允许访问受限地址/);
+
+  // 6. cookieSecret: atomically replaces weak file with 0o600 random secret and leaves no temp files.
+  const secTmp = fs.mkdtempSync(path.join(os.tmpdir(), "jf-w16-sec-"));
+  try {
+    const secPath = path.join(secTmp, "cookie.secret");
+    fs.writeFileSync(secPath, "change-me-weak\n", "utf8");
+    const warnings: string[] = [];
+    const secret = resolveCookieSecret("", [secPath], (m) => warnings.push(String(m)));
+    assert.ok(secret.length >= 64);
+    assert.equal(fs.readFileSync(secPath, "utf8").trim(), secret);
+    assert.equal(fs.readdirSync(secTmp).some((f) => f.includes(".tmp.")), false, "resolveCookieSecret must not leave temp files");
+    assert.equal(resolveCookieSecret("", [secPath], () => undefined), secret, "subsequent call must reuse persisted secret");
+  } finally {
+    fs.rmSync(secTmp, { recursive: true, force: true });
+  }
+});
+
+test("safety: Wave 17 router pagination & hopHostIds array input bounds", async () => {
+  const adminCaller = appRouter.createCaller({
+    req: { headers: {}, protocol: "http" } as any,
+    res: { clearCookie() {} } as any,
+    user: { id: 1, username: "admin", role: "admin" } as any,
+    authSession: null,
+    authFailureReason: null,
+  });
+  await assert.rejects(() => adminCaller.rules.listPage({ page: 100_001, pageSize: 12 }), /<=100000|too_big|100000/);
+  await assert.rejects(() => adminCaller.hosts.listPage({ page: 100_001, pageSize: 12 }), /<=100000|too_big|100000/);
+  await assert.rejects(() => adminCaller.tunnels.listPage({ page: 100_001, pageSize: 12 }), /<=100000|too_big|100000/);
+  await assert.rejects(() => adminCaller.forwardGroups.listPage({ page: 100_001, pageSize: 12 }), /<=100000|too_big|100000/);
+  await assert.rejects(
+    () => adminCaller.tunnels.create({ name: "oversized-hops", hopHostIds: Array.from({ length: 33 }, (_, i) => i + 1) }),
+    /<=32|too_big|32/,
+    "tunnels.create must reject hopHostIds arrays exceeding 32 entries at Zod boundary",
+  );
+});
+
+test("safety: Wave 18 users/auth/lookingGlass input bounds, invalid expiresAt rejection, and zone-ID rejection", async () => {
+  const adminCaller = appRouter.createCaller({
+    req: { headers: {}, protocol: "http" } as any,
+    res: { clearCookie() {} } as any,
+    user: { id: 1, username: "admin", role: "admin" } as any,
+    authSession: null,
+    authFailureReason: null,
+  });
+  await assert.rejects(() => adminCaller.users.listPage({ page: 100_001, pageSize: 12 }), /<=100000|too_big|100000/);
+  await assert.rejects(() => adminCaller.users.create({ username: "u18", password: "p".repeat(129) }), /<=128|too_big|128/);
+  await assert.rejects(() => adminCaller.users.updateTrafficSettings({ userId: 1, expiresAt: "not-a-valid-date" }), /到期时间格式无效/);
+  await assert.rejects(() => adminCaller.auth.login({ username: "admin", password: "x".repeat(1025) }), /<=1024|too_big|1024/);
+  await assert.rejects(() => adminCaller.auth.needsCaptcha({ username: "u".repeat(257) }), /<=256|too_big|256/);
+  await assert.rejects(() => adminCaller.lookingGlass.start({ method: "ping6", target: "[fe80::1%eth0]", hostId: 1 }), /不支持的字符/);
 });

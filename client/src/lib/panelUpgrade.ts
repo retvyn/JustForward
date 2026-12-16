@@ -17,16 +17,24 @@ export function readPanelUpgradeRefresh(storage: Pick<Storage, "getItem">): Pane
 
 export function startPanelUpgradeRefresh(deadline: number, options: { now: () => number; timers: Pick<Window, "setInterval" | "clearInterval" | "setTimeout" | "clearTimeout">; onCountdown: (seconds: number) => void; onRefresh: () => void }) {
   let stopped = false, interval: number | undefined, timeout: number | undefined;
-  const dispose = () => { stopped = true; if (interval !== undefined) options.timers.clearInterval(interval); if (timeout !== undefined) options.timers.clearTimeout(timeout); };
+  const dispose = () => {
+    stopped = true;
+    if (interval !== undefined) { options.timers.clearInterval(interval); interval = undefined; }
+    if (timeout !== undefined) { options.timers.clearTimeout(timeout); timeout = undefined; }
+  };
   const check = () => {
     if (stopped) return;
     const rem = Math.max(0, Math.ceil((deadline - options.now()) / 1000));
     options.onCountdown(rem);
     if (rem === 0) { dispose(); options.onRefresh(); }
   };
-  interval = options.timers.setInterval(check, 1000);
-  timeout = options.timers.setTimeout(check, Math.max(0, deadline - options.now()));
   check();
+  if (!stopped) {
+    interval = options.timers.setInterval(check, 1000);
+    const rawDelay = deadline - options.now();
+    const safeDelay = Number.isFinite(rawDelay) ? Math.min(2_147_483_647, Math.max(0, rawDelay)) : 0;
+    timeout = options.timers.setTimeout(check, safeDelay);
+  }
   return { check, dispose };
 }
 

@@ -154,18 +154,18 @@ function HostsContent() {
 
   const listInterval = visiblePollingInterval(statusFilter === "offline" ? "fast" : "slow", pageVisible), liveInterval = visiblePollingInterval("live", pageVisible);
   const serverCategory = statusFilter === "offline" ? ("offline" as const) : undefined;
-  const pageQ = trpc.hosts.listPage.useQuery({ search: searchQuery, category: serverCategory, page: pageReq.page, pageSize }, { enabled: statusFilter !== "online", refetchInterval: adaptivePollingInterval(listInterval), refetchOnWindowFocus: true, staleTime: 25_000, placeholderData: (p) => p });
-  const onlineQ = trpc.hosts.list.useQuery(undefined, { enabled: statusFilter === "online", refetchInterval: adaptivePollingInterval(listInterval), refetchOnWindowFocus: true, staleTime: 20_000 });
+  const pageQ = trpc.hosts.listPage.useQuery({ search: searchQuery, category: serverCategory, page: pageReq.page, pageSize }, { enabled: statusFilter !== "online", refetchInterval: adaptivePollingInterval(listInterval), refetchIntervalInBackground: false, refetchOnWindowFocus: true, staleTime: 25_000, placeholderData: (p) => p });
+  const onlineQ = trpc.hosts.list.useQuery(undefined, { enabled: statusFilter === "online", refetchInterval: adaptivePollingInterval(listInterval), refetchIntervalInBackground: false, refetchOnWindowFocus: true, staleTime: 20_000 });
   const { data: sysSettings } = trpc.system.getSettings.useQuery();
   const latestAgentVer = sysSettings?.agentVersion || "";
-  const { data: hostSummary } = trpc.hosts.summary.useQuery(undefined, { refetchInterval: adaptivePollingInterval(liveInterval), refetchOnWindowFocus: false });
+  const { data: hostSummary } = trpc.hosts.summary.useQuery(undefined, { refetchInterval: adaptivePollingInterval(liveInterval), refetchIntervalInBackground: false, refetchOnWindowFocus: false });
 
   const filteredOnline = useMemo(() => statusFilter === "online" ? ((onlineQ.data || []) as any[]).filter((h) => !!h.isOnline && matchesFilter(h, normSearch)) : [], [normSearch, onlineQ.data, statusFilter]);
   const rawHosts = useMemo<any[]>(() => statusFilter === "online" ? filteredOnline.slice((pageReq.page - 1) * pageSize, pageReq.page * pageSize) : ((pageQ.data?.items || []) as any[]), [filteredOnline, pageQ.data?.items, pageReq.page, pageSize, statusFilter]);
   const pagination = useServerPagination(rawHosts, statusFilter === "online" ? filteredOnline.length : Number(pageQ.data?.totalItems || 0), pageReq, { pageSize, isReady: statusFilter === "online" ? !onlineQ.isLoading : !pageQ.isLoading });
   const pageHostIds = useMemo(() => rawHosts.map((h: any) => Number(h.id)).filter((id) => Number.isInteger(id) && id > 0).sort((a, b) => a - b), [rawHosts]);
 
-  const { data: statusRows = [] } = trpc.hosts.statusSummary.useQuery({ hostIds: pageHostIds }, { enabled: !!liveInterval && pageHostIds.length > 0 && statusFilter !== "offline", refetchInterval: adaptivePollingInterval(liveInterval), refetchOnWindowFocus: false, placeholderData: (p: any) => p });
+  const { data: statusRows = [] } = trpc.hosts.statusSummary.useQuery({ hostIds: pageHostIds }, { enabled: !!liveInterval && pageHostIds.length > 0 && statusFilter !== "offline", refetchInterval: adaptivePollingInterval(liveInterval), refetchIntervalInBackground: false, refetchOnWindowFocus: false, placeholderData: (p: any) => p });
   const statusById = useMemo(() => buildIdMap(statusRows as any[]), [statusRows]);
   const [optOrder, setOptOrder] = useState<number[] | null>(null), reorderReq = useRef(0);
   const reorderMut = trpc.hosts.reorder.useMutation({ onError: (e) => toast.error(e.message || translateText("排序保存失败")) });
@@ -176,15 +176,18 @@ function HostsContent() {
   const displayHostById = useMemo(() => buildIdMap(displayHosts), [displayHosts]);
 
   const watchMut = trpc.hosts.watchMetrics.useMutation();
+  const watchMutRef = useRef(watchMut);
+  watchMutRef.current = watchMut;
   const idKey = pageHostIds.join(",");
   useEffect(() => {
     if (!liveInterval || !pageHostIds.length) return;
-    watchMut.mutate({ hostIds: pageHostIds });
-    const t = window.setInterval(() => watchMut.mutate({ hostIds: pageHostIds }), liveInterval);
+    const ids = pageHostIds;
+    watchMutRef.current.mutate({ hostIds: ids });
+    const t = window.setInterval(() => { if (!watchMutRef.current.isPending) watchMutRef.current.mutate({ hostIds: ids }); }, Math.max(liveInterval, 8_000));
     return () => window.clearInterval(t);
   }, [liveInterval, idKey]);
 
-  const liveOpts = { enabled: !!liveInterval && pageHostIds.length > 0, refetchInterval: adaptivePollingInterval(liveInterval) };
+  const liveOpts = { enabled: !!liveInterval && pageHostIds.length > 0, refetchInterval: adaptivePollingInterval(liveInterval), refetchIntervalInBackground: false };
   const { data: trafficRows = [] } = trpc.hosts.trafficSummary.useQuery({ hostIds: pageHostIds }, liveOpts);
   const trafficById = useMemo(() => new Map<number, any>((trafficRows as any[]).map((r) => [Number(r.hostId), r])), [trafficRows]);
   const { data: latestMetricResp = [], dataUpdatedAt: metricAt } = trpc.hosts.latestMetricsSummary.useQuery({ hostIds: pageHostIds }, liveOpts);
@@ -193,7 +196,7 @@ function HostsContent() {
   const metricSeriesById = useMemo(() => new Map<number, any[]>((latestMetrics as any[]).map((r) => [Number(r.hostId), [r]])), [latestMetrics]);
 
   const agentInfoHost = agentInfoHostId ? (displayHostById.get(agentInfoHostId) || null) : null;
-  const { data: modalMetricsResp, dataUpdatedAt: modalAt } = trpc.hosts.metrics.useQuery({ hostId: agentInfoHostId || 0, limit: 2, live: true }, { enabled: !!agentInfoHostId, refetchInterval: adaptivePollingInterval(liveInterval) });
+  const { data: modalMetricsResp, dataUpdatedAt: modalAt } = trpc.hosts.metrics.useQuery({ hostId: agentInfoHostId || 0, limit: 2, live: true }, { enabled: !!agentInfoHostId, refetchInterval: adaptivePollingInterval(liveInterval), refetchIntervalInBackground: false });
   const modalMetrics = useMemo(() => modalMetricsResp?.length ? stampHostNetworkMetrics(modalMetricsResp, modalAt) : agentInfoHostId ? (metricSeriesById.get(agentInfoHostId) ?? null) : null, [agentInfoHostId, metricSeriesById, modalMetricsResp, modalAt]);
 
   const invalidateAll = useCallback(() => { void utils.hosts.list.invalidate(); void utils.hosts.options.invalidate(); void utils.hosts.listPage.invalidate(); void utils.hosts.statusSummary.invalidate(); void utils.hosts.trafficSummary.invalidate(); void utils.hosts.summary.invalidate(); void utils.tunnels.listPage.invalidate(); void utils.tunnels.list.invalidate(); void utils.tunnels.options.invalidate(); }, [utils.hosts, utils.tunnels]);
@@ -202,7 +205,7 @@ function HostsContent() {
   const createMut = trpc.hosts.create.useMutation({ onSuccess: (c) => { invalidateAll(); setShowDialog(false); const n = createdNameRef.current; resetForm(); toast.success(translateText("主机添加成功")); if (c?.id) setInstallCmdHost({ id: c.id, name: n }); }, onError: (e) => toast.error(e.message || translateText("添加失败")) });
   const updateMut = trpc.hosts.update.useMutation({ onSuccess: () => { invalidateAll(); void utils.hosts.getById.invalidate(); setShowDialog(false); resetForm(); toast.success(translateText("主机更新成功")); }, onError: (e) => toast.error(e.message || translateText("更新失败")) });
   const resetTrafficMut = trpc.hosts.resetTraffic.useMutation({ onSuccess: () => { invalidateAll(); toast.success(translateText("主机本月流量已重置")); }, onError: (e) => toast.error(e.message || translateText("重置流量失败")) });
-  const deleteMut = trpc.hosts.delete.useMutation({ onSettled: () => { void utils.hosts.deleteImpact.invalidate(); }, onSuccess: (d) => { setDeletingHostId(null); if (agentInfoHostId === deletingHostId) setAgentInfoHostId(null); invalidateAll(); toast.success(d?.uninstallAgent ? translateText("主机已删除，已下发远端 Agent 卸载指令") : translateText("主机已删除")); }, onError: (e) => toast.error(e.message || translateText("删除失败")) });
+  const deleteMut = trpc.hosts.delete.useMutation({ onSettled: () => { void utils.hosts.deleteImpact.invalidate(); }, onSuccess: (d, v) => { setDeletingHostId(null); if (agentInfoHostId === v.id) setAgentInfoHostId(null); invalidateAll(); toast.success(d?.uninstallAgent ? translateText("主机已删除，已下发远端 Agent 卸载指令") : translateText("主机已删除")); }, onError: (e) => toast.error(e.message || translateText("删除失败")) });
   const upgradeMut = trpc.hosts.requestAgentUpgrade.useMutation({
     onSuccess: (d) => { invalidateAll(); setUpgradeHost(null); if ((d as any)?.skippedOffline) toast.info(translateText("主机离线，已跳过升级任务")); else if ((d as any)?.alreadyLatest) toast.info(translateText("该 Agent 已经是最新版本")); else toast.success(d?.pushed ? translateText("Agent 升级任务已推送，正在升级") : translateText("Agent 升级任务已记录，等待 Agent 回连后执行")); },
     onError: (e) => toast.error(e.message || translateText("下发升级任务失败")),
@@ -228,7 +231,9 @@ function HostsContent() {
   }, [displayHosts, latestAgentVer]);
 
   const openCreate = () => { resetForm(); setShowDialog(true); };
-  const openEdit = (h: any) => {
+  const handleSelectHost = useCallback((h: any) => setAgentInfoHostId(Number(h.id)), []);
+  const handleInstallCommand = useCallback((h: any) => setInstallCmdHost({ id: h.id, name: h.name }), []);
+  const openEdit = useCallback((h: any) => {
     const lim = Math.max(0, Number(h.trafficLimit) || 0);
     setForm({
       name: h.name || "", ip: h.ip || "", entryIp: h.entryIp || "", tunnelEntryIp: h.tunnelEntryIp || "", networkInterface: h.networkInterface || "", preferredIpv4: h.preferredIpv4 || "", preferredIpv6: h.preferredIpv6 || "", countryOverrideEnabled: !!h.geoCountryCodeOverride, countryOverrideCode: h.geoCountryCodeOverride || "", portRangeStart: h.portRangeStart ?? null, portRangeEnd: h.portRangeEnd ?? null, portAllowlist: h.portAllowlist || "", blockHttp: !!h.blockHttp, blockSocks: !!h.blockSocks, blockTls: !!h.blockTls,
@@ -238,7 +243,7 @@ function HostsContent() {
       trafficResetDay: normalizeHostTrafficResetDay(h.trafficResetDay),
     });
     setEditingId(h.id); setShowDialog(true);
-  };
+  }, []);
   const handleSubmit = () => {
     const name = form.name.trim(), entry = form.entryIp.trim(), tunEntry = form.tunnelEntryIp.trim(), co = form.countryOverrideEnabled ? normalizeHostCountryOverride(form.countryOverrideCode) : null;
     const ps = form.portRangeStart, pe = form.portRangeEnd, cp = parseCustomPorts(form.portAllowlist);
@@ -254,8 +259,8 @@ function HostsContent() {
     else { createdNameRef.current = name; createMut.mutate({ ...shared, ip: (form.ip || entry || "unknown").trim(), entryIp: entry || undefined, tunnelEntryIp: tunEntry || undefined, networkInterface: ni || undefined, geoCountryCodeOverride: co }); }
   };
 
-  const isLatest = (h: any) => !!latestAgentVer && !!h?.agentVersion && compareVersions(h.agentVersion, latestAgentVer) >= 0;
-  const reqUpgrade = (h: any) => { if (!h?.isOnline) toast.info(translateText("主机离线，无法下发升级任务")); else if (isLatest(h)) toast.info(translateText("该 Agent 已经是最新版本")); else setUpgradeHost(h); };
+  const isLatest = useCallback((h: any) => !!latestAgentVer && !!h?.agentVersion && compareVersions(h.agentVersion, latestAgentVer) >= 0, [latestAgentVer]);
+  const reqUpgrade = useCallback((h: any) => { if (!h?.isOnline) toast.info(translateText("主机离线，无法下发升级任务")); else if (isLatest(h)) toast.info(translateText("该 Agent 已经是最新版本")); else setUpgradeHost(h); }, [isLatest]);
   const bulkCandQ = trpc.hosts.upgradeCandidates.useQuery({ search: searchQuery, category: serverCategory }, { enabled: bulkUpgradeOpen, staleTime: 5_000, refetchOnWindowFocus: false });
   const bulkIds = (bulkCandQ.data?.ids || []) as number[], bulkOffline = Number(bulkCandQ.data?.offlineItems || 0);
   const checkUpdate = async () => {
@@ -415,7 +420,7 @@ function HostsContent() {
               <SortableItem key={h.id} id={Number(h.id)} disabled={!sortingOn}>
                 {({ itemProps, handleProps, isDragging }) => (
                   <div {...itemProps}>
-                    <HostCard host={h} traffic={trafficById.get(h.id) ?? null} onSelect={(x) => setAgentInfoHostId(Number(x.id))} onInstallCommand={isAdmin ? (x) => setInstallCmdHost({ id: x.id, name: x.name }) : undefined} onEdit={openEdit} onDelete={setDeletingHostId} onUpgrade={reqUpgrade} canUpgrade={isAdmin} isAdmin={isAdmin} metrics={metricSeriesById.get(h.id) ?? null} latestAgentVersion={latestAgentVer} refreshInterval={liveInterval} compact={false} dragHandle={sortingOn ? <SortableDragHandle dragHandleProps={handleProps} /> : undefined} sortableClassName={isDragging ? "opacity-60 ring-2 ring-primary/40" : undefined} />
+                    <HostCard host={h} traffic={trafficById.get(h.id) ?? null} onSelect={handleSelectHost} onInstallCommand={isAdmin ? handleInstallCommand : undefined} onEdit={openEdit} onDelete={setDeletingHostId} onUpgrade={reqUpgrade} canUpgrade={isAdmin} isAdmin={isAdmin} metrics={metricSeriesById.get(h.id) ?? null} latestAgentVersion={latestAgentVer} refreshInterval={liveInterval} compact={false} dragHandle={sortingOn ? <SortableDragHandle dragHandleProps={handleProps} /> : undefined} sortableClassName={isDragging ? "opacity-60 ring-2 ring-primary/40" : undefined} />
                   </div>
                 )}
               </SortableItem>

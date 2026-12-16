@@ -2,7 +2,8 @@ import { desc, eq } from "drizzle-orm";
 import { hostMetrics, type InsertHostMetric } from "../../drizzle/schema";
 import { executeRaw, getDatabaseKind, getDb, nowDate, queryRaw, rawAffectedRows, registerDatabaseCloseHook, withDatabaseTransaction } from "../dbRuntime";
 import { boolLiteral, quoteIdentifier as q } from "../dbCompat";
-import { epochSeconds, groupByNum, inChunks, rowDate, sqlPlaceholders, touchTopology, uniquePositiveIds } from "./repositoryUtils";
+import { chunkedQuery, epochSeconds, groupByNum, inChunks, rowDate, sqlPlaceholders, touchTopology, uniquePositiveIds } from "./repositoryUtils";
+import { setBoundedMapValue } from "../boundedCache";
 import { appendPanelLog } from "../_core/panelLogger";
 import { reconcileHostTrafficPolicy } from "../hostTrafficPolicy";
 import { deleteExpiredHistoryRows } from "./historyRetention";
@@ -14,8 +15,10 @@ type Snapshot = { id: number; hostId: number; networkIn: number | null; networkO
 
 const TRAFFIC_COLS = ["id", "hostId", "bytesIn", "bytesOut", "lastSystemIn", "lastSystemOut", "lastDeltaIn", "lastDeltaOut", "lastReportedAt", "resetAt", "createdAt", "updatedAt"] as const;
 const METRIC_COLS = ["id", "hostId", "cpuUsage", "load1", "load5", "load15", "memoryUsage", "memoryUsed", "swapUsage", "swapUsed", "swapTotal", "networkIn", "networkOut", "diskUsage", "diskUsed", "diskTotal", "uptime", "recordedAt"] as const;
+const BASELINE_CACHE_MAX = 20_000;
 const baselineCache = new Map<number, { bytesIn: number; bytesOut: number }>();
 registerDatabaseCloseHook(() => baselineCache.clear());
+export const getHostTrafficBaselineCacheSize = () => baselineCache.size;
 
 const optNum = (v: unknown) => (v == null ? null : Number(v) || 0);
 const nullableDate = (v: unknown) => {
@@ -117,7 +120,7 @@ export async function recordHostTrafficSample(hostId: number, sample: { bytesIn?
   const sysIn = nonNegativeCounter(sample.bytesIn), sysOut = nonNegativeCounter(sample.bytesOut), now = epochSeconds(sample.reportedAt || nowDate());
   const prev = baselineCache.get(id);
   if (prev && (sysIn < prev.bytesIn || sysOut < prev.bytesOut)) appendPanelLog("warn", `[HostTraffic] counter baseline reset host=${id} prevIn=${prev.bytesIn} nextIn=${sysIn} prevOut=${prev.bytesOut} nextOut=${sysOut}`);
-  baselineCache.set(id, { bytesIn: sysIn, bytesOut: sysOut });
+  setBoundedMapValue(baselineCache, id, { bytesIn: sysIn, bytesOut: sysOut }, BASELINE_CACHE_MAX);
   await upsertCounter(["hostId", "bytesIn", "bytesOut", "lastSystemIn", "lastSystemOut", "lastDeltaIn", "lastDeltaOut", "lastReportedAt", "createdAt", "updatedAt"], [id, 0, 0, sysIn, sysOut, 0, 0, now, now, now], ({ cur, inc }) => {
     const d = (k: "In" | "Out") => `CASE WHEN ${cur(`lastSystem${k}`)} IS NOT NULL AND ${inc(`lastSystem${k}`)} >= ${cur(`lastSystem${k}`)} THEN ${inc(`lastSystem${k}`)} - ${cur(`lastSystem${k}`)} ELSE 0 END`;
     return [`${q("bytesIn")} = ${cur("bytesIn")} + ${d("In")}`, `${q("bytesOut")} = ${cur("bytesOut")} + ${d("Out")}`, `${q("lastDeltaIn")} = ${d("In")}`, `${q("lastDeltaOut")} = ${d("Out")}`, `${q("lastSystemIn")} = ${inc("lastSystemIn")}`, `${q("lastSystemOut")} = ${inc("lastSystemOut")}`, `${q("lastReportedAt")} = ${inc("lastReportedAt")}`, `${q("updatedAt")} = ${inc("updatedAt")}`];
@@ -137,7 +140,9 @@ export async function getHostTrafficSummary(hostIds?: number[]) {
   if (!await getDb()) return [];
   const filtered = Array.isArray(hostIds), ids = uniquePositiveIds(hostIds);
   if (filtered && !ids.length) return [];
-  const rows = await queryRaw<any>(`SELECT ${TRAFFIC_COLS.map(q).join(", ")} FROM ${q("host_traffic_counters")} ${filtered ? `WHERE ${q("hostId")} IN (${sqlPlaceholders(ids.length)})` : ""} ORDER BY ${q("hostId")} ASC`, ids).catch(() => []);
+  const rows = filtered
+    ? await chunkedQuery(ids, (c) => queryRaw<any>(`SELECT ${TRAFFIC_COLS.map(q).join(", ")} FROM ${q("host_traffic_counters")} WHERE ${q("hostId")} IN (${sqlPlaceholders(c.length)}) ORDER BY ${q("hostId")} ASC`, c).catch(() => []), 400)
+    : await queryRaw<any>(`SELECT ${TRAFFIC_COLS.map(q).join(", ")} FROM ${q("host_traffic_counters")} ORDER BY ${q("hostId")} ASC`, []).catch(() => []);
   const mapped = (rows as any[]).map((r) => mapTrafficRow(r));
   if (!filtered) return mapped;
   const byHost = new Map(mapped.map((r) => [r.hostId, r]));

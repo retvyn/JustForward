@@ -10,44 +10,46 @@ type DialogProps = Omit<React.ComponentProps<typeof DialogPrimitive.Root>, "onOp
 type DialogContentProps = React.ComponentProps<typeof DialogPrimitive.Popup>
 type TimerRef = React.MutableRefObject<number | null>
 
+let sharedMotionUnlockTimer: number | null = null
+const clearSharedMotionTimer = () => { if (sharedMotionUnlockTimer !== null && typeof window !== "undefined") { window.clearTimeout(sharedMotionUnlockTimer); sharedMotionUnlockTimer = null } }
 const clearTimer = (ref: TimerRef) => { if (ref.current !== null && typeof window !== "undefined") { window.clearTimeout(ref.current); ref.current = null } }
-function scheduleMotionUnlock(timerRef: TimerRef) {
+function scheduleMotionUnlock() {
   if (typeof document === "undefined" || typeof window === "undefined") return
   document.body.dataset.dialogMotionLockUntil = String(Date.now() + MOTION_LOCK_RELEASE_DELAY_MS)
-  clearTimer(timerRef)
-  timerRef.current = window.setTimeout(() => {
-    timerRef.current = null
+  clearSharedMotionTimer()
+  sharedMotionUnlockTimer = window.setTimeout(() => {
+    sharedMotionUnlockTimer = null
     if (Date.now() >= Number(document.body.dataset.dialogMotionLockUntil || "0") && !document.body.dataset.dialogScrollLock) {
       delete document.body.dataset.dialogMotionLock; delete document.body.dataset.dialogMotionLockUntil
     }
   }, MOTION_LOCK_RELEASE_DELAY_MS)
 }
-function releaseLock(lockRef: React.MutableRefObject<boolean>, motionTimerRef: TimerRef) {
+function releaseLock(lockRef: React.MutableRefObject<boolean>) {
   if (!lockRef.current || typeof document === "undefined") return
   const next = Number(document.body.dataset.dialogScrollLock || "1") - 1
   if (next > 0) document.body.dataset.dialogScrollLock = String(next)
-  else { delete document.body.dataset.dialogScrollLock; scheduleMotionUnlock(motionTimerRef) }
+  else { delete document.body.dataset.dialogScrollLock; scheduleMotionUnlock() }
   lockRef.current = false
 }
 
 export function Dialog({ open, defaultOpen, onOpenChange, modal = true, ...props }: DialogProps) {
   const [internalOpen, setInternalOpen] = React.useState(Boolean(defaultOpen)), isOpen = open ?? internalOpen
-  const lockRef = React.useRef(false), releaseTimerRef = React.useRef<number | null>(null), motionTimerRef = React.useRef<number | null>(null)
+  const lockRef = React.useRef(false), releaseTimerRef = React.useRef<number | null>(null)
   const handleOpenChange = React.useCallback((next: boolean) => { setInternalOpen(next); onOpenChange?.(next) }, [onOpenChange])
   React.useLayoutEffect(() => {
     if (!modal || typeof document === "undefined") return
     if (isOpen) {
-      clearTimer(motionTimerRef); clearTimer(releaseTimerRef)
+      clearSharedMotionTimer(); clearTimer(releaseTimerRef)
       document.body.dataset.dialogMotionLock = "true"
       document.body.dataset.dialogMotionLockUntil = String(Date.now() + MOTION_LOCK_RELEASE_DELAY_MS)
       if (!lockRef.current) { document.body.dataset.dialogScrollLock = String(Number(document.body.dataset.dialogScrollLock || "0") + 1); lockRef.current = true }
       return
     }
     if (lockRef.current && releaseTimerRef.current === null) {
-      releaseTimerRef.current = window.setTimeout(() => { releaseTimerRef.current = null; releaseLock(lockRef, motionTimerRef) }, LOCK_RELEASE_DELAY_MS)
+      releaseTimerRef.current = window.setTimeout(() => { releaseTimerRef.current = null; releaseLock(lockRef) }, LOCK_RELEASE_DELAY_MS)
     }
   }, [isOpen, modal])
-  React.useLayoutEffect(() => () => { clearTimer(releaseTimerRef); clearTimer(motionTimerRef); releaseLock(lockRef, motionTimerRef); scheduleMotionUnlock(motionTimerRef) }, [])
+  React.useLayoutEffect(() => () => { clearTimer(releaseTimerRef); releaseLock(lockRef) }, [])
   return <DialogPrimitive.Root open={open} defaultOpen={defaultOpen} onOpenChange={handleOpenChange} modal={modal} {...props} />
 }
 

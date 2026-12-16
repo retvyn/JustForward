@@ -14,8 +14,11 @@ import { realmTunnelSupportsUdp } from "./realmTunnelProtocol";
 import { recordPanelUrlStatus, recordPanelUrlVerification } from "./agentPanelUrlRollout";
 import { agentPanelUrlStatusBodySchema, agentRuleStatusBodySchema, parseAgentBody } from "./agentSchemas";
 import { uniquePositiveIds } from "./repositories/repositoryUtils";
+import { respondIfDatabaseUnavailable } from "./databaseHealthRoutes";
+import { registerDatabaseCloseHook } from "./dbRuntime";
 
 const statusLogCache = new Map<string, { value: string; loggedAt: number }>();
+registerDatabaseCloseHook(() => statusLogCache.clear());
 setInterval(() => pruneMapEntries(statusLogCache, (c) => !Number.isFinite(c.loggedAt) || Date.now() - c.loggedAt >= 3_600_000), 600_000).unref?.();
 
 const isJustForward = (t: any) => String(t?.mode || "").toLowerCase() === "justforward";
@@ -83,14 +86,50 @@ async function applyStatus(host: any, payload: any): Promise<ApplyRes> {
     if (shouldLogStatus(`runtime:${rt}:${host.id}`, `running=${!!isRunning}`, !isRunning || !!message)) appendPanelLog(!!isRunning ? "info" : "warn", `[Runtime] status type=${safeLog(rt, 64)} ${hLog} running=${!!isRunning}${msgSuf}`);
     if (rt === "gost-runtime-sync" || rt === "realm-tunnel-sync") {
       try {
-        const isRealm = rt === "realm-tunnel-sync";
-        for (const t of await db.getTunnelsByHost(Number(host.id)) as any[]) {
-          if (!t?.isEnabled || isRealmTunnelProtocol(t?.mode) !== isRealm) continue;
-          const tid = Number(t.id), exIds = extraExitIds(await hopRepo.getTunnelExitNodes(tid));
-          if (Number(t?.exitHostId || 0) !== Number(host.id) && !exIds.includes(Number(host.id))) continue;
-          const eIds = await tunnelEntryIds(t), multi = !!t.loadBalanceEnabled && String(t.loadBalanceStrategy || "").toLowerCase() !== "none" && exIds.length > 0;
-          const next = multi ? (await syncAggTunnel(t, Number(host.id), !!isRunning, eIds, uniquePositiveIds(((await hopRepo.getTunnelHops(tid)) || []).map((h: any) => h.hostId)), exIds)).nextRunning : await updateDirectTunnel(t, !!isRunning);
-          if (next || isRunning) reqTcpingRefresh(eIds, next ? "tunnel-tcping-refresh" : "tunnel-runtime-probe-refresh");
+        const isRealm = rt === "realm-tunnel-sync", hostId = Number(host.id);
+        const matchingTunnels = ((await db.getTunnelsByHost(hostId)) as any[]).filter((t) => t?.isEnabled && isRealmTunnelProtocol(t?.mode) === isRealm);
+        if (matchingTunnels.length > 0) {
+          const matchingTids = matchingTunnels.map((t) => Number(t.id)).filter((id) => id > 0);
+          const exitsByTid = new Map<number, any[]>();
+          for (const row of await hopRepo.getTunnelExitNodesByTunnelIds(matchingTids) as any[]) {
+            const tid = Number(row?.tunnelId || 0);
+            if (tid <= 0) continue;
+            const list = exitsByTid.get(tid);
+            if (list) list.push(row); else exitsByTid.set(tid, [row]);
+          }
+          const localExitTunnels = matchingTunnels.flatMap((t) => {
+            const tid = Number(t.id), exIds = extraExitIds(exitsByTid.get(tid) || []);
+            if (Number(t?.exitHostId || 0) !== hostId && !exIds.includes(hostId)) return [];
+            const multi = !!t.loadBalanceEnabled && String(t.loadBalanceStrategy || "").toLowerCase() !== "none" && exIds.length > 0;
+            return [{ t, tid, exIds, multi }];
+          });
+          if (localExitTunnels.length > 0) {
+            const egIds = uniquePositiveIds(localExitTunnels.map(({ t }) => t?.entryGroupId));
+            const multiTids = localExitTunnels.filter((x) => x.multi).map((x) => x.tid);
+            const [entryGroups, allHops] = await Promise.all([
+              egIds.length > 0 ? db.getForwardGroups(undefined, { includeRuntime: false, full: false, ids: egIds }) as Promise<any[]> : Promise.resolve([] as any[]),
+              multiTids.length > 0 ? hopRepo.getTunnelHopsByTunnelIds(multiTids) as Promise<any[]> : Promise.resolve([] as any[]),
+            ]);
+            const entryGroupById = new Map<number, any>(entryGroups.map((g) => [Number(g.id), g]));
+            const hopsByTid = new Map<number, any[]>();
+            for (const row of allHops) {
+              const tid = Number(row?.tunnelId || 0);
+              if (tid <= 0) continue;
+              const list = hopsByTid.get(tid);
+              if (list) list.push(row); else hopsByTid.set(tid, [row]);
+            }
+            for (const { t, tid, exIds, multi } of localExitTunnels) {
+              const ids = [t?.entryHostId], eg = Number(t?.entryGroupId || 0) > 0 ? entryGroupById.get(Number(t.entryGroupId)) : null;
+              if (eg?.isEnabled && String(eg.groupMode || "") === "entry") {
+                for (const m of eg.members || []) if (m && m.isEnabled !== false && m.memberType === "host") ids.push(m.hostId);
+              }
+              const eIds = uniquePositiveIds(ids);
+              const next = multi
+                ? (await syncAggTunnel(t, hostId, !!isRunning, eIds, uniquePositiveIds((hopsByTid.get(tid) || []).map((h: any) => h.hostId)), exIds)).nextRunning
+                : await updateDirectTunnel(t, !!isRunning);
+              if (next || isRunning) reqTcpingRefresh(eIds, next ? "tunnel-tcping-refresh" : "tunnel-runtime-probe-refresh");
+            }
+          }
         }
       } catch (e: any) { appendPanelLog("warn", `[Runtime] failed to sync tunnel running status type=${rt} ${hLog}: ${safeLog(e?.message || e, 200)}`); }
     }
@@ -174,7 +213,7 @@ async function applyStatus(host: any, payload: any): Promise<ApplyRes> {
 function hostPost(r: Router, path: string, label: string, fn: (host: any, req: Request, res: Response) => Promise<void>) {
   r.post(path, async (req, res) => {
     try { const host = await getAgentHostFromRequest(req); if (!host) { res.status(401).json({ error: "Invalid token" }); return; } await fn(host, req, res); }
-    catch (err) { console.error(`[${label}] Error:`, err); res.status(500).json({ error: "Internal server error" }); }
+    catch (err) { if (respondIfDatabaseUnavailable(err, res)) return; console.error(`[${label}] Error:`, err); res.status(500).json({ error: "Internal server error" }); }
   });
 }
 

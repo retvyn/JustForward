@@ -4,7 +4,7 @@ import type { ProbeStatistics } from "../../shared/probeStatistics";
 import { LATENCY_HISTORY_HOURS } from "../../shared/latencyHistory";
 import { executeRaw, getDatabaseKind, queryRaw } from "../dbRuntime";
 import { quoteIdentifier as q } from "../dbCompat";
-import { epochSeconds, inChunks, nowSec, sqlPlaceholders, uniquePositiveIds } from "./repositoryUtils";
+import { chunkedQuery, epochSeconds, inChunks, nowSec, rowDate, sqlPlaceholders, uniquePositiveIds } from "./repositoryUtils";
 
 export type ProbeCounterKind = "rule" | "tunnel" | "forwardGroup";
 export type ProbeCounterSnapshot = {
@@ -50,8 +50,8 @@ export async function getProbeCounterStatistics(kind: ProbeCounterKind, refIds: 
   const ids = uniquePositiveIds(Array.isArray(refIds) ? refIds : [refIds]);
   const out: ProbeStatistics = { total: 0, successes: 0, available: false, observedSince: null, latestAt: null };
   if (!ids.length) return out;
-  const start = epochSeconds(since), now = nowSec();
-  const rows = await queryRaw<any>(
+  const start = epochSeconds(since), now = nowSec(), untilSec = Math.min(epochSeconds(until), now + 1), cutoff = now - LATENCY_HISTORY_HOURS * 3600;
+  const rows = await chunkedQuery(ids, (c) => queryRaw<any>(
     `SELECT ${q("hostId")}, ${q("refId")}, ${q("probeKey")}, ${q("epoch")},
        MAX(CASE WHEN ${q("recordedAt")} < ? THEN ${q("totalCount")} END) AS ${q("baseCount")},
        MAX(CASE WHEN ${q("recordedAt")} < ? THEN ${q("totalSuccesses")} END) AS ${q("baseSuccesses")},
@@ -62,17 +62,17 @@ export async function getProbeCounterStatistics(kind: ProbeCounterKind, refIds: 
        MIN(CASE WHEN ${q("recordedAt")} >= ? THEN ${q("recordedAt")} END) AS ${q("firstAt")},
        MAX(CASE WHEN ${q("recordedAt")} >= ? THEN ${q("recordedAt")} END) AS ${q("lastAt")}
      FROM ${q("probe_counter_snapshots")}
-     WHERE ${q("kind")} = ? AND ${q("refId")} IN (${sqlPlaceholders(ids.length)}) AND ${q("recordedAt")} >= ? AND ${q("recordedAt")} < ?
+     WHERE ${q("kind")} = ? AND ${q("refId")} IN (${sqlPlaceholders(c.length)}) AND ${q("recordedAt")} >= ? AND ${q("recordedAt")} < ?
      GROUP BY ${q("hostId")}, ${q("refId")}, ${q("probeKey")}, ${q("epoch")}`,
-    [start, start, start, start, start, start, start, start, kind, ...ids, now - LATENCY_HISTORY_HOURS * 3600, Math.min(epochSeconds(until), now + 1)],
-  );
+    [start, start, start, start, start, start, start, start, kind, ...c, cutoff, untilSec],
+  ), 400);
   for (const r of rows) {
     if (r.endCount == null) continue;
     const count = Math.max(0, Number(r.endCount) - Number(r.baseCount ?? r.initialCount));
     out.total += count;
     out.successes += Math.max(0, Math.min(count, Number(r.endSuccesses) - Number(r.baseSuccesses ?? r.initialSuccesses)));
     out.available = true;
-    const first = new Date(Number(r.firstAt) * 1000), last = new Date(Number(r.lastAt) * 1000);
+    const first = rowDate(r.firstAt), last = rowDate(r.lastAt);
     if (!out.observedSince || first < out.observedSince) out.observedSince = first;
     if (!out.latestAt || last > out.latestAt) out.latestAt = last;
   }

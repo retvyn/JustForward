@@ -7,6 +7,7 @@ import crypto from "crypto";
 import fs from "fs";
 import net from "net";
 import path from "path";
+import { performance } from "node:perf_hooks";
 import * as db from "../db";
 import { ENV } from "../env";
 import { ADMIN_VISIT_CHECK_INTERVAL_MS } from "../../shared/visitChecks";
@@ -38,6 +39,9 @@ export { AGENT_VERSION, APP_VERSION } from "../../shared/versions";
 export const REPO_URL = GITHUB_REPO_URL;
 
 const DEFAULT_DOCKER_IMAGE = "ghcr.io/retvyn/justforward:latest";
+const MAX_UPDATE_JSON_BYTES = 2 * 1024 * 1024;
+const MAX_UPDATE_HTML_BYTES = 2 * 1024 * 1024;
+const MAX_SHA256SUMS_BYTES = 1024 * 1024;
 const forwardProtocolSettingsSchema = z.object(Object.fromEntries([...FORWARD_TYPES, ...TUNNEL_PROTOCOLS].map((k) => [k, z.boolean().optional()])) as Record<typeof FORWARD_TYPES[number] | typeof TUNNEL_PROTOCOLS[number], z.ZodOptional<z.ZodBoolean>>);
 const panelLogLevelSchema = z.enum(["all", "log", "info", "warn", "error"]);
 const logPageInputSchema = z.object({ level: panelLogLevelSchema.default("all"), limit: z.number().int().min(1).max(500).default(200), offset: z.number().int().min(0).default(0), all: z.boolean().optional() });
@@ -53,6 +57,7 @@ type GithubReleaseInfo = { tag_name?: string; html_url?: string; published_at?: 
 type UpgradeJob = { status: "idle" | "running" | "success" | "error" | "waiting_assets"; mode: "upgrade" | null; startedAt: string | null; finishedAt: string | null; targetVersion: string | null; logs: string[]; error: string | null };
 
 let lastUpdateInfo: UpdateInfo | null = null;
+let lastUpdateCheckedAtMono = Number.NEGATIVE_INFINITY;
 let updateCheckInFlight: Promise<UpdateInfo> | null = null;
 let upgradeJob: UpgradeJob = { status: "idle", mode: null, startedAt: null, finishedAt: null, targetVersion: null, logs: [], error: null };
 
@@ -64,6 +69,42 @@ export function githubRepoParts(repoUrl: string) {
 }
 const isAutoCheckOn = (all: Record<string, string | null | undefined>) => all.updateAutoCheckEnabled !== "false";
 const cancelBody = (res: Response) => { void res.body?.cancel?.().catch(() => {}); };
+export async function readBoundedResponseText(res: Response, maxBytes: number): Promise<string> {
+  const limit = Math.max(1, Math.floor(maxBytes));
+  const contentLen = Number(res.headers?.get?.("content-length") || 0);
+  if (Number.isFinite(contentLen) && contentLen > limit) {
+    cancelBody(res);
+    throw new Error(`响应体超过大小上限（${limit} 字节）`);
+  }
+  if (res.body && typeof res.body.getReader === "function") {
+    const reader = res.body.getReader();
+    const chunks: Buffer[] = [];
+    let received = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && value.byteLength > 0) {
+          received += value.byteLength;
+          if (received > limit) {
+            await reader.cancel().catch(() => {});
+            throw new Error(`响应体超过大小上限（${limit} 字节）`);
+          }
+          chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+        }
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    return Buffer.concat(chunks, received).toString("utf8");
+  }
+  const text = await res.text();
+  if (Buffer.byteLength(text, "utf8") > limit) throw new Error(`响应体超过大小上限（${limit} 字节）`);
+  return text;
+}
+async function readBoundedResponseJson<T>(res: Response, maxBytes = MAX_UPDATE_JSON_BYTES): Promise<T> {
+  return JSON.parse(await readBoundedResponseText(res, maxBytes)) as T;
+}
 const decodeTag = (raw: string) => { try { return decodeURIComponent(raw).trim(); } catch { return raw.trim(); } };
 const tagFromUrl = (v: string | null | undefined) => { const m = String(v || "").trim().match(/\/releases\/tag\/([^/?#"'<\s]+)/i); return m?.[1] ? decodeTag(m[1]) : ""; };
 const releaseSemver = (r: GithubReleaseInfo) => { const v = normalizeVersion(r.tag_name || ""); return isReleaseSemver(v) ? v : ""; };
@@ -84,7 +125,7 @@ export const readPanelUpdateAccelerator = async () => panelUpdateGithubAccelerat
 
 async function fetchNoCache(url: string, opts?: { timeoutMs?: number; accept?: string; appendNoCache?: boolean }) {
   const res = await fetch(opts?.appendNoCache === false ? url : `${url}${url.includes("?") ? "&" : "?"}_=${Date.now()}`, { cache: "no-store", signal: AbortSignal.timeout(opts?.timeoutMs ?? 10_000), headers: noCacheHeaders(opts?.accept ? { Accept: opts.accept } : undefined) });
-  if (!res.ok) throw new Error(`HTTP 请求失败：${res.status} ${res.statusText}`);
+  if (!res.ok) { cancelBody(res); throw new Error(`HTTP 请求失败：${res.status} ${res.statusText}`); }
   return res;
 }
 async function fetchGithubJson<T>(url: string, accelerator?: GithubAcceleratorConfig | null, accept = "application/vnd.github+json"): Promise<T> {
@@ -92,7 +133,7 @@ async function fetchGithubJson<T>(url: string, accelerator?: GithubAcceleratorCo
   for (const candidate of githubDownloadCandidates(url, accelerator)) {
     const isDirect = candidate === url;
     try {
-      return await fetchNoCache(candidate, { timeoutMs: 10_000, accept, appendNoCache: isDirect }).then((r) => r.json() as Promise<T>);
+      return await fetchNoCache(candidate, { timeoutMs: 10_000, accept, appendNoCache: isDirect }).then((r) => readBoundedResponseJson<T>(r, MAX_UPDATE_JSON_BYTES));
     } catch (err) {
       lastError = err;
     }
@@ -109,7 +150,7 @@ async function fetchGithubWebRelease(repoUrl: string, accelerator?: GithubAccele
       const directTag = tagFromUrl(res.headers.get("location")) || (res.ok ? tagFromUrl(res.url) : "");
       if (isReleaseSemver(directTag)) { cancelBody(res); return mk(directTag); }
       if (res.ok) {
-        const html = await res.text(), esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        const html = await readBoundedResponseText(res, MAX_UPDATE_HTML_BYTES), esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
         const canon = html.match(/<link\b[^>]*\brel=["']canonical["'][^>]*\bhref=["']([^"']+)["']/i) || html.match(/<link\b[^>]*\bhref=["']([^"']+)["'][^>]*\brel=["']canonical["']/i);
         if (isReleaseSemver(tagFromUrl(canon?.[1]))) return mk(tagFromUrl(canon?.[1]));
         for (const m of html.matchAll(new RegExp(`/${esc(owner)}/${esc(repo)}/releases/tag/([^"'?#<\\s]+)`, "gi"))) { const t = decodeTag(m[1] || ""); if (isReleaseSemver(t)) return mk(t); }
@@ -118,7 +159,7 @@ async function fetchGithubWebRelease(repoUrl: string, accelerator?: GithubAccele
   }
   for (const candidate of githubDownloadCandidates(`${base}/releases.atom`, accelerator)) {
     try {
-      const xml = await (await fetchNoCache(candidate, { timeoutMs: 10_000, accept: "application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.8", appendNoCache: false })).text();
+      const xml = await readBoundedResponseText(await fetchNoCache(candidate, { timeoutMs: 10_000, accept: "application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.8", appendNoCache: false }), MAX_UPDATE_HTML_BYTES);
       if (!/<entry\b/i.test(xml)) throw new Error("返回内容格式不正确");
       let firstPre: GithubReleaseInfo | null = null;
       for (const m of xml.matchAll(/<entry\b[^>]*>([\s\S]*?)<\/entry>/gi)) {
@@ -155,7 +196,7 @@ async function hasGithubReleasePanelOverlay(version: string, accelerator?: Githu
     try {
       const res = await fetch(candidate, { cache: "no-store", redirect: "follow", signal: AbortSignal.timeout(10_000), headers: noCacheHeaders() });
       if (!res.ok) { cancelBody(res); continue; }
-      const text = await res.text();
+      const text = await readBoundedResponseText(res, MAX_SHA256SUMS_BYTES);
       if (parseSha256SumsAssetHash(text, PANEL_OVERLAY_ASSET_NAME)) return true;
     } catch {}
   }
@@ -178,8 +219,8 @@ async function fetchRegistryJson<T>(url: string, accept: string, scope: string, 
       if (p.service) tokenUrl.searchParams.set("service", p.service);
       tokenUrl.searchParams.set("scope", p.scope || scope);
       const tRes = await fetch(tokenUrl, opts({ "User-Agent": `JustForward/${APP_VERSION}` }, "follow"));
-      if (!tRes.ok) throw new Error(`Docker 镜像令牌请求失败：${tRes.status} ${tRes.statusText}`);
-      const tData = await tRes.json() as { token?: string; access_token?: string }, token = tData.token || tData.access_token;
+      if (!tRes.ok) { cancelBody(tRes); throw new Error(`Docker 镜像令牌请求失败：${tRes.status} ${tRes.statusText}`); }
+      const tData = await readBoundedResponseJson<{ token?: string; access_token?: string }>(tRes, MAX_UPDATE_JSON_BYTES), token = tData.token || tData.access_token;
       if (!token) throw new Error("Docker 镜像令牌为空");
       authHeader = `Bearer ${token}`;
       res = await fetch(url, opts({ ...headers, Authorization: authHeader }, "manual"));
@@ -201,14 +242,14 @@ async function fetchRegistryJson<T>(url: string, accept: string, scope: string, 
         try {
           const r = await fetch(cand, opts(redirHeaders, "follow"));
           if (!r.ok) { cancelBody(r); lastErr = new Error(`Docker 镜像信息请求失败：${r.status} ${r.statusText}`); continue; }
-          return await r.json() as T;
+          return await readBoundedResponseJson<T>(r, MAX_UPDATE_JSON_BYTES);
         } catch (err) { lastErr = err; }
       }
       throw lastErr instanceof Error ? lastErr : new Error("Docker 镜像跳转信息请求失败");
     }
   }
   if (!res.ok) { cancelBody(res); throw new Error(`Docker 镜像信息请求失败：${res.status} ${res.statusText}`); }
-  return res.json() as Promise<T>;
+  return readBoundedResponseJson<T>(res, MAX_UPDATE_JSON_BYTES);
 }
 async function probeDockerImages(expectedVersion: string, accelerator?: GithubAcceleratorConfig | null) {
   const expected = normalizeVersion(expectedVersion), manifestAccept = "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json";
@@ -300,10 +341,10 @@ async function fetchLatestUpdateInfo(): Promise<UpdateInfo> {
 
 export async function checkPanelUpdateTask(force = false): Promise<UpdateInfo> {
   if (!force && !isAutoCheckOn({ updateAutoCheckEnabled: await db.getSetting("updateAutoCheckEnabled") })) return lastUpdateInfo || makeUpdateInfo(null, null, new Date().toISOString());
-  if (!force && lastUpdateInfo && Date.now() - new Date(lastUpdateInfo.checkedAt).getTime() < ADMIN_VISIT_CHECK_INTERVAL_MS) return lastUpdateInfo;
+  if (!force && lastUpdateInfo && performance.now() - lastUpdateCheckedAtMono < ADMIN_VISIT_CHECK_INTERVAL_MS) return lastUpdateInfo;
   if (!force && updateCheckInFlight) return updateCheckInFlight;
   console.info(`[Update] Checking latest version${force ? " (force)" : ""}`);
-  const tracked = fetchLatestUpdateInfo().then((info) => (lastUpdateInfo = info)).finally(() => { if (updateCheckInFlight === tracked) updateCheckInFlight = null; });
+  const tracked = fetchLatestUpdateInfo().then((info) => { lastUpdateInfo = info; lastUpdateCheckedAtMono = performance.now(); return info; }).finally(() => { if (updateCheckInFlight === tracked) updateCheckInFlight = null; });
   return (updateCheckInFlight = tracked);
 }
 
@@ -325,6 +366,7 @@ export async function startPanelUpgradeTask(targetVersionInput?: string | null):
     const reqVer = String(targetVersionInput || "").trim();
     let update = await fetchLatestUpdateInfo();
     if (update.error && lastUpdateInfo) update = lastUpdateInfo;
+    else lastUpdateCheckedAtMono = performance.now();
     lastUpdateInfo = update;
     const targetVersion = update.latestVersion && (!reqVer || compareVersions(update.latestVersion, reqVer) >= 0) ? update.latestVersion : reqVer;
     if (!targetVersion) throw new Error("No upgrade target version found");
@@ -464,7 +506,7 @@ export const systemRouter = router({
     if (!(await isTcpPortAvailable(port))) throw new Error(`端口 ${port} 已被占用，请更换端口`);
     await updateEnvFileValue(webPortConfigPath(), "PORT", String(port)); await db.setSetting("webPort", String(port));
     console.info(`[Settings] web port updated ${cur} -> ${port}; scheduling service restart`);
-    setTimeout(() => { console.info("[Settings] exiting process for service restart after web port change"); process.exit(0); }, 800);
+    setTimeout(() => { console.info("[Settings] exiting process for service restart after web port change"); process.exit(0); }, 800).unref?.();
     return { success: true, port, restartScheduled: true };
   }),
   updateBackendPort: adminProcedure.input(z.object({ port: z.number().int().min(1).max(65535).nullable() })).mutation(async ({ input }) => {
@@ -485,7 +527,7 @@ export const systemRouter = router({
   exportPanelBackup: adminProcedure.input(z.object({ password: z.string().max(256).optional().default("") }).optional().default({ password: "" })).mutation(async ({ input }) => {
     const password = String(input?.password || "");
     if (password && password.length < 8) throw new Error("备份密码至少需要 8 位");
-    const snapshot = await exportMigrationSnapshot((await db.getAllSettings()).panelPublicUrl || undefined);
+    const snapshot = await exportMigrationSnapshot((await db.getAllSettings()).panelPublicUrl || undefined, { dataScope: "essential" });
     const pruned = pruneMigrationSnapshotForPanelBackup(snapshot), backup = createPanelBackupEnvelope(pruned, password), ts = new Date(snapshot.exportedAt).toISOString().slice(0, 19).replace(/[:T]/g, "-");
     console.info(`[Backup] Exported panel backup encrypted=${backup.encrypted} users=${pruned.tables.users?.length || 0} hosts=${pruned.tables.hosts?.length || 0}`);
     return { filename: `justforward-backup-v${APP_VERSION}-${ts}.jfbak`, mimeType: "application/json;charset=utf-8", content: JSON.stringify(backup, null, 2), encrypted: backup.encrypted, summary: summarizeMigrationSnapshot(pruned) };

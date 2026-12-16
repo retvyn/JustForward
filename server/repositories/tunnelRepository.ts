@@ -11,7 +11,7 @@ import { isForwardRuleProtocolTcpEnabled, isForwardRuleProtocolUdpEnabled, norma
 import { getHostExternallyOccupiedPorts, isHostPortExternallyOccupied } from "../hostOccupiedPorts";
 import { getHostById } from "./hostRepository";
 import { deleteForwardRulesCascade, getForwardRulesByTunnel, getForwardRulesForAgent, updateForwardRule } from "./forwardRuleRepository";
-import { chunkedQuery, inChunks, likeExpr, likePattern, nowSec, rowBool as dbBool, searchTokens, sqlBool, touchTopology, uniquePositiveIds, validInt32Token } from "./repositoryUtils";
+import { chunkedQuery, inChunks, likeExpr, likePattern, nowSec, rowBool as dbBool, rowDate, searchTokens, sqlBool, touchTopology, uniquePositiveIds, validInt32Token } from "./repositoryUtils";
 import { withKeyedTaskLock } from "../keyedTaskLock";
 import { pageResult, pageWindowForTotal, type PageRequest } from "../../shared/pagination";
 import { recordConfigAuditEvent, shouldAuditConfigPatch } from "../configAudit";
@@ -116,7 +116,10 @@ export async function getTunnelsByHost(hostId: number) {
     db.select({ id: tunnels.id }).from(tunnels).where(sql`${tunnels.entryGroupId} IN (${hostEntryGroupsSql(hostId)})`),
   ]);
   const ids = uniquePositiveIds([...direct, ...hops, ...ex, ...eg].map((r: any) => r.id));
-  return ids.length ? db.select().from(tunnels).where(inArray(tunnels.id, ids)).orderBy(...TUNNEL_ORDER) : [];
+  if (!ids.length) return [];
+  if (ids.length <= 400) return db.select().from(tunnels).where(inArray(tunnels.id, ids)).orderBy(...TUNNEL_ORDER);
+  const rows = await chunkedQuery(ids, (c) => db.select().from(tunnels).where(inArray(tunnels.id, c)), 400);
+  return rows.sort((a: any, b: any) => Number(a.sortOrder || 0) - Number(b.sortOrder || 0) || (rowDate(b.createdAt).getTime() - rowDate(a.createdAt).getTime()) || Number(b.id || 0) - Number(a.id || 0));
 }
 export const getTunnelById = async (id: number) => { const db = await getDb(); return db ? (await db.select().from(tunnels).where(eq(tunnels.id, id)).limit(1))[0] : undefined; };
 export const getTunnelsByIds = async (tunnelIds: number[]): Promise<Array<typeof tunnels.$inferSelect>> => { const db = await getDb(); return db ? chunkedQuery(uniquePositiveIds(tunnelIds), (c) => db.select().from(tunnels).where(inArray(tunnels.id, c))) : []; };
@@ -125,7 +128,7 @@ export async function backfillTunnelExitGroupReferences() {
   const db = await getDb(); if (!db) return 0;
   const gids = uniquePositiveIds((await db.select({ id: forwardGroups.id }).from(forwardGroups).where(eq(forwardGroups.groupMode, "exit")) as any[]).map((g) => g.id));
   if (!gids.length) return 0;
-  const members = await db.select({ groupId: forwardGroupMembers.groupId, hostId: forwardGroupMembers.hostId, priority: forwardGroupMembers.priority, isEnabled: forwardGroupMembers.isEnabled }).from(forwardGroupMembers).where(inArray(forwardGroupMembers.groupId, gids));
+  const members = await chunkedQuery(gids, (c) => db.select({ groupId: forwardGroupMembers.groupId, hostId: forwardGroupMembers.hostId, priority: forwardGroupMembers.priority, isEnabled: forwardGroupMembers.isEnabled }).from(forwardGroupMembers).where(inArray(forwardGroupMembers.groupId, c)), 400);
   const bySig = new Map<string, number[]>();
   for (const gid of gids) {
     const sig = (members as any[]).filter((m) => Number(m.groupId) === gid && dbBool(m.isEnabled, true) && Number(m.hostId || 0) > 0).sort((a, b) => Number(a.priority || 0) - Number(b.priority || 0)).map((m) => Number(m.hostId)).join(",");
@@ -163,7 +166,7 @@ export async function reorderTunnels(ids: number[], startIndex = 0) {
   const db = await getDb(); if (!db) throw new Error("Database not available");
   const ordered = ids.map((id) => Math.floor(Number(id))).filter((id) => Number.isInteger(id) && id > 0);
   if (!ordered.length || new Set(ordered).size !== ordered.length) throw new Error("排序数据无效");
-  if ((await db.select({ id: tunnels.id }).from(tunnels).where(inArray(tunnels.id, ordered))).length !== ordered.length) throw new Error("排序中包含不存在的隧道");
+  if ((await chunkedQuery(ordered, (c) => db.select({ id: tunnels.id }).from(tunnels).where(inArray(tunnels.id, c)), 400)).length !== ordered.length) throw new Error("排序中包含不存在的隧道");
   const base = Math.max(0, Math.floor(Number(startIndex) || 0));
   await withDatabaseTransaction(async () => { for (const [i, id] of ordered.entries()) await executeRaw(`UPDATE ${q("tunnels")} SET ${q("sortOrder")} = ? WHERE ${q("id")} = ?`, [base + i, id]); });
 }
@@ -406,26 +409,28 @@ async function collectSelfPorts(db: any, opts: HostPortExcl & { candidatePort?: 
   if (!hasExcl(opts)) return { tcp, udp };
   const { hostId, excludedRuleIds, excludedTunnelId, excludeRuleExitPorts, listenerExemptions: exs, candidatePort: cp } = opts;
   if (excludedRuleIds.length) {
-    const rm = or(inArray(forwardRules.id, excludedRuleIds), inArray(forwardRules.forwardGroupRuleId, excludedRuleIds));
-    for (const r of await db.select({ port: forwardRules.sourcePort, protocol: forwardRules.protocol }).from(forwardRules).where(and(ruleEntryHostCond(hostId), ...activeRuleConds(), rm, cp !== undefined ? eq(forwardRules.sourcePort, cp) : undefined)) as any[]) {
-      if (isForwardRuleProtocolTcpEnabled(r.protocol, "both")) addPort(tcp, r.port);
-      if (isForwardRuleProtocolUdpEnabled(r.protocol, "both")) addPort(udp, r.port);
-    }
-    if (excludeRuleExitPorts) {
-      const [pEx, mEx] = await Promise.all([
-        db.select({ port: forwardRules.tunnelExitPort }).from(forwardRules).innerJoin(tunnels, eq(forwardRules.tunnelId, tunnels.id)).where(and(eq(tunnels.exitHostId, hostId), eq(tunnels.isEnabled, true), ...activeExitConds(), rm, cp !== undefined ? eq(forwardRules.tunnelExitPort, cp) : undefined)),
-        db.select({ port: forwardRuleTunnelExits.tunnelExitPort }).from(forwardRuleTunnelExits).innerJoin(forwardRules, eq(forwardRuleTunnelExits.ruleId, forwardRules.id)).innerJoin(tunnels, eq(forwardRules.tunnelId, tunnels.id)).where(and(eq(forwardRuleTunnelExits.exitHostId, hostId), eq(tunnels.isEnabled, true), ...activeExitConds(), rm, cp !== undefined ? eq(forwardRuleTunnelExits.tunnelExitPort, cp) : undefined)),
-      ]);
-      for (const r of [...pEx, ...mEx] as any[]) both(r.port);
+    for (const chunk of inChunks(excludedRuleIds, 200)) {
+      const rm = or(inArray(forwardRules.id, chunk), inArray(forwardRules.forwardGroupRuleId, chunk));
+      for (const r of await db.select({ port: forwardRules.sourcePort, protocol: forwardRules.protocol }).from(forwardRules).where(and(ruleEntryHostCond(hostId), ...activeRuleConds(), rm, cp !== undefined ? eq(forwardRules.sourcePort, cp) : undefined)) as any[]) {
+        if (isForwardRuleProtocolTcpEnabled(r.protocol, "both")) addPort(tcp, r.port);
+        if (isForwardRuleProtocolUdpEnabled(r.protocol, "both")) addPort(udp, r.port);
+      }
+      if (excludeRuleExitPorts) {
+        const [pEx, mEx] = await Promise.all([
+          db.select({ port: forwardRules.tunnelExitPort }).from(forwardRules).innerJoin(tunnels, eq(forwardRules.tunnelId, tunnels.id)).where(and(eq(tunnels.exitHostId, hostId), eq(tunnels.isEnabled, true), ...activeExitConds(), rm, cp !== undefined ? eq(forwardRules.tunnelExitPort, cp) : undefined)),
+          db.select({ port: forwardRuleTunnelExits.tunnelExitPort }).from(forwardRuleTunnelExits).innerJoin(forwardRules, eq(forwardRuleTunnelExits.ruleId, forwardRules.id)).innerJoin(tunnels, eq(forwardRules.tunnelId, tunnels.id)).where(and(eq(forwardRuleTunnelExits.exitHostId, hostId), eq(tunnels.isEnabled, true), ...activeExitConds(), rm, cp !== undefined ? eq(forwardRuleTunnelExits.tunnelExitPort, cp) : undefined)),
+        ]);
+        for (const r of [...pEx, ...mEx] as any[]) both(r.port);
+      }
     }
   }
   if (exs !== undefined) {
     const tids = uniquePositiveIds(exs.map((i) => i.tunnelId));
     if (tids.length) {
       const [ts, xs, hs] = await Promise.all([
-        db.select({ id: tunnels.id, listenPort: tunnels.listenPort }).from(tunnels).where(and(eq(tunnels.exitHostId, hostId), eq(tunnels.isEnabled, true), inArray(tunnels.id, tids))),
-        db.select({ id: tunnelExitNodes.id, tunnelId: tunnelExitNodes.tunnelId, listenPort: tunnelExitNodes.listenPort }).from(tunnelExitNodes).innerJoin(tunnels, eq(tunnelExitNodes.tunnelId, tunnels.id)).where(and(eq(tunnelExitNodes.hostId, hostId), eq(tunnelExitNodes.isEnabled, true), eq(tunnels.isEnabled, true), inArray(tunnelExitNodes.tunnelId, tids))),
-        db.select({ id: tunnelHops.id, tunnelId: tunnelHops.tunnelId, listenPort: tunnelHops.listenPort }).from(tunnelHops).innerJoin(tunnels, eq(tunnelHops.tunnelId, tunnels.id)).where(and(eq(tunnelHops.hostId, hostId), eq(tunnels.isEnabled, true), inArray(tunnelHops.tunnelId, tids))),
+        chunkedQuery(tids, (c) => db.select({ id: tunnels.id, listenPort: tunnels.listenPort }).from(tunnels).where(and(eq(tunnels.exitHostId, hostId), eq(tunnels.isEnabled, true), inArray(tunnels.id, c))), 400),
+        chunkedQuery(tids, (c) => db.select({ id: tunnelExitNodes.id, tunnelId: tunnelExitNodes.tunnelId, listenPort: tunnelExitNodes.listenPort }).from(tunnelExitNodes).innerJoin(tunnels, eq(tunnelExitNodes.tunnelId, tunnels.id)).where(and(eq(tunnelExitNodes.hostId, hostId), eq(tunnelExitNodes.isEnabled, true), eq(tunnels.isEnabled, true), inArray(tunnelExitNodes.tunnelId, c))), 400),
+        chunkedQuery(tids, (c) => db.select({ id: tunnelHops.id, tunnelId: tunnelHops.tunnelId, listenPort: tunnelHops.listenPort }).from(tunnelHops).innerJoin(tunnels, eq(tunnelHops.tunnelId, tunnels.id)).where(and(eq(tunnelHops.hostId, hostId), eq(tunnels.isEnabled, true), inArray(tunnelHops.tunnelId, c))), 400),
       ]);
       for (const r of ts as any[]) if (matchExemption(exs, "primary", r.id, r.id, r.listenPort)) both(r.listenPort);
       for (const r of xs as any[]) if (matchExemption(exs, "extra", r.tunnelId, r.id, r.listenPort)) both(r.listenPort);

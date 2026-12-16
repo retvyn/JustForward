@@ -19,13 +19,21 @@ export function resolveCookieSecret(secret: string, candidates: string[], warn =
       const generated = crypto.randomBytes(32).toString("hex");
       try {
         fs.writeFileSync(filePath, `${generated}\n`, { encoding: "utf8", mode: 0o600, flag: "wx" });
+        try { fs.chmodSync(filePath, 0o600); } catch {}
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
         // Another process may have initialized the shared volume meanwhile.
         const current = fs.readFileSync(filePath, "utf8").trim();
         if (usableSecret(current)) return current;
-        fs.writeFileSync(filePath, `${generated}\n`, { encoding: "utf8", mode: 0o600 });
-        fs.chmodSync(filePath, 0o600);
+        const tmpPath = `${filePath}.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}`;
+        try {
+          fs.writeFileSync(tmpPath, `${generated}\n`, { encoding: "utf8", mode: 0o600 });
+          try { fs.chmodSync(tmpPath, 0o600); } catch {}
+          fs.renameSync(tmpPath, filePath);
+        } catch (renameErr) {
+          try { fs.rmSync(tmpPath, { force: true }); } catch {}
+          throw renameErr;
+        }
       }
       warn("[Security] Using a generated persistent cookie secret.");
       return generated;

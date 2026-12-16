@@ -8,6 +8,7 @@ export type RuleVisualStatusSnapshotInput = { state: RuleVisualStatusState; titl
 
 const VALID_STATES = new Set<RuleVisualStatusState>(["disabled", "running", "pending", "error"]);
 const LANGS: readonly Language[] = ["zh-CN", "en"];
+const MAX_SCOPES = 16;
 const memByScope = new Map<string, Map<number, RuleVisualStatusSnapshot>>(), loadedScopes = new Set<string>();
 const normUser = (v: unknown) => (v == null ? null : String(v).trim() || null);
 const normRule = (v: unknown) => { const n = Number(v); return Number.isInteger(n) && n > 0 ? n : 0; };
@@ -40,18 +41,29 @@ function getUserCache(userId: unknown, language: Language = getLanguage()) {
   const userKey = normUser(userId);
   if (!userKey) return { userKey: null, language, cache: null as Map<number, RuleVisualStatusSnapshot> | null };
   const sk = scopeOf(userKey, language);
-  let cache = memByScope.get(sk); if (!cache) memByScope.set(sk, cache = new Map());
+  let cache = memByScope.get(sk);
+  if (!cache) {
+    while (memByScope.size >= MAX_SCOPES) {
+      const oldest = memByScope.keys().next().value;
+      if (oldest === undefined) break;
+      memByScope.delete(oldest);
+      loadedScopes.delete(oldest);
+    }
+    memByScope.set(sk, cache = new Map());
+  }
   if (!loadedScopes.has(sk)) {
     loadedScopes.add(sk);
     try {
       const st = getStorage(), raw = st?.getItem(sKey(userKey, language)) ?? (language === "zh-CN" ? st?.getItem(legacyKey(userKey)) : null);
-      if (raw) {
+      if (raw && raw.length <= 512_000) {
         const parsed = JSON.parse(raw) as Record<string, any>, entries = parsed?.entries && typeof parsed.entries === "object" ? parsed.entries : parsed;
-        for (const [k, v] of Object.entries(entries || {})) {
-          const rid = normRule(k), snap = normalizeRuleStatusSnapshot(v), cur = rid ? cache.get(rid) : undefined;
-          if (rid && snap && (!cur || snap.updatedAt > cur.updatedAt)) cache.set(rid, snap);
+        if (entries && typeof entries === "object" && !Array.isArray(entries)) {
+          for (const [k, v] of Object.entries(entries)) {
+            const rid = normRule(k), snap = normalizeRuleStatusSnapshot(v), cur = rid ? cache.get(rid) : undefined;
+            if (rid && snap && (!cur || snap.updatedAt > cur.updatedAt)) cache.set(rid, snap);
+          }
+          trimCache(cache);
         }
-        trimCache(cache);
       }
     } catch {}
   }

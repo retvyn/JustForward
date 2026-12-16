@@ -68,12 +68,24 @@ export function isRestrictedIp(value: string, allowPrivate = false) {
   return v === 4 ? isRestrictedIPv4(ip, allowPrivate) : v === 6 ? isRestrictedIPv6(ip, allowPrivate) : true;
 }
 
+const SSRF_DNS_TIMEOUT_MS = 8_000;
+
 export async function assertSafeOutboundHost(rawHost: string, options: SafeOutboundOptions = {}) {
   const purpose = options.purpose || "此请求", host = normalizeHost(rawHost), allowPrivate = options.allowPrivate === true;
-  if (!host || host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".internal")) throw blockedHostError(purpose, host || "-");
+  if (!host || host.length > 253 || host.includes("%") || host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".internal")) throw blockedHostError(purpose, host || "-");
   if (isIP(host)) { if (isRestrictedIp(host, allowPrivate)) throw blockedHostError(purpose, host); return; }
   let records: Array<{ address: string }>;
-  try { records = await lookup(host, { all: true, verbatim: true }); } catch { throw new Error(`${purpose} 无法解析目标地址 ${host}`); }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    records = await Promise.race([
+      lookup(host, { all: true, verbatim: true }),
+      new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("DNS timeout")), SSRF_DNS_TIMEOUT_MS); timer.unref?.(); }),
+    ]);
+  } catch {
+    throw new Error(`${purpose} 无法解析目标地址 ${host}`);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
   if (!records.length || records.some((r) => isRestrictedIp(r.address, allowPrivate))) throw blockedHostError(purpose, host);
 }
 

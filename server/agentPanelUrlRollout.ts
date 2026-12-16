@@ -4,6 +4,7 @@ import { appendPanelLog } from "./_core/panelLogger";
 import { normalizePanelUrl } from "./agentPanelUrl";
 import { pushAgentPanelUrl, pushAgentRefresh, type AgentPanelUrlPushPayload } from "./agentEvents";
 import { registerDatabaseCloseHook } from "./dbRuntime";
+import { pruneMapEntries, setBoundedMapValue } from "./boundedCache";
 import { hostAgentPanelUrlOverride } from "../shared/agentPanelUrl";
 
 export type PanelUrlHostRolloutStatus = "testing" | "applied" | "failed" | "timeout" | "offline";
@@ -13,7 +14,7 @@ export type PanelUrlRolloutCounts = { total: number; online: number; testing: nu
 export type PanelUrlRolloutSummary = { rolloutId: string | null; targetPanelUrl: string; previousPanelUrl: string; status: PanelUrlRolloutOverallStatus; hasAlert: boolean; dismissed: boolean; startedAt: number | null; finishedAt: number | null; counts: PanelUrlRolloutCounts; hosts: PanelUrlRolloutHostState[] };
 export type AgentPanelUrlUpdateDirective = { targetPanelUrl: string; rolloutId: string; issuedAt: number };
 export type PanelUrlRolloutHostInput = { id: number; name?: string | null; ip?: string | null; isOnline?: boolean | null; lastHeartbeat?: unknown; agentPanelUrlEnabled?: boolean | number | string | null; agentPanelUrl?: string | null };
-export type StartPanelUrlRolloutOptions = { targetPanelUrl: string; previousPanelUrl?: string; hosts?: PanelUrlRolloutHostInput[]; timeoutMs?: number; now?: () => number; pushPanelUrl?: (h: number, p: AgentPanelUrlPushPayload) => boolean; pushRefresh?: (h: number, r: string, o?: { urgent?: boolean }) => boolean; log?: (l: "log" | "info" | "warn" | "error", m: string) => void };
+export type StartPanelUrlRolloutOptions = { targetPanelUrl: string; previousPanelUrl?: string; hosts?: PanelUrlRolloutHostInput[]; loadHosts?: () => Promise<PanelUrlRolloutHostInput[]>; timeoutMs?: number; now?: () => number; pushPanelUrl?: (h: number, p: AgentPanelUrlPushPayload) => boolean; pushRefresh?: (h: number, r: string, o?: { urgent?: boolean }) => boolean; log?: (l: "log" | "info" | "warn" | "error", m: string) => void };
 
 type ActiveRollout = {
   rolloutId: string; targetPanelUrl: string; previousPanelUrl: string; startedAt: number; finishedAt: number | null;
@@ -21,12 +22,14 @@ type ActiveRollout = {
   hosts: Map<number, PanelUrlRolloutHostState>; hostDeadlines: Map<number, number>; deadlineTimer: ReturnType<typeof setTimeout> | null;
 };
 
-const DEFAULT_TIMEOUT_MS = 15_000, BACKOFF_MS = 60_000;
+const DEFAULT_TIMEOUT_MS = 15_000, MAX_TIMEOUT_MS = 3_600_000, MAX_TIMER_DELAY_MS = 2_147_483_647, BACKOFF_MS = 60_000, MAX_FAILURE_BACKOFF = 20_000, MAX_ROLLOUT_HOSTS = 20_000;
 const OFFLINE_REASON = "主机当前离线，恢复上线后将自动同步新地址";
 const TIMEOUT_REASON = "通信测试超时：Agent 无法连通新连接地址，或 Agent 版本较旧不支持远程更新";
 
 let activeRollout: ActiveRollout | null = null;
+let rolloutSeq = 0;
 const failureBackoff = new Map<number, { targetPanelUrl: string; until: number }>();
+export const getPanelUrlFailureBackoffSize = () => failureBackoff.size;
 
 const clean = (v: unknown) => String(v ?? "").replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s{2,}/g, " ").trim();
 const safeLog = (v: unknown, lim = 160) => clean(v).slice(0, lim) || "-";
@@ -42,7 +45,7 @@ function scheduleDeadline(r: ActiveRollout) {
   let earliest = Number.POSITIVE_INFINITY;
   for (const [hid, d] of r.hostDeadlines) { if (r.hosts.get(hid)?.status !== "testing") { r.hostDeadlines.delete(hid); continue; } if (d < earliest) earliest = d; }
   if (!Number.isFinite(earliest)) return;
-  r.deadlineTimer = setTimeout(() => { r.deadlineTimer = null; expireOverdue(r); }, Math.max(1, earliest - r.now()));
+  r.deadlineTimer = setTimeout(() => { r.deadlineTimer = null; expireOverdue(r); }, Math.min(MAX_TIMER_DELAY_MS, Math.max(1, earliest - r.now())));
   r.deadlineTimer.unref?.();
 }
 
@@ -78,7 +81,7 @@ function summarize(r: ActiveRollout | null): PanelUrlRolloutSummary {
   return { rolloutId: r.rolloutId, targetPanelUrl: r.targetPanelUrl, previousPanelUrl: r.previousPanelUrl, status, hasAlert: r.hasAlert, dismissed: r.dismissed, startedAt: r.startedAt, finishedAt: r.finishedAt, counts, hosts };
 }
 
-export function clearPanelUrlRollout() { clearTimer(activeRollout); activeRollout = null; failureBackoff.clear(); }
+export function clearPanelUrlRollout() { rolloutSeq += 1; clearTimer(activeRollout); activeRollout = null; failureBackoff.clear(); }
 registerDatabaseCloseHook(clearPanelUrlRollout);
 export function getPanelUrlRolloutStatus(): PanelUrlRolloutSummary { if (activeRollout?.hostDeadlines.size) expireOverdue(activeRollout); return summarize(activeRollout); }
 export function dismissPanelUrlRolloutAlert(rolloutId?: string): PanelUrlRolloutSummary { if (activeRollout && (!rolloutId || activeRollout.rolloutId === rolloutId)) activeRollout.dismissed = true; return summarize(activeRollout); }
@@ -87,14 +90,20 @@ export async function startPanelUrlRollout(opts: StartPanelUrlRolloutOptions): P
   const target = normalizePanelUrl(opts.targetPanelUrl);
   if (!target) throw new Error("Agent 连接地址必须是有效的 http:// 或 https:// 地址");
   const prev = normalizePanelUrl(opts.previousPanelUrl || ""), nowFn = opts.now ?? Date.now, now = nowFn();
-  const timeoutMs = Math.max(100, Math.floor(Number(opts.timeoutMs ?? DEFAULT_TIMEOUT_MS)));
+  const rawTimeout = Number(opts.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+  const timeoutMs = Number.isFinite(rawTimeout) ? Math.min(MAX_TIMEOUT_MS, Math.max(100, Math.floor(rawTimeout))) : DEFAULT_TIMEOUT_MS;
   const pushUrl = opts.pushPanelUrl ?? pushAgentPanelUrl, pushRef = opts.pushRefresh ?? pushAgentRefresh, log = opts.log ?? appendPanelLog;
+  const seq = ++rolloutSeq;
   clearTimer(activeRollout);
-  const allHosts = opts.hosts ?? ((await db.getHosts()) as PanelUrlRolloutHostInput[]);
+  const allHosts = opts.hosts ?? (await (opts.loadHosts ?? (() => db.getHosts() as Promise<PanelUrlRolloutHostInput[]>))());
+  if (seq !== rolloutSeq) return summarize(activeRollout);
+  clearTimer(activeRollout);
+  pruneMapEntries(failureBackoff, (entry) => entry.until <= now);
   const rolloutId = `purl-${now.toString(36)}-${crypto.randomBytes(4).toString("hex")}`;
   const r: ActiveRollout = { rolloutId, targetPanelUrl: target, previousPanelUrl: prev, startedAt: now, finishedAt: null, hasAlert: false, dismissed: false, timeoutMs, now: nowFn, log, hosts: new Map(), hostDeadlines: new Map(), deadlineTimer: null };
   for (const h of allHosts) {
     const hid = Number(h?.id || 0); if (!Number.isInteger(hid) || hid <= 0 || hostAgentPanelUrlOverride(h)) continue;
+    if (!r.hosts.has(hid) && r.hosts.size >= MAX_ROLLOUT_HOSTS) break;
     const online = Boolean(h.isOnline);
     r.hosts.set(hid, { hostId: hid, hostName: hostNameOf({ id: hid, name: h.name }), ip: String(h.ip || "").trim(), wasOnline: online, status: online ? "testing" : "offline", previousPanelUrl: prev, currentPanelUrl: prev, verifiedAt: null, updatedAt: now, error: online ? null : OFFLINE_REASON });
     failureBackoff.delete(hid);
@@ -112,6 +121,7 @@ export function recordPanelUrlVerification(input: { host: { id: number; name?: s
   if (hid > 0 && matchesRollout(activeRollout, rid, target)) {
     const r = activeRollout!; let e = r.hosts.get(hid);
     if (!e) {
+      if (r.hosts.size >= MAX_ROLLOUT_HOSTS) return { success: true, hostId: hid, verifiedPanelUrl: target || String(input.targetPanelUrl || "").trim() };
       const p = prev || r.previousPanelUrl;
       e = { hostId: hid, hostName: hostNameOf({ id: hid, name: input.host.name }), ip: String(input.host.ip || "").trim(), wasOnline: true, status: "testing", previousPanelUrl: p, currentPanelUrl: p, verifiedAt: now, updatedAt: now, error: null };
       r.hosts.set(hid, e); armDeadline(r, hid, now);
@@ -130,7 +140,10 @@ export function recordPanelUrlStatus(input: { host: { id: number; name?: string 
   const errTxt = safeErr(input.error), hName = hostNameOf({ id: hid, name: input.host?.name }), log = input.log ?? activeRollout?.log ?? appendPanelLog;
   if (input.status === "failed") {
     const bt = target || activeRollout?.targetPanelUrl || "";
-    if (hid > 0 && bt) failureBackoff.set(hid, { targetPanelUrl: bt, until: now + BACKOFF_MS });
+    if (hid > 0 && bt) {
+      if (failureBackoff.size >= 1024) pruneMapEntries(failureBackoff, (entry) => entry.until <= now);
+      setBoundedMapValue(failureBackoff, hid, { targetPanelUrl: bt, until: now + BACKOFF_MS }, MAX_FAILURE_BACKOFF);
+    }
     log("error", `[PanelURL] rollout=${safeLog(rid || activeRollout?.rolloutId || "-", 64)} host=${hid} name=${safeLog(hName, 96)} status=failed target=${safeLog(bt || input.targetPanelUrl, 200)} current=${safeLog(cur || input.currentPanelUrl, 200)} error=${safeLog(errTxt || "unknown", 240)}`);
   } else {
     if (hid > 0) failureBackoff.delete(hid);
@@ -144,6 +157,7 @@ export function recordPanelUrlStatus(input: { host: { id: number; name?: string 
   if (hid > 0 && matchesRollout(r, rid, target)) {
     const tr = r!, ex = tr.hosts.get(hid), wasFail = Boolean(ex && (ex.status === "failed" || ex.status === "timeout"));
     if (!ex) {
+      if (tr.hosts.size >= MAX_ROLLOUT_HOSTS) return { success: true };
       tr.hosts.set(hid, { hostId: hid, hostName: hName, ip: String(input.host?.ip || "").trim(), wasOnline: true, status: input.status, previousPanelUrl: cur || tr.previousPanelUrl, currentPanelUrl: cur || (input.status === "applied" ? tr.targetPanelUrl : tr.previousPanelUrl), verifiedAt: input.status === "applied" ? now : null, updatedAt: now, error: input.status === "failed" ? (errTxt || "无法连通新的连接地址") : null });
     } else {
       ex.hostName = hName; if (input.host?.ip) ex.ip = String(input.host.ip).trim(); if (ex.status === "offline" || !ex.wasOnline) ex.wasOnline = true;

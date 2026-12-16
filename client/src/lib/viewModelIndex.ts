@@ -139,32 +139,38 @@ export function queryRuleViewCatalog(catalog: RuleViewCatalog, query?: RuleViewQ
 
   // Pick the smallest pre-indexed candidate bucket in O(1)
   let source: RuleViewModel[] = catalog.all;
+  let picked: "all" | "host" | "user" | "cat" = "all";
   if (filterHost) {
     const b = catalog.byHostId.get(filterHost);
     if (!b) return [];
     source = b;
+    picked = "host";
   }
   if (filterUser) {
     const b = catalog.byUserId.get(filterUser);
     if (!b) return [];
-    if (b.length < source.length) source = b;
+    if (picked === "all" || b.length < source.length) { source = b; picked = "user"; }
   }
   if (filterCat) {
     const b = catalog.byCategory[filterCat];
     if (!b.length) return [];
-    if (b.length < source.length) source = b;
+    if (picked === "all" || b.length < source.length) { source = b; picked = "cat"; }
   }
 
+  const remHost = filterHost && picked !== "host" ? filterHost : 0;
+  const remUser = filterUser && picked !== "user" ? filterUser : 0;
+  const remCat = filterCat && picked !== "cat" ? filterCat : null;
+
   let out: RuleViewModel[];
-  if (!filterHost && !filterUser && !filterCat && tokens.length === 0) {
+  if (!remHost && !remUser && !remCat && tokens.length === 0) {
     out = query?.sortBy && query.sortBy !== "order" ? source.slice() : source;
   } else {
     out = [];
     for (let i = 0; i < source.length; i++) {
       const vm = source[i];
-      if (filterHost && vm.entryHostId !== filterHost) continue;
-      if (filterUser && Number(vm.rule.userId || 0) !== filterUser) continue;
-      if (filterCat && vm.category !== filterCat) continue;
+      if (remHost && vm.entryHostId !== remHost) continue;
+      if (remUser && Number(vm.rule.userId || 0) !== remUser) continue;
+      if (remCat && vm.category !== remCat) continue;
       if (tokens.length > 0) {
         let ok = true;
         for (let k = 0; k < tokens.length; k++) if (!vm.searchText.includes(tokens[k])) { ok = false; break; }

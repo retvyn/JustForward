@@ -260,6 +260,11 @@ export async function repairConflictingProtocolPortRules() {
 
 export const getForwardRuleById = async (id: number) => { const db = await getDb(); return db ? (await db.select().from(forwardRules).where(eq(forwardRules.id, id)).limit(1))[0] : undefined; };
 export const getForwardRulesByTunnel = async (tunnelId: number) => { const db = await getDb(); return db ? db.select().from(forwardRules).where(eq(forwardRules.tunnelId, tunnelId)).orderBy(desc(forwardRules.createdAt), asc(forwardRules.id)) : []; };
+export const getForwardRulesByTunnelIds = async (tunnelIds: number[]): Promise<Array<typeof forwardRules.$inferSelect>> => {
+  const ids = uniquePositiveIds(tunnelIds), db = ids.length ? await getDb() : null;
+  if (!db) return [];
+  return chunkedQuery(ids, (c) => db.select().from(forwardRules).where(inArray(forwardRules.tunnelId, c)).orderBy(desc(forwardRules.createdAt), asc(forwardRules.id)));
+};
 export const getForwardGroupTemplateRules = async (groupId: number) => { const db = await getDb(); return db ? db.select().from(forwardRules).where(and(eq(forwardRules.forwardGroupId, groupId), sql`COALESCE(${forwardRules.isForwardGroupTemplate}, ${sqlBool(false)}) = ${sqlBool(true)}`, notPendingSql())).orderBy(desc(forwardRules.createdAt), asc(forwardRules.id)) : []; };
 export const getForwardGroupChildRules = async (groupId: number) => { const db = await getDb(); return db ? db.select().from(forwardRules).where(and(eq(forwardRules.forwardGroupId, groupId), sql`${forwardRules.forwardGroupRuleId} IS NOT NULL`)).orderBy(desc(forwardRules.createdAt), asc(forwardRules.id)) : []; };
 export const getForwardGroupChildRulesForTemplate = async (templateRuleId: number) => { const db = await getDb(); return db ? db.select().from(forwardRules).where(eq(forwardRules.forwardGroupRuleId, templateRuleId)).orderBy(desc(forwardRules.createdAt), asc(forwardRules.id)) : []; };
@@ -289,8 +294,10 @@ export async function reorderForwardRules(category: ForwardRuleSortCategory, ids
   if (!await getDb()) throw new Error("Database not available");
   const ordered = ids.map((id) => Math.floor(Number(id))).filter((id) => Number.isInteger(id) && id > 0);
   if (!ordered.length || new Set(ordered).size !== ordered.length) throw new Error("排序数据无效");
-  const l = inList(ordered);
-  const rows = await queryRaw<any>(`SELECT ${col("r", "id")} AS ${q("id")}, ${col("r", "tunnelId")} AS ${q("tunnelId")}, ${col("r", "forwardGroupId")} AS ${q("forwardGroupId")}, ${col("g", "groupMode")} AS ${q("groupMode")} FROM ${q("forward_rules")} r LEFT JOIN ${q("forward_groups")} g ON ${col("g", "id")} = ${col("r", "forwardGroupId")} WHERE ${col("r", "id")} IN ${l.sql} AND ${col("r", "pendingDelete")} = ? AND ${col("r", "forwardGroupRuleId")} IS NULL AND ${col("r", "id")} NOT IN (SELECT ${q("ruleId")} FROM ${q("forward_group_members")} WHERE ${q("ruleId")} IS NOT NULL)${userId ? ` AND ${col("r", "userId")} = ?` : ""}`, [...l.params, boolValue(false), ...(userId ? [userId] : [])]);
+  const rows = await chunkedQuery(ordered, (c) => {
+    const l = inList(c);
+    return queryRaw<any>(`SELECT ${col("r", "id")} AS ${q("id")}, ${col("r", "tunnelId")} AS ${q("tunnelId")}, ${col("r", "forwardGroupId")} AS ${q("forwardGroupId")}, ${col("g", "groupMode")} AS ${q("groupMode")} FROM ${q("forward_rules")} r LEFT JOIN ${q("forward_groups")} g ON ${col("g", "id")} = ${col("r", "forwardGroupId")} WHERE ${col("r", "id")} IN ${l.sql} AND ${col("r", "pendingDelete")} = ? AND ${col("r", "forwardGroupRuleId")} IS NULL AND ${col("r", "id")} NOT IN (SELECT ${q("ruleId")} FROM ${q("forward_group_members")} WHERE ${q("ruleId")} IS NOT NULL)${userId ? ` AND ${col("r", "userId")} = ?` : ""}`, [...l.params, boolValue(false), ...(userId ? [userId] : [])]);
+  }, 400);
   if (rows.length !== ordered.length) throw new Error("排序中包含不存在或无权访问的规则");
   if (rows.some((r: any) => modeCat(String(r?.groupMode || "").toLowerCase(), Number(r?.forwardGroupId || 0), Number(r?.tunnelId || 0)) !== category)) throw new Error("排序规则类型不一致");
   const base = Math.max(0, Math.floor(Number(startIndex) || 0));

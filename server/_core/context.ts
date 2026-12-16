@@ -18,6 +18,7 @@ import { databaseHealth, describeDatabaseError, isDatabaseBusyError } from "../d
 import { DATABASE_UNAVAILABLE_MESSAGE, SERVICE_BUSY_MESSAGE } from "../../shared/databaseHealth";
 import { isDatabaseGuardRequestError } from "../databaseNetworkGuard";
 import { createRequestWorkPool } from "../requestWorkPool";
+import { registerDatabaseCloseHook } from "../dbRuntime";
 
 export interface AuthSession {
   kind: SessionKind; sid: string | null; token: string; legacy: boolean;
@@ -36,6 +37,7 @@ type ResolveResult =
   | { user: null; authSession: null; failureReason: FailureReason; failureCookieName: string | null };
 
 const authReads = createRequestWorkPool({ concurrency: 8, maxQueued: 256, queueTimeoutMs: 2000 });
+registerDatabaseCloseHook(authReads.clear);
 const failResult = (failureReason: FailureReason = null, failureCookieName: string | null = null): ResolveResult => ({
   user: null, authSession: null, failureReason, failureCookieName,
 });
@@ -80,7 +82,7 @@ async function resolveSessionFromToken(
   if (!ENV.cookieSecret) return failResult();
   const clearCookie = (name?: string) => { if (source === "cookie") clearRequestSessionCookie(res, req, name ?? (cookieName || undefined)); };
   let payload: unknown;
-  try { payload = jwt.verify(token, ENV.cookieSecret); }
+  try { payload = jwt.verify(token, ENV.cookieSecret, { algorithms: ["HS256"] }); }
   catch (err) {
     if (!isLegacyCookie) clearCookie();
     else if ((err as Error)?.message !== "invalid signature") clearCookie(COOKIE_NAME);

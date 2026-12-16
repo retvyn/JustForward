@@ -33,7 +33,7 @@ export function createDisplayQueryCache(options: {
   function metrics<T>(section: string, ids: number[] | undefined, load: () => Promise<T>) {
     return get({ id: 0, role: "metrics" }, section, ids ? [...new Set(ids)].sort((a, b) => a - b) : "all", load);
   }
-  return { get, getFastSync, getFastSerialized, metrics, invalidate, run: limited, stats: () => ({ entries: cache.size(), bytes: cache.bytes(), ...pool.stats() }) };
+  return { get, getFastSync, getFastSerialized, metrics, invalidate, clearQueue: pool.clear, close: pool.close, run: limited, stats: () => ({ entries: cache.size(), bytes: cache.bytes(), ...pool.stats() }) };
 }
 
 export const displayQueries = createDisplayQueryCache();

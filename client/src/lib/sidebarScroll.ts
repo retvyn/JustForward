@@ -9,7 +9,15 @@ export function createSidebarScrollMemory() {
     const save = () => {
       // An asynchronously populated menu may temporarily clamp scrollTop.
       // Don't replace the remembered offset with that incomplete position.
-      if (!restoring) offsets.set(key, content.scrollTop);
+      if (!restoring) {
+        if (offsets.has(key)) offsets.delete(key);
+        offsets.set(key, content.scrollTop);
+        while (offsets.size > 64) {
+          const oldest = offsets.keys().next().value;
+          if (oldest === undefined) break;
+          offsets.delete(oldest);
+        }
+      }
     };
     return {
       restore() {

@@ -40,7 +40,7 @@ export default function DatabaseHealthGate({ children }: { children: ReactNode }
       const data = await res.json();
       return ["checking", "healthy", "unavailable", "not_configured"].includes(data?.state) ? data : null;
     },
-    retry: false, refetchOnWindowFocus: true, refetchInterval: (q) => (q.state.data?.state === "unavailable" ? 5000 : 15_000),
+    retry: false, refetchOnWindowFocus: true, refetchIntervalInBackground: false, refetchInterval: (q) => (q.state.data?.state === "unavailable" ? 5000 : 15_000),
   });
   useEffect(() => {
     if (health.data?.state === "unavailable") wasUnavailable.current = true;

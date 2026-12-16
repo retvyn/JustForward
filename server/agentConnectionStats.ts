@@ -1,9 +1,11 @@
 import type { HostConnectionStats, HostSocketCount } from "../shared/hostConnections";
 import { setBoundedMapValue } from "./boundedCache";
+import { registerDatabaseCloseHook } from "./dbRuntime";
 
 const TTL_MS = 15 * 60_000;
 const snapshots = new Map<number, { stats: HostConnectionStats; receivedAt: number }>();
 let lastPrunedAt = 0;
+registerDatabaseCloseHook(() => { snapshots.clear(); lastPrunedAt = 0; });
 const reasons = new Set(["unsupported-platform", "permission-denied", "summary-missing", "summary-unreadable", "summary-invalid", "ipv6-summary-missing"]);
 const isObject = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value);
 const isCount = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;

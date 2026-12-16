@@ -1,5 +1,5 @@
-import { useMemo, useState } from "react";
-import { t } from "@/i18n";
+import { memo, useMemo, useState } from "react";
+import { t, useLanguage } from "@/i18n";
 import { useAuth } from "@/_core/hooks/useAuth";
 import DashboardLayout from "@/components/DashboardLayout";
 import { useMotionEnabled } from "@/components/MotionPolicy";
@@ -19,17 +19,49 @@ import { ArrowLineDownIcon, ArrowLineUpIcon, ArrowsClockwiseIcon, HardDrivesIcon
 import { operationsDate } from "@shared/operations";
 import { Area, AreaChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 
+const OPS_AXIS_PROPS = { tick: { fontSize: 11, fill: "var(--text-color-kumo-subtle)" }, axisLine: { stroke: "var(--color-kumo-hairline)" }, tickLine: false } as const;
+const OPS_TOOLTIP_CONTENT_STYLE = { backgroundColor: "var(--color-kumo-overlay)", borderColor: "var(--color-kumo-line)", borderRadius: "0.5rem", color: "var(--text-color-kumo-default)" } as const;
+const OPS_TOOLTIP_LABEL_STYLE = { color: "var(--text-color-kumo-subtle)" } as const;
+const formatOpsTooltip = (v: unknown) => bytes(v);
+
+const OperationsTrafficTrendCard = memo(function OperationsTrafficTrendCard({ trend, since, motionEnabled }: { trend: Array<{ date: string; bytesIn: number; bytesOut: number }>; since?: number | string | null; motionEnabled: boolean }) {
+  useLanguage();
+  const [animated, setAnimated] = useState(false);
+  const shouldAnim = motionEnabled && trend.length > 0 && !animated;
+  return (
+    <Card>
+      <CardHeader><CardTitle className="text-base">{t("流量趋势")}</CardTitle><p className="text-xs text-muted-foreground">{since ? t("数据自 {0} 起积累，升级前的历史不会补算。", [operationsDate(Number(since))]) : t("数据将在接收流量上报后开始积累。")}</p></CardHeader>
+      <CardContent>
+        <div className="h-64 min-w-0 overflow-hidden">
+          {trend.length ? (
+            <ResponsiveContainer width="100%" height="100%">
+              <AreaChart data={trend}>
+                <CartesianGrid strokeDasharray="3 3" stroke="var(--color-kumo-hairline)" vertical={false} />
+                <XAxis dataKey="date" {...OPS_AXIS_PROPS} /><YAxis tickFormatter={bytes} width={80} {...OPS_AXIS_PROPS} />
+                <Tooltip formatter={formatOpsTooltip} contentStyle={OPS_TOOLTIP_CONTENT_STYLE} labelStyle={OPS_TOOLTIP_LABEL_STYLE} />
+                <Area isAnimationActive={shouldAnim} onAnimationEnd={() => setAnimated(true)} type="monotone" dataKey="bytesIn" name={t("入向流量")} stroke="var(--chart-1)" fill="var(--chart-1)" fillOpacity={0.15} />
+                <Area isAnimationActive={shouldAnim} type="monotone" dataKey="bytesOut" name={t("出向流量")} stroke="var(--chart-2)" fill="var(--chart-2)" fillOpacity={0.12} />
+              </AreaChart>
+            </ResponsiveContainer>
+          ) : <div className="flex h-full items-center justify-center text-sm text-muted-foreground">{t("暂无数据")}</div>}
+        </div>
+      </CardContent>
+    </Card>
+  );
+});
+
 export default function OperationsPage() {
   const { user } = useAuth(), motionEnabled = useMotionEnabled(), autoRefresh = useOperationsRefresh(user?.id), utils = trpc.useUtils();
   const [userScope, setUserScope] = useState("all"), today = operationsDate(), minimum = operationsDate(Date.now() / 1000 - 29 * 86400);
   const [from, setFrom] = useState(today), [to, setTo] = useState(today), [dates, setDates] = useState({ from: today, to: today });
   const scopeUserId: "self" | "all" | number = userScope === "self" || userScope === "all" ? userScope : Number(userScope);
   const overview = trpc.operations.overview.useQuery({ ...dates, userId: scopeUserId }, operationsRefreshOptions(autoRefresh.interval));
-  const trend = useMemo(() => (overview.data?.trend || []).map((r: any) => ({ ...r, date: operationsDate(Number(r.dayStart)), bytesIn: Number(r.bytesIn), bytesOut: Number(r.bytesOut) })), [overview.data]);
-  const totalIn = trend.reduce((s: number, r: any) => s + r.bytesIn, 0), totalOut = trend.reduce((s: number, r: any) => s + r.bytesOut, 0);
-  const online = (overview.data?.current || []).filter((r: any) => r.isOnline === true || Number(r.isOnline) === 1).reduce((s: number, r: any) => s + Number(r.count), 0);
-  const hostCount = (overview.data?.current || []).reduce((s: number, r: any) => s + Number(r.count), 0);
-  const axisProps = { tick: { fontSize: 11, fill: "var(--text-color-kumo-subtle)" }, axisLine: { stroke: "var(--color-kumo-hairline)" }, tickLine: false };
+  const trend = useMemo(() => (overview.data?.trend || []).map((r: any) => ({ ...r, date: operationsDate(Number(r.dayStart)), bytesIn: Number(r.bytesIn), bytesOut: Number(r.bytesOut) })), [overview.data?.trend]);
+  const { totalIn, totalOut } = useMemo(() => trend.reduce((acc, r: any) => ({ totalIn: acc.totalIn + r.bytesIn, totalOut: acc.totalOut + r.bytesOut }), { totalIn: 0, totalOut: 0 }), [trend]);
+  const { online, hostCount } = useMemo(() => (overview.data?.current || []).reduce((acc, r: any) => {
+    const count = Number(r.count) || 0;
+    return { online: acc.online + (r.isOnline === true || Number(r.isOnline) === 1 ? count : 0), hostCount: acc.hostCount + count };
+  }, { online: 0, hostCount: 0 }), [overview.data?.current]);
   const cards = [
     { title: t("入向流量"), value: bytes(totalIn), icon: ArrowLineDownIcon, direction: "inbound" as const },
     { title: t("出向流量"), value: bytes(totalOut), icon: ArrowLineUpIcon, direction: "outbound" as const },
@@ -61,24 +93,7 @@ export default function OperationsPage() {
         </OperationsDateFilter>
         {overview.error && <div role="alert" className="flex items-center gap-2 rounded-lg border border-destructive/30 bg-destructive/10 p-3 text-sm text-destructive"><WarningCircleIcon className="size-4 shrink-0" />{overview.error.message}</div>}
         <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">{cards.map((c) => <SummaryMetricCard key={c.title} {...c} value={overview.isLoading ? "—" : c.value} />)}</div>
-        <Card>
-          <CardHeader><CardTitle className="text-base">{t("流量趋势")}</CardTitle><p className="text-xs text-muted-foreground">{overview.data?.since ? t("数据自 {0} 起积累，升级前的历史不会补算。", [operationsDate(Number(overview.data.since))]) : t("数据将在接收流量上报后开始积累。")}</p></CardHeader>
-          <CardContent>
-            <div className="h-64 min-w-0 overflow-hidden">
-              {trend.length ? (
-                <ResponsiveContainer width="100%" height="100%">
-                  <AreaChart data={trend}>
-                    <CartesianGrid strokeDasharray="3 3" stroke="var(--color-kumo-hairline)" vertical={false} />
-                    <XAxis dataKey="date" {...axisProps} /><YAxis tickFormatter={bytes} width={80} {...axisProps} />
-                    <Tooltip formatter={(v) => bytes(v)} contentStyle={{ backgroundColor: "var(--color-kumo-overlay)", borderColor: "var(--color-kumo-line)", borderRadius: "0.5rem", color: "var(--text-color-kumo-default)" }} labelStyle={{ color: "var(--text-color-kumo-subtle)" }} />
-                    <Area isAnimationActive={motionEnabled} type="monotone" dataKey="bytesIn" name={t("入向流量")} stroke="var(--chart-1)" fill="var(--chart-1)" fillOpacity={0.15} />
-                    <Area isAnimationActive={motionEnabled} type="monotone" dataKey="bytesOut" name={t("出向流量")} stroke="var(--chart-2)" fill="var(--chart-2)" fillOpacity={0.12} />
-                  </AreaChart>
-                </ResponsiveContainer>
-              ) : <div className="flex h-full items-center justify-center text-sm text-muted-foreground">{t("暂无数据")}</div>}
-            </div>
-          </CardContent>
-        </Card>
+        <OperationsTrafficTrendCard trend={trend} since={overview.data?.since} motionEnabled={motionEnabled} />
         <div className="grid items-start gap-4 md:grid-cols-2 xl:grid-cols-4">{rankings.map((r) => <Ranking key={r.title} {...r} />)}</div>
       </div>
     </DashboardLayout>

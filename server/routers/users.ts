@@ -34,12 +34,12 @@ export const usersRouter = router({
   options: adminProcedure.query(() => db.getUserOptions()),
   optionsPage: adminProcedure.input(z.object({ search: z.string().trim().max(128).default(""), cursor: z.number().int().positive().optional(), limit: z.number().int().min(1).max(50).default(20), excludeUserId: z.number().int().positive().optional() })).query(({ input }) => db.getUserOptionsPage(input)),
   optionsByIds: adminProcedure.input(z.object({ ids: z.array(z.number().int().positive()).max(100) })).query(({ input }) => db.getUserOptionsByIds(input.ids)),
-  listPage: adminProcedure.input(z.object({ page: z.number().int().positive().default(1), pageSize: z.number().int().min(1).max(100).default(12), search: z.string().trim().max(128).default("") })).query(({ input }) => db.getUsersPage(input)),
+  listPage: adminProcedure.input(z.object({ page: z.number().int().positive().max(100_000).default(1), pageSize: z.number().int().min(1).max(100).default(12), search: z.string().trim().max(128).default("") })).query(({ input }) => db.getUsersPage(input)),
   summary: adminProcedure.query(async () => {
     const [counts, stats] = await Promise.all([db.getUserManagementCounts(), db.getDashboardStats()]);
     return { ...counts, totalRules: stats.totalRules, activeRules: stats.activeRules, totalTrafficIn: stats.totalTrafficIn, totalTrafficOut: stats.totalTrafficOut };
   }),
-  create: adminProcedure.input(z.object({ username: z.string().min(1).max(64), password: z.string().min(6), name: z.string().trim().max(24).optional(), email: z.string().email().optional(), canAddRules: z.boolean().default(false) })).mutation(async ({ input, ctx }) => {
+  create: adminProcedure.input(z.object({ username: z.string().min(1).max(64), password: z.string().min(6).max(128), name: z.string().trim().max(24).optional(), email: z.string().email().max(320).optional(), canAddRules: z.boolean().default(false) })).mutation(async ({ input, ctx }) => {
     if (await db.getUserByUsername(input.username)) { console.warn(`[Users] Create user rejected duplicate username=${maskIdentifier(input.username)} ${actorLabel(ctx)}`); throw new Error("用户名已存在"); }
     const id = await db.createUser({ ...input, role: "user" });
     console.info(`[Users] Created user userId=${id} username=${maskIdentifier(input.username)} ${actorLabel(ctx)}`);
@@ -90,9 +90,9 @@ export const usersRouter = router({
     return { success: true };
   }),
   getHostPermissions: adminProcedure.input(userIdInput).query(({ input }) => db.getUserAllowedHostIds(input.userId)),
-  setHostPermissions: adminProcedure.input(z.object({ userId: z.number(), hostIds: z.array(z.number()) })).mutation(({ input, ctx }) => setUserResourcePerms(input.userId, db.setUserHostPermissions, input.hostIds, "host", ctx)),
+  setHostPermissions: adminProcedure.input(z.object({ userId: z.number(), hostIds: z.array(z.number()).max(5000) })).mutation(({ input, ctx }) => setUserResourcePerms(input.userId, db.setUserHostPermissions, input.hostIds, "host", ctx)),
   getForwardGroupPermissions: adminProcedure.input(userIdInput).query(({ input }) => db.getUserManualAllowedForwardGroupIds(input.userId)),
-  setForwardGroupPermissions: adminProcedure.input(z.object({ userId: z.number(), forwardGroupIds: z.array(z.number()) })).mutation(({ input, ctx }) => setUserResourcePerms(input.userId, db.setUserForwardGroupPermissions, input.forwardGroupIds, "forward group", ctx)),
+  setForwardGroupPermissions: adminProcedure.input(z.object({ userId: z.number(), forwardGroupIds: z.array(z.number()).max(5000) })).mutation(({ input, ctx }) => setUserResourcePerms(input.userId, db.setUserForwardGroupPermissions, input.forwardGroupIds, "forward group", ctx)),
   changeResourcePermissions: adminProcedure.input(z.object({ userId: z.number().int().positive(), resource: z.enum(["host", "tunnel", "group"]), operation: z.enum(["add", "remove"]), resourceIds: z.array(z.number().int().positive()).min(1).max(100) })).mutation(({ input, ctx }) => withKeyedTaskLock(`user-resource-permissions:${input.userId}`, async () => {
     if (!(await db.getUserById(input.userId))) throw new Error("用户不存在");
     const ops = RESOURCE_PERM_OPS[input.resource];
@@ -104,7 +104,7 @@ export const usersRouter = router({
   })),
   allHostPermissions: adminProcedure.query(() => db.getAllUserHostPermissions()),
   getTunnelPermissions: adminProcedure.input(userIdInput).query(({ input }) => db.getUserAllowedTunnelIds(input.userId)),
-  setTunnelPermissions: adminProcedure.input(z.object({ userId: z.number(), tunnelIds: z.array(z.number()) })).mutation(({ input, ctx }) => setUserResourcePerms(input.userId, db.setUserTunnelPermissions, input.tunnelIds, "tunnel", ctx)),
+  setTunnelPermissions: adminProcedure.input(z.object({ userId: z.number(), tunnelIds: z.array(z.number()).max(5000) })).mutation(({ input, ctx }) => setUserResourcePerms(input.userId, db.setUserTunnelPermissions, input.tunnelIds, "tunnel", ctx)),
   allTunnelPermissions: adminProcedure.query(() => db.getAllUserTunnelPermissions()),
   getUserQuotaUsage: protectedProcedure.input(userIdInput).query(async ({ input, ctx }) => {
     ensureAdminOrSelf(ctx, input.userId);
@@ -113,12 +113,20 @@ export const usersRouter = router({
   }),
   updateTrafficSettings: adminProcedure.input(z.object({
     userId: z.number(), trafficLimit: z.number().min(0).optional(), gostRateLimitIn: z.number().int().min(0).max(1_000_000).optional(), gostRateLimitOut: z.number().int().min(0).max(1_000_000).optional(),
-    expiresAt: z.string().nullable().optional(), trafficAutoReset: z.boolean().optional(), trafficResetDay: z.number().min(1).max(28).optional(), canAddRules: z.boolean().optional(),
-    displayRemark: z.string().trim().max(24).nullable().optional(), maxRules: z.number().min(0).optional(), maxPorts: z.number().min(0).optional(), maxConnections: z.number().min(0).optional(), maxIPs: z.number().min(0).optional(), allowedForwardTypes: z.string().nullable().optional(),
+    expiresAt: z.string().max(64).nullable().optional(), trafficAutoReset: z.boolean().optional(), trafficResetDay: z.number().min(1).max(28).optional(), canAddRules: z.boolean().optional(),
+    displayRemark: z.string().trim().max(24).nullable().optional(), maxRules: z.number().min(0).optional(), maxPorts: z.number().min(0).optional(), maxConnections: z.number().min(0).optional(), maxIPs: z.number().min(0).optional(), allowedForwardTypes: z.string().max(256).nullable().optional(),
   })).mutation(async ({ input, ctx }) => {
     const { userId, expiresAt, allowedForwardTypes, ...rest } = input, data: any = { ...rest };
     for (const [src, dst] of MANUAL_NUMERIC_ENTITLEMENTS) if (data[src] !== undefined) { data[dst] = Math.max(0, Math.floor(Number(data[src]) || 0)); delete data[src]; }
-    if (expiresAt !== undefined) data.manualExpiresAt = expiresAt ? new Date(expiresAt) : null;
+    if (expiresAt !== undefined) {
+      if (expiresAt) {
+        const parsed = new Date(expiresAt);
+        if (!Number.isFinite(parsed.getTime())) throw new Error("到期时间格式无效");
+        data.manualExpiresAt = parsed;
+      } else {
+        data.manualExpiresAt = null;
+      }
+    }
     if (allowedForwardTypes !== undefined) {
       const set = new Set((allowedForwardTypes ?? "").split(",").map((s) => s.trim()).filter(Boolean)), valid = FORWARD_TYPES.filter((t) => set.has(t));
       data.allowedForwardTypes = allowedForwardTypes === null || valid.length === FORWARD_TYPES.length ? null : valid.join(",");

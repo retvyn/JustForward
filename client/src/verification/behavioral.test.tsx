@@ -14,8 +14,9 @@ import { LinkTestLatencySummary, LinkTestProbeView, parseLinkTestMessage } from 
 import { ListSettingsContent } from "@/components/ListSettings";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { RuleBatchHostSummary } from "@/components/rules/RuleBatchHostSummary";
+import { readCachedHostMetrics, resetHostMetricsCacheDedupForTests, writeCachedHostMetrics } from "@/components/hosts/hostDisplay";
 import { buildLinkAvailabilityIndex, resolveLinkAvailability } from "@/lib/linkAvailability";
-import { applyBatchSelection } from "@/lib/viewModelIndex";
+import { applyBatchSelection, createEntityIndex, createRuleViewCatalog, queryRuleViewCatalog } from "@/lib/viewModelIndex";
 import { configureRuleTasks, dismissRuleTask, registerRuleTask, ruleTaskTracker, submitRuleTask, updateRuleTasks } from "@/lib/ruleTaskTracker";
 import { assignRuleImportPorts, findRuleTransferPortConflict, parseFluxRuleTransferText, parseRuleTransferFile, parseRuleTransferText, RULE_TRANSFER_FILE_KIND, RULE_TRANSFER_FILE_VERSION, serializeFluxRuleTransferText, serializeRuleTransferText } from "@/lib/ruleTransfer";
 import { parseCompatibleRuleTransferText, validateNyanpassImportTarget } from "@/lib/nyanpassImport";
@@ -406,3 +407,49 @@ test("table layout persistence, auto-fit width resolution, and ListSettings colu
   assert.equal(resetCalls, 1);
   await settingsView.unmount();
 }));
+
+test("writeCachedHostMetrics deduplicates redundant localStorage writes across unchanged 2s polls", () => withDom((win) => {
+  resetHostMetricsCacheDedupForTests();
+  let writes = 0;
+  const proto = Object.getPrototypeOf(win.localStorage);
+  const origSetItem = proto.setItem;
+  proto.setItem = function (this: Storage, k: string, v: string) {
+    writes += 1;
+    return origSetItem.call(this, k, v);
+  };
+  try {
+    const base = { recordedAt: "2026-12-15T10:00:00.000Z", cpuUsage: 24, memoryUsage: 51, memoryUsed: 1024, networkIn: 5000, networkOut: 3000, networkSpeedIn: 120, networkSpeedOut: 80, uptime: 3600 };
+    writeCachedHostMetrics(7, [{ ...base, networkSampleAgeMs: 1000, networkSampleReceivedAt: 1000 }]);
+    assert.equal(writes, 1, "first metric snapshot must persist to localStorage");
+    assert.equal(readCachedHostMetrics(7)[0]?.cpuUsage, 24);
+
+    // Subsequent 2s poll updates volatile age/receipt timestamps only -> skip redundant JSON.stringify + localStorage.setItem.
+    writeCachedHostMetrics(7, [{ ...base, networkSampleAgeMs: 3000, networkSampleReceivedAt: 3000 }]);
+    assert.equal(writes, 1, "unchanged metric payload must not rewrite localStorage");
+
+    // Genuine metric change persists immediately.
+    writeCachedHostMetrics(7, [{ ...base, recordedAt: "2026-12-15T10:00:05.000Z", cpuUsage: 37, networkSampleAgeMs: 500, networkSampleReceivedAt: 5000 }]);
+    assert.equal(writes, 2, "changed metric payload must update localStorage");
+    assert.equal(readCachedHostMetrics(7)[0]?.cpuUsage, 37);
+  } finally {
+    proto.setItem = origSetItem;
+  }
+}));
+
+test("queryRuleViewCatalog returns zero-copy indexed buckets on single-filter queries and filters compound queries accurately", () => {
+  const hosts = [{ id: 1, name: "H1", ip: "10.0.0.1" }, { id: 2, name: "H2", ip: "10.0.0.2" }];
+  const tunnels = [{ id: 10, name: "T10", entryHostId: 1, exitHostId: 2 }];
+  const rules = [
+    { id: 1, name: "Alpha", hostId: 1, tunnelId: 10, forwardType: "gost", sourcePort: 20001, targetIp: "1.1.1.1", targetPort: 443, userId: 5 },
+    { id: 2, name: "Beta", hostId: 2, tunnelId: null, forwardType: "gost", sourcePort: 10002, targetIp: "8.8.8.8", targetPort: 53, userId: 6 },
+    { id: 3, name: "Gamma", hostId: 1, tunnelId: 10, forwardType: "gost", sourcePort: 15003, targetIp: "9.9.9.9", targetPort: 443, userId: 6 },
+  ];
+  const catalog = createRuleViewCatalog(rules, createEntityIndex({ hosts, tunnels }));
+  assert.equal(queryRuleViewCatalog(catalog, { category: "tunnel" }), catalog.byCategory.tunnel, "single category filter must reuse indexed bucket");
+  assert.equal(queryRuleViewCatalog(catalog, { hostId: 1 }), catalog.byHostId.get(1), "single hostId filter must reuse indexed bucket");
+  assert.equal(queryRuleViewCatalog(catalog, { userId: 6 }), catalog.byUserId.get(6), "single userId filter must reuse indexed bucket");
+  const sorted = queryRuleViewCatalog(catalog, { category: "tunnel", sortBy: "port" });
+  assert.notEqual(sorted, catalog.byCategory.tunnel, "sorted single-filter query must not mutate cached bucket");
+  assert.deepEqual(sorted.map((r) => r.id), [3, 1]);
+  assert.deepEqual(queryRuleViewCatalog(catalog, { category: "tunnel", userId: 6, search: "gamma" }).map((r) => r.id), [3]);
+});

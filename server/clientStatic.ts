@@ -2,6 +2,7 @@ import express, { type Express } from "express";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import path from "node:path";
 import { requestLocaleHint } from "./localeHint";
+import { normalizeRoutePath } from "./routePath";
 
 export function inlineLocaleHint(html: string, hint: { country: string | null }) {
   const json = JSON.stringify(hint).replace(/</g, "\\u003c").replace(/>/g, "\\u003e").replace(/&/g, "\\u0026");
@@ -37,7 +38,8 @@ export function serveClient(app: Express, clientDist: string) {
   }));
   app.use((req, res, next) => {
     if (req.method !== "GET" && req.method !== "HEAD") { next(); return; }
-    if (req.path.startsWith("/api/") || req.path.startsWith("/assets/")) { res.sendStatus(404); return; }
+    const normPath = normalizeRoutePath(req.path);
+    if (normPath === "/api" || normPath.startsWith("/api/") || normPath === "/assets" || normPath.startsWith("/assets/")) { res.sendStatus(404); return; }
     if (!html) { res.status(503).send("Client build unavailable"); return; }
     res.setHeader("Cache-Control", "private, no-store");
     res.type("html").send(inlineLocaleHint(html, requestLocaleHint(req)));

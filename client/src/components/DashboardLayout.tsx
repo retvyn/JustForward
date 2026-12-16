@@ -100,7 +100,7 @@ function DashboardLayoutContent({ children }: { children: React.ReactNode }) {
   const [bgUpgrade, setBgUpgrade] = useState<PanelUpgradeSession | null>(() => readUpgradeSession()), [dismissedVer, setDismissedVer] = useState(() => readDismissedVersion());
   const upgradeRefreshScheduled = upgradeRefresh !== null;
   const { data: upgradeStatus, refetch: refetchUpgradeStatus } = trpc.system.upgradeStatus.useQuery(undefined, { enabled: isAdmin, refetchInterval: (q) => (isAuthenticationFailure(q.state.error) ? false : ((q.state.data as any)?.job?.status === "running" || bgUpgrade ? 2000 : false)), refetchOnWindowFocus: false, refetchIntervalInBackground: true, refetchOnReconnect: true, retry: false });
-  const { data: panelUrlRollout } = trpc.system.panelUrlRolloutStatus.useQuery(undefined, { enabled: isAdmin, refetchInterval: (q) => (isAuthenticationFailure(q.state.error) ? false : q.state.data?.status === "running" ? 2000 : (q.state.data?.hasAlert && !q.state.data?.dismissed ? 30_000 : false)), refetchOnWindowFocus: true, retry: false });
+  const { data: panelUrlRollout } = trpc.system.panelUrlRolloutStatus.useQuery(undefined, { enabled: isAdmin, refetchInterval: (q) => (isAuthenticationFailure(q.state.error) ? false : q.state.data?.status === "running" ? 2000 : (q.state.data?.hasAlert && !q.state.data?.dismissed ? 30_000 : false)), refetchIntervalInBackground: false, refetchOnWindowFocus: true, retry: false });
   const dismissRolloutAlert = trpc.system.dismissPanelUrlRolloutAlert.useMutation({ onSuccess: () => { void utils.system.panelUrlRolloutStatus.invalidate(); }, onError: (e) => toast.error(e.message || translateText("操作失败")) });
   const startUpgradeMutation = trpc.system.startUpgrade.useMutation({
     onSuccess: (data) => {

@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { t } from "@/i18n";
+import { usePageVisible } from "@/hooks/usePageVisible";
 import { Button } from "@/components/ui/button";
 import { HistoryDaySelector } from "@/components/HistoryDaySelector";
 import { HistoryDayTrendBand } from "@/components/HistoryDayTrend";
@@ -24,10 +25,11 @@ export function latencyHistoryDayDomain(day: { startAt: Date; endAt: Date } | un
 }
 
 export function useLatencyHistoryDays(hours: LatencyTimeRangeHours, open: boolean, recentInterval: number | false) {
+  const pageVisible = usePageVisible();
   const [now, setNow] = useState(() => Date.now()), [today, setToday] = useState(() => localHistoryDate(new Date()));
   const [selectedDay, setSelectedDay] = useState<string | null>(() => localHistoryDate(new Date()));
   useEffect(() => {
-    if (!open) return;
+    if (!open || !pageVisible) return;
     const update = () => {
       const cur = Date.now(), next = localHistoryDate(new Date(cur));
       if (next !== today) setSelectedDay((s) => (s === today ? next : s));
@@ -35,8 +37,10 @@ export function useLatencyHistoryDays(hours: LatencyTimeRangeHours, open: boolea
     };
     update();
     const timer = setInterval(update, 30_000);
-    return () => clearInterval(timer);
-  }, [open, today]);
+    return () => {
+      clearInterval(timer);
+    };
+  }, [open, pageVisible, today]);
   const days = useMemo(() => latencyHistoryDays(new Date(`${today}T12:00:00`)), [today]);
   const selected = days.find((d) => d.date === selectedDay);
   return {

@@ -17,9 +17,14 @@ export async function fetchManualProbe(fetcher: typeof fetch, input: RequestInfo
   const controller = new AbortController();
   const source = init?.signal || (input instanceof Request ? input.signal : undefined);
   const abort = () => controller.abort(source?.reason);
-  if (source?.aborted) abort();
-  else source?.addEventListener("abort", abort, { once: true });
-  const timer = setTimeout(() => controller.abort(new DOMException("Probe request timed out", "TimeoutError")), timeoutMs);
+  const safeTimeoutMs = Number.isFinite(timeoutMs) ? Math.min(2_147_483_647, Math.max(10, Math.floor(timeoutMs))) : 30_000;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  if (source?.aborted) {
+    abort();
+  } else {
+    source?.addEventListener("abort", abort, { once: true });
+    timer = setTimeout(() => controller.abort(new DOMException("Probe request timed out", "TimeoutError")), safeTimeoutMs);
+  }
   try {
     const response = await fetcher(input, { ...init, signal: controller.signal, cache: "no-store" });
     const body = await response.arrayBuffer();
@@ -27,7 +32,7 @@ export async function fetchManualProbe(fetcher: typeof fetch, input: RequestInfo
       status: response.status, statusText: response.statusText, headers: response.headers,
     });
   } finally {
-    clearTimeout(timer);
+    if (timer !== undefined) clearTimeout(timer);
     source?.removeEventListener("abort", abort);
   }
 }

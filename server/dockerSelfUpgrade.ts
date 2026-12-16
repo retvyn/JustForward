@@ -15,6 +15,8 @@ import { isDockerRuntime } from "./backendListener";
 
 export const DEFAULT_PANEL_RUNTIME_ROOT = "/data/.panel-runtime";
 const MAX_LAYER_BYTES = 40 * 1024 * 1024;
+const MAX_TAR_ENTRIES = 10_000;
+const MAX_TIMER_DELAY_MS = 2_147_483_647;
 const MAX_SHA256SUMS_BYTES = 1_048_576;
 const DEFAULT_CONNECT_TIMEOUT_MS = 30_000;
 const DEFAULT_STALL_TIMEOUT_MS = 45_000;
@@ -62,12 +64,18 @@ export async function fetchBufferWithStallTimeout(
   } = {},
 ): Promise<{ status: number; statusText: string; headers: Headers; body: Buffer }> {
   const fetchImpl = opts.fetchImpl ?? fetch;
-  const connectTimeoutMs = Math.max(10, opts.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS);
-  const stallTimeoutMs = Math.max(10, opts.stallTimeoutMs ?? DEFAULT_STALL_TIMEOUT_MS);
-  const maxTotalMs = Math.max(stallTimeoutMs, opts.maxTotalMs ?? DEFAULT_MAX_TOTAL_MS);
-  const maxBytes = Math.max(1, opts.maxBytes ?? MAX_LAYER_BYTES);
+  const clampMs = (v: number | undefined, fb: number, min = 10) => {
+    const n = Number(v);
+    return Number.isFinite(n) ? Math.min(MAX_TIMER_DELAY_MS, Math.max(min, Math.floor(n))) : fb;
+  };
+  const connectTimeoutMs = clampMs(opts.connectTimeoutMs, DEFAULT_CONNECT_TIMEOUT_MS);
+  const stallTimeoutMs = clampMs(opts.stallTimeoutMs, DEFAULT_STALL_TIMEOUT_MS);
+  const maxTotalMs = Math.max(stallTimeoutMs, clampMs(opts.maxTotalMs, DEFAULT_MAX_TOTAL_MS, stallTimeoutMs));
+  const rawMaxBytes = Number(opts.maxBytes);
+  const maxBytes = Number.isFinite(rawMaxBytes) && rawMaxBytes >= 1 ? Math.floor(rawMaxBytes) : MAX_LAYER_BYTES;
   const controller = new AbortController();
   const abortState: { reason: "connect" | "stall" | "total" | "size" | null } = { reason: null };
+  let finished = false;
   let connectTimer: ReturnType<typeof setTimeout> | null = null;
   let stallTimer: ReturnType<typeof setTimeout> | null = null;
   let totalTimer: ReturnType<typeof setTimeout> | null = null;
@@ -75,22 +83,29 @@ export async function fetchBufferWithStallTimeout(
 
   const armStall = () => {
     if (stallTimer) clearTimeout(stallTimer);
+    if (finished) return;
     stallTimer = setTimeout(() => {
+      if (finished) return;
       abortState.reason = "stall";
       controller.abort();
       void activeReader?.cancel?.().catch(() => {});
     }, stallTimeoutMs);
+    stallTimer.unref?.();
   };
 
   connectTimer = setTimeout(() => {
+    if (finished) return;
     abortState.reason = "connect";
     controller.abort();
   }, connectTimeoutMs);
+  connectTimer.unref?.();
   totalTimer = setTimeout(() => {
+    if (finished) return;
     abortState.reason = "total";
     controller.abort();
     void activeReader?.cancel?.().catch(() => {});
   }, maxTotalMs);
+  totalTimer.unref?.();
 
   try {
     const res = await fetchImpl(url, {
@@ -144,6 +159,8 @@ export async function fetchBufferWithStallTimeout(
     }
     armStall();
     const buf = Buffer.from(await res.arrayBuffer());
+    if (abortState.reason === "stall") throw new Error(`下载流停滞超时（超过 ${Math.max(1, Math.round(stallTimeoutMs / 1000))}s 无数据响应）`);
+    if (abortState.reason === "total") throw new Error(`下载总时长超时（超过 ${Math.max(1, Math.round(maxTotalMs / 1000))}s）`);
     if (buf.length > maxBytes) {
       abortState.reason = "size";
       throw new Error(`下载资源体积超限：${buf.length} 字节（上限 ${maxBytes} 字节）`);
@@ -155,9 +172,10 @@ export async function fetchBufferWithStallTimeout(
     if (abortState.reason === "total") throw new Error(`下载总时长超时（超过 ${Math.max(1, Math.round(maxTotalMs / 1000))}s）`);
     throw err;
   } finally {
-    if (connectTimer) clearTimeout(connectTimer);
-    if (stallTimer) clearTimeout(stallTimer);
-    if (totalTimer) clearTimeout(totalTimer);
+    finished = true;
+    if (connectTimer) { clearTimeout(connectTimer); connectTimer = null; }
+    if (stallTimer) { clearTimeout(stallTimer); stallTimer = null; }
+    if (totalTimer) { clearTimeout(totalTimer); totalTimer = null; }
   }
 }
 
@@ -170,7 +188,10 @@ async function withTransferRetry<T>(attempts: number, baseDelayMs: number, fn: (
     } catch (err) {
       lastErr = err;
       if (i + 1 >= maxAttempts) break;
-      await new Promise((resolve) => setTimeout(resolve, baseDelayMs * (i + 1)));
+      await new Promise<void>((resolve) => {
+        const t = setTimeout(resolve, Math.min(MAX_TIMER_DELAY_MS, Math.max(1, Math.floor(baseDelayMs * (i + 1)))));
+        t.unref?.();
+      });
     }
   }
   throw lastErr instanceof Error ? lastErr : new Error(errMsg(lastErr));
@@ -350,13 +371,15 @@ function normTarPath(raw: string): string | null {
 export function extractOciAppLayerTarGz(compressed: Buffer, destDir: string): number {
   const tar = zlib.gunzipSync(compressed, { maxOutputLength: MAX_LAYER_BYTES * 4 }), root = path.resolve(destDir);
   fs.mkdirSync(root, { recursive: true });
-  let off = 0, files = 0, pax: Record<string, string> = {}, gnuLong: string | null = null;
+  let off = 0, files = 0, entries = 0, pax: Record<string, string> = {}, gnuLong: string | null = null;
   while (off + 512 <= tar.length) {
     const hdr = tar.subarray(off, off + 512); if (hdr.every((b) => b === 0)) break; off += 512;
+    entries += 1;
+    if (entries > MAX_TAR_ENTRIES) throw new Error(`Tar archive exceeds maximum entry count (${MAX_TAR_ENTRIES})`);
     const name = tarStr(hdr, 0, 100), prefix = tarStr(hdr, 345, 155), flag = String.fromCharCode(hdr[156]);
     const hSize = tarOct(hdr, 124, 12), pSize = pax.size ? Number.parseInt(pax.size, 10) : NaN;
     const size = Number.isFinite(pSize) && pSize >= 0 ? pSize : hSize, mode = tarOct(hdr, 100, 8) & 0o777;
-    if (off + size > tar.length) throw new Error("Truncated tar entry payload");
+    if (!Number.isSafeInteger(size) || size < 0 || size > tar.length - off) throw new Error("Truncated tar entry payload");
     const payload = tar.subarray(off, off + size); off += Math.ceil(size / 512) * 512;
     if (flag === "x") { pax = { ...pax, ...parsePax(payload) }; continue; }
     if (flag === "g") continue;
@@ -421,11 +444,20 @@ function activateExtractedOverlay(opts: {
   fs.rmSync(releaseDir, { recursive: true, force: true });
   fs.renameSync(staging, releaseDir);
   const tmpPtr = `${curPtr}.tmp.${process.pid}.${Date.now()}`;
-  fs.writeFileSync(tmpPtr, json, "utf8");
-  fs.renameSync(tmpPtr, curPtr);
+  try {
+    fs.writeFileSync(tmpPtr, json, "utf8");
+    fs.renameSync(tmpPtr, curPtr);
+  } catch (err) {
+    try { fs.rmSync(tmpPtr, { force: true }); } catch {}
+    throw err;
+  }
   const keepReleaseNames = new Set([`v${target}`, ...(prevReleaseDir ? [path.basename(prevReleaseDir)] : [])]);
   for (const e of fs.readdirSync(relRoot, { withFileTypes: true })) if (!keepReleaseNames.has(e.name)) fs.rmSync(path.join(relRoot, e.name), { recursive: true, force: true });
-  for (const e of fs.readdirSync(root, { withFileTypes: true })) if (e.isDirectory() && e.name.startsWith("staging-")) fs.rmSync(path.join(root, e.name), { recursive: true, force: true });
+  for (const e of fs.readdirSync(root, { withFileTypes: true })) {
+    if ((e.isDirectory() && e.name.startsWith("staging-")) || (e.isFile() && e.name.startsWith("current.json.tmp."))) {
+      fs.rmSync(path.join(root, e.name), { recursive: true, force: true });
+    }
+  }
   log(`[JustForward] Downloaded newer image bundle (${totalFiles} files verified).`);
   log(`[JustForward] Container restarting into v${target}...`);
   return state;

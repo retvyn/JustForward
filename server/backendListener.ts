@@ -7,13 +7,12 @@ import { databaseRequestErrorHandler, databaseUnavailableApiGuard, registerDatab
 import { createBoundedBodyParser } from "./requestBodyParser";
 import { requestIdMiddleware } from "./requestContext";
 import { agentRouter } from "./agentRoutes";
+import { isAgentRoutePath, normalizeRoutePath } from "./routePath";
 
 export const DEFAULT_WEB_PORT = 54321, DEFAULT_BACKEND_PORT = 54322;
 export const DOCKER_CONTAINER_WEB_PORT = DEFAULT_WEB_PORT, DOCKER_CONTAINER_BACKEND_PORT = DEFAULT_BACKEND_PORT;
 export { isDockerRuntime } from "./runtimeEnv";
-
-const AGENT_PREFIXES = ["/api/agent", "/api/sync", "/api/stream"] as const;
-export const isAgentRoutePath = (p: string) => AGENT_PREFIXES.some((pre) => p === pre || p.startsWith(`${pre}/`));
+export { isAgentRoutePath, normalizeRoutePath };
 const normPort = (v: unknown) => { const n = Math.floor(Number(v)); return Number.isFinite(n) && n >= 1 && n <= 65535 ? n : 0; };
 export const canManageListenPorts = () => !(portManagementMode() === "docker" || isDockerRuntime()) && process.platform !== "win32";
 

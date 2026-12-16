@@ -1,19 +1,26 @@
+import { setBoundedMapValue } from "./boundedCache";
+import { registerDatabaseCloseHook } from "./dbRuntime";
+
+const MAX_TUNNELS = 10_000, MAX_HOSTS_PER_TUNNEL = 512;
 const tunnelRuntimeStatus = new Map<number, Map<number, boolean>>();
 const tunnelRuntimeGeneration = new Map<number, number>();
+registerDatabaseCloseHook(() => { tunnelRuntimeStatus.clear(); tunnelRuntimeGeneration.clear(); });
 const normId = (v: unknown) => { const id = Number(v); return Number.isFinite(id) && id > 0 ? id : 0; };
+
+export const getTunnelRuntimeCacheStats = () => ({ tunnels: tunnelRuntimeStatus.size, generations: tunnelRuntimeGeneration.size });
 
 export function bumpTunnelRuntimeGeneration(tunnelId: number) {
   const tid = normId(tunnelId); if (!tid) return 0;
   const cur = tunnelRuntimeGeneration.get(tid) || 0, next = cur >= Number.MAX_SAFE_INTEGER ? 1 : cur + 1;
-  tunnelRuntimeGeneration.set(tid, next); return next;
+  setBoundedMapValue(tunnelRuntimeGeneration, tid, next, MAX_TUNNELS); return next;
 }
 export const getTunnelRuntimeGeneration = (tunnelId: number) => { const tid = normId(tunnelId); return tid ? tunnelRuntimeGeneration.get(tid) || 0 : 0; };
 
 export function recordTunnelRuntimeHostStatus(tunnelId: number, hostId: number, running: boolean) {
   const tid = normId(tunnelId), hid = normId(hostId); if (!tid || !hid) return;
-  let hosts = tunnelRuntimeStatus.get(tid);
-  if (!hosts) tunnelRuntimeStatus.set(tid, (hosts = new Map()));
-  hosts.set(hid, !!running);
+  const hosts = tunnelRuntimeStatus.get(tid) ?? new Map<number, boolean>();
+  setBoundedMapValue(tunnelRuntimeStatus, tid, hosts, MAX_TUNNELS);
+  setBoundedMapValue(hosts, hid, !!running, MAX_HOSTS_PER_TUNNEL);
 }
 export const isTunnelRuntimeHostReady = (tunnelId: number, hostId: number) => tunnelRuntimeStatus.get(Number(tunnelId))?.get(Number(hostId)) === true;
 export const getTunnelRuntimeHostStatus = (tunnelId: number, hostId: number) => tunnelRuntimeStatus.get(Number(tunnelId))?.get(Number(hostId));

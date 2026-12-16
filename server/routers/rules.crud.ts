@@ -47,7 +47,9 @@ async function validateRuleRateLimitTargets(rule: Record<string, any>) {
   if (rule.forwardGroupId) hostIds = await db.getForwardGroupRuleEntryHostIds(Number(rule.forwardGroupId));
   else if (rule.tunnelId) { const t = await db.getTunnelById(Number(rule.tunnelId)); hostIds = t?.entryGroupId ? await db.getForwardGroupRuleEntryHostIds(Number(t.entryGroupId)) : t ? [Number(t.entryHostId)] : []; }
   else if (rule.hostId) hostIds = [Number(rule.hostId)];
-  for (const id of new Set(hostIds)) if (!supportsAgentFeature((await db.getHostById(id))?.agentVersion, "2.2.187", JUSTFORWARD_BASE_AGENT_VERSION)) throw new Error(`单条规则限速需要入口 Agent ${JUSTFORWARD_BASE_AGENT_VERSION} 或以上，请先升级 Agent`);
+  const uniqIds = Array.from(new Set(hostIds.filter((id) => Number.isInteger(id) && id > 0)));
+  const hostById = new Map<number, any>((uniqIds.length ? await db.getHostsByIds(uniqIds) as any[] : []).map((h) => [Number(h.id), h]));
+  for (const id of uniqIds) if (!supportsAgentFeature(hostById.get(id)?.agentVersion, "2.2.187", JUSTFORWARD_BASE_AGENT_VERSION)) throw new Error(`单条规则限速需要入口 Agent ${JUSTFORWARD_BASE_AGENT_VERSION} 或以上，请先升级 Agent`);
 }
 const commonRuleOptionalShape = {
   hostId: z.number().optional(), gostRelayHost: z.string().max(128).nullable().optional(), gostRelayPort: z.number().int().min(1).max(65535).nullable().optional(),
@@ -80,7 +82,11 @@ const assertGroupAccess = async (ctx: { user: { id: number; role: string } }, gi
   if (!await db.checkUserForwardGroupPermission(ctx.user.id, gid)) throw new Error("无权使用该端口转发");
   if (checkEnabled) await requireNonAdminActiveOwner(ctx.user.id, expiredMsg);
 };
-const assertNoGroupSelfLoop = async (gid: number, sp: number, tip: string, tp: number) => { for (const hid of await db.getForwardGroupRuleEntryHostIds(gid)) assertNoDirectSelfForwardLoop({ host: await db.getHostById(hid), sourcePort: sp, targetIp: tip, targetPort: tp, tunnelId: null }); };
+const assertNoGroupSelfLoop = async (gid: number, sp: number, tip: string, tp: number) => {
+  const hids = Array.from(new Set(await db.getForwardGroupRuleEntryHostIds(gid)));
+  const hostById = new Map<number, any>((hids.length ? await db.getHostsByIds(hids) as any[] : []).map((h) => [Number(h.id), h]));
+  for (const hid of hids) assertNoDirectSelfForwardLoop({ host: hostById.get(hid), sourcePort: sp, targetIp: tip, targetPort: tp, tunnelId: null });
+};
 const reserveQuotaIfNonAdmin = (actor: { id: number; role: string }, user: any) => actor.role === "admin" ? Promise.resolve(null) : reserveRuleCreateQuota({ userId: actor.id, maxRules: Number(user?.maxRules || 0), maxPorts: Number(user?.maxPorts || 0), getRuleCount: () => db.getUserRuleCount(actor.id), getPortCount: () => db.getUserPortCount(actor.id) });
 const assertNoExitProxy = (i: { proxyProtocolExitReceive?: boolean; proxyProtocolExitSend?: boolean }) => { if (i.proxyProtocolExitReceive === true || i.proxyProtocolExitSend === true) throw new TRPCError({ code: "BAD_REQUEST", message: "隧道出口独立 PROXY Protocol 已不支持，请使用入口或转发端 PROXY Protocol 配置" }); };
 const assertRuleTargetAllowed = async (actor: { role: string }, targetIp: string | null | undefined, failoverTargets?: Array<{ targetIp?: string; targetPort?: number }>) => {
@@ -151,7 +157,9 @@ const lockedForwardTypeForGroup = (g: any, fb: unknown = "iptables") => String(g
 async function groupTunnelsSupportMainBackup(g: any) {
   const members = (Array.isArray(g?.members) ? g.members : []).filter((m: any) => dbBool(m?.isEnabled, true) && Number(m?.tunnelId || 0) > 0);
   if (!members.length) return false;
-  for (const m of members) if (!isMainBackupMode((await db.getTunnelById(Number(m.tunnelId)) as any)?.mode)) return false;
+  const tids = uniquePositiveIds(members.map((m: any) => m.tunnelId));
+  const tunnelById = new Map<number, any>((tids.length ? await db.getTunnelsByIds(tids) as any[] : []).map((t) => [Number(t.id), t]));
+  for (const m of members) if (!isMainBackupMode(tunnelById.get(Number(m.tunnelId))?.mode)) return false;
   return true;
 }
 function isFailoverHotUpdate(i: Record<string, unknown>, rule: any, nextHid: number, nextTid: number | null) {
@@ -251,7 +259,9 @@ async function prepareDirectRoute(actor: { id: number; role: string; allowedForw
   return { currentUser: actor.role !== "admin" ? await requireNonAdminActiveOwner(actor.id, "您的账户已到期，无法添加或启用规则") : await db.getUserById(actor.id), hostId, tunnelId, selectedTunnelForRule, isTrafficBillingRule };
 }
 const refreshTemplateChildren = async (children: any[], reason: string) => {
-  for (const tid of uniquePositiveIds(children.map((c) => c?.tunnelId))) { const t = await db.getTunnelById(tid); if (t) await pushTunnelEndpointRefresh(t, reason); }
+  const tids = uniquePositiveIds(children.map((c) => c?.tunnelId));
+  const tunnelById = new Map<number, any>((tids.length ? await db.getTunnelsByIds(tids) as any[] : []).map((t) => [Number(t.id), t]));
+  for (const tid of tids) { const t = tunnelById.get(tid); if (t) await pushTunnelEndpointRefresh(t, reason); }
   for (const hid of uniquePositiveIds(children.map((c) => c?.hostId))) pushAgentRefresh(hid, reason);
 };
 const markTemplateChildrenPendingDelete = async (tplId: number, reason: string, deferRefresh = false) => {
@@ -278,7 +288,9 @@ export async function deleteForwardRuleForActor(actor: { id: number; role: strin
     const rule = await requireOwnedEditableRule(actor, ruleId, "转发组成员规则由系统维护，不能直接删除"), prefix = String(options.reasonPrefix || "forward-rule").trim() || "forward-rule";
     if ((rule as any).isForwardGroupTemplate) {
       const childRules = await db.getForwardGroupChildRulesForTemplate(ruleId) as any[];
-      for (const c of childRules) { await db.markForwardRulePendingDelete(Number(c.id)); if (Number(c.tunnelId || 0) > 0) await stopAndRefreshTunnel(Number(c.tunnelId), `${prefix}-group-deleted`); pushAgentRefresh(Number(c.hostId), `${prefix}-group-deleted`); }
+      const childTids = uniquePositiveIds(childRules.map((c) => c?.tunnelId));
+      const childTunnelById = new Map<number, any>((childTids.length ? await db.getTunnelsByIds(childTids) as any[] : []).map((t) => [Number(t.id), t]));
+      for (const c of childRules) { const tid = Number(c.tunnelId || 0); await db.markForwardRulePendingDelete(Number(c.id)); if (tid > 0) await stopAndRefreshTunnel(tid, `${prefix}-group-deleted`, childTunnelById.get(tid)); pushAgentRefresh(Number(c.hostId), `${prefix}-group-deleted`); }
       await db.markForwardRulePendingDelete(Number(rule.id)); await db.runForwardGroupFailover(Number((rule as any).forwardGroupId || 0)); await db.finalizeForwardRuleDelete(ruleId);
       return { success: true, rule, childRules, chargedCents: 0, balanceAfterCents: null };
     }

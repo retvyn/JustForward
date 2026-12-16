@@ -24,18 +24,22 @@ import { panelCryptoNowMs } from "./panelClock";
 import { observePresenceCapableHostActivity } from "./agentFastLiveness";
 import { updateHostOccupiedPorts } from "./hostOccupiedPorts";
 import { pruneMapEntries, setBoundedMapValue } from "./boundedCache";
+import { databaseHealth, isDatabaseBusyError } from "./databaseHealthState";
+import { normalizeRoutePath } from "./routePath";
+import { registerDatabaseCloseHook } from "./dbRuntime";
 
 const agentRouter = Router();
 const agentApiRouter = Router();
 const VERBOSE_EVENTS = /^(1|true|yes|on)$/i.test(String(process.env.JUSTFORWARD_VERBOSE_AGENT_EVENTS || ""));
 const streamAuthLogCache = new Map<string, number>();
+registerDatabaseCloseHook(() => streamAuthLogCache.clear());
 setInterval(() => pruneMapEntries(streamAuthLogCache, (at) => Date.now() - at >= 3_600_000), 600_000).unref?.();
 
 agentRouter.use((_req, res, next) => { res.setHeader("X-JustForward-Agent-Auth", "challenge-v2"); next(); });
 agentRouter.get("/api/agent/auth-challenge", (req, res) => { res.setHeader("Cache-Control", "no-store, max-age=0"); res.json({ v: 2, challenges: issueAgentAuthChallenges(req.query.count) }); });
 
 const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e || "Unknown error"));
-const isAuthErr = (e: unknown, msg = errMsg(e)) => e instanceof SyntaxError || /invalid agent auth proof|mac verification failed|request timestamp out of window|encrypted request replay detected|no token candidates available|invalid iv length/i.test(msg);
+const isAuthErr = (e: unknown, msg = errMsg(e)) => e instanceof SyntaxError || /invalid agent auth proof|mac verification failed|request timestamp out of window|encrypted request replay detected|no token candidates available|invalid iv (?:length|format)|invalid mac format|invalid ciphertext format/i.test(msg);
 const shouldLogAuth = (msg: string) => { const now = Date.now(), k = msg.toLowerCase(); if (now - (streamAuthLogCache.get(k) || 0) < 300_000) return false; setBoundedMapValue(streamAuthLogCache, k, now, 2048); return true; };
 
 function setSseHeaders(res: Response, conn: "keep-alive" | "close") {
@@ -142,7 +146,7 @@ agentRouter.post("/api/sync", encryptWithTombstone, (req, res, next) => {
 
 agentApiRouter.use(async (req, res, next) => {
   const token = getResolvedAgentToken(req); if (!token) { next(); return; }
-  const reg = req.path === "/api/agent/register", release = await agentInstallationGate.acquire(token, reg);
+  const reg = normalizeRoutePath(req.path) === "/api/agent/register", release = await agentInstallationGate.acquire(token, reg);
   if (res.destroyed || res.writableEnded) { release(); return; }
   res.once("finish", release); res.once("close", release);
   try {
@@ -155,7 +159,7 @@ agentApiRouter.use(async (req, res, next) => {
   } catch (err) { release(); next(err); }
 });
 
-agentRouter.get("/api/stream", async (req, res) => {
+agentRouter.get("/api/stream", async (req, res, next) => {
   try {
     const nowMs = panelCryptoNowMs(), rawEnv = String(req.query.e || ""), env = rawEnv ? JSON.parse(rawEnv) : null;
     if (!isEncryptedEnvelope(env)) { res.setHeader(AGENT_AUTH_RESULT_HEADER, AGENT_AUTH_RESULT_REJECTED); res.status(401).json({ error: "Unauthorized" }); return; }
@@ -185,11 +189,12 @@ agentRouter.get("/api/stream", async (req, res) => {
       res.setHeader(AGENT_AUTH_RESULT_HEADER, ok ? AGENT_AUTH_RESULT_ACCEPTED : AGENT_AUTH_RESULT_REJECTED);
       res.status(401).json({ error: "Unauthorized", message: msg }); return;
     }
+    if (isDatabaseBusyError(err) || databaseHealth.unavailable(err)) { next(err); return; }
     console.error("[Agent Stream] Error:", err); res.status(500).json({ error: "Internal server error" });
   }
 });
 
-agentRouter.get("/api/agent/events", async (req, res) => {
+agentRouter.get("/api/agent/events", async (req, res, next) => {
   try {
     const nowMs = panelCryptoNowMs(), token = await resolveAgentTokenFromAuthorization(req, "", nowMs).catch(() => null);
     if (!token) {
@@ -199,10 +204,13 @@ agentRouter.get("/api/agent/events", async (req, res) => {
     }
     res.setHeader(AGENT_AUTH_RESULT_HEADER, AGENT_AUTH_RESULT_ACCEPTED);
     await openEventStream({ res, token, agentVersion: req.header("X-Agent-Version"), installationId: req.header("X-Agent-Installation") });
-  } catch (err) { console.error("[Agent Events] Error:", err); res.status(500).json({ error: "Internal server error" }); }
+  } catch (err) {
+    if (isDatabaseBusyError(err) || databaseHealth.unavailable(err)) { next(err); return; }
+    console.error("[Agent Events] Error:", err); res.status(500).json({ error: "Internal server error" });
+  }
 });
 
-agentApiRouter.post("/api/agent/register", async (req, res) => {
+agentApiRouter.post("/api/agent/register", async (req, res, next) => {
   try {
     const { token, osInfo, cpuInfo, memoryTotal, agentVersion } = req.body;
     if (!token) { res.status(400).json({ error: "Token is required" }); return; }
@@ -236,7 +244,10 @@ agentApiRouter.post("/api/agent/register", async (req, res) => {
     await resetAgentRuntimeStateForRecovery(host.id, claim.changed ? "agent-installation-replaced" : "agent-registered", true);
     invalidateAgentDesiredStateCache(host.id);
     res.json({ success: true, hostId: host.id, message: "Host registered" });
-  } catch (err) { console.error("[Agent Register] Error:", err); res.status(500).json({ error: "Internal server error" }); }
+  } catch (err) {
+    if (isDatabaseBusyError(err) || databaseHealth.unavailable(err)) { next(err); return; }
+    console.error("[Agent Register] Error:", err); res.status(500).json({ error: "Internal server error" });
+  }
 });
 
 registerAgentHeartbeatRoute(agentApiRouter);

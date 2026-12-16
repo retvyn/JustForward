@@ -4,7 +4,12 @@ import { getDb } from "../dbRuntime";
 
 export const AGENT_AUTH_TOKEN_CACHE_TTL_MS = 60_000;
 type AgentAuthHostIdentity = { id: number; name: string; agentInstallationId: string };
-type Snapshot = { tokens: string[]; tokenSet: Set<string>; hostIdentityByToken: Map<string, AgentAuthHostIdentity> };
+type Snapshot = {
+  tokens: string[];
+  tokenSet: Set<string>;
+  hostIdentityByToken: Map<string, AgentAuthHostIdentity>;
+  hostIdentityByTokenInstall: Map<string, AgentAuthHostIdentity>;
+};
 
 const TRUSTED = () => and(eq(users.role, "admin"), eq(users.accountEnabled, true));
 const HOST_SEL = { id: hosts.id, name: hosts.name, token: hosts.agentToken, agentInstallationId: hosts.agentInstallationId };
@@ -23,16 +28,24 @@ export function invalidateAgentAuthTokenCandidates() {
 async function loadCandidates(): Promise<Snapshot> {
   const db = await getDb();
   const hostIdentityByToken = new Map<string, AgentAuthHostIdentity>();
-  if (!db) return { tokens: [], tokenSet: new Set(), hostIdentityByToken };
-  const rows = await db.select(HOST_SEL).from(hosts).innerJoin(users, eq(hosts.userId, users.id)).where(TRUSTED());
+  const hostIdentityByTokenInstall = new Map<string, AgentAuthHostIdentity>();
+  if (!db) return { tokens: [], tokenSet: new Set(), hostIdentityByToken, hostIdentityByTokenInstall };
+  const rows = await db.select(HOST_SEL).from(hosts).innerJoin(users, eq(hosts.userId, users.id)).where(TRUSTED()).orderBy(desc(hosts.id));
   const tokenSet = new Set<string>();
   for (const row of rows as any[]) {
     const token = String(row?.token || "").trim(), id = Number(row?.id || 0);
     if (!token) continue;
     tokenSet.add(token);
-    if (Number.isInteger(id) && id > 0) hostIdentityByToken.set(token, toIdentity(row));
+    if (Number.isInteger(id) && id > 0) {
+      const identity = toIdentity(row);
+      if (!hostIdentityByToken.has(token)) hostIdentityByToken.set(token, identity);
+      if (identity.agentInstallationId) {
+        const k = `${token}\0${identity.agentInstallationId}`;
+        if (!hostIdentityByTokenInstall.has(k)) hostIdentityByTokenInstall.set(k, identity);
+      }
+    }
   }
-  return { tokens: Array.from(tokenSet), tokenSet, hostIdentityByToken };
+  return { tokens: Array.from(tokenSet), tokenSet, hostIdentityByToken, hostIdentityByTokenInstall };
 }
 
 async function getSnapshot(options: { force?: boolean } = {}) {
@@ -54,12 +67,10 @@ export const isKnownAgentAuthToken = async (token: string, options: { force?: bo
 export async function getAgentAuthHostIdentity(tokenValue: unknown, options: { force?: boolean; installationId?: string } = {}) {
   const token = String(tokenValue || "").trim();
   if (!token) return undefined;
-  if (!options.installationId) return (await getSnapshot(options)).hostIdentityByToken.get(token);
-  const db = await getDb();
-  if (!db) return undefined;
-  const query = (withInstall: boolean) => db.select(HOST_SEL).from(hosts).innerJoin(users, eq(hosts.userId, users.id))
-    .where(and(eq(hosts.agentToken, token), ...(withInstall ? [eq(hosts.agentInstallationId, options.installationId!)] : []), TRUSTED()))
-    .orderBy(desc(hosts.id)).limit(1);
-  const host = (await query(true))[0] ?? (await query(false))[0];
-  return host?.id ? toIdentity(host) : undefined;
+  const snap = await getSnapshot(options);
+  if (options.installationId) {
+    const matched = snap.hostIdentityByTokenInstall.get(`${token}\0${options.installationId}`);
+    if (matched) return matched;
+  }
+  return snap.hostIdentityByToken.get(token);
 }

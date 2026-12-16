@@ -30,7 +30,7 @@ export function SelfTestDialog({ ruleId, ruleName, isUdpOnly, sourceLabel, targe
   const [optimisticTesting, setOptimisticTesting] = useState(false);
   const [activeTestId, setActiveTestId] = useState<number | null>(null);
   const manualTestRef = useRef(false), lastFailureToastKey = useRef("");
-  const { data: latest } = trpc.rules.latestTest.useQuery({ ruleId, includeActive: optimisticTesting }, { enabled: open, refetchInterval: adaptivePollingInterval(pollingInterval("interactive", open)), refetchOnWindowFocus: false });
+  const { data: latest } = trpc.rules.latestTest.useQuery({ ruleId, includeActive: optimisticTesting }, { enabled: open, refetchInterval: adaptivePollingInterval(pollingInterval("interactive", open)), refetchIntervalInBackground: false, refetchOnWindowFocus: false });
   const { data: linkTopology } = trpc.rules.linkTopology.useQuery({ ruleId }, { enabled: open, staleTime: 10_000, refetchOnMount: "always", refetchOnWindowFocus: false });
   const chainedIp = linkTopology?.isChained ? String(linkTopology.finalTargetIp || "").trim() : "";
   const { data: chainedGeo } = trpc.rules.targetGeoBatch.useQuery({ targets: chainedIp ? [chainedIp] : [] }, { enabled: open && !!linkTopology?.isChained && !!chainedIp, staleTime: 86_400_000, refetchOnWindowFocus: false });

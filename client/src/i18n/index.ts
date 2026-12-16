@@ -102,7 +102,7 @@ export async function initializeLanguage(panelBase = "") {
     try {
       const inline = !panelBase && typeof document !== "undefined" ? document.getElementById?.("justforward-locale")?.textContent : null;
       const res = inline ? null : await fetch(`${panelBase}/api/locale`, { signal: AbortSignal.timeout(1500), credentials: "omit" });
-      if (inline || res?.ok) { const hint = inline ? JSON.parse(inline) : await res!.json(); if (typeof hint.country === "string") country = hint.country; }
+      if (inline || res?.ok) { const hint = inline ? JSON.parse(inline) : await res!.json(); if (hint && typeof hint.country === "string") country = hint.country; }
     } catch {}
   }
   if (version !== initializationVersion) return;

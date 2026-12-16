@@ -27,6 +27,7 @@ import { lookupAddressGeo } from "../hostGeo";
 import { ruleTrafficQueryCache, ruleLatencySeriesQueryCache, latencyHistoryQueryCache } from "../ruleLatencyQueryCache";
 import { getRuleLimitPolicies, reconcileRuleLimits, resetRuleQuotaCounters } from "../ruleLimits";
 import { pushAgentRefresh } from "../agentEvents";
+import { registerDatabaseCloseHook } from "../dbRuntime";
 import { planManualTunnelProbes } from "../tunnelManualProbe";
 import { queueChainedRuleTunnelProbeBatch, queueRuleTunnelProbeBatch } from "../ruleTunnelManualProbe";
 import { resolveRuleChainedPlan } from "../ruleChainedTopology";
@@ -105,7 +106,7 @@ async function taskExecutionContext(actor: RuleTaskActor): Promise<TrpcContext> 
     } catch (error) {
       if (!(isDatabaseBusyError(error) || (error as any)?.code === "SERVICE_UNAVAILABLE")) throw error;
       if (attempt >= 29) throw new RuleTaskStopError("数据库持续繁忙或不可用，任务已停止，请核对已完成项目后再操作");
-      await new Promise((r) => setTimeout(r, 1000));
+      await new Promise<void>((r) => { const t = setTimeout(r, 1000); t.unref?.(); });
     }
   }
 }
@@ -121,6 +122,7 @@ export const queuedRuleTasks = new RuleTaskQueue(async (actor, action) => {
   }
   return { ...(Number(value?.id) > 0 ? { id: Number(value.id) } : {}), ...(Number(value?.sourcePort) > 0 ? { sourcePort: Number(value.sourcePort) } : {}), ...(value?.skipped ? { skipped: true } : {}) };
 });
+registerDatabaseCloseHook(() => queuedRuleTasks.clear());
 
 export const rulesRouter = router({
   list: protectedProcedure.input(z.object({ hostId: z.number().optional(), userId: z.number().optional(), scope: z.enum(["self", "all"]).optional(), tunnelId: z.number().nullable().optional() }).optional()).query(async ({ input, ctx }) => {
@@ -129,7 +131,7 @@ export const rulesRouter = router({
     const filtered = input?.tunnelId === undefined ? rules : input.tunnelId === null ? rules.filter((r: any) => !r.tunnelId) : rules.filter((r: any) => Number(r.tunnelId || 0) === Number(input.tunnelId));
     return withRuleResourceAccess(filtered, ctx.user);
   }),
-  listPage: protectedProcedure.input(z.object({ page: z.number().int().positive().default(1), pageSize: z.number().int().min(1).max(100).default(12), ...ruleListFilterShape })).query(async ({ input, ctx }) => {
+  listPage: protectedProcedure.input(z.object({ page: z.number().int().positive().max(100_000).default(1), pageSize: z.number().int().min(1).max(100).default(12), ...ruleListFilterShape })).query(async ({ input, ctx }) => {
     const query = { ...(await getRuleListRepoInput(input, ctx.user)), page: input.page, pageSize: input.pageSize };
     return withRuleResourceAccess(await displayQueries.get(ctx.user, "rules.page", query, () => db.getForwardRulesPage(query), { ttlMs: 2000, staleMs: 0 }), ctx.user);
   }),
@@ -152,11 +154,11 @@ export const rulesRouter = router({
   }),
   reorder: protectedProcedure.input(z.object({ category: z.enum(["local", "tunnel", "chain", "group"]), ids: z.array(z.number().int().positive()).min(1).max(2000), startIndex: z.number().int().min(0).max(1_000_000).optional().default(0) })).mutation(async ({ input, ctx }) => {
     if (ctx.user.role !== "admin") {
-      for (let i = 0; i < input.ids.length; i += 50) {
-        for (const r of await Promise.all(input.ids.slice(i, i + 50).map((id) => db.getForwardRuleById(id)))) {
-          if (!r) throw new Error("规则不存在");
-          assertRuleWritable(ctx.user, r);
-        }
+      const byId = new Map<number, any>((await db.getForwardRulesByIds(input.ids) as any[]).map((r) => [Number(r.id), r]));
+      for (const id of input.ids) {
+        const r = byId.get(id);
+        if (!r) throw new Error("规则不存在");
+        assertRuleWritable(ctx.user, r);
       }
     }
     await db.reorderForwardRules(input.category, input.ids, ctx.user.role === "admin" ? undefined : ctx.user.id, input.startIndex);
@@ -239,12 +241,18 @@ export const rulesRouter = router({
       targetIds = reqIds.length > 0 ? reqIds.filter((id) => visible.has(id)) : Array.from(visible);
     }
     targetIds = Array.from(new Set(targetIds)).sort((a, b) => a - b); if (!targetIds.length) throw new Error("没有可重置的规则流量");
+    let prefetchedById: Map<number, any> | null = null;
     if (ctx.user.role !== "admin") {
-      const rows = (await Promise.all(targetIds.map((id) => db.getForwardRuleById(id)))).filter(Boolean), policies = await getRuleLimitPolicies(rows.map((r) => Number(r!.forwardGroupRuleId || r!.id)));
+      const rows = await db.getForwardRulesByIds(targetIds), policies = await getRuleLimitPolicies(rows.map((r) => Number(r.forwardGroupRuleId || r.id)));
+      prefetchedById = new Map(rows.map((r) => [Number(r.id), r]));
       for (const r of [...rows, ...policies]) assertRuleWritable(ctx.user, r);
       if (policies.some((r: any) => Number(r.trafficLimit) > 0)) throw new Error("有单条规则流量额度时，仅管理员可重置流量");
     }
-    const sample = (await Promise.all(targetIds.slice(0, 20).map((id) => db.getForwardRuleById(id).catch(() => null)))).filter(Boolean), omitted = Math.max(0, targetIds.length - sample.length);
+    const sampleIds = targetIds.slice(0, 20);
+    const sample = prefetchedById
+      ? sampleIds.map((id) => prefetchedById!.get(id)).filter(Boolean)
+      : await db.getForwardRulesByIds(sampleIds).catch(() => [] as any[]);
+    const omitted = Math.max(0, targetIds.length - sample.length);
     const fmt = (r: any) => `${Number(r?.id || 0) || "-"}:${String(r?.name || "").trim() || "-"} host=${Number(r?.hostId || 0) || "-"} tunnel=${Number(r?.tunnelId || 0) || "-"} type=${r?.forwardType || "-"} proto=${r?.protocol || "-"} port=${Number(r?.sourcePort || 0) || "-"} target=${String(r?.targetIp || "-").trim() || "-"}:${Number(r?.targetPort || 0) || "-"}`;
     appendPanelLog("info", `[RuleTraffic] reset scope=${input.scope} count=${targetIds.length} rules=${sample.map(fmt).join(" | ") || "-"}${omitted > 0 ? ` omitted=${omitted}` : ""}`);
     const result = await db.withDatabaseTransaction(async () => { const reset = await db.resetRuleTrafficStats(targetIds); if (ctx.user.role === "admin") await resetRuleQuotaCounters(targetIds); return reset; });
@@ -296,9 +304,11 @@ export const rulesRouter = router({
         if (!members.length) throw new Error("端口转发没有可测试的入口");
         const children = await db.getForwardGroupChildRulesForTemplate(Number(rule.id)) as any[], batchId = `pe-${randomUUID()}`, testHostIds = new Set<number>();
         let firstTestId = 0;
+        const memberHostIds = Array.from(new Set<number>(members.map((m: any) => Number(m.hostId)).filter((id: number) => id > 0)));
+        const memberHostById = new Map<number, any>((memberHostIds.length ? await db.getHostsByIds(memberHostIds) as any[] : []).map((h) => [Number(h.id), h]));
         await db.withDatabaseTransaction(async () => {
           for (const member of members) {
-            const ehid = Number(member.hostId), [srcHost, liveness] = await Promise.all([db.getHostById(ehid), db.resolveMemberAgentLiveness(member)]);
+            const ehid = Number(member.hostId), srcHost = memberHostById.get(ehid), liveness = await db.resolveMemberAgentLiveness(member);
             const child = children.find((c) => Number(c.forwardGroupMemberId) === Number(member.id) && Number(c.hostId) === ehid && !isEnabledFlag(c.pendingDelete) && isEnabledFlag(c.isEnabled));
             const error = liveness.trafficExcluded ? "入口主机流量达量，已暂停参与转发" : !liveness.available ? "入口主机离线，无法执行探测" : !child ? "入口规则尚未同步，请检查节点运行详情" : null;
             if (child) await requireRuleProtocolEnabled(child);
@@ -353,8 +363,9 @@ export const rulesRouter = router({
       const [hops, exits, entryGroup] = await Promise.all([db.getTunnelHops(Number(tunnel.id)), db.getTunnelExitNodes(Number(tunnel.id)), tunnel.entryGroupId ? db.getForwardGroupById(Number(tunnel.entryGroupId)) : null]);
       const entryHostIds = [...new Set<number>(isEnabledFlag(entryGroup?.isEnabled) && entryGroup?.groupMode === "entry" ? (entryGroup.members || []).filter((m: any) => m.memberType === "host" && (m.isEnabled == null || isEnabledFlag(m.isEnabled))).map((m: any) => Number(m.hostId)).filter((id: number) => id > 0) : [])];
       if (!entryHostIds.length) entryHostIds.push(Number(tunnel.entryHostId));
-      const hostIds = [...new Set([...entryHostIds, Number(tunnel.exitHostId), ...hops.map((h: any) => Number(h.hostId)), ...exits.map((e: any) => Number(e.hostId))])];
-      const hostRows = await Promise.all(hostIds.map((id) => db.getHostById(id))), hosts = new Map(hostIds.map((id, i) => [id, hostRows[i]]));
+      const hostIds = [...new Set([...entryHostIds, Number(tunnel.exitHostId), ...hops.map((h: any) => Number(h.hostId)), ...exits.map((e: any) => Number(e.hostId))].filter((id) => Number.isInteger(id) && id > 0))];
+      const hostRows = hostIds.length ? await db.getHostsByIds(hostIds) as any[] : [];
+      const hosts = new Map<number, any>(hostRows.map((h) => [Number(h.id), h]));
       const q = await queueRuleTunnelProbeBatch(qInput, tunnel, planManualTunnelProbes({ tunnel, hops, exits, entryHostIds, hosts }), hosts);
       for (const id of q.hostIds) pushAgentRefresh(id, "forward-selftest-via-tunnel", { urgent: true });
       return { id: q.id, queued: q.queued };

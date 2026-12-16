@@ -6,7 +6,11 @@ export type ResolvedTargetIpCacheEntry = {
 };
 
 function normalizeDnsName(value: unknown): string {
-  return String(value || "").trim().replace(/\.$/, "").toLowerCase();
+  return String(value || "").trim().replace(/\.+$/, "").toLowerCase();
+}
+function normalizeIpCandidate(value: unknown): string {
+  const s = String(value || "").trim();
+  return s.startsWith("[") && s.endsWith("]") ? s.slice(1, -1).trim() : s;
 }
 
 export function selectResolvedTargetIp(
@@ -16,10 +20,10 @@ export function selectResolvedTargetIp(
 ): string {
   const target = String(raw || "").trim();
   const candidates = (Array.isArray(resolved) ? resolved : [resolved])
-    .map((item) => String(item || "").trim())
+    .map(normalizeIpCandidate)
     .filter((item) => isIP(item) !== 0);
 
-  const cachedIp = String(cached?.ip || "").trim();
+  const cachedIp = normalizeIpCandidate(cached?.ip);
   const cachedMatchesHost = Boolean(
     cachedIp
     && isIP(cachedIp)
@@ -29,7 +33,8 @@ export function selectResolvedTargetIp(
   // Keep the previously selected IP sticky while it remains present in the
   // current DNS answer set, preventing 60s round-robin / CDN flapping from
   // tearing down live GOST/Realm/Socat/iptables forwarding sessions.
-  if (cachedMatchesHost && candidates.includes(cachedIp)) {
+  const cachedLower = cachedIp.toLowerCase();
+  if (cachedMatchesHost && candidates.some((c) => c.toLowerCase() === cachedLower)) {
     return cachedIp;
   }
 

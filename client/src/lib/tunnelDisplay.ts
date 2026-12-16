@@ -3,21 +3,22 @@ import { normalizeExitGroupStrategy } from "@shared/exitStrategy";
 
 export type HostLookup = ReadonlyMap<number, any> | readonly any[] | undefined;
 
+const posHostId = (v: unknown) => { const n = Number(v); return Number.isFinite(n) && n > 0 ? n : 0; };
 const hostNameFrom = (hosts: HostLookup, id: number): string | undefined =>
-  !hosts || id <= 0 ? undefined : hosts instanceof Map ? hosts.get(id)?.name : (hosts as readonly any[]).find((h: any) => Number(h.id) === id)?.name;
+  !hosts || !Number.isFinite(id) || id <= 0 ? undefined : hosts instanceof Map ? hosts.get(id)?.name : (hosts as readonly any[]).find((h: any) => Number(h?.id) === id)?.name;
 
 export function tunnelEndpointName(tunnel: any | null | undefined, role: "entry" | "exit", hosts: HostLookup) {
-  const hostId = Number(role === "entry" ? tunnel?.entryHostId : tunnel?.exitHostId);
-  return hostNameFrom(hosts, hostId) || (role === "entry" ? tunnel?.entryHost : tunnel?.exitHost)?.name || translateText("主机 #{0}", [hostId]);
+  const hostId = posHostId(role === "entry" ? tunnel?.entryHostId : tunnel?.exitHostId);
+  return hostNameFrom(hosts, hostId) || (role === "entry" ? tunnel?.entryHost : tunnel?.exitHost)?.name || (hostId > 0 ? translateText("主机 #{0}", [hostId]) : "-");
 }
 
 export function tunnelHopHostName(tunnel: any | null | undefined, hostId: number, hosts: HostLookup) {
-  const id = Number(hostId), fromList = hostNameFrom(hosts, id);
-  const fromTunnel = Array.isArray(tunnel?.hopHosts) ? tunnel.hopHosts.find((h: any) => Number(h?.id) === id)?.name : null;
+  const id = posHostId(hostId), fromList = hostNameFrom(hosts, id);
+  const fromTunnel = id > 0 && Array.isArray(tunnel?.hopHosts) ? tunnel.hopHosts.find((h: any) => Number(h?.id) === id)?.name : null;
   if (fromList || fromTunnel) return fromList || fromTunnel;
-  if (Number(tunnel?.entryHostId) === id) return tunnelEndpointName(tunnel, "entry", hosts);
-  if (Number(tunnel?.exitHostId) === id) return tunnelEndpointName(tunnel, "exit", hosts);
-  return translateText("主机 #{0}", [id]);
+  if (id > 0 && posHostId(tunnel?.entryHostId) === id) return tunnelEndpointName(tunnel, "entry", hosts);
+  if (id > 0 && posHostId(tunnel?.exitHostId) === id) return tunnelEndpointName(tunnel, "exit", hosts);
+  return id > 0 ? translateText("主机 #{0}", [id]) : "-";
 }
 
 export function getTunnelLoadBalanceExitNames(tunnel: any | null | undefined, hosts: HostLookup) {

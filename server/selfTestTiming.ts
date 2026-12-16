@@ -39,7 +39,7 @@ export function startSelfTestSweepTimer(runSweep: () => void | Promise<void>, op
     timer = null;
     if (stopped || !activity.shouldSweep()) return;
     running = true;
-    try { await runSweep(); } finally { running = false; arm(); }
+    try { await runSweep(); } catch (error) { console.error("[SelfTestSweep] Sweep failed:", error instanceof Error ? error.message : String(error)); } finally { running = false; arm(); }
   }, "JustForwardSelfTestSweep");
   const arm = () => { if (stopped || timer || running || !activity.shouldSweep()) return; timer = timers.setTimeout(tick, intervalMs); timer?.unref?.(); };
   const unsubscribe = activity.onActive(arm);

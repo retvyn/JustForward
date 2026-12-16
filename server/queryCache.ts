@@ -1,5 +1,5 @@
 type CacheEntry<T> = {
-  freshUntil: number; staleUntil: number; retryAt: number; bytes: number;
+  storedAt: number; freshUntil: number; staleUntil: number; retryAt: number; bytes: number;
   value?: T; serialized?: string; promise?: Promise<T>;
 };
 export type CacheQueryOptions = { ttlMs: number; staleMs?: number };
@@ -22,7 +22,7 @@ export function createQueryCache(options: number | CacheOptions = 300) {
     cleanupTimer = setTimeout(() => { cleanupTimer = undefined; prune(); armCleanup(); }, 30_000);
     cleanupTimer.unref?.();
   };
-  const remove = (key: string) => { const e = cache.get(key); if (e) bytes -= e.bytes; cache.delete(key); stopCleanup(); };
+  const remove = (key: string) => { const e = cache.get(key); if (e) bytes = Math.max(0, bytes - e.bytes); cache.delete(key); stopCleanup(); };
   const trim = (reserve = 0) => {
     for (const [k, e] of cache) {
       if (cache.size + reserve <= maxEntries && bytes <= maxBytes) break;
@@ -33,27 +33,29 @@ export function createQueryCache(options: number | CacheOptions = 300) {
     for (const [k, e] of cache) if (!e.promise && e.staleUntil <= now) remove(k);
     trim();
   }
+  const retryMs = Math.max(0, cfg.retryMs ?? 1000);
   function refresh<T>(key: string, opts: Required<CacheQueryOptions>, load: () => Promise<T>) {
     let entry = cache.get(key) as CacheEntry<T> | undefined;
     if (!entry) {
       trim(1);
       if (cache.size >= maxEntries) return Promise.reject(new QueryCacheBusyError());
-      entry = { freshUntil: 0, staleUntil: 0, retryAt: 0, bytes: 0 };
+      entry = { storedAt: 0, freshUntil: 0, staleUntil: 0, retryAt: 0, bytes: 0 };
       cache.set(key, entry); armCleanup();
     }
     const cur = entry;
     const promise = Promise.resolve().then(load).then((value) => {
       if (cache.get(key) !== cur) return value;
-      const size = cfg.sizeOf ? cfg.sizeOf(value) + key.length * 2 : 0;
+      const rawSize = cfg.sizeOf ? Number(cfg.sizeOf(value)) : 0;
+      const size = cfg.sizeOf ? (Number.isFinite(rawSize) && rawSize > 0 ? Math.floor(rawSize) : 0) + key.length * 2 : 0;
       if (size > maxBytes) { remove(key); return value; }
-      bytes -= cur.bytes;
+      bytes = Math.max(0, bytes - cur.bytes);
       const now = clock();
-      Object.assign(cur, { value, serialized: undefined, promise: undefined, bytes: size, retryAt: 0, freshUntil: now + opts.ttlMs, staleUntil: now + opts.ttlMs + opts.staleMs });
+      Object.assign(cur, { value, serialized: undefined, promise: undefined, bytes: size, retryAt: 0, storedAt: now, freshUntil: now + opts.ttlMs, staleUntil: now + opts.ttlMs + opts.staleMs });
       bytes += size; trim();
       return value;
     }).catch((err) => {
       if (cache.get(key) === cur) {
-        cur.promise = undefined; cur.retryAt = clock() + (cfg.retryMs ?? 1000);
+        cur.promise = undefined; cur.retryAt = clock() + retryMs;
         if (cur.value === undefined) remove(key);
       }
       throw err;
@@ -63,13 +65,13 @@ export function createQueryCache(options: number | CacheOptions = 300) {
   }
   function get<T>(key: string, optsIn: CacheQueryOptions, load: () => Promise<T>): Promise<T> {
     const now = clock();
-    if (now >= nextPruneAt) { prune(now); nextPruneAt = now + 1000; }
+    if (now >= nextPruneAt || nextPruneAt - now > 1000) { prune(now); nextPruneAt = now + 1000; }
     const cached = cache.get(key) as CacheEntry<T> | undefined;
     if (cached) {
-      if (cached.value !== undefined && cached.freshUntil > now) return Promise.resolve(cached.value);
+      if (cached.value !== undefined && now >= cached.storedAt && cached.freshUntil > now) return Promise.resolve(cached.value);
       cache.delete(key); cache.set(key, cached);
-      if (cached.value !== undefined && cached.staleUntil > now) {
-        if (!cached.promise && cached.retryAt <= now) refresh(key, { ttlMs: optsIn.ttlMs, staleMs: optsIn.staleMs ?? optsIn.ttlMs }, load).catch(() => undefined);
+      if (cached.value !== undefined && cached.staleUntil > now && (optsIn.staleMs ?? optsIn.ttlMs) > 0) {
+        if (!cached.promise && (cached.retryAt <= now || cached.retryAt - now > retryMs)) refresh(key, { ttlMs: optsIn.ttlMs, staleMs: optsIn.staleMs ?? optsIn.ttlMs }, load).catch(() => undefined);
         return Promise.resolve(cached.value);
       }
       if (cached.promise) return cached.promise;
@@ -77,17 +79,17 @@ export function createQueryCache(options: number | CacheOptions = 300) {
     return refresh(key, { ttlMs: optsIn.ttlMs, staleMs: optsIn.staleMs ?? optsIn.ttlMs }, load);
   }
   function getSync<T>(key: string): T | undefined {
-    const cached = cache.get(key) as CacheEntry<T> | undefined;
-    return cached && cached.value !== undefined && cached.freshUntil > clock() ? cached.value : undefined;
+    const cached = cache.get(key) as CacheEntry<T> | undefined, now = clock();
+    return cached && cached.value !== undefined && now >= cached.storedAt && cached.freshUntil > now ? cached.value : undefined;
   }
   function getSerialized(key: string): string | undefined {
-    const cached = cache.get(key);
-    if (!cached || cached.value === undefined || cached.freshUntil <= clock()) return undefined;
+    const cached = cache.get(key), now = clock();
+    if (!cached || cached.value === undefined || now < cached.storedAt || cached.freshUntil <= now) return undefined;
     if (cached.serialized === undefined) cached.serialized = JSON.stringify(cached.value);
     return cached.serialized;
   }
   function clear(matches?: (key: string) => boolean) {
-    if (!matches) { cache.clear(); bytes = 0; stopCleanup(); return; }
+    if (!matches) { cache.clear(); bytes = 0; nextPruneAt = clock() + 1000; stopCleanup(); return; }
     for (const k of cache.keys()) if (matches(k)) remove(k);
   }
   return { get, getSync, getSerialized, prune, clear, size: () => cache.size, bytes: () => bytes };

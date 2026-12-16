@@ -21,18 +21,29 @@ const getRequestIp = (req: any) => (
   || String(req.headers?.["x-forwarded-for"] || "").split(",")[0]?.trim() || String(req.ip || req.socket?.remoteAddress || "").trim() || "unknown"
 ).replace(/^::ffff:/, "");
 
+const LOOKING_GLASS_DNS_TIMEOUT_MS = 8_000;
+
 function normalizeTarget(target: string) {
   const v = target.trim();
   if (!v || v.length > 253) throw new Error("请输入有效的目标地址");
-  if (/[\s'"`<>|;&$\\]/.test(v)) throw new Error("目标地址包含不支持的字符");
+  if (/[\s'"`<>|;&$\\%]/.test(v)) throw new Error("目标地址包含不支持的字符");
   return v.replace(/^\[|\]$/g, "");
 }
 
 async function resolvePublicTarget(target: string, method: LookingGlassMethod) {
   const family = method.endsWith("6") ? 6 : method === "tcp" ? 0 : 4, literal = net.isIP(target);
   let resolved: Array<{ address: string; family: number }>;
-  try { resolved = literal ? [{ address: target, family: literal }] : await dns.promises.lookup(target, { all: true, family, verbatim: true }); }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    resolved = literal
+      ? [{ address: target, family: literal }]
+      : await Promise.race([
+          dns.promises.lookup(target, { all: true, family, verbatim: true }),
+          new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("DNS 查询超时")), LOOKING_GLASS_DNS_TIMEOUT_MS); timer.unref?.(); }),
+        ]);
+  }
   catch (err: any) { throw new Error(method.endsWith("6") ? `目标 ${target} 没有可用 IPv6 地址，无法执行 IPv6 网络测试` : `目标 ${target} 无法解析：${err?.message || "DNS 查询失败"}`); }
+  finally { if (timer) clearTimeout(timer); }
   if (!resolved.length) throw new Error("目标无法解析");
   const invalid = resolved.find((e) => isRestrictedIp(e.address, false));
   if (invalid) throw new Error(`目标解析到内网或保留地址，已拒绝执行：${invalid.address}`);

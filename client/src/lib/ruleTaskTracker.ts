@@ -4,7 +4,11 @@ import { t } from "@/i18n";
 export type TrackedRuleTask = { ownerId: number; scope: string; instanceId: string; task: RuleTaskSnapshot; lost?: boolean };
 let tasks: TrackedRuleTask[] = [], scope = "";
 const listeners = new Set<() => void>();
-const boundedTasks = (rows: TrackedRuleTask[]) => { const p = rows.filter((r) => !r.task.finishedAt && !r.lost); return [...p, ...rows.filter((r) => r.task.finishedAt || r.lost).slice(-(20 - p.length))].slice(0, 20); };
+const boundedTasks = (rows: TrackedRuleTask[]) => {
+  const p = rows.filter((r) => !r.task.finishedAt && !r.lost).slice(0, 20);
+  const rem = Math.max(0, 20 - p.length);
+  return rem > 0 ? [...p, ...rows.filter((r) => r.task.finishedAt || r.lost).slice(-rem)] : p;
+};
 export const ruleTaskTracker = { subscribe(fn: () => void) { listeners.add(fn); return () => { listeners.delete(fn); }; }, snapshot: () => tasks };
 export const ruleTaskScope = (userId: number) => `${typeof window === "undefined" ? "" : window.location.origin}:${userId}`;
 function publish() {

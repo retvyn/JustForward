@@ -235,17 +235,27 @@ function RulesContent() {
   const confirmDialog = useConfirmDialog(), { user } = useAuth(), tableLayout = useRuleTableLayout(user), ruleTableRef = useRef<HTMLTableElement | null>(null);
   const [, setLocation] = useLocation(), search = useSearch(), isMobile = useIsMobile(), utils = trpc.useUtils();
   const [ruleProbeCacheRevision, setRuleProbeCacheRevision] = useState(0), invalidatedRuleProbeIdsRef = useRef(new Set<number>());
+  useEffect(() => { invalidatedRuleProbeIdsRef.current.clear(); }, [user?.id]);
   const invalidateRuleProbeStatuses = useCallback((ruleIds: Iterable<number> | undefined) => {
     if (!ruleIds) return;
     const ids = Array.from(new Set(Array.from(ruleIds).map(Number).filter((id) => Number.isInteger(id) && id > 0)));
     if (!ids.length) return;
-    ids.forEach((id) => invalidatedRuleProbeIdsRef.current.add(id));
+    const set = invalidatedRuleProbeIdsRef.current;
+    for (const id of ids) {
+      set.delete(id);
+      set.add(id);
+      while (set.size > 500) {
+        const oldest = set.values().next().value;
+        if (oldest === undefined) break;
+        set.delete(oldest);
+      }
+    }
     clearRuleProbeCache(user?.id, ids); clearRuleStatusSnapshots(user?.id, ids); setRuleProbeCacheRevision((r) => r + 1);
   }, [user?.id]);
 
   const [secondaryQueriesReady, setSecondaryQueriesReady] = useState(false);
   useEffect(() => { const t = window.setTimeout(() => setSecondaryQueriesReady(true), 300); return () => window.clearTimeout(t); }, []);
-  const normalPollOpts = { refetchInterval: adaptivePollingInterval(pollingInterval("normal")), staleTime: 10_000, refetchOnWindowFocus: false } as const;
+  const normalPollOpts = { refetchInterval: adaptivePollingInterval(pollingInterval("normal")), refetchIntervalInBackground: false, staleTime: 10_000, refetchOnWindowFocus: false } as const;
   const { data: hosts, isFetched: hostsFetched } = trpc.hosts.options.useQuery(undefined, { staleTime: 60000, refetchOnWindowFocus: false });
   const { data: tunnels } = trpc.tunnels.options.useQuery(undefined, normalPollOpts);
   const { data: forwardGroups, isFetched: forwardGroupsFetched, isError: forwardGroupsError } = trpc.forwardGroups.options.useQuery(undefined, normalPollOpts);
@@ -476,6 +486,7 @@ function RulesContent() {
       setPortStatus(res.used ? "used" : "available");
     } catch (e: any) { if (latestPortCheckRef.current === cid) { setPortStatus("idle"); setPortConfigurationError(e?.message ? translateErrorNotificationText(e.message) : translateText("端口检查失败，请重试")); } }
   }, [form.forwardGroupId, form.hostId, form.protocol, form.routeMode, form.sourcePort, form.tunnelId, editingId, createOwnerUserId, utils, isForwardGroupRouteMode]);
+  useEffect(() => () => { latestPortCheckRef.current += 1; latestRandomPortRef.current += 1; selectAllFilteredRequestRef.current += 1; }, []);
   useEffect(() => { latestPortCheckRef.current += 1; latestRandomPortRef.current += 1; setPortStatus("idle"); setPortRangeError(null); setPortConfigurationError(null); }, [showDialog, editingId, createOwnerUserId, form.forwardGroupId, form.hostId, form.protocol, form.routeMode, form.sourcePort, form.tunnelId, isForwardGroupRouteMode]);
   useEffect(() => { if (!showDialog) return; if (form.sourcePort > 0 && (isForwardGroupRouteMode ? !!form.forwardGroupId : !!form.hostId)) { const t = setTimeout(checkPort, 500); return () => clearTimeout(t); } setPortStatus("idle"); }, [showDialog, form.sourcePort, form.forwardGroupId, form.hostId, form.protocol, form.routeMode, form.tunnelId, checkPort, isForwardGroupRouteMode]);
   useEffect(() => { if (form.routeMode === "local" && !editingId && usableForwardTypes.length > 0 && !usableForwardTypes.includes(form.forwardType)) setForm((p) => ({ ...p, forwardType: usableForwardTypes[0], tunnelId: null })); }, [editingId, form.forwardType, form.routeMode, usableForwardTypes]);
@@ -715,7 +726,7 @@ function RulesContent() {
   const { data: ruleTargetGeoRows } = trpc.rules.targetGeoBatch.useQuery({ targets: selfTestTargetAddr ? [selfTestTargetAddr] : [] }, { enabled: !!selfTestTargetAddr, staleTime: 86_400_000, refetchOnWindowFocus: false });
   const targetGeoByAddress = useMemo(() => { const m = new Map<string, RuleTargetGeo>(); for (const r of ruleTargetGeoRows || []) if ((r as any)?.target && (r as any).geo) m.set(normalizeAddressKey((r as any).target), (r as any).geo); return m; }, [ruleTargetGeoRows]);
 
-  const trafficPollOpts = { refetchInterval: adaptivePollingInterval(pollingInterval("normal")), staleTime: 5000, refetchOnWindowFocus: false, placeholderData: (p: any) => p };
+  const trafficPollOpts = { refetchInterval: adaptivePollingInterval(pollingInterval("normal")), refetchIntervalInBackground: false, staleTime: 5000, refetchOnWindowFocus: false, placeholderData: (p: any) => p };
   const { data: totalTrafficSummary } = trpc.rules.trafficSummary.useQuery({ hours: 24, range: "total", ruleIds: visibleRuleIdsForMetrics }, { enabled: secondaryQueriesReady && visibleRuleIdsForMetrics.length > 0, ...trafficPollOpts });
   const { data: dailyTrafficSummary, isFetched: dailyTrafficSummaryFetched } = trpc.rules.trafficSummary.useQuery({ hours: 24, range: "24h", ruleIds: visibleRuleIdsForMetrics }, { enabled: visibleRuleIdsForMetrics.length > 0, ...trafficPollOpts });
   const [stableTotalRows, setStableTotalRows] = useState<any[]>([]), [stableDailyRows, setStableDailyRows] = useState<any[]>([]);

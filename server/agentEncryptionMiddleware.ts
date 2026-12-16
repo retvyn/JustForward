@@ -1,6 +1,6 @@
 import type { Request, Response, NextFunction } from "express";
 import * as db from "./db";
-import { decryptPayload, decryptPayloadWithCandidates, encryptJsonString, encryptPayload, isEncryptedEnvelope, rememberEncryptedEnvelope } from "./agentCrypto";
+import { decodeEncryptedEnvelope, decryptPayload, decryptPayloadWithCandidates, encryptJsonString, encryptPayload, rememberEncryptedEnvelope } from "./agentCrypto";
 import {
   AGENT_AUTH_RESULT_ACCEPTED, AGENT_AUTH_RESULT_HEADER, AGENT_AUTH_RESULT_REJECTED,
   getCandidateAgentTokens, hasClocklessAgentAuth, hasSignedAgentAuthAttempt, hasVerifiedAgentAuthProof, resolveAgentTokenFromAuthorization,
@@ -9,6 +9,8 @@ import { panelCryptoNowMs } from "./panelClock";
 import { appendPanelLog } from "./_core/panelLogger";
 import { pruneMapEntries, setBoundedMapValue } from "./boundedCache";
 import { databaseHealth } from "./databaseHealthState";
+import { normalizeRoutePath } from "./routePath";
+import { registerDatabaseCloseHook } from "./dbRuntime";
 
 export const AGENT_TUNNEL_PATHS: ReadonlySet<string> = new Set([
   "/api/agent/register", "/api/agent/heartbeat", "/api/agent/presence",
@@ -21,6 +23,7 @@ export const AGENT_TUNNEL_PATHS: ReadonlySet<string> = new Set([
 ]);
 
 const failureLogAt = new Map<string, number>();
+registerDatabaseCloseHook(() => failureLogAt.clear());
 setInterval(() => pruneMapEntries(failureLogAt, (at) => Date.now() - at >= 3_600_000), 600_000).unref?.();
 
 const FAILURE_CATEGORIES: ReadonlyArray<readonly [string[], string]> = [
@@ -43,14 +46,16 @@ export const getAgentTunneledPath = (req: Request) => ((req as any).agentTunnele
 
 export async function agentEncryptionMiddleware(req: Request, res: Response, next: NextFunction) {
   if ((req as any).agentToken) return next();
-  if (!isEncryptedEnvelope(req.body)) {
+  const decodedEnvelope = decodeEncryptedEnvelope(req.body);
+  if (!decodedEnvelope) {
     logRejection(req, "envelope", "Encrypted communication required");
     res.setHeader(AGENT_AUTH_RESULT_HEADER, AGENT_AUTH_RESULT_REJECTED);
     res.status(401).json({ error: "Encrypted communication required", hint: "Please upgrade your Agent." });
     return;
   }
+  const ctBuffer = decodedEnvelope.ctBuffer;
   const rawBody: string | Buffer = Buffer.isBuffer((req as any).rawBodyBuffer) ? (req as any).rawBodyBuffer : JSON.stringify(req.body);
-  const isSync = req.path === "/api/sync", nowMs = panelCryptoNowMs();
+  const isSync = normalizeRoutePath(req.path) === "/api/sync", nowMs = panelCryptoNowMs();
   let token: string | null = null, payload: any = null, stage = "resolve-token";
 
   try {
@@ -58,13 +63,13 @@ export async function agentEncryptionMiddleware(req: Request, res: Response, nex
     if (token) {
       if (hasVerifiedAgentAuthProof(req)) res.setHeader(AGENT_AUTH_RESULT_HEADER, AGENT_AUTH_RESULT_ACCEPTED);
       stage = "decrypt-authorized";
-      payload = decryptPayload(req.body, token, { validateTimestamp: !hasClocklessAgentAuth(req), nowMs, skipEnvelopeValidation: true });
+      payload = decryptPayload(req.body, token, { validateTimestamp: !hasClocklessAgentAuth(req), nowMs, skipEnvelopeValidation: true, ctBuffer });
     } else if (hasSignedAgentAuthAttempt(req)) {
       stage = "verify-proof"; throw new Error("Invalid Agent auth proof");
     } else {
       let resolved;
-      try { stage = "decrypt-candidates"; resolved = decryptPayloadWithCandidates(req.body, await getCandidateAgentTokens(), { nowMs, skipEnvelopeValidation: true }); }
-      catch { stage = "refresh-token-candidates"; resolved = decryptPayloadWithCandidates(req.body, await db.getAgentAuthTokenCandidates({ force: true }), { nowMs, skipEnvelopeValidation: true }); }
+      try { stage = "decrypt-candidates"; resolved = decryptPayloadWithCandidates(req.body, await getCandidateAgentTokens(), { nowMs, skipEnvelopeValidation: true, ctBuffer }); }
+      catch { stage = "refresh-token-candidates"; resolved = decryptPayloadWithCandidates(req.body, await db.getAgentAuthTokenCandidates({ force: true }), { nowMs, skipEnvelopeValidation: true, ctBuffer }); }
       ({ token, payload } = resolved);
       rememberEncryptedEnvelope(req.body);
     }

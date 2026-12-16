@@ -12,6 +12,7 @@ import { getTopologyEpoch } from "./topologyEpoch";
 
 const MAX_TRAFFIC_GROUP_COMMIT_HOSTS = 64;
 const RULE_CONTEXT_CACHE_MAX = 16_384;
+const RULE_CONTEXT_NEGATIVE_MAX = 4_096;
 
 export type TrafficIngestLogSampleFn = (key: string, label: string, bytesIn: number, bytesOut: number, connections: number) => void;
 export type TrafficIngestRequest = {
@@ -49,7 +50,9 @@ const pendingQueue: QueueItem[] = [];
 let flushScheduled = false;
 let flushing = false;
 let cachedRuleEpoch = -1;
+let cacheGeneration = 0;
 let ruleContextCache = new Map<number, CachedRuleContext | null>();
+let ruleContextNegativeKeys = new Set<number>();
 
 const pipelineStats: TrafficIngestPipelineStats = {
   batchesCommitted: 0, requestsCommitted: 0, coalescedRequests: 0, maxBatchSizeSeen: 0, fallbackSplits: 0,
@@ -57,12 +60,15 @@ const pipelineStats: TrafficIngestPipelineStats = {
 };
 
 export const getTrafficIngestPipelineStats = (): TrafficIngestPipelineStats => ({ ...pipelineStats });
+export const getTrafficRuleContextCacheStats = () => ({ size: ruleContextCache.size, negative: ruleContextNegativeKeys.size });
 export function resetTrafficIngestPipelineStats() {
   Object.assign(pipelineStats, { batchesCommitted: 0, requestsCommitted: 0, coalescedRequests: 0, maxBatchSizeSeen: 0, fallbackSplits: 0, contextCacheHits: 0, contextCacheMisses: 0 });
 }
 export function invalidateTrafficRuleContextCache() {
   cachedRuleEpoch = -1;
+  cacheGeneration += 1;
   ruleContextCache = new Map<number, CachedRuleContext | null>();
+  ruleContextNegativeKeys = new Set<number>();
 }
 
 registerDatabaseCloseHook(() => {
@@ -118,9 +124,53 @@ function ensureEpochFresh() {
   const epoch = getTopologyEpoch();
   if (cachedRuleEpoch !== epoch) {
     cachedRuleEpoch = epoch;
+    cacheGeneration += 1;
     ruleContextCache = new Map<number, CachedRuleContext | null>();
+    ruleContextNegativeKeys = new Set<number>();
   }
   return epoch;
+}
+
+function setRuleContextCache(id: number, value: CachedRuleContext | null) {
+  if (value === null) {
+    if (ruleContextNegativeKeys.has(id)) {
+      ruleContextNegativeKeys.delete(id);
+      ruleContextNegativeKeys.add(id);
+      ruleContextCache.delete(id);
+      ruleContextCache.set(id, null);
+      return;
+    }
+    while (ruleContextNegativeKeys.size >= RULE_CONTEXT_NEGATIVE_MAX) {
+      const oldestNeg = ruleContextNegativeKeys.values().next().value;
+      if (oldestNeg === undefined) break;
+      ruleContextNegativeKeys.delete(oldestNeg);
+      if (ruleContextCache.get(oldestNeg) === null) ruleContextCache.delete(oldestNeg);
+    }
+    if (ruleContextCache.size >= RULE_CONTEXT_CACHE_MAX) {
+      const oldestNeg = ruleContextNegativeKeys.values().next().value;
+      if (oldestNeg === undefined) return;
+      ruleContextNegativeKeys.delete(oldestNeg);
+      if (ruleContextCache.get(oldestNeg) === null) ruleContextCache.delete(oldestNeg);
+    }
+    ruleContextCache.delete(id);
+    ruleContextCache.set(id, null);
+    ruleContextNegativeKeys.add(id);
+    return;
+  }
+  ruleContextNegativeKeys.delete(id);
+  ruleContextCache.delete(id);
+  ruleContextCache.set(id, value);
+  while (ruleContextCache.size > RULE_CONTEXT_CACHE_MAX) {
+    const oldestNeg = ruleContextNegativeKeys.values().next().value;
+    if (oldestNeg !== undefined) {
+      ruleContextNegativeKeys.delete(oldestNeg);
+      if (ruleContextCache.get(oldestNeg) === null) { ruleContextCache.delete(oldestNeg); continue; }
+    }
+    const oldest = ruleContextCache.keys().next().value;
+    if (oldest === undefined) break;
+    ruleContextCache.delete(oldest);
+    ruleContextNegativeKeys.delete(oldest);
+  }
 }
 
 export function getCachedTrafficRuleContext(ruleId: number): CachedRuleContext | null | undefined {
@@ -146,6 +196,7 @@ async function resolveRuleContextsCached(ruleIds: number[]): Promise<Map<number,
   const result = new Map<number, CachedRuleContext>();
   if (ruleIds.length === 0) return result;
   const epoch = ensureEpochFresh();
+  const gen = cacheGeneration;
   let missing: number[] | null = null;
   for (let i = 0; i < ruleIds.length; i += 1) {
     const id = ruleIds[i];
@@ -182,10 +233,7 @@ async function resolveRuleContextsCached(ruleIds: number[]): Promise<Map<number,
       set.add(hid);
     }
   }
-  const canStore = getTopologyEpoch() === epoch;
-  if (canStore && ruleContextCache.size + missing.length > RULE_CONTEXT_CACHE_MAX) {
-    ruleContextCache = new Map<number, CachedRuleContext | null>();
-  }
+  const canStore = gen === cacheGeneration && getTopologyEpoch() === epoch;
   const foundIds = new Set<number>();
   for (const ctx of loaded) {
     const rule = ctx.rule, ruleId = Number(rule.id);
@@ -203,17 +251,23 @@ async function resolveRuleContextsCached(ruleIds: number[]): Promise<Map<number,
       logicalRuleId: Number(rule.forwardGroupRuleId || rule.id),
     };
     result.set(ruleId, compiled);
-    if (canStore) ruleContextCache.set(ruleId, compiled);
+    if (canStore) setRuleContextCache(ruleId, compiled);
   }
-  if (canStore) for (const id of missing) if (!foundIds.has(id)) ruleContextCache.set(id, null);
+  if (canStore) for (const id of missing) if (!foundIds.has(id)) setRuleContextCache(id, null);
   return result;
 }
 
 function createExecutionState(item: QueueItem): ExecutionState {
   const hasWork = item.req.stats.length > 0 || item.req.sourceSamples.length > 0;
+  let ruleIds: number[] = [];
+  if (hasWork) {
+    const rawIds: number[] = [];
+    for (let i = 0; i < item.req.reportedRuleIds.length; i += 1) rawIds.push(item.req.reportedRuleIds[i]);
+    for (let i = 0; i < item.req.stats.length; i += 1) rawIds.push(item.req.stats[i].ruleId);
+    ruleIds = uniquePositiveIds(rawIds);
+  }
   return {
-    item, hasRuleOrSourceWork: hasWork,
-    ruleIds: hasWork ? uniquePositiveIds([...item.req.reportedRuleIds, ...item.req.stats.map((s) => s.ruleId)]) : [],
+    item, hasRuleOrSourceWork: hasWork, ruleIds,
     duplicate: false, acceptedStatCount: 0, routedAwayStatCount: 0, ignoredStatCount: 0,
     acceptedBytesIn: 0, acceptedBytesOut: 0, strictTrafficAccounting: false,
     touchedUserIds: new Set<number>(), candidateLogicalRuleIds: new Set<number>(),
@@ -274,7 +328,7 @@ async function executeTrafficBatch(batch: QueueItem[]): Promise<TrafficIngestRes
     }
 
     const ruleStates = activeStates.filter((s) => s.hasRuleOrSourceWork);
-    const activeIds = uniquePositiveIds(ruleStates.flatMap((s) => s.ruleIds));
+    const activeIds = activeStates.length === states.length ? allIds : uniquePositiveIds(ruleStates.flatMap((s) => s.ruleIds));
     // Re-check epoch inside tx: if unchanged (steady-state), ZERO DB SELECTs & ZERO allocations!
     const ctxMap = tryResolveTrafficRuleContextsSync(activeIds) ?? await resolveRuleContextsCached(activeIds);
 
@@ -322,33 +376,45 @@ async function executeTrafficBatch(batch: QueueItem[]): Promise<TrafficIngestRes
       }
     }
 
+    let sharedRawCtxByRuleId: Map<number, any> | null = null;
+    const getSharedRawCtxByRuleId = () => {
+      if (!sharedRawCtxByRuleId) {
+        sharedRawCtxByRuleId = new Map<number, any>();
+        for (let i = 0; i < activeIds.length; i += 1) {
+          const id = activeIds[i], c = ctxMap.get(id);
+          if (c) sharedRawCtxByRuleId.set(id, c.raw);
+        }
+      }
+      return sharedRawCtxByRuleId;
+    };
+
     if (mergedTrafficBatch.length > 0) {
       await db.insertTrafficStatsBatch(mergedTrafficBatch);
-      const rawCtxByRuleId = new Map<number, any>();
-      for (const id of activeIds) {
-        const c = ctxMap.get(id);
-        if (c) rawCtxByRuleId.set(id, c.raw);
-      }
+      const rawCtxByRuleId = getSharedRawCtxByRuleId();
       await recordOperationsTrafficMultiHost(mergedOpsEntries, rawCtxByRuleId);
       if (anyHasRuleLimit) await recordRuleQuotaTraffic(mergedTrafficBatch, rawCtxByRuleId);
     }
 
+    let sharedEntryHostsByTid: Map<number, Set<number>> | null = null;
     for (const { item: { req } } of ruleStates) {
       if (req.analyticsEnabled && req.trafficReportId) {
-        const rawCtxByRuleId = new Map<number, any>(), entryHostsByTid = new Map<number, Set<number>>();
-        for (const id of activeIds) {
-          const c = ctxMap.get(id);
-          if (!c) continue;
-          rawCtxByRuleId.set(id, c.raw);
-          const tid = Number(c.tunnel?.id || 0);
-          if (tid > 0 && c.entryHostIds) entryHostsByTid.set(tid, c.entryHostIds);
+        const rawCtxByRuleId = getSharedRawCtxByRuleId();
+        if (!sharedEntryHostsByTid) {
+          sharedEntryHostsByTid = new Map<number, Set<number>>();
+          for (let i = 0; i < activeIds.length; i += 1) {
+            const c = ctxMap.get(activeIds[i]);
+            if (!c) continue;
+            const tid = Number(c.tunnel?.id || 0);
+            if (tid > 0 && c.entryHostIds) sharedEntryHostsByTid.set(tid, c.entryHostIds);
+          }
         }
-        await recordOperationsSources(req.host, req.sourceSamples, rawCtxByRuleId, entryHostsByTid, req.sourceStatus, req.sourceSampledAt);
+        await recordOperationsSources(req.host, req.sourceSamples, rawCtxByRuleId, sharedEntryHostsByTid, req.sourceStatus, req.sourceSampledAt);
       }
     }
 
     if (mergedQuotaByUser.size > 0) {
       const strictUserIds = new Set<number>();
+      const nowMs = Date.now();
       for (const user of await db.addUsersTrafficBatch(mergedQuotaByUser)) {
         if (!user) continue;
         if (Number(user.trafficLimit || 0) > 0) strictUserIds.add(Number(user.id));
@@ -357,7 +423,7 @@ async function executeTrafficBatch(batch: QueueItem[]): Promise<TrafficIngestRes
           await db.setUserForwardAccess(user.id, false, "traffic_limit");
           await refreshUserRuleAgents(user.id, "traffic-limit-exceeded");
         }
-        if (user.expiresAt && new Date(user.expiresAt) <= new Date()) {
+        if (user.expiresAt && new Date(user.expiresAt).getTime() <= nowMs) {
           console.log(`[Traffic] User ${user.id} account expired, disabling rules`);
           await db.setUserForwardAccess(user.id, false, "expired");
           await refreshUserRuleAgents(user.id, "user-expired");
@@ -365,7 +431,9 @@ async function executeTrafficBatch(batch: QueueItem[]): Promise<TrafficIngestRes
       }
       if (strictUserIds.size > 0) {
         for (const state of ruleStates) {
-          if (Array.from(state.touchedUserIds).some((uid) => strictUserIds.has(uid))) state.strictTrafficAccounting = true;
+          for (const uid of state.touchedUserIds) {
+            if (strictUserIds.has(uid)) { state.strictTrafficAccounting = true; break; }
+          }
         }
       }
     }
@@ -378,7 +446,10 @@ async function executeTrafficBatch(batch: QueueItem[]): Promise<TrafficIngestRes
       const strictIds = await reconcileRuleLimitsWithStrictIds(Array.from(allLogicalIds));
       if (strictIds.size > 0) {
         for (const state of states) {
-          if (!state.duplicate && state.hasRuleOrSourceWork && Array.from(state.candidateLogicalRuleIds).some((id) => strictIds.has(id))) state.strictTrafficAccounting = true;
+          if (state.duplicate || !state.hasRuleOrSourceWork) continue;
+          for (const id of state.candidateLogicalRuleIds) {
+            if (strictIds.has(id)) { state.strictTrafficAccounting = true; break; }
+          }
         }
       }
     } catch (err) {
@@ -390,14 +461,17 @@ async function executeTrafficBatch(batch: QueueItem[]): Promise<TrafficIngestRes
 }
 
 function takeDistinctHostBatch(): QueueItem[] {
-  const batch: QueueItem[] = [], seen = new Set<number>(), deferred: QueueItem[] = [];
-  while (pendingQueue.length > 0 && batch.length < MAX_TRAFFIC_GROUP_COMMIT_HOSTS) {
-    const next = pendingQueue.shift()!, hostId = Number(next.req.host?.id || 0);
-    if (hostId > 0 && seen.has(hostId)) { deferred.push(next); continue; }
+  const batch: QueueItem[] = [], seen = new Set<number>(), remaining: QueueItem[] = [];
+  let i = 0;
+  for (; i < pendingQueue.length && batch.length < MAX_TRAFFIC_GROUP_COMMIT_HOSTS; i += 1) {
+    const next = pendingQueue[i], hostId = Number(next.req.host?.id || 0);
+    if (hostId > 0 && seen.has(hostId)) { remaining.push(next); continue; }
     if (hostId > 0) seen.add(hostId);
     batch.push(next);
   }
-  if (deferred.length > 0) pendingQueue.unshift(...deferred);
+  for (; i < pendingQueue.length; i += 1) remaining.push(pendingQueue[i]);
+  pendingQueue.length = 0;
+  if (remaining.length > 0) pendingQueue.push(...remaining);
   return batch;
 }
 

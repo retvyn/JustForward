@@ -1,9 +1,9 @@
-import { eq, inArray } from "drizzle-orm";
+import { inArray } from "drizzle-orm";
 import { forwardGroups, forwardGroupMembers, hosts, tunnelExitNodes, tunnelHops, tunnels, users, userForwardGroupPermissions, userHostPermissions, userTunnelPermissions } from "../drizzle/schema";
 import { getDb, registerDatabaseCloseHook } from "./dbRuntime";
 import { applyRuleLimitsForRuntime } from "./ruleLimits";
 import { createQueryCache } from "./queryCache";
-import { inChunks, rowBool, uniquePositiveIds } from "./repositories/repositoryUtils";
+import { chunkedQuery, inChunks, rowBool, uniquePositiveIds } from "./repositories/repositoryUtils";
 
 export type LinkAccessScope = { hostIds: Set<number>; tunnelIds: Set<number>; groupIds: Set<number>; useHostIds?: Set<number>; useTunnelIds?: Set<number>; useGroupIds?: Set<number>; groupHostIds?: Map<number, Set<number>>; groupTunnelIds?: Map<number, Set<number>> };
 type LinkAccessClosureInput = { hostIds?: Iterable<unknown>; tunnelIds?: Iterable<unknown>; groupIds?: Iterable<unknown>; groups?: Iterable<any>; members?: Iterable<any>; tunnels?: Iterable<any>; tunnelHops?: Iterable<any>; tunnelExitNodes?: Iterable<any> };
@@ -53,18 +53,38 @@ export function expandLinkAccessScope(input: LinkAccessClosureInput): LinkAccess
   return { hostIds, tunnelIds, groupIds, useHostIds, useTunnelIds, useGroupIds, groupHostIds, groupTunnelIds };
 }
 
-async function loadLinkAccessScope(userId: number): Promise<LinkAccessScope> {
+export async function loadLinkAccessScopesBatch(userIds: number[]): Promise<Map<number, LinkAccessScope>> {
+  const uniqUsers = uniquePositiveIds(userIds);
+  const out = new Map<number, LinkAccessScope>();
+  if (!uniqUsers.length) return out;
   const db = await getDb(); if (!db) throw new Error("Database not available");
-  const [ownedH, ownedT, ownedG, permH, permT, permG] = await Promise.all([
-    db.select({ id: hosts.id }).from(hosts).where(eq(hosts.userId, userId)), db.select({ id: tunnels.id }).from(tunnels).where(eq(tunnels.userId, userId)),
-    db.select({ id: forwardGroups.id }).from(forwardGroups).where(eq(forwardGroups.userId, userId)),
-    db.select({ id: userHostPermissions.hostId }).from(userHostPermissions).where(eq(userHostPermissions.userId, userId)),
-    db.select({ id: userTunnelPermissions.tunnelId }).from(userTunnelPermissions).where(eq(userTunnelPermissions.userId, userId)),
-    db.select({ id: userForwardGroupPermissions.forwardGroupId }).from(userForwardGroupPermissions).where(eq(userForwardGroupPermissions.userId, userId)),
-  ]);
-  const pG = new Set(uniquePositiveIds([...ownedG, ...permG].map((r: any) => r.id))), pT = new Set(uniquePositiveIds([...ownedT, ...permT].map((r: any) => r.id)));
-  const seenG = new Set<number>(), seenT = new Set<number>(), revT = new Set<number>(), topG: any[] = [], topM: any[] = [], topT: any[] = [];
   const inBatches = async (ids: number[], load: (b: number[]) => PromiseLike<any[]>) => { const rows: any[] = []; for (const c of inChunks(ids, 300)) rows.push(...await load(c)); return rows; };
+  const [ownedH, ownedT, ownedG, permH, permT, permG] = await Promise.all([
+    inBatches(uniqUsers, (b) => db.select({ userId: hosts.userId, id: hosts.id }).from(hosts).where(inArray(hosts.userId, b))),
+    inBatches(uniqUsers, (b) => db.select({ userId: tunnels.userId, id: tunnels.id }).from(tunnels).where(inArray(tunnels.userId, b))),
+    inBatches(uniqUsers, (b) => db.select({ userId: forwardGroups.userId, id: forwardGroups.id }).from(forwardGroups).where(inArray(forwardGroups.userId, b))),
+    inBatches(uniqUsers, (b) => db.select({ userId: userHostPermissions.userId, id: userHostPermissions.hostId }).from(userHostPermissions).where(inArray(userHostPermissions.userId, b))),
+    inBatches(uniqUsers, (b) => db.select({ userId: userTunnelPermissions.userId, id: userTunnelPermissions.tunnelId }).from(userTunnelPermissions).where(inArray(userTunnelPermissions.userId, b))),
+    inBatches(uniqUsers, (b) => db.select({ userId: userForwardGroupPermissions.userId, id: userForwardGroupPermissions.forwardGroupId }).from(userForwardGroupPermissions).where(inArray(userForwardGroupPermissions.userId, b))),
+  ]);
+  const addByUser = (rows: any[], map: Map<number, Set<number>>) => {
+    for (const r of rows) {
+      const uid = posId(r?.userId), id = posId(r?.id);
+      if (!uid || !id) continue;
+      let set = map.get(uid);
+      if (!set) { set = new Set<number>(); map.set(uid, set); }
+      set.add(id);
+    }
+  };
+  const hByU = new Map<number, Set<number>>(), tByU = new Map<number, Set<number>>(), gByU = new Map<number, Set<number>>();
+  addByUser(ownedH, hByU); addByUser(permH, hByU);
+  addByUser(ownedT, tByU); addByUser(permT, tByU);
+  addByUser(ownedG, gByU); addByUser(permG, gByU);
+
+  const pG = new Set<number>(), pT = new Set<number>();
+  for (const s of gByU.values()) for (const id of s) pG.add(id);
+  for (const s of tByU.values()) for (const id of s) pT.add(id);
+  const seenG = new Set<number>(), seenT = new Set<number>(), revT = new Set<number>(), topG: any[] = [], topM: any[] = [], topT: any[] = [];
   while (pG.size || pT.size) {
     const gIds = [...pG].filter((id) => !seenG.has(id)), tIds = [...pT].filter((id) => !seenT.has(id));
     pG.clear(); pT.clear(); gIds.forEach((id) => seenG.add(id)); tIds.forEach((id) => seenT.add(id));
@@ -83,10 +103,21 @@ async function loadLinkAccessScope(userId: number): Promise<LinkAccessScope> {
     inBatches([...seenT], (b) => db.select({ tunnelId: tunnelHops.tunnelId, hostId: tunnelHops.hostId }).from(tunnelHops).where(inArray(tunnelHops.tunnelId, b))),
     inBatches([...seenT], (b) => db.select({ tunnelId: tunnelExitNodes.tunnelId, hostId: tunnelExitNodes.hostId, isEnabled: tunnelExitNodes.isEnabled }).from(tunnelExitNodes).where(inArray(tunnelExitNodes.tunnelId, b))),
   ]);
-  return expandLinkAccessScope({
-    hostIds: [...ownedH, ...permH].map((r: any) => r.id), tunnelIds: [...ownedT, ...permT].map((r: any) => r.id).filter((id) => !revT.has(Number(id))),
-    groupIds: [...ownedG, ...permG].map((r: any) => r.id), groups: topG, members: topM, tunnels: topT, tunnelHops: topHops, tunnelExitNodes: topExits,
-  });
+  for (const uid of uniqUsers) {
+    const uTunnels = Array.from(tByU.get(uid) || []).filter((id) => !revT.has(id));
+    out.set(uid, expandLinkAccessScope({
+      hostIds: hByU.get(uid) || [],
+      tunnelIds: uTunnels,
+      groupIds: gByU.get(uid) || [],
+      groups: topG, members: topM, tunnels: topT, tunnelHops: topHops, tunnelExitNodes: topExits,
+    }));
+  }
+  return out;
+}
+
+async function loadLinkAccessScope(userId: number): Promise<LinkAccessScope> {
+  const scopes = await loadLinkAccessScopesBatch([userId]);
+  return scopes.get(posId(userId)) || expandLinkAccessScope({});
 }
 
 export const getLinkAccessScope = (user: { id: number; role: string }): Promise<LinkAccessScope | null> =>
@@ -105,8 +136,31 @@ export async function gateForwardRulesForRuntime<T extends Record<string, any>>(
   rules = await applyRuleLimitsForRuntime(rules);
   const userIds = uniquePositiveIds(rules.map((r) => r?.userId)); if (!userIds.length) return rules;
   const db = await getDb(); if (!db) throw new Error("Database not available");
-  const roleById = new Map(((await db.select({ id: users.id, role: users.role }).from(users).where(inArray(users.id, userIds))) as any[]).map((u) => [posId(u?.id), String(u?.role || "user")] as const));
-  const scopeById = new Map(await Promise.all(userIds.map(async (uid) => { const role = roleById.get(uid); return [uid, role ? await getLinkAccessScope({ id: uid, role }) : undefined] as const; })));
+  const roleById = new Map(((await chunkedQuery(userIds, (c) => db.select({ id: users.id, role: users.role }).from(users).where(inArray(users.id, c)))) as any[]).map((u) => [posId(u?.id), String(u?.role || "user")] as const));
+  const scopeById = new Map<number, LinkAccessScope | null | undefined>();
+  const missingNonAdminIds: number[] = [];
+  for (const uid of userIds) {
+    const role = roleById.get(uid);
+    if (!role) { scopeById.set(uid, undefined); continue; }
+    if (role === "admin") { scopeById.set(uid, null); continue; }
+    const cached = linkAccessQueryCache.getSync<LinkAccessScope>(`user:${uid}`);
+    if (cached !== undefined) { scopeById.set(uid, cached); continue; }
+    missingNonAdminIds.push(uid);
+  }
+  if (missingNonAdminIds.length === 1) {
+    const uid = missingNonAdminIds[0];
+    scopeById.set(uid, await getLinkAccessScope({ id: uid, role: roleById.get(uid)! }));
+  } else if (missingNonAdminIds.length > 1) {
+    let batchPromise: Promise<Map<number, LinkAccessScope>> | null = null;
+    const getBatch = () => (batchPromise ??= loadLinkAccessScopesBatch(missingNonAdminIds));
+    const loaded = await Promise.all(
+      missingNonAdminIds.map(async (uid) => [
+        uid,
+        await linkAccessQueryCache.get(`user:${uid}`, { ttlMs: 1_000, staleMs: 0 }, () => getBatch().then((m) => m.get(uid) || expandLinkAccessScope({}))),
+      ] as const),
+    );
+    for (const [uid, scope] of loaded) scopeById.set(uid, scope);
+  }
   return rules.map((r) => { const s = scopeById.get(posId(r?.userId)); return s !== undefined && canUseForwardRuleResource(r, s) ? r : { ...r, isEnabled: false, resourceAccessDenied: true }; });
 }
 

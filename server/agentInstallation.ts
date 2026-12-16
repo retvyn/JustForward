@@ -1,6 +1,7 @@
 import { executeRaw, getDatabaseKind, insertAndGetId, queryRaw, withDatabaseTransaction } from "./dbRuntime";
 import { quoteIdentifier as q } from "./dbCompat";
 import { invalidateAgentAuthTokenCandidates } from "./repositories/tokenRepository";
+import { bumpTopologyEpoch } from "./topologyEpoch";
 
 export const normalizeAgentInstallationId = (v: unknown) => (typeof v === "string" && /^[a-f0-9]{64}$/.test(v) ? v : "");
 export const agentSupersededResponse = {
@@ -51,6 +52,9 @@ export async function claimAgentInstallation(hostId: number, installationId: str
     await executeRaw(`UPDATE ${q("hosts")} SET ${q("agentInstallationId")} = ? WHERE ${q("id")} = ?`, [installationId, hostId]);
     return { accepted: true, changed: true, replaced: !!prev };
   });
-  if (result.changed) invalidateAgentAuthTokenCandidates();
+  if (result.changed) {
+    invalidateAgentAuthTokenCandidates();
+    bumpTopologyEpoch(hostId);
+  }
   return result;
 }

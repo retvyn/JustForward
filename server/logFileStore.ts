@@ -2,22 +2,35 @@ import fs from "fs";
 import path from "path";
 import readline from "readline";
 import { once } from "events";
+import { performance } from "node:perf_hooks";
+import { setBoundedMapValue } from "./boundedCache";
 
 export type FileLogEntry = { id: string | number; level: string; message: string; createdAt: string; [key: string]: unknown };
 export type JsonLogPageOptions = { level?: string | null; hostId?: number | null; limit?: number | null; offset?: number | null };
 export type JsonLogPageResult<T extends FileLogEntry = FileLogEntry> = { logs: T[]; total: number; summary: Record<string, number>; limit: number; offset: number; hasMore: boolean; nextOffset: number };
 
 export const LOG_RETENTION_DAYS = 3;
-const DEFAULT_PAGE_LIMIT = 200, MAX_PAGE_LIMIT = 500, MAX_PENDING_APPEND_ENTRIES = 10_000, MAX_PENDING_APPEND_BYTES = 4 * 1024 * 1024;
+const DEFAULT_PAGE_LIMIT = 200, MAX_PAGE_LIMIT = 500, MAX_PENDING_APPEND_ENTRIES = 10_000, MAX_PENDING_APPEND_BYTES = 4 * 1024 * 1024, MAX_TRACKED_LOG_PATHS = 256;
 const pendingAppends = new Map<string, Array<{ line: string; day: string }>>();
 const pendingAppendBytes = new Map<string, number>(), queuedAppendBytes = new Map<string, number>(), queuedAppendEntries = new Map<string, number>();
 const pendingAppendDrops = new Map<string, number>(), pendingAppendDropLoggedAt = new Map<string, number>();
 const appendFlushScheduled = new Set<string>(), ensuredLogDirs = new Set<string>();
 const fileOperationQueues = new Map<string, Promise<void>>();
+let nextTempSeq = 1;
 
 export const getLogDir = () => process.env.JUSTFORWARD_LOG_DIR?.trim() || (process.platform !== "win32" && fs.existsSync("/data") ? "/data/logs" : path.resolve(process.cwd(), "data", "logs"));
 export const getLogFilePath = (filename: string) => path.join(getLogDir(), filename);
-const ensureLogDir = (dir = getLogDir()) => { if (!ensuredLogDirs.has(dir)) { fs.mkdirSync(dir, { recursive: true }); ensuredLogDirs.add(dir); } };
+const markEnsuredLogDir = (dir: string) => {
+  if (ensuredLogDirs.has(dir)) return;
+  while (ensuredLogDirs.size >= MAX_TRACKED_LOG_PATHS) {
+    const oldest = ensuredLogDirs.values().next().value;
+    if (oldest === undefined) break;
+    ensuredLogDirs.delete(oldest);
+  }
+  ensuredLogDirs.add(dir);
+};
+const ensureLogDir = (dir = getLogDir()) => { if (!ensuredLogDirs.has(dir)) { fs.mkdirSync(dir, { recursive: true }); markEnsuredLogDir(dir); } };
+export const getLogFileStoreStats = () => ({ ensuredLogDirs: ensuredLogDirs.size, pendingAppendDrops: pendingAppendDrops.size, pendingAppendDropLoggedAt: pendingAppendDropLoggedAt.size, pendingAppends: pendingAppends.size });
 const logDay = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 const retentionStart = (now = new Date()) => { const c = new Date(now); c.setHours(0, 0, 0, 0); c.setDate(c.getDate() - LOG_RETENTION_DAYS + 1); return c; };
 export const datedJsonLogPath = (filePath: string, day: string) => { const ext = path.extname(filePath); return `${filePath.slice(0, filePath.length - ext.length)}.${day}${ext}`; };
@@ -31,7 +44,9 @@ async function rotateJsonLogFile(filePath: string, now = new Date()) {
   const archive = datedJsonLogPath(filePath, logDay(info.mtime));
   try { await fs.promises.access(archive); }
   catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e; await fs.promises.rename(filePath, archive); return; }
-  for await (const chunk of fs.createReadStream(filePath)) await fs.promises.appendFile(archive, chunk);
+  const reader = fs.createReadStream(filePath);
+  try { for await (const chunk of reader) await fs.promises.appendFile(archive, chunk); }
+  finally { reader.destroy(); }
   await fs.promises.unlink(filePath);
 }
 
@@ -69,7 +84,7 @@ function queuePendingAppend(filePath: string) {
         const content = lines.join("");
         try { await fs.promises.appendFile(target, content, "utf8"); }
         catch (err) {
-          try { const dir = path.dirname(target); ensuredLogDirs.delete(dir); await fs.promises.mkdir(dir, { recursive: true }); ensuredLogDirs.add(dir); await fs.promises.appendFile(target, content, "utf8"); continue; } catch {}
+          try { const dir = path.dirname(target); ensuredLogDirs.delete(dir); await fs.promises.mkdir(dir, { recursive: true }); markEnsuredLogDir(dir); await fs.promises.appendFile(target, content, "utf8"); continue; } catch {}
           try { fs.appendFileSync(target, content, "utf8"); } catch (fb) { reportLogFileError("append", target, fb || err); }
         }
       }
@@ -85,10 +100,11 @@ const recentEntry = (e: FileLogEntry, cutoff: number) => { const t = new Date(e.
 const normalizeLevel = (l: unknown) => String(l || "").trim().toLowerCase();
 
 function recordPendingAppendDrop(filePath: string, count = 1) {
-  const dropped = (pendingAppendDrops.get(filePath) || 0) + Math.max(1, count), now = Date.now();
-  pendingAppendDrops.set(filePath, dropped);
-  if (now - (pendingAppendDropLoggedAt.get(filePath) || 0) < 60_000) return;
-  pendingAppendDropLoggedAt.set(filePath, now);
+  const dropped = (pendingAppendDrops.get(filePath) || 0) + Math.max(1, count), nowMono = performance.now();
+  setBoundedMapValue(pendingAppendDrops, filePath, dropped, MAX_TRACKED_LOG_PATHS);
+  const lastLogged = pendingAppendDropLoggedAt.get(filePath) ?? Number.NEGATIVE_INFINITY;
+  if (nowMono - lastLogged < 60_000) return;
+  setBoundedMapValue(pendingAppendDropLoggedAt, filePath, nowMono, MAX_TRACKED_LOG_PATHS);
   process.stderr.write(`[JustForward] log write backlog capped file=${filePath}; droppedPending=${dropped}\n`);
 }
 
@@ -115,9 +131,16 @@ export function appendJsonLog(filePath: string, entry: FileLogEntry) {
 
 async function forEachRecentLogEntry(filePath: string, cutoff: number, visit: (e: FileLogEntry) => void) {
   for (const file of await logFamilyFiles(filePath)) {
-    for await (const line of readline.createInterface({ input: fs.createReadStream(file.filePath, { encoding: "utf8" }), crlfDelay: Infinity })) {
-      const e = line ? parseLogLine(line) : null;
-      if (e && recentEntry(e, cutoff)) visit(e);
+    const input = fs.createReadStream(file.filePath, { encoding: "utf8" });
+    const rl = readline.createInterface({ input, crlfDelay: Infinity });
+    try {
+      for await (const line of rl) {
+        const e = line ? parseLogLine(line) : null;
+        if (e && recentEntry(e, cutoff)) visit(e);
+      }
+    } finally {
+      rl.close();
+      input.destroy();
     }
   }
 }
@@ -161,15 +184,30 @@ export function pruneJsonLogFile(filePath: string) {
     const cutoff = retentionStart(), firstDay = logDay(cutoff);
     for (const file of await logFamilyFiles(filePath, true)) {
       if (file.day < firstDay) { await fs.promises.unlink(file.filePath); continue; }
-      const target = file.filePath, tempPath = `${target}.${process.pid}.${Date.now()}.tmp`;
+      const target = file.filePath, tempPath = `${target}.${process.pid}.${Date.now()}.${nextTempSeq++}.tmp`;
       const output = fs.createWriteStream(tempPath, { encoding: "utf8", flags: "w" });
+      let outputErr: unknown = null;
+      output.on("error", (e) => { outputErr = e; });
+      const input = fs.createReadStream(target, { encoding: "utf8" });
+      const rl = readline.createInterface({ input, crlfDelay: Infinity });
       try {
-        for await (const line of readline.createInterface({ input: fs.createReadStream(target, { encoding: "utf8" }), crlfDelay: Infinity })) {
+        for await (const line of rl) {
+          if (outputErr) throw outputErr;
           const e = line ? parseLogLine(line) : null;
           if (e && recentEntry(e, cutoff.getTime()) && !output.write(`${JSON.stringify(e)}\n`)) await once(output, "drain");
         }
-        output.end(); await once(output, "finish"); await fs.promises.rename(tempPath, target);
-      } catch (err) { output.destroy(); await fs.promises.rm(tempPath, { force: true }).catch(() => undefined); throw err; }
+        if (outputErr) throw outputErr;
+        output.end(); await once(output, "finish");
+        if (outputErr) throw outputErr;
+        await fs.promises.rename(tempPath, target);
+      } catch (err) {
+        output.destroy();
+        await fs.promises.rm(tempPath, { force: true }).catch(() => undefined);
+        throw err;
+      } finally {
+        rl.close();
+        input.destroy();
+      }
     }
   });
 }

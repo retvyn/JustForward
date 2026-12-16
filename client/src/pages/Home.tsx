@@ -18,15 +18,24 @@ import { evaluateQuickStart } from "@/lib/quickStart";
 import { trpc } from "@/lib/trpc";
 import { cn } from "@/lib/utils";
 import { ArrowLineDownIcon, ArrowLineUpIcon, ArrowRightIcon, ArrowsLeftRightIcon, ChartBarIcon, CheckCircleIcon, HardDrivesIcon, InfoIcon, LightningIcon, PathIcon, PulseIcon, ShieldIcon, WifiHighIcon } from "@phosphor-icons/react";
-import { useEffect, useMemo, useState } from "react";
+import { memo, useEffect, useMemo, useState } from "react";
 import { Area, AreaChart, CartesianGrid, Cell, Pie, PieChart, ResponsiveContainer, Tooltip as RTooltip, XAxis, YAxis } from "recharts";
 import { Redirect, useLocation } from "wouter";
 
 const WELCOME_KEY = "justforward.loginWelcome", RULE_ACTIVE_COLOR = "var(--chart-1)", PIE_MAX = 5;
 const PIE_COLORS = ["var(--chart-1)", "var(--chart-2)", "var(--chart-4)", "var(--chart-5)", "var(--chart-3)", "#14b8a6", "#ec4899", "#f97316", "#64748b", "#a3a3a3"];
 const TIP_STYLE = { backgroundColor: "var(--color-kumo-overlay)", borderColor: "var(--color-kumo-line)", color: "var(--text-color-kumo-default)" } as const;
+const AREA_MARGIN = { top: 10, right: 16, left: 0, bottom: 0 } as const;
+const PIE_MARGIN = { top: 4, right: 4, bottom: 4, left: 4 } as const;
+const PIE_TOOLTIP_WRAPPER = { pointerEvents: "none" } as const;
+const AXIS_TICK = { fontSize: 11, fill: "var(--text-color-kumo-subtle)" } as const;
+const AXIS_LINE = { stroke: "var(--color-kumo-hairline)" } as const;
+const AREA_CURSOR = { stroke: "var(--color-kumo-line)", strokeDasharray: "3 3" } as const;
+const AREA_Y_DOMAIN: [number, (m: number) => number] = [0, (m: number) => Math.max(1024, Math.ceil((m || 0) * 1.2))];
+const formatAreaYAxis = (v: number) => formatBytes(v).replace(" ", "\u00A0");
 type TrafficPieDatum = { id: number | string; name: string; value: number; color: string; percent: number };
 type TrafficSectionData = Array<{ id: number; name: string; value: number }>;
+type TrafficSeriesPoint = { label: string; fullLabel: string; bytesIn: number; bytesOut: number };
 
 const fmtTime = (v: string | Date) => { const d = new Date(v); if (Number.isNaN(d.getTime())) return "-"; const p = (n: number) => String(n).padStart(2, "0"); return `${p(d.getMonth() + 1)}/${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`; };
 const fmtDate = (v?: string | Date | null) => { const d = v ? new Date(v) : null; return !d || Number.isNaN(d.getTime()) ? translateText("永久有效") : d.toLocaleDateString(getFormatLocale()); };
@@ -88,7 +97,7 @@ function PieTooltip({ active, payload }: any) {
   );
 }
 
-function TrafficPieSection({ title, data, loading, wide = false }: { title: string; data: TrafficSectionData; loading: boolean; wide?: boolean }) {
+const TrafficPieSection = memo(function TrafficPieSection({ title, data, loading, wide = false }: { title: string; data: TrafficSectionData; loading: boolean; wide?: boolean }) {
   const language = useLanguage(), [animated, setAnimated] = useState(false), motionEnabled = useMotionEnabled();
   const chartData = useMemo<TrafficPieDatum[]>(() => {
     const norm = data.map((i) => ({ ...i, value: Number(i.value) || 0 })).filter((i) => i.value > 0).sort((a, b) => b.value - a.value);
@@ -112,13 +121,13 @@ function TrafficPieSection({ title, data, loading, wide = false }: { title: stri
         <div className={cn("grid gap-3", wide ? "sm:grid-cols-[220px_minmax(0,1fr)] sm:items-center sm:gap-x-6 xl:grid-cols-[260px_minmax(0,1fr)]" : "sm:grid-cols-[170px_minmax(0,1fr)] lg:grid-cols-1 2xl:grid-cols-[170px_minmax(0,1fr)]")}>
           <div className={cn("h-44 min-w-0", wide && "sm:h-56")}>
             <ResponsiveContainer width="100%" height="100%">
-              <PieChart margin={{ top: 4, right: 4, bottom: 4, left: 4 }}>
+              <PieChart margin={PIE_MARGIN}>
                 <Pie data={chartData} dataKey="value" nameKey="name" cx="50%" cy="50%" startAngle={90} endAngle={-270} innerRadius="60%" outerRadius="80%" paddingAngle={2} minAngle={3} cornerRadius={6} label={false} labelLine={false} isAnimationActive={shouldAnim} animationBegin={shouldAnim ? 80 : 0} animationDuration={shouldAnim ? 900 : 0} animationEasing="ease-out" onAnimationEnd={() => setAnimated(true)}>
                   {chartData.map((i) => <Cell key={i.id} fill={i.color} stroke="transparent" strokeWidth={0} />)}
                 </Pie>
                 <text x="50%" y="46%" textAnchor="middle" dominantBaseline="central" className="fill-foreground text-sm font-semibold tabular-nums">{formatBytes(total)}</text>
                 <text x="50%" y="59%" textAnchor="middle" dominantBaseline="central" className="fill-muted-foreground text-[11px]">{translateText("合计")}</text>
-                <RTooltip content={<PieTooltip />} wrapperStyle={{ pointerEvents: "none" }} />
+                <RTooltip content={<PieTooltip />} wrapperStyle={PIE_TOOLTIP_WRAPPER} />
               </PieChart>
             </ResponsiveContainer>
           </div>
@@ -136,10 +145,48 @@ function TrafficPieSection({ title, data, loading, wide = false }: { title: stri
       )}
     </section>
   );
-}
+});
+
+const DashboardTrafficTrendCard = memo(function DashboardTrafficTrendCard({ chartData, loading, motionEnabled }: { chartData: TrafficSeriesPoint[]; loading: boolean; motionEnabled: boolean }) {
+  useLanguage();
+  const [animated, setAnimated] = useState(false);
+  const shouldAnim = motionEnabled && chartData.length > 0 && !animated;
+  return (
+    <Card variant="featured" className="border-border/40">
+      <CardHeader className="pb-2">
+        <div className="flex items-center justify-between">
+          <CardTitle className="flex items-center gap-2 text-sm font-medium text-muted-foreground"><ChartBarIcon className="h-4 w-4" />{translateText("近 24H 流量展示")}<span className="text-xs font-normal text-muted-foreground/80">{translateText("每小时汇总")}</span></CardTitle>
+          <div className="flex items-center gap-4 text-xs text-muted-foreground"><span className="flex items-center gap-1.5"><span className="h-0.5 w-4 rounded-full" style={{ backgroundColor: "var(--traffic-in)" }} />{translateText("入向")}</span><span className="flex items-center gap-1.5"><span className="h-0 w-4 border-t-2 border-dashed" style={{ borderColor: "var(--traffic-out)" }} />{translateText("出向")}</span></div>
+        </div>
+        <p className="mt-1 flex items-center gap-1 text-xs text-muted-foreground/80"><InfoIcon className="h-3 w-3" />{translateText("每小时汇总一次可见规则流量。")}</p>
+      </CardHeader>
+      <CardContent>
+        <div className="h-52 w-full sm:h-64">
+          {loading ? <Skeleton className="h-full w-full" /> : !chartData.length ? <div className="flex h-full items-center justify-center text-sm text-muted-foreground">{translateText("暂无流量数据")}</div> : (
+            <ResponsiveContainer width="100%" height="100%">
+              <AreaChart data={chartData} margin={AREA_MARGIN}>
+                <defs>
+                  <linearGradient id="trafficInGradient" x1="0" y1="0" x2="0" y2="1"><stop offset="5%" stopColor="var(--traffic-in)" stopOpacity={0.3} /><stop offset="95%" stopColor="var(--traffic-in)" stopOpacity={0.02} /></linearGradient>
+                  <linearGradient id="trafficOutGradient" x1="0" y1="0" x2="0" y2="1"><stop offset="5%" stopColor="var(--traffic-out)" stopOpacity={0.18} /><stop offset="95%" stopColor="var(--traffic-out)" stopOpacity={0.01} /></linearGradient>
+                </defs>
+                <CartesianGrid vertical={false} strokeDasharray="3 5" stroke="var(--color-kumo-hairline)" />
+                <XAxis dataKey="label" tick={AXIS_TICK} axisLine={AXIS_LINE} tickLine={false} minTickGap={60} interval="preserveStartEnd" />
+                <YAxis tick={AXIS_TICK} axisLine={AXIS_LINE} tickLine={false} tickFormatter={formatAreaYAxis} width={68} domain={AREA_Y_DOMAIN} allowDecimals={false} />
+                <RTooltip content={<TrafficTooltip />} cursor={AREA_CURSOR} />
+                <Area isAnimationActive={shouldAnim} animationDuration={shouldAnim ? 600 : 0} onAnimationEnd={() => setAnimated(true)} type="monotone" dataKey="bytesIn" name={translateText("入向")} stroke="var(--traffic-in)" strokeWidth={2} fill="url(#trafficInGradient)" dot={false} />
+                <Area isAnimationActive={shouldAnim} animationDuration={shouldAnim ? 600 : 0} type="monotone" dataKey="bytesOut" name={translateText("出向")} stroke="var(--traffic-out)" strokeWidth={2} strokeDasharray="6 4" fill="url(#trafficOutGradient)" dot={false} />
+              </AreaChart>
+            </ResponsiveContainer>
+          )}
+        </div>
+      </CardContent>
+    </Card>
+  );
+});
 
 const hasData = (d: TrafficSectionData) => d.some((i) => Number(i.value) > 0);
-export function DashboardTrafficOverview({ tunnelData, portData, loading }: { tunnelData: TrafficSectionData; portData: TrafficSectionData; groupData?: TrafficSectionData; loading: boolean }) {
+export const DashboardTrafficOverview = memo(function DashboardTrafficOverview({ tunnelData, portData, loading }: { tunnelData: TrafficSectionData; portData: TrafficSectionData; groupData?: TrafficSectionData; loading: boolean }) {
+  useLanguage();
   const sections = [{ key: "tunnel", title: translateText("隧道流量"), data: tunnelData }, { key: "port", title: translateText("端口转发流量"), data: portData }];
   const visible = loading ? sections : sections.filter((s) => hasData(s.data)), empty = loading ? [] : sections.filter((s) => !hasData(s.data));
   return (
@@ -148,8 +195,9 @@ export function DashboardTrafficOverview({ tunnelData, portData, loading }: { tu
       <div className={`grid min-w-0 divide-y divide-kumo-hairline ${visible.length >= 2 ? "lg:grid-cols-2 lg:divide-x lg:divide-y-0" : "lg:grid-cols-1"}`}>{visible.map((s) => <TrafficPieSection key={s.key} title={s.title} data={s.data} loading={loading} wide={visible.length === 1 && !loading} />)}</div>
     </Card>
   );
-}
-export function DashboardStatusOverview({ isAdmin, loading, onlineHosts, totalHosts, activeRules, totalRules }: { isAdmin: boolean; loading: boolean; onlineHosts: number; totalHosts: number; activeRules: number; totalRules: number }) {
+});
+export const DashboardStatusOverview = memo(function DashboardStatusOverview({ isAdmin, loading, onlineHosts, totalHosts, activeRules, totalRules }: { isAdmin: boolean; loading: boolean; onlineHosts: number; totalHosts: number; activeRules: number; totalRules: number }) {
+  useLanguage();
   const sections = [
     ...(isAdmin ? [{ title: translateText("主机在线率"), Icon: WifiHighIcon, color: "var(--chart-2)", dotClass: "bg-emerald-500", dotStyle: undefined, rate: totalHosts > 0 ? Math.round((onlineHosts / totalHosts) * 100) : 0, onLbl: translateText("在线 "), on: onlineHosts, offLbl: translateText("离线 "), off: totalHosts - onlineHosts }] : []),
     { title: translateText("规则启用率"), Icon: LightningIcon, color: RULE_ACTIVE_COLOR, dotClass: "", dotStyle: { backgroundColor: RULE_ACTIVE_COLOR }, rate: totalRules > 0 ? Math.round((activeRules / totalRules) * 100) : 0, onLbl: translateText("已启用 "), on: activeRules, offLbl: translateText("停用 "), off: totalRules - activeRules },
@@ -170,23 +218,24 @@ export function DashboardStatusOverview({ isAdmin, loading, onlineHosts, totalHo
       </div>
     </Card>
   );
-}
+});
 
 function DashboardContent() {
   const motionEnabled = useMotionEnabled(), { user } = useAuth(), [, setLocation] = useLocation(), isAdmin = user?.role === "admin";
-  const normalPoll = { refetchInterval: adaptivePollingInterval(pollingInterval("normal")), placeholderData: (p: any) => p };
-  const slowPoll = { refetchInterval: adaptivePollingInterval(pollingInterval("slow")), staleTime: 25_000, placeholderData: (p: any) => p };
+  const normalPoll = { refetchInterval: adaptivePollingInterval(pollingInterval("normal")), refetchIntervalInBackground: false, placeholderData: (p: any) => p };
+  const slowPoll = { refetchInterval: adaptivePollingInterval(pollingInterval("slow")), refetchIntervalInBackground: false, staleTime: 25_000, placeholderData: (p: any) => p };
   const { data: stats, isLoading, isError: statsErr, dataUpdatedAt: statsAt } = trpc.dashboard.stats.useQuery(undefined, normalPoll);
-  const { data: qsStats } = trpc.dashboard.quickStart.useQuery(undefined, { enabled: isAdmin, refetchOnMount: "always", refetchInterval: adaptivePollingInterval(pollingInterval("normal")) });
+  const { data: qsStats } = trpc.dashboard.quickStart.useQuery(undefined, { enabled: isAdmin, refetchOnMount: "always", refetchInterval: adaptivePollingInterval(pollingInterval("normal")), refetchIntervalInBackground: false });
   const qs = useMemo(() => evaluateQuickStart(qsStats), [qsStats]);
   const { data: totals, isLoading: totalsLoading, isError: totalsErr, dataUpdatedAt: totalsAt } = trpc.dashboard.trafficTotals.useQuery(undefined, { ...normalPoll, staleTime: 5000 });
-  const { data: userTraffic = [], isLoading: utLoading } = trpc.dashboard.userTraffic.useQuery(undefined, { refetchInterval: adaptivePollingInterval(pollingInterval("slow")), placeholderData: (p) => p });
+  const { data: userTraffic = [], isLoading: utLoading } = trpc.dashboard.userTraffic.useQuery(undefined, { refetchInterval: adaptivePollingInterval(pollingInterval("slow")), refetchIntervalInBackground: false, placeholderData: (p) => p });
   const { data: breakdown, isLoading: bdLoading, isError: bdErr, dataUpdatedAt: bdAt } = trpc.dashboard.trafficBreakdown.useQuery({ hours: 24, limit: 30 }, slowPoll);
   const { data: series, isLoading: trendLoading, isError: trendErr, dataUpdatedAt: trendAt } = trpc.dashboard.trafficSeries.useQuery({ hours: 24, bucketMinutes: 60 }, slowPoll);
 
   const chartData = useMemo(() => (series || []).map((p: any) => { const t = fmtTime(p.bucket); return { label: t, fullLabel: t, bytesIn: Number(p.bytesIn) || 0, bytesOut: Number(p.bytesOut) || 0 }; }), [series]);
   const curTraffic = useMemo(() => userTraffic.find((i: any) => Number(i.id) === Number(user?.id)) || user, [userTraffic, user]);
   const [cachedBd, setCachedBd] = useState<typeof breakdown | null>(null);
+  useEffect(() => { setCachedBd(null); }, [user?.id]);
   useEffect(() => { if (breakdown) setCachedBd(breakdown); }, [breakdown]);
   const visBd = breakdown || cachedBd;
   const limit = Number((curTraffic as any)?.trafficLimit) || 0, used = Number((curTraffic as any)?.trafficUsed) || 0, pct = limit > 0 ? Math.min(100, Math.round((used / limit) * 100)) : 0;
@@ -258,35 +307,7 @@ function DashboardContent() {
         </CardContent>
       </Card>
 
-      <Card variant="featured" className="border-border/40">
-        <CardHeader className="pb-2">
-          <div className="flex items-center justify-between">
-            <CardTitle className="flex items-center gap-2 text-sm font-medium text-muted-foreground"><ChartBarIcon className="h-4 w-4" />{translateText("近 24H 流量展示")}<span className="text-xs font-normal text-muted-foreground/80">{translateText("每小时汇总")}</span></CardTitle>
-            <div className="flex items-center gap-4 text-xs text-muted-foreground"><span className="flex items-center gap-1.5"><span className="h-0.5 w-4 rounded-full" style={{ backgroundColor: "var(--traffic-in)" }} />{translateText("入向")}</span><span className="flex items-center gap-1.5"><span className="h-0 w-4 border-t-2 border-dashed" style={{ borderColor: "var(--traffic-out)" }} />{translateText("出向")}</span></div>
-          </div>
-          <p className="mt-1 flex items-center gap-1 text-xs text-muted-foreground/80"><InfoIcon className="h-3 w-3" />{translateText("每小时汇总一次可见规则流量。")}</p>
-        </CardHeader>
-        <CardContent>
-          <div className="h-52 w-full sm:h-64">
-            {trendLoading && !series ? <Skeleton className="h-full w-full" /> : !chartData.length ? <div className="flex h-full items-center justify-center text-sm text-muted-foreground">{translateText("暂无流量数据")}</div> : (
-              <ResponsiveContainer width="100%" height="100%">
-                <AreaChart data={chartData} margin={{ top: 10, right: 16, left: 0, bottom: 0 }}>
-                  <defs>
-                    <linearGradient id="trafficInGradient" x1="0" y1="0" x2="0" y2="1"><stop offset="5%" stopColor="var(--traffic-in)" stopOpacity={0.3} /><stop offset="95%" stopColor="var(--traffic-in)" stopOpacity={0.02} /></linearGradient>
-                    <linearGradient id="trafficOutGradient" x1="0" y1="0" x2="0" y2="1"><stop offset="5%" stopColor="var(--traffic-out)" stopOpacity={0.18} /><stop offset="95%" stopColor="var(--traffic-out)" stopOpacity={0.01} /></linearGradient>
-                  </defs>
-                  <CartesianGrid vertical={false} strokeDasharray="3 5" stroke="var(--color-kumo-hairline)" />
-                  <XAxis dataKey="label" tick={{ fontSize: 11, fill: "var(--text-color-kumo-subtle)" }} axisLine={{ stroke: "var(--color-kumo-hairline)" }} tickLine={false} minTickGap={60} interval="preserveStartEnd" />
-                  <YAxis tick={{ fontSize: 11, fill: "var(--text-color-kumo-subtle)" }} axisLine={{ stroke: "var(--color-kumo-hairline)" }} tickLine={false} tickFormatter={(v) => formatBytes(v).replace(" ", "\u00A0")} width={68} domain={[0, (m: number) => Math.max(1024, Math.ceil((m || 0) * 1.2))]} allowDecimals={false} />
-                  <RTooltip content={<TrafficTooltip />} cursor={{ stroke: "var(--color-kumo-line)", strokeDasharray: "3 3" }} />
-                  <Area isAnimationActive={motionEnabled} animationDuration={600} type="monotone" dataKey="bytesIn" name={translateText("入向")} stroke="var(--traffic-in)" strokeWidth={2} fill="url(#trafficInGradient)" dot={false} />
-                  <Area isAnimationActive={motionEnabled} animationDuration={600} type="monotone" dataKey="bytesOut" name={translateText("出向")} stroke="var(--traffic-out)" strokeWidth={2} strokeDasharray="6 4" fill="url(#trafficOutGradient)" dot={false} />
-                </AreaChart>
-              </ResponsiveContainer>
-            )}
-          </div>
-        </CardContent>
-      </Card>
+      <DashboardTrafficTrendCard chartData={chartData} loading={trendLoading && !series} motionEnabled={motionEnabled} />
       <DashboardTrafficOverview tunnelData={tunnelData} portData={portData} loading={bdLoading} />
       <DashboardStatusOverview isAdmin={isAdmin} loading={isLoading} onlineHosts={stats?.onlineHosts ?? 0} totalHosts={stats?.totalHosts ?? 0} activeRules={stats?.activeRules ?? 0} totalRules={stats?.totalRules ?? 0} />
     </div>
@@ -297,8 +318,10 @@ export default function Home() {
   const { user, loading } = useAuth();
   useEffect(() => {
     if (!user || typeof window === "undefined") return;
-    const name = window.sessionStorage.getItem(WELCOME_KEY);
-    if (name) { window.sessionStorage.removeItem(WELCOME_KEY); toast.success(translateText("欢迎回来！{0} 用户", [name])); }
+    try {
+      const name = window.sessionStorage.getItem(WELCOME_KEY);
+      if (name) { window.sessionStorage.removeItem(WELCOME_KEY); toast.success(translateText("欢迎回来！{0} 用户", [name])); }
+    } catch {}
   }, [user?.id]);
   if (loading) return <PanelStartView />;
   if (!user) return <Redirect to="/login" />;

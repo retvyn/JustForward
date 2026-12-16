@@ -49,7 +49,9 @@ async function normalizeForwardGroupInput(input: ForwardGroupInput, userId?: num
   const protocol = normalizeForwardRuleProtocol(input.protocol, "both");
   if (input.forwardType && !(FORWARD_TYPES as readonly string[]).includes(input.forwardType)) throw new Error("不支持的转发方式，仅支持 iptables、nftables、realm、socat、gost");
   const forwardType: ForwardType = (input.forwardType as ForwardType | undefined) || "iptables";
-  const selectedHosts = await Promise.all(members.map((m) => db.getHostById(Number(m.hostId))));
+  const memberHostIds = Array.from(new Set(members.map((m) => Number(m.hostId)).filter((id) => Number.isInteger(id) && id > 0)));
+  const hostById = new Map<number, any>((memberHostIds.length ? await db.getHostsByIds(memberHostIds) as any[] : []).map((h) => [Number(h.id), h]));
+  const selectedHosts = members.map((m) => hostById.get(Number(m.hostId)));
   if (selectedHosts.some((h) => !h)) throw new Error("所选入口主机不存在");
   const validHosts = selectedHosts.filter(Boolean) as any[], groupRangePolicy = portPolicyFrom({ portRangeStart, portRangeEnd });
   const effectivePolicy = combinePortPolicies(...validHosts.map((host) => {

@@ -1,24 +1,41 @@
 import { FORWARD_TYPES, type ForwardType } from "../shared/forwardTypes";
-import { setBoundedMapValue } from "./boundedCache";
+import { pruneMapEntries, setBoundedMapValue } from "./boundedCache";
 import { appendPanelLog } from "./_core/panelLogger";
+import { registerDatabaseCloseHook } from "./dbRuntime";
 
 const TTL_MS = 3 * 60_000;
+const PRUNE_INTERVAL_MS = 60_000;
 const inventories = new Map<number, { tools: Partial<Record<ForwardType, boolean>>; checkedAt: number }>();
 const loggedInventories = new Map<number, {signature:string;at:number}>();
+let lastPrunedAt = 0;
+registerDatabaseCloseHook(() => { inventories.clear(); loggedInventories.clear(); lastPrunedAt = 0; });
+
+function sameTools(a: Partial<Record<ForwardType, boolean>>, b: Partial<Record<ForwardType, boolean>>) {
+  for (let i = 0; i < FORWARD_TYPES.length; i += 1) {
+    const type = FORWARD_TYPES[i];
+    if (a[type] !== b[type]) return false;
+  }
+  return true;
+}
 
 export function updateAgentToolInventory(hostId: number, value: unknown, checkedAtValue: unknown, now = Date.now()) {
   if (!Number.isSafeInteger(hostId) || hostId <= 0 || !value || typeof value !== "object" || Array.isArray(value)) return;
   const checkedAt = Number(checkedAtValue);
   if (!Number.isSafeInteger(checkedAt) || checkedAt > now + 30_000 || checkedAt < now - TTL_MS) return;
-  const tools: Partial<Record<ForwardType, boolean>> = {};
-  for (const type of FORWARD_TYPES) {
-    const available = (value as Record<string, unknown>)[type];
-    if (typeof available === "boolean") tools[type] = available;
-  }
-  if (Object.keys(tools).length === 0) return;
   const existing = inventories.get(hostId);
   if (existing && existing.checkedAt > checkedAt) return;
-  for (const [id, inventory] of inventories) if (now - inventory.checkedAt > TTL_MS) inventories.delete(id);
+  const tools: Partial<Record<ForwardType, boolean>> = {};
+  let hasTool = false;
+  for (const type of FORWARD_TYPES) {
+    const available = (value as Record<string, unknown>)[type];
+    if (typeof available === "boolean") { tools[type] = available; hasTool = true; }
+  }
+  if (!hasTool) return;
+  if (existing && existing.checkedAt === checkedAt && sameTools(existing.tools, tools)) return;
+  if (now - lastPrunedAt >= PRUNE_INTERVAL_MS) {
+    pruneMapEntries(inventories, (inventory) => now - inventory.checkedAt > TTL_MS);
+    lastPrunedAt = now;
+  }
   setBoundedMapValue(inventories, hostId, {tools, checkedAt}, 5000);
   const signature = FORWARD_TYPES.map((type) => `${type}:${tools[type] ?? "unknown"}`).join(",");
   const logged = loggedInventories.get(hostId);

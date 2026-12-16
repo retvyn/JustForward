@@ -89,6 +89,15 @@ export async function getUserByUsername(username: string) {
   return m.length === 1 ? m[0] : undefined;
 }
 export const getUserById = async (id: number) => { const db = await getDb(); return db ? (await db.select().from(users).where(eq(users.id, id)).limit(1))[0] : undefined; };
+export async function getUsersRuntimeLimitsByIds(ids: number[]) {
+  const unique = [...new Set(ids.map((v) => Math.floor(Number(v))).filter((n) => Number.isInteger(n) && n > 0))];
+  const db = unique.length ? await getDb() : null;
+  if (!db) return [];
+  const rows: Array<{ id: number; gostRateLimitIn: number; gostRateLimitOut: number; maxIPs: number; maxConnections: number }> = [];
+  const sel = { id: users.id, gostRateLimitIn: users.gostRateLimitIn, gostRateLimitOut: users.gostRateLimitOut, maxIPs: users.maxIPs, maxConnections: users.maxConnections };
+  for (const chunk of inChunks(unique, 400)) rows.push(...await db.select(sel).from(users).where(inArray(users.id, chunk)));
+  return rows;
+}
 export async function setUserSessionToken(userId: number, sessionKind: SessionKind, sessionToken: string | null, options: { touchUserUpdatedAt?: boolean } = {}) {
   const db = await getDb();
   if (db) await db.update(users).set({ [getSessionKindField(sessionKind)]: sessionToken || null, ...(options.touchUserUpdatedAt !== false ? { updatedAt: nowDate() } : {}) } as any).where(eq(users.id, userId));

@@ -15,9 +15,13 @@ export function createBackgroundSummaryCache(options: {
   const maxBg = Math.max(1, Math.floor(options.maxBackgroundPending ?? 2)), slowMs = options.slowRefreshMs ?? 30_000;
   const entries = new Map<string, Entry>();
   const bgPending = new Map<string, { startedAt: number; reported: boolean }>();
+  const activityListeners = new Set<() => void>();
+  const minWakeDelayMs = Math.min(1_000, Math.max(10, refreshMs));
   let completed = 0, failures = 0, bytes = 0, sweeping = false;
 
-  const remove = (key: string) => { bytes -= entries.get(key)?.bytes ?? 0; entries.delete(key); };
+  const RETRY_DELAY_MS = 30_000, MAX_WAKE_DELAY_MS = 2_147_483_647;
+  const notifyActivity = () => { for (const fn of activityListeners) try { fn(); } catch {} };
+  const remove = (key: string) => { bytes = Math.max(0, bytes - (entries.get(key)?.bytes ?? 0)); entries.delete(key); };
   const trim = () => { for (const [k, e] of entries) { if (entries.size <= maxEntries && bytes <= maxBytes) break; if (!e.pending) remove(k); } };
 
   async function refresh(key: string, entry: Entry) {
@@ -26,16 +30,19 @@ export function createBackgroundSummaryCache(options: {
       if (entries.get(key) === entry) {
         const size = Buffer.byteLength(superjson.stringify(value));
         if (size > maxBytes) { remove(key); return value; }
-        bytes += size - entry.bytes;
+        bytes = Math.max(0, bytes - entry.bytes) + size;
         Object.assign(entry, { bytes: size, value, updatedAt: now(), retryAt: 0 });
         trim();
       }
       return value;
     }).catch((err) => {
-      entry.retryAt = now() + 30_000;
+      entry.retryAt = now() + RETRY_DELAY_MS;
       if (entry.value === undefined && entries.get(key) === entry) remove(key);
       throw err;
-    }).finally(() => { if (entry.pending === task) entry.pending = undefined; });
+    }).finally(() => {
+      if (entry.pending === task) entry.pending = undefined;
+      notifyActivity();
+    });
     entry.pending = task;
     return task;
   }
@@ -50,10 +57,11 @@ export function createBackgroundSummaryCache(options: {
       }
       entry = { load, updatedAt: 0, lastReadAt: now(), retryAt: 0, bytes: 0 };
       entries.set(key, entry); trim();
+      notifyActivity();
       return refresh(key, entry) as Promise<T>;
     },
     async refreshDue(budgetMs = 100) {
-      if (sweeping) return { refreshed: 0, failed: 0 };
+      if (sweeping || (entries.size === 0 && bgPending.size === 0 && completed === 0 && failures === 0)) return { refreshed: 0, failed: 0 };
       sweeping = true;
       const started = performance.now(), budget = Math.max(1, Number.isFinite(budgetMs) ? budgetMs : 100);
       try {
@@ -62,9 +70,12 @@ export function createBackgroundSummaryCache(options: {
           if (!p.reported && el >= slowMs) { p.reported = true; options.onSlowRefresh?.(k, Math.round(el)); }
         }
         const due: Array<[string, Entry]> = [];
+        const t = now();
         for (const [k, e] of entries) {
-          if (now() - e.lastReadAt > idleMs && !e.pending) { remove(k); continue; }
-          if (!e.pending && now() - e.updatedAt >= refreshMs && now() >= e.retryAt) due.push([k, e]);
+          if (t - e.lastReadAt > idleMs && !e.pending) { remove(k); continue; }
+          const refreshDueNow = t - e.updatedAt >= refreshMs || t < e.updatedAt;
+          const retryReady = t >= e.retryAt || e.retryAt - t > RETRY_DELAY_MS;
+          if (!e.pending && refreshDueNow && retryReady) due.push([k, e]);
         }
         due.sort((a, b) => a[1].updatedAt - b[1].updatedAt);
         for (const [k, e] of due) {
@@ -81,9 +92,33 @@ export function createBackgroundSummaryCache(options: {
       return { refreshed, failed };
     },
     clear(userIds?: number[]) {
-      if (!userIds) { entries.clear(); bytes = 0; return; }
+      if (!userIds) { entries.clear(); bytes = 0; completed = 0; failures = 0; notifyActivity(); return; }
       const ids = new Set(userIds.map(String));
-      for (const k of entries.keys()) if (ids.has(k.split(":", 1)[0])) remove(k);
+      let removed = false;
+      for (const k of entries.keys()) if (ids.has(k.split(":", 1)[0])) { remove(k); removed = true; }
+      if (removed) notifyActivity();
+    },
+    nextWakeDelayMs(): number | null {
+      if (entries.size === 0 && bgPending.size === 0 && completed === 0 && failures === 0) return null;
+      if (bgPending.size > 0 || completed > 0 || failures > 0) return minWakeDelayMs;
+      const t = now();
+      let earliest = Infinity;
+      for (const e of entries.values()) {
+        if (e.pending) {
+          earliest = Math.min(earliest, refreshMs);
+          continue;
+        }
+        const retryWait = e.retryAt > t && e.retryAt - t <= RETRY_DELAY_MS ? e.retryAt - t : 0;
+        const refreshWait = e.updatedAt <= t ? Math.max(0, e.updatedAt + refreshMs - t) : 0;
+        const dueWait = Math.max(refreshWait, retryWait);
+        const idleWait = e.lastReadAt <= t ? Math.max(0, e.lastReadAt + idleMs - t) : idleMs;
+        earliest = Math.min(earliest, Math.min(dueWait, idleWait));
+      }
+      return Number.isFinite(earliest) ? Math.min(MAX_WAKE_DELAY_MS, Math.max(minWakeDelayMs, Math.ceil(earliest))) : null;
+    },
+    onActivity(listener: () => void) {
+      activityListeners.add(listener);
+      return () => { activityListeners.delete(listener); };
     },
     size: () => ({ entries: entries.size, bytes }),
   };

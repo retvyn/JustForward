@@ -20,6 +20,7 @@ import { Switch } from "@/components/ui/switch";
 import { Table, TableBody, TableCell, TableRow } from "@/components/ui/table";
 import { useAutoFitTableColumns } from "@/hooks/useAutoFitTableColumns";
 import { useLocalTableLayout } from "@/hooks/useLocalTableLayout";
+import { usePageVisible } from "@/hooks/usePageVisible";
 import { toast } from "@/lib/localizedToast";
 import { operationalBadgeClass, resolvePortForwardOperationalStatus } from "@/lib/operationalStatus";
 import { applyOptimisticOrder, EmptyStateCard, lsSet, PortRangeFields, QueryErrorCard, readStoredViewMode, ResizableColGroup, ResizableTableHeader, tableLayoutStyle, validateRateAndMultiplier } from "@/lib/pagePrimitives";
@@ -71,10 +72,11 @@ export function ForwardGroupsContent({ embedded = false, viewMode: ctrlView, onV
   const getEntryHosts = (g: any) => Array.isArray(g?.members) ? g.members.filter((m: any) => Number(m?.hostId || 0) > 0).map((m: any) => hostById.get(Number(m.hostId)) || m.host).filter(Boolean) : [];
   const hasPending = (list: unknown): boolean => Array.isArray(list) && list.some((g: any) => g?.isEnabled !== false && resolvePortForwardOperationalStatus({ isEnabled: g?.isEnabled !== false, entryHosts: getEntryHosts(g), entryRuntime: g?.entryRuntime })?.state === "pending");
 
+  const pageVisible = usePageVisible();
   const [hasPendingGroup, setHasPendingGroup] = useState(false);
-  const fastPoll = adaptivePollingInterval(visiblePollingInterval("fast", true)), slowPoll = adaptivePollingInterval(visiblePollingInterval("slow", true));
+  const fastPoll = adaptivePollingInterval(visiblePollingInterval("fast", pageVisible)), slowPoll = adaptivePollingInterval(visiblePollingInterval("slow", pageVisible));
   const pageQ = trpc.forwardGroups.listPage.useQuery({ groupMode: "port", search: searchQuery, page: pageReq.page, pageSize: PAGE_SIZE }, {
-    refetchInterval: (q) => (hasPending((q.state.data as any)?.items) ? fastPoll(q) : slowPoll(q)), refetchOnWindowFocus: true, staleTime: hasPendingGroup ? 2_000 : 20_000, placeholderData: (p) => p,
+    refetchInterval: (q) => (hasPending((q.state.data as any)?.items) ? fastPoll(q) : slowPoll(q)), refetchIntervalInBackground: false, refetchOnWindowFocus: true, staleTime: hasPendingGroup ? 2_000 : 20_000, placeholderData: (p) => p,
   });
   const anyPending = useMemo(() => hasPending(pageQ.data?.items), [pageQ.data?.items, hostById]);
   useEffect(() => { setHasPendingGroup(anyPending); }, [anyPending]);

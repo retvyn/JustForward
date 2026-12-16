@@ -3,6 +3,7 @@ import { bumpTopologyEpoch } from "./topologyEpoch";
 
 const COMPLETED_CACHE_MAX = 10_000;
 const STABLE_PLAN_CACHE_MAX = 4_096;
+const WAITING_QUEUE_MAX = 4_096;
 const SECTION_KEYS = ["runningRules", "ruleLatencyProbes", "tunnelProbes", "forwardGroupProbes", "guardRules", "dnsWatch"] as const;
 
 export const AGENT_PRESENCE_INTERVAL_SECONDS = 5;
@@ -24,7 +25,23 @@ export class AgentHeartbeatGate {
     private readonly now: () => number = Date.now,
     private readonly maxConcurrent = 8,
     private readonly waitingTimeoutMs = 30_000,
+    private readonly maxWaiting = WAITING_QUEUE_MAX,
   ) {}
+
+  private pruneExpiredWaiters(t: number) {
+    let writeIdx = 0;
+    for (let i = 0; i < this.waiting.length; i += 1) {
+      const id = this.waiting[i], queuedAt = this.waitingSince.get(id);
+      if (queuedAt === undefined || t - queuedAt > this.waitingTimeoutMs || t < queuedAt) {
+        this.waitingSince.delete(id);
+        continue;
+      }
+      this.waiting[writeIdx++] = id;
+    }
+    this.waiting.length = writeIdx;
+  }
+
+  waitingSize() { return this.waiting.length; }
 
   tryAcquire(hostIdValue: unknown, options: { force?: boolean } = {}) {
     const hostId = Number(hostIdValue);
@@ -32,16 +49,23 @@ export class AgentHeartbeatGate {
     const t = this.now();
     while (this.waiting.length > 0) {
       const head = this.waiting[0], queuedAt = this.waitingSince.get(head);
-      if (queuedAt !== undefined && t - queuedAt <= this.waitingTimeoutMs) break;
+      if (queuedAt !== undefined && t - queuedAt <= this.waitingTimeoutMs && t >= queuedAt) break;
       this.waiting.shift(); this.waitingSince.delete(head);
     }
     const pruneWin = Math.max(this.coalesceMs * 10, 60_000);
-    if (t - this.lastPrunedAt >= pruneWin && this.completedAt.size > 0) {
+    if ((t - this.lastPrunedAt >= pruneWin || t < this.lastPrunedAt) && (this.completedAt.size > 0 || this.waiting.length > 0)) {
       this.lastPrunedAt = t;
-      pruneMapEntries(this.completedAt, (ts) => t - ts >= pruneWin);
+      pruneMapEntries(this.completedAt, (ts) => t - ts >= pruneWin || t < ts);
+      if (this.waiting.length > 0) this.pruneExpiredWaiters(t);
     }
     if (this.active.has(hostId) || (!options.force && t - (this.completedAt.get(hostId) || 0) < this.coalesceMs)) return null;
-    const enqueue = () => { if (!this.waitingSince.has(hostId)) this.waiting.push(hostId); this.waitingSince.set(hostId, t); };
+    const enqueue = () => {
+      if (this.waitingSince.has(hostId)) { this.waitingSince.set(hostId, t); return; }
+      if (this.waiting.length >= this.maxWaiting) this.pruneExpiredWaiters(t);
+      if (this.waiting.length >= this.maxWaiting) return;
+      this.waiting.push(hostId);
+      this.waitingSince.set(hostId, t);
+    };
     if (this.active.size >= Math.max(1, this.maxConcurrent)) { enqueue(); return null; }
     if (this.waiting.length > 0) {
       if (!this.waitingSince.has(hostId)) { enqueue(); return null; }

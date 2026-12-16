@@ -5,7 +5,7 @@ import { quoteIdentifier as q } from "../dbCompat";
 import { releaseHostPortReservations, type HostPortReservation } from "../portReservations";
 import { getHostById } from "./hostRepository";
 import { getForwardRulesByTunnel } from "./forwardRuleRepository";
-import { nowSec, rowBool as dbBool, touchTopology, uniquePositiveIds } from "./repositoryUtils";
+import { chunkedQuery, nowSec, rowBool as dbBool, touchTopology, uniquePositiveIds } from "./repositoryUtils";
 import { mapWithConcurrency } from "../asyncPool";
 import { withKeyedTaskLock } from "../keyedTaskLock";
 import { normalizeExitGroupStrategy } from "../../shared/exitStrategy";
@@ -14,7 +14,10 @@ import { getTunnelById, reserveTunnelExitPort, tunnelRuleNeedsExitPort, updateTu
 
 const isActiveGost = (r: any, defOn = false) => !!r && !dbBool(r.pendingDelete) && !dbBool(r.isForwardGroupTemplate) && dbBool(r.isEnabled, defOn) && String(r.forwardType || "").trim().toLowerCase() === "gost";
 const byIdAsc = async (tbl: any, fk: any, ord: any, id: number) => { const db = await getDb(); return db ? db.select().from(tbl).where(eq(fk, id)).orderBy(asc(ord)) : []; };
-const byIdsAsc = async (tbl: any, fk: any, ord: any, ids: number[]) => { const u = uniquePositiveIds(ids), db = u.length ? await getDb() : null; return db ? db.select().from(tbl).where(inArray(fk, u)).orderBy(asc(fk), asc(ord)) : []; };
+const byIdsAsc = async (tbl: any, fk: any, ord: any, ids: number[]) => {
+  const u = uniquePositiveIds(ids).sort((a, b) => a - b), db = u.length ? await getDb() : null;
+  return db ? chunkedQuery(u, (c) => db.select().from(tbl).where(inArray(fk, c)).orderBy(asc(fk), asc(ord)), 400) : [];
+};
 export const getTunnelHops = (tunnelId: number) => byIdAsc(tunnelHops, tunnelHops.tunnelId, tunnelHops.seq, tunnelId);
 export const getTunnelHopsByTunnelIds = (tunnelIds: number[]) => byIdsAsc(tunnelHops, tunnelHops.tunnelId, tunnelHops.seq, tunnelIds);
 export const getTunnelExitNodes = (tunnelId: number) => byIdAsc(tunnelExitNodes, tunnelExitNodes.tunnelId, tunnelExitNodes.seq, tunnelId);
@@ -186,5 +189,5 @@ export async function deleteTunnelHops(tunnelId: number) { const db = await getD
 export async function getTunnelsByHopHost(hostId: number) {
   const db = await getDb(); if (!db) return [];
   const ids = uniquePositiveIds(((await db.select({ tunnelId: tunnelHops.tunnelId }).from(tunnelHops).where(eq(tunnelHops.hostId, hostId))) as any[]).map((r) => r.tunnelId));
-  return ids.length ? db.select().from(tunnels).where(inArray(tunnels.id, ids)) : [];
+  return ids.length ? chunkedQuery(ids, (c) => db.select().from(tunnels).where(inArray(tunnels.id, c)), 400) : [];
 }

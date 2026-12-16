@@ -1,9 +1,11 @@
 import { isReverseTunnel } from "../shared/tunnelDirection";
 import { tunnelProbeTopologyKey } from "./probeTopology";
 import { setBoundedMapValue } from "./boundedCache";
+import { registerDatabaseCloseHook } from "./dbRuntime";
 
 const observations = new Map<number, { topologyKey: string; everConnected: boolean; connected: boolean; at: number }>();
 const MAX_AGE_MS = 150_000, MAX_OBSERVATIONS = 10_000;
+registerDatabaseCloseHook(() => { observations.clear(); });
 
 export const reverseTunnelProbeKey = (tunnel: any) => `reverse:${tunnelProbeTopologyKey(tunnel)}`;
 export const clearReverseTunnelConnection = (tunnelId: number) => { observations.delete(tunnelId); };

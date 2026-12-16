@@ -1,4 +1,5 @@
 import { normalizeForwardRuleProtocol, type ForwardRuleProtocol } from "../shared/forwardTypes";
+import { registerDatabaseCloseHook } from "./dbRuntime";
 
 type ReservationEntry = { token: symbol; protocol: ForwardRuleProtocol };
 type PortUsageCheck = (port: number) => Promise<boolean>;
@@ -50,4 +51,6 @@ export async function reserveAvailableHostPort(options: { hostId: number; protoc
   return null;
 }
 export function releaseHostPortReservations(items: Iterable<HostPortReservation>) { for (const r of items) r.release(); }
-export function clearHostPortReservationsForTest() { reservations.clear(); }
+export function clearAllHostPortReservations() { reservations.clear(); }
+export function clearHostPortReservationsForTest() { clearAllHostPortReservations(); }
+registerDatabaseCloseHook(clearAllHostPortReservations);

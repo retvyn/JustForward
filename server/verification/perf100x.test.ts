@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -16,6 +17,7 @@ import { agentStableHeartbeatPlanCache } from "../agentHeartbeatGate";
 import { bumpTopologyEpoch, getHostTopologyEpoch, resetTopologyEpoch } from "../topologyEpoch";
 import {
   agentTokenFingerprint,
+  decodeEncryptedEnvelope,
   decryptPayload,
   deriveAgentKeysUncached,
   encryptJsonString,
@@ -23,6 +25,7 @@ import {
   findTokenByFingerprint,
   getAgentCryptoCacheStats,
   getAgentDerivedKeys,
+  isEncryptedEnvelope,
   resetAgentCryptoCaches,
 } from "../agentCrypto";
 import { createDisplayQueryCache } from "../displayQueryCache";
@@ -328,5 +331,61 @@ test("perf100x: traffic ingest microtask coalescing + topologyEpoch cached rule 
   } finally {
     await closeDatabase();
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Wave 3: canonical desired-state hashing bit-for-bit parity & strict hex envelope decode without regex scan", () => {
+  // Reference canonical JSON serializer to guarantee 100% bit-for-bit hash identity.
+  const OMIT = new Set(["issuedAt", "configRevision", "configHash", "forceRuntimeSync", "reportStatus"]);
+  const refCanonical = (v: any, omit?: ReadonlySet<string>): string | undefined => {
+    if (v === undefined) return undefined;
+    if (v === null || typeof v !== "object") return JSON.stringify(v);
+    if (Array.isArray(v)) {
+      const items = v.map((item) => { const s = refCanonical(item); return s === undefined ? { k: "", s: "null" } : { k: s, s }; })
+        .sort((a, b) => (a.k < b.k ? -1 : a.k > b.k ? 1 : 0));
+      return `[${items.map((i) => i.s).join(",")}]`;
+    }
+    if (typeof v.toJSON === "function") return JSON.stringify(v);
+    const parts: string[] = [];
+    for (const key of Object.keys(v).sort()) {
+      if (omit?.has(key)) continue;
+      const s = refCanonical(v[key]);
+      if (s !== undefined) parts.push(`${JSON.stringify(key)}:${s}`);
+    }
+    return `{${parts.join(",")}}`;
+  };
+  const refSha = (s: string) => crypto.createHash("sha256").update(s).digest("hex").slice(0, 24);
+  const refSig = (v: any) => refSha(refCanonical(v) ?? "null");
+  const refActionsHash = (acts: any[]) => refSha(`[${acts.map((a) => refCanonical(a || {}, OMIT) ?? "{}").sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)).join(",")}]`);
+
+  const edgeValues: any[] = [
+    [], [undefined, 1, null, "a", undefined], [{ z: 1, a: 2 }, { "weird key\"\\n": true, "\u0001k": "\ud800", date: new Date(1700000000000) }],
+    { nested: { b: [3, 1, 2], a: -0, inf: Infinity, nan: NaN, undef: undefined, empty: "" } },
+    null, undefined, "plain", "quote\"slash\\ctrl\n",
+  ];
+  for (const val of edgeValues) {
+    assert.equal(stableStateSignature(val), refSig(val), `stableStateSignature mismatch on ${typeof val}`);
+  }
+  const sampleActions = [
+    { op: "apply", ruleId: 2, issuedAt: 111, configRevision: 1, configHash: "aa", forceRuntimeSync: true, reportStatus: true, meta: { b: 1, a: [undefined, "x", "a"] } },
+    { op: "apply", ruleId: 1, issuedAt: 222, configRevision: 9, configHash: "bb", managedConfigs: [{ path: "/etc/justforward/runtime/gost.json", contentBase64: Buffer.from("{\"services\":[]}").toString("base64") }] },
+  ];
+  assert.equal(stableDesiredStateHash(sampleActions), refActionsHash(sampleActions));
+  assert.equal(stableDesiredStateHash([]), refActionsHash([]));
+
+  // Strict hex decoding without regex scan must reject malformed ciphertext & match valid roundtrips via ctBuffer.
+  resetAgentCryptoCaches();
+  const tok = "wave3_strict_hex_token_" + "ab".repeat(16);
+  const bigPayload = { rules: Array.from({ length: 120 }, (_, i) => ({ id: i + 1, name: `r-${i}`, port: 10000 + i })) };
+  const env = encryptPayload(bigPayload, tok);
+  assert.equal(isEncryptedEnvelope(env), true);
+  const decoded = decodeEncryptedEnvelope(env);
+  assert.ok(decoded && decoded.ctBuffer.length === env.ct.length / 2);
+  assert.deepEqual(decryptPayload(env, tok, { skipEnvelopeValidation: true, ctBuffer: decoded.ctBuffer, rememberReplay: false }), bigPayload);
+  for (const badCt of ["0", "0g", "g0", "012g", "01 2", "01\n2", "01\u01002", "0x12"]) {
+    const badEnv = { ...env, ct: badCt };
+    assert.equal(isEncryptedEnvelope(badEnv), false, `expected invalid hex rejected: ${JSON.stringify(badCt)}`);
+    assert.equal(decodeEncryptedEnvelope(badEnv), null);
+    assert.throws(() => decryptPayload(badEnv, tok, { rememberReplay: false }), /Invalid ciphertext format/);
   }
 });

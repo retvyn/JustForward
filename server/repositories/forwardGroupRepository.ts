@@ -27,7 +27,7 @@ import { summarizeForwardGroupRuntime } from "../forwardGroupRuntimeStatus";
 import { summarizePortEntryRuntime } from "../portEntryRuntime";
 import { nextPortEntrySyncDiagnostic } from "../../shared/portEntryDiagnostics";
 import { missingPortForwardToolMessage, MissingPortForwardToolError, portForwardToolPreflight } from "../portForwardToolPreflight";
-import { groupByNum, likeExpr, likePattern, rowBool as dbBool, searchTokens, sqlBool, touchTopology, uniquePositiveIds, validInt32Token } from "./repositoryUtils";
+import { chunkedQuery, groupByNum, inChunks, likeExpr, likePattern, rowBool as dbBool, rowDate, searchTokens, sqlBool, touchTopology, uniquePositiveIds, validInt32Token } from "./repositoryUtils";
 import { normalizeExitGroupStrategy } from "@shared/exitStrategy";
 import { MAX_FORWARD_GROUP_MEMBERS, forwardGroupRouteMembers } from "../../shared/forwardGroup";
 import { getLastAuthenticatedAgentActivity } from "../agentActivity";
@@ -92,7 +92,7 @@ const evalQueue = new ForwardGroupEvaluationQueue((ids) => runForwardGroupFailov
 export const scheduleForwardGroupFailover = (groupIds: number[]) => evalQueue.enqueue(groupIds);
 const healthRechecks = new ForwardGroupHealthRecheckScheduler((gid) => { scheduleForwardGroupFailover([gid]); }, Date.now, setTimeout, clearTimeout, (err) => console.warn(`[ForwardGroup] delayed health evaluation failed: ${err instanceof Error ? err.message : String(err)}`));
 const lastDdnsEventByKey = new Map<string, string>(), pendingRuleSync = new Map<number, number>(), portEntryRetryLogs = new Map<number, number>();
-registerDatabaseCloseHook(() => { lastDdnsEventByKey.clear(); pendingRuleSync.clear(); portEntryRetryLogs.clear(); });
+registerDatabaseCloseHook(() => { evalQueue.clear(); healthRechecks.clear(); lastDdnsEventByKey.clear(); pendingRuleSync.clear(); portEntryRetryLogs.clear(); });
 
 export async function updateForwardGroupRuntimeIfChanged(db: any, group: any, patch: Record<string, unknown>) {
   if (Object.entries(patch).every(([k, v]) => runtimeFieldEq(group?.[k], v))) return false;
@@ -241,21 +241,25 @@ export async function refreshForwardGroupReferences(groupId: number, opts: { rea
 
 async function loadTunnelEntryHostMap(db: any, members: any[]) {
   const tids = uniquePositiveIds(members.filter((m) => m?.memberType === "tunnel").map((m) => m?.tunnelId));
-  return tids.length ? new Map<number, number>(((await db.select({ id: tunnels.id, entryHostId: tunnels.entryHostId }).from(tunnels).where(inArray(tunnels.id, tids))) as any[]).map((t) => [Number(t.id), Number(t.entryHostId || 0)])) : new Map<number, number>();
+  return tids.length ? new Map<number, number>(((await chunkedQuery(tids, (c) => db.select({ id: tunnels.id, entryHostId: tunnels.entryHostId }).from(tunnels).where(inArray(tunnels.id, c)))) as any[]).map((t) => [Number(t.id), Number(t.entryHostId || 0)])) : new Map<number, number>();
 }
 async function hydrateGroupRows(db: any, groupRows: any[], opts: { includeRuntime?: boolean; full?: boolean }) {
   const ids = groupRows.map((g) => Number(g.id)), relIds = opts.full ? uniquePositiveIds([...ids, ...(opts.includeRuntime ? groupRows.map((g) => g.entryGroupId) : [])]) : ids;
-  const [members, templateRules, childRules] = await Promise.all([
-    db.select().from(forwardGroupMembers).where(inArray(forwardGroupMembers.groupId, relIds)).orderBy(...(opts.full ? [asc(forwardGroupMembers.priority)] : [asc(forwardGroupMembers.priority), asc(forwardGroupMembers.id)])),
-    db.select({ id: forwardRules.id, userId: forwardRules.userId, forwardGroupId: forwardRules.forwardGroupId, isEnabled: forwardRules.isEnabled, pendingDelete: forwardRules.pendingDelete, name: forwardRules.name, sourcePort: forwardRules.sourcePort }).from(forwardRules).where(and(inArray(forwardRules.forwardGroupId, ids), eq(forwardRules.isForwardGroupTemplate, true), eq(forwardRules.pendingDelete, false))),
-    opts.includeRuntime ? db.select({ id: forwardRules.id, hostId: forwardRules.hostId, forwardGroupId: forwardRules.forwardGroupId, forwardGroupRuleId: forwardRules.forwardGroupRuleId, forwardGroupMemberId: forwardRules.forwardGroupMemberId, isEnabled: forwardRules.isEnabled, isRunning: forwardRules.isRunning, pendingDelete: forwardRules.pendingDelete, runtimeDiagnostic: forwardRules.runtimeDiagnostic }).from(forwardRules).where(and(inArray(forwardRules.forwardGroupId, ids), eq(forwardRules.isForwardGroupTemplate, false), isNotNull(forwardRules.forwardGroupRuleId), eq(forwardRules.pendingDelete, false))) : Promise.resolve([]),
+  const [rawMembers, templateRules, childRules] = await Promise.all([
+    chunkedQuery(relIds, (c) => db.select().from(forwardGroupMembers).where(inArray(forwardGroupMembers.groupId, c)).orderBy(...(opts.full ? [asc(forwardGroupMembers.priority)] : [asc(forwardGroupMembers.priority), asc(forwardGroupMembers.id)]))),
+    opts.includeRuntime || opts.full ? chunkedQuery(ids, (c) => db.select({ id: forwardRules.id, userId: forwardRules.userId, forwardGroupId: forwardRules.forwardGroupId, isEnabled: forwardRules.isEnabled, pendingDelete: forwardRules.pendingDelete, name: forwardRules.name, sourcePort: forwardRules.sourcePort }).from(forwardRules).where(and(inArray(forwardRules.forwardGroupId, c), eq(forwardRules.isForwardGroupTemplate, true), eq(forwardRules.pendingDelete, false)))) : Promise.resolve([]),
+    opts.includeRuntime ? chunkedQuery(ids, (c) => db.select({ id: forwardRules.id, hostId: forwardRules.hostId, forwardGroupId: forwardRules.forwardGroupId, forwardGroupRuleId: forwardRules.forwardGroupRuleId, forwardGroupMemberId: forwardRules.forwardGroupMemberId, isEnabled: forwardRules.isEnabled, isRunning: forwardRules.isRunning, pendingDelete: forwardRules.pendingDelete, runtimeDiagnostic: forwardRules.runtimeDiagnostic }).from(forwardRules).where(and(inArray(forwardRules.forwardGroupId, c), eq(forwardRules.isForwardGroupTemplate, false), isNotNull(forwardRules.forwardGroupRuleId), eq(forwardRules.pendingDelete, false)))) : Promise.resolve([]),
   ]);
+  const members = relIds.length > 400
+    ? (rawMembers as any[]).sort((a, b) => Number(a.priority || 0) - Number(b.priority || 0) || (opts.full ? 0 : Number(a.id || 0) - Number(b.id || 0)))
+    : rawMembers;
   let depEnabled = new Map<number, boolean>(), latestLat = new Map<number, any>();
   if (opts.full) {
     const depIds = relIds.filter((id) => !ids.includes(id));
-    const deps = depIds.length ? await db.select({ id: forwardGroups.id, isEnabled: forwardGroups.isEnabled }).from(forwardGroups).where(inArray(forwardGroups.id, depIds)) : [];
+    const deps = depIds.length ? await chunkedQuery(depIds, (c) => db.select({ id: forwardGroups.id, isEnabled: forwardGroups.isEnabled }).from(forwardGroups).where(inArray(forwardGroups.id, c))) : [];
     depEnabled = new Map([...groupRows, ...deps].map((g: any) => [Number(g.id), dbBool(g.isEnabled)]));
-    latestLat = new Map<number, any>(((await queryRaw<any>(`SELECT s.${q("groupId")}, s.${q("latencyMs")}, s.${q("isTimeout")}, s.${q("recordedAt")} FROM ${q("forward_group_latency_stats")} s INNER JOIN (SELECT ${q("groupId")}, MAX(${q("recordedAt")}) AS ${q("recordedAt")} FROM ${q("forward_group_latency_stats")} WHERE ${q("groupId")} IN ${inList(ids).sql} GROUP BY ${q("groupId")}) latest ON latest.${q("groupId")} = s.${q("groupId")} AND latest.${q("recordedAt")} = s.${q("recordedAt")}`, ids).catch(() => [])) as any[]).map((r) => [Number(r.groupId), r]));
+    const latRows = await chunkedQuery(ids, (c) => queryRaw<any>(`SELECT s.${q("groupId")}, s.${q("latencyMs")}, s.${q("isTimeout")}, s.${q("recordedAt")} FROM ${q("forward_group_latency_stats")} s INNER JOIN (SELECT ${q("groupId")}, MAX(${q("recordedAt")}) AS ${q("recordedAt")} FROM ${q("forward_group_latency_stats")} WHERE ${q("groupId")} IN ${inList(c).sql} GROUP BY ${q("groupId")}) latest ON latest.${q("groupId")} = s.${q("groupId")} AND latest.${q("recordedAt")} = s.${q("recordedAt")}`, c).catch(() => []));
+    latestLat = new Map<number, any>((latRows as any[]).map((r) => [Number(r.groupId), r]));
   }
   const groupById = new Map(groupRows.map((g) => [Number(g.id), g]));
   let hydrated = await hydrateMemberEntryAddresses(members as any[], { includePortRange: !!opts.full });
@@ -278,13 +282,24 @@ async function hydrateGroupRows(db: any, groupRows: any[], opts: { includeRuntim
   });
 }
 
-export async function getForwardGroups(userId?: number, opts: { includeRuntime?: boolean; ids?: number[] } = {}) {
+export async function getForwardGroups(userId?: number, opts: { includeRuntime?: boolean; ids?: number[]; full?: boolean } = {}) {
   const db = await getDb(); if (!db) return [];
   const conds: any[] = [];
   if (userId) conds.push(eq(forwardGroups.userId, userId));
-  if (opts.ids !== undefined) { const ids = uniquePositiveIds(opts.ids); if (!ids.length) return []; conds.push(inArray(forwardGroups.id, ids)); }
-  const base = db.select().from(forwardGroups), rows = await (conds.length ? base.where(and(...conds)) : base).orderBy(...FORWARD_GROUP_ORDER);
-  return rows.length ? hydrateGroupRows(db, rows as any[], { includeRuntime: opts.includeRuntime, full: true }) : [];
+  let rows: any[];
+  if (opts.ids !== undefined) {
+    const ids = uniquePositiveIds(opts.ids); if (!ids.length) return [];
+    if (ids.length <= 400) {
+      rows = await db.select().from(forwardGroups).where(and(...conds, inArray(forwardGroups.id, ids))).orderBy(...FORWARD_GROUP_ORDER);
+    } else {
+      rows = await chunkedQuery(ids, (c) => db.select().from(forwardGroups).where(and(...conds, inArray(forwardGroups.id, c))));
+      rows.sort((a: any, b: any) => Number(a.sortOrder || 0) - Number(b.sortOrder || 0) || (rowDate(b.createdAt).getTime() - rowDate(a.createdAt).getTime()) || Number(b.id || 0) - Number(a.id || 0));
+    }
+  } else {
+    const base = db.select().from(forwardGroups);
+    rows = await (conds.length ? base.where(and(...conds)) : base).orderBy(...FORWARD_GROUP_ORDER);
+  }
+  return rows.length ? hydrateGroupRows(db, rows, { includeRuntime: opts.includeRuntime, full: opts.full ?? true }) : [];
 }
 
 function forwardGroupListCondition(input: { allowedGroupIds?: number[]; groupMode?: ForwardGroupMode; search?: string }) {
@@ -336,6 +351,16 @@ export async function getForwardGroupById(id: number) {
   const ms = await db.select().from(forwardGroupMembers).where(eq(forwardGroupMembers.groupId, id)).orderBy(asc(forwardGroupMembers.priority)), rt = normalizeForwardGroupRecordType(g.recordType);
   return { ...g, groupMode: groupModeOf(g), members: (await hydrateMemberEntryAddresses(ms as any[])).map(({ host, ...m }: any) => ({ ...m, ddnsValue: host ? forwardGroupDdnsHostValue(host, rt) : "" })) };
 }
+export async function getForwardGroupsBasicByIds(ids: number[]) {
+  const unique = uniquePositiveIds(ids), db = unique.length ? await getDb() : null;
+  if (!db) return [];
+  const rows: any[] = [];
+  for (let i = 0; i < unique.length; i += 400) {
+    const chunk = unique.slice(i, i + 400);
+    for (const g of await db.select().from(forwardGroups).where(inArray(forwardGroups.id, chunk))) rows.push({ ...g, groupMode: groupModeOf(g) });
+  }
+  return rows;
+}
 export const getForwardGroupEvents = async (groupId: number, limit = 50) => { const db = await getDb(); return db ? db.select().from(forwardGroupEvents).where(eq(forwardGroupEvents.groupId, groupId)).orderBy(desc(forwardGroupEvents.createdAt)).limit(limit) : []; };
 export const cleanOldForwardGroupEvents = (retainHours = 72) => deleteExpiredHistoryRows("forward_group_events", "createdAt", Math.floor((Date.now() - retainHours * 3600 * 1000) / 1000));
 export const getForwardGroupPrimaryTemplateRule = async (groupId: number) => ((await getForwardGroupTemplateRules(groupId)) as any[]).find((r) => dbBool(r?.isEnabled, true)) || null;
@@ -357,18 +382,34 @@ async function withForwardChainTargetLabel(test: any, tpl: any) {
 }
 export async function getLatestForwardGroupTest(groupId: number, opts: { includeActive?: boolean } = {}) {
   const tpls = await getForwardGroupTemplateRules(groupId) as any[], tplIds = uniquePositiveIds(tpls.map((r) => r.id)), table = q("forward_tests"), gid = Number(groupId), n1 = `%"groupId":${gid},%`, n2 = `%"groupId":${gid}}%`;
-  const filterSql = `(${tplIds.length ? `${q("ruleId")} IN ${inList(tplIds).sql} OR ` : ""}${q("message")} LIKE ? OR ${q("message")} LIKE ? OR ${q("requestMessage")} LIKE ? OR ${q("requestMessage")} LIKE ?)`, args: any[] = [...tplIds, n1, n2, n1, n2], tpl = tpls[0] || null;
+  const tpl = tpls[0] || null;
   const materialize = async (row: any) => {
     if (!row) return undefined;
     const bid = String(row.batchId || ""), agg = bid.startsWith("fc-") ? buildForwardChainProbeResult(await queryRaw<any>(`SELECT * FROM ${table} WHERE ${q("batchId")} = ? ORDER BY ${q("id")} ASC`, [bid])) : null;
     return withForwardChainTargetLabel(agg || row, tpl);
   };
+  const queryTests = async (statusesSql: string, orderSql: string, limit: number) => {
+    const msgCond = `${q("message")} LIKE ? OR ${q("message")} LIKE ? OR ${q("requestMessage")} LIKE ? OR ${q("requestMessage")} LIKE ?`;
+    if (tplIds.length <= 400) {
+      const filterSql = `(${tplIds.length ? `${q("ruleId")} IN ${inList(tplIds).sql} OR ` : ""}${msgCond})`;
+      return queryRaw<any>(`SELECT * FROM ${table} WHERE ${filterSql} AND ${q("status")} IN ${statusesSql} ORDER BY ${orderSql} LIMIT ${limit}`, [...tplIds, n1, n2, n1, n2]);
+    }
+    const [msgRows, ruleRows] = await Promise.all([
+      queryRaw<any>(`SELECT * FROM ${table} WHERE (${msgCond}) AND ${q("status")} IN ${statusesSql} ORDER BY ${orderSql} LIMIT ${limit}`, [n1, n2, n1, n2]),
+      chunkedQuery(tplIds, (c) => queryRaw<any>(`SELECT * FROM ${table} WHERE ${q("ruleId")} IN ${inList(c).sql} AND ${q("status")} IN ${statusesSql} ORDER BY ${orderSql} LIMIT ${limit}`, c), 400),
+    ]);
+    const byId = new Map<number, any>();
+    for (const r of [...msgRows, ...ruleRows]) byId.set(Number(r.id), r);
+    const ts = (v: unknown) => rowDate(v).getTime();
+    const hasSummary = (r: any) => (String(r?.message || "").includes("forward-chain-hop-summary") ? 0 : 1);
+    return Array.from(byId.values()).sort((a, b) => ts(b.updatedAt) - ts(a.updatedAt) || (limit > 1 ? hasSummary(a) - hasSummary(b) : 0) || ts(b.createdAt) - ts(a.createdAt) || Number(b.id || 0) - Number(a.id || 0)).slice(0, limit);
+  };
   if (opts.includeActive !== false) {
-    const pending = await queryRaw<any>(`SELECT * FROM ${table} WHERE ${filterSql} AND ${q("status")} IN ('pending', 'running') ORDER BY ${q("updatedAt")} DESC, ${q("createdAt")} DESC, ${q("id")} DESC LIMIT 1`, args);
+    const pending = await queryTests("('pending', 'running')", `${q("updatedAt")} DESC, ${q("createdAt")} DESC, ${q("id")} DESC`, 1);
     if (pending[0]) return materialize(pending[0]);
   }
   const seen = new Set<string>();
-  for (const row of await queryRaw<any>(`SELECT * FROM ${table} WHERE ${filterSql} AND ${q("status")} IN ('success', 'failed', 'timeout') ORDER BY ${q("updatedAt")} DESC, CASE WHEN ${q("message")} LIKE '%forward-chain-hop-summary%' THEN 0 ELSE 1 END, ${q("createdAt")} DESC, ${q("id")} DESC LIMIT 10`, args)) {
+  for (const row of await queryTests("('success', 'failed', 'timeout')", `${q("updatedAt")} DESC, CASE WHEN ${q("message")} LIKE '%forward-chain-hop-summary%' THEN 0 ELSE 1 END, ${q("createdAt")} DESC, ${q("id")} DESC`, 10)) {
     const bid = String(row.batchId || "");
     if (bid.startsWith("fc-")) { if (seen.has(bid)) continue; seen.add(bid); }
     const res = await materialize(row); if (res && !(opts.includeActive === false && res.status === "running")) return res;
@@ -419,18 +460,23 @@ export async function getForwardGroupProbeTopologyForHost(hostId: number): Promi
   const groupRows = await db.select({ id: forwardGroups.id, groupMode: forwardGroups.groupMode, entryGroupId: forwardGroups.entryGroupId, chinaHealthCheckEnabled: forwardGroups.chinaHealthCheckEnabled, chinaHealthCheckTarget: forwardGroups.chinaHealthCheckTarget, failoverSeconds: forwardGroups.failoverSeconds, recoverSeconds: forwardGroups.recoverSeconds, isEnabled: forwardGroups.isEnabled })
     .from(forwardGroups).where(and(eq(forwardGroups.isEnabled, true), or(eq(forwardGroups.groupMode, "chain"), eq(forwardGroups.groupMode, "entry"), and(eq(forwardGroups.chinaHealthCheckEnabled, true), or(isNull(forwardGroups.groupMode), notInArray(forwardGroups.groupMode, ["port", "chain", "exit"])))))).orderBy(...FORWARD_GROUP_ORDER);
   if (!groupRows.length) return empty;
-  const groupIds = (groupRows as any[]).map((g) => Number(g.id)), memberRows = await db.select().from(forwardGroupMembers).where(inArray(forwardGroupMembers.groupId, groupIds)).orderBy(asc(forwardGroupMembers.groupId), asc(forwardGroupMembers.priority));
+  const groupIds = (groupRows as any[]).map((g) => Number(g.id));
+  const rawMemberRows = await chunkedQuery(groupIds, (c) => db.select().from(forwardGroupMembers).where(inArray(forwardGroupMembers.groupId, c)).orderBy(asc(forwardGroupMembers.groupId), asc(forwardGroupMembers.priority)));
+  const memberRows = groupIds.length > 400 ? (rawMemberRows as any[]).sort((a, b) => Number(a.groupId || 0) - Number(b.groupId || 0) || Number(a.priority || 0) - Number(b.priority || 0)) : rawMemberRows;
   const tunnelEntryHostById = await loadTunnelEntryHostMap(db, memberRows as any[]), hids = uniquePositiveIds([...(memberRows as any[]).map((m) => m?.hostId), ...tunnelEntryHostById.values()]);
-  const hostById = new Map<number, any>((hids.length ? await db.select({ id: hosts.id, name: hosts.name, entryIp: hosts.entryIp, tunnelEntryIp: hosts.tunnelEntryIp, ipv4: hosts.ipv4, ipv6: hosts.ipv6, ip: hosts.ip }).from(hosts).where(inArray(hosts.id, hids)) : [] as any[]).map((h: any) => [Number(h.id), h]));
+  const hostById = new Map<number, any>((hids.length ? await chunkedQuery(hids, (c) => db.select({ id: hosts.id, name: hosts.name, entryIp: hosts.entryIp, tunnelEntryIp: hosts.tunnelEntryIp, ipv4: hosts.ipv4, ipv6: hosts.ipv6, ip: hosts.ip }).from(hosts).where(inArray(hosts.id, c))) : [] as any[]).map((h: any) => [Number(h.id), h]));
   const membersByGid = groupByNum(memberRows as any[], (m) => Number(m.groupId || 0)), groups = (groupRows as any[]).map((g) => ({ ...g, groupMode: groupModeOf(g), members: membersByGid.get(Number(g.id)) || [] })), groupById = new Map(groups.map((g) => [Number(g.id), g]));
   const chainGids = uniquePositiveIds(groups.filter((g) => g.groupMode === "chain").map((g) => g.id)), primaryTplByGid = new Map<number, any>(), listenerPortsByTpl = new Map<number, Map<string, number>>();
   if (chainGids.length) {
-    for (const r of await db.select({ id: forwardRules.id, forwardGroupId: forwardRules.forwardGroupId, protocol: forwardRules.protocol, sourcePort: forwardRules.sourcePort, targetIp: forwardRules.targetIp, targetPort: forwardRules.targetPort }).from(forwardRules).where(and(inArray(forwardRules.forwardGroupId, chainGids), sql`COALESCE(${forwardRules.isForwardGroupTemplate}, ${sqlBool(false)}) = ${sqlBool(true)}`, sql`COALESCE(${forwardRules.pendingDelete}, ${sqlBool(false)}) = ${sqlBool(false)}`, sql`COALESCE(${forwardRules.isEnabled}, ${sqlBool(true)}) = ${sqlBool(true)}`)).orderBy(desc(forwardRules.createdAt)) as any[]) {
+    const chainTpls = await chunkedQuery(chainGids, (c) => db.select({ id: forwardRules.id, forwardGroupId: forwardRules.forwardGroupId, protocol: forwardRules.protocol, sourcePort: forwardRules.sourcePort, targetIp: forwardRules.targetIp, targetPort: forwardRules.targetPort, createdAt: forwardRules.createdAt }).from(forwardRules).where(and(inArray(forwardRules.forwardGroupId, c), sql`COALESCE(${forwardRules.isForwardGroupTemplate}, ${sqlBool(false)}) = ${sqlBool(true)}`, sql`COALESCE(${forwardRules.pendingDelete}, ${sqlBool(false)}) = ${sqlBool(false)}`, sql`COALESCE(${forwardRules.isEnabled}, ${sqlBool(true)}) = ${sqlBool(true)}`)).orderBy(desc(forwardRules.createdAt)));
+    if (chainGids.length > 400) (chainTpls as any[]).sort((a, b) => rowDate(b.createdAt).getTime() - rowDate(a.createdAt).getTime());
+    for (const r of chainTpls as any[]) {
       const gid = Number(r?.forwardGroupId || 0); if (gid > 0 && !primaryTplByGid.has(gid)) primaryTplByGid.set(gid, r);
     }
     const pIds = uniquePositiveIds(Array.from(primaryTplByGid.values()).map((r) => r?.id));
     if (pIds.length) {
-      const childRows = await db.select({ forwardGroupRuleId: forwardRules.forwardGroupRuleId, forwardGroupMemberId: forwardRules.forwardGroupMemberId, hostId: forwardRules.hostId, sourcePort: forwardRules.sourcePort, isEnabled: forwardRules.isEnabled, pendingDelete: forwardRules.pendingDelete }).from(forwardRules).where(inArray(forwardRules.forwardGroupRuleId, pIds)).orderBy(desc(forwardRules.createdAt));
+      const childRows = await chunkedQuery(pIds, (c) => db.select({ forwardGroupRuleId: forwardRules.forwardGroupRuleId, forwardGroupMemberId: forwardRules.forwardGroupMemberId, hostId: forwardRules.hostId, sourcePort: forwardRules.sourcePort, isEnabled: forwardRules.isEnabled, pendingDelete: forwardRules.pendingDelete, createdAt: forwardRules.createdAt }).from(forwardRules).where(inArray(forwardRules.forwardGroupRuleId, c)).orderBy(desc(forwardRules.createdAt)));
+      if (pIds.length > 400) (childRows as any[]).sort((a, b) => rowDate(b.createdAt).getTime() - rowDate(a.createdAt).getTime());
       for (const [tid, list] of groupByNum(childRows as any[], (c) => Number(c?.forwardGroupRuleId || 0))) if (tid > 0) { const m = new Map<string, number>(); addChainListenerPorts(m, list, true); listenerPortsByTpl.set(tid, m); }
     }
   }
@@ -480,7 +526,7 @@ export async function insertForwardGroupEvent(groupId: number, memberId: number 
 async function hydrateMemberEntryAddresses(members: any[], opts: { includePortRange?: boolean } = {}) {
   const db = members.length ? await getDb() : null; if (!db) return members.length ? members : [];
   const tEntryHost = await loadTunnelEntryHostMap(db, members), mHid = (m: any) => m?.memberType === "host" ? Number(m?.hostId || 0) : tEntryHost.get(Number(m?.tunnelId || 0)) || 0, hids = uniquePositiveIds(members.map(mHid));
-  const hRows = hids.length ? await db.select({ id: hosts.id, name: hosts.name, entryIp: hosts.entryIp, ipv4: hosts.ipv4, ipv6: hosts.ipv6, ip: hosts.ip, tunnelEntryIp: hosts.tunnelEntryIp, ddnsEnabled: hosts.ddnsEnabled, ddnsDomain: hosts.ddnsDomain, isOnline: hosts.isOnline, trafficFailoverEnabled: hosts.trafficFailoverEnabled, trafficFailoverExcluded: hosts.trafficFailoverExcluded, trafficLimit: hosts.trafficLimit, lastHeartbeat: hosts.lastHeartbeat, ...(opts.includePortRange ? { portRangeStart: hosts.portRangeStart, portRangeEnd: hosts.portRangeEnd } : {}) }).from(hosts).where(inArray(hosts.id, hids)) : [];
+  const hRows = hids.length ? await chunkedQuery(hids, (c) => db.select({ id: hosts.id, name: hosts.name, entryIp: hosts.entryIp, ipv4: hosts.ipv4, ipv6: hosts.ipv6, ip: hosts.ip, tunnelEntryIp: hosts.tunnelEntryIp, ddnsEnabled: hosts.ddnsEnabled, ddnsDomain: hosts.ddnsDomain, isOnline: hosts.isOnline, trafficFailoverEnabled: hosts.trafficFailoverEnabled, trafficFailoverExcluded: hosts.trafficFailoverExcluded, trafficLimit: hosts.trafficLimit, lastHeartbeat: hosts.lastHeartbeat, ...(opts.includePortRange ? { portRangeStart: hosts.portRangeStart, portRangeEnd: hosts.portRangeEnd } : {}) }).from(hosts).where(inArray(hosts.id, c))) : [];
   const hostById = new Map((hRows as any[]).map((h) => [Number(h.id), h]));
   return members.map((m) => { const hid = mHid(m), h = hostById.get(hid); return { ...m, entryAddress: entryAddr(h), host: h ? { ...h, isOnline: !!h.isOnline && isFreshHostHeartbeat(h.lastHeartbeat) && !isPresenceCapableHostConfirmedOffline(hid) } : null }; });
 }
@@ -562,7 +608,10 @@ async function syncTemplateHostReferences(g: any, templates: any[]) {
   const gid = Number(g.id), hostId = await defaultHostIdForGroup(g, true); if (!hostId) return;
   const desiredFt = groupModeOf(g) === "port" ? normFt((g as any)?.forwardType) : null, changed = templates.filter((r) => Number(r.hostId) !== hostId || (desiredFt !== null && normFt(r.forwardType) !== desiredFt));
   if (!changed.length) return;
-  await (await getDb()).update(forwardRules).set({ hostId, updatedAt: nowDate(), ...(desiredFt !== null ? { forwardType: desiredFt } : {}) } as any).where(and(inArray(forwardRules.id, changed.map((r) => Number(r.id))), eq(forwardRules.forwardGroupId, gid), eq(forwardRules.isForwardGroupTemplate, true), eq(forwardRules.pendingDelete, false)));
+  const db = await getDb(), now = nowDate();
+  for (const chunk of inChunks(changed.map((r) => Number(r.id)), 400)) {
+    await db.update(forwardRules).set({ hostId, updatedAt: now, ...(desiredFt !== null ? { forwardType: desiredFt } : {}) } as any).where(and(inArray(forwardRules.id, chunk), eq(forwardRules.forwardGroupId, gid), eq(forwardRules.isForwardGroupTemplate, true), eq(forwardRules.pendingDelete, false)));
+  }
   for (const r of changed) { r.hostId = hostId; if (desiredFt !== null) r.forwardType = desiredFt; }
   touchTopology(); appendPanelLog("info", `[ForwardGroup] template references synchronized group=${gid} host=${hostId}${desiredFt ? ` forwardType=${desiredFt}` : ""} count=${changed.length}`);
 }
@@ -737,8 +786,12 @@ export async function refreshForwardGroupRuntime(groupId: number, reason = "forw
 }
 async function disableRulesByGroupIds(groupIds: number[], reason: string) {
   const ids = uniquePositiveIds(groupIds), db = ids.length ? await getDb() : null; if (!db) return 0;
-  const controlled = ((await db.select().from(forwardRules).where(and(inArray(forwardRules.forwardGroupId, ids), eq(forwardRules.pendingDelete, false)))) as any[]).filter((r) => dbBool(r.isEnabled) || dbBool(r.disabledByTunnel) || dbBool(r.disabledByGroup)), cids = uniquePositiveIds(controlled.map((r) => r.id));
-  if (cids.length) { await db.update(forwardRules).set({ isEnabled: false, isRunning: false, disabledByGroup: true, updatedAt: nowDate() } as any).where(inArray(forwardRules.id, cids)); touchTopology(); await refreshControlledRules(controlled, reason); }
+  const controlled = ((await chunkedQuery(ids, (c) => db.select().from(forwardRules).where(and(inArray(forwardRules.forwardGroupId, c), eq(forwardRules.pendingDelete, false))))) as any[]).filter((r) => dbBool(r.isEnabled) || dbBool(r.disabledByTunnel) || dbBool(r.disabledByGroup)), cids = uniquePositiveIds(controlled.map((r) => r.id));
+  if (cids.length) {
+    const now = nowDate();
+    for (const chunk of inChunks(cids, 400)) await db.update(forwardRules).set({ isEnabled: false, isRunning: false, disabledByGroup: true, updatedAt: now } as any).where(inArray(forwardRules.id, chunk));
+    touchTopology(); await refreshControlledRules(controlled, reason);
+  }
   return cids.length;
 }
 async function restoreRulesByGroupId(groupId: number, reason: string) {
@@ -961,9 +1014,16 @@ async function syncForwardGroupRulesUnlocked(groupId: number, opts: SyncForwardG
       if (String(g.lastMessage || "").startsWith("[PortEntrySync]")) await db.update(forwardGroups).set({ lastMessage: null }).where(eq(forwardGroups.id, groupId));
     }
     const activeCh = ((await getForwardGroupChildRules(groupId)) as any[]).filter((r) => !dbBool(r?.pendingDelete) && (dbBool(r.isEnabled) || dbBool(r.isRunning))), cids = uniquePositiveIds(activeCh.map((r) => r.id));
-    if (cids.length) { await db.update(forwardRules).set({ isEnabled: false, isRunning: false, updatedAt: nowDate() } as any).where(inArray(forwardRules.id, cids)); touchTopology(); if (!opts.deferRefresh) await refreshControlledRules(activeCh, "forward-group-runtime-disabled"); }
+    if (cids.length) {
+      const now = nowDate();
+      for (const chunk of inChunks(cids, 400)) await db.update(forwardRules).set({ isEnabled: false, isRunning: false, updatedAt: now } as any).where(inArray(forwardRules.id, chunk));
+      touchTopology(); if (!opts.deferRefresh) await refreshControlledRules(activeCh, "forward-group-runtime-disabled");
+    }
     const runTids = uniquePositiveIds(tpls.filter((t) => dbBool(t.isRunning)).map((t) => t.id));
-    if (runTids.length) await db.update(forwardRules).set({ isRunning: false, updatedAt: nowDate() } as any).where(inArray(forwardRules.id, runTids));
+    if (runTids.length) {
+      const now = nowDate();
+      for (const chunk of inChunks(runTids, 400)) await db.update(forwardRules).set({ isRunning: false, updatedAt: now } as any).where(inArray(forwardRules.id, chunk));
+    }
     return;
   }
 
@@ -1007,7 +1067,7 @@ async function syncForwardGroupRulesUnlocked(groupId: number, opts: SyncForwardG
     const msg = peFails.length ? `[PortEntrySync] ${peFails.slice(0, 10).join("; ").slice(0, 1800)}; retry=60s` : null;
     if (msg !== (g.lastMessage || null)) { await db.update(forwardGroups).set({ lastMessage: msg, updatedAt: nowDate() }).where(eq(forwardGroups.id, groupId)); await afterDatabaseCommit(() => appendPanelLog(msg ? "warn" : "info", msg ? `[PortEntrySync] group=${groupId} failures=${peFails.length} ${msg}` : `[PortEntrySync] group=${groupId} synchronized`)); }
     await afterDatabaseCommit(() => {
-      if (peFails.length && Date.now() - (portEntryRetryLogs.get(groupId) || 0) >= 15 * 60_000) { portEntryRetryLogs.set(groupId, Date.now()); appendPanelLog("warn", `[PortEntryRetry] group=${groupId} pendingHosts=${peFailsByM.size} failedRules=${peFails.length} retryNotBefore=${new Date(Date.now() + 60_000).toISOString()} healthyListenersPreserved=true; inspect node details for attempts and reasons`); }
+      if (peFails.length && Date.now() - (portEntryRetryLogs.get(groupId) || 0) >= 15 * 60_000) { setBoundedMapValue(portEntryRetryLogs, groupId, Date.now(), 10_000); appendPanelLog("warn", `[PortEntryRetry] group=${groupId} pendingHosts=${peFailsByM.size} failedRules=${peFails.length} retryNotBefore=${new Date(Date.now() + 60_000).toISOString()} healthyListenersPreserved=true; inspect node details for attempts and reasons`); }
       else if (!peFails.length) portEntryRetryLogs.delete(groupId);
     });
   }
@@ -1055,7 +1115,7 @@ export async function reorderForwardGroups(groupMode: ForwardGroupMode, ids: num
   const db = await getDb(); if (!db) throw new Error("Database not available");
   const mode = groupModeOf({ groupMode }), ordered = ids.map((id) => Math.floor(Number(id))).filter((id) => Number.isInteger(id) && id > 0);
   if (!ordered.length || new Set(ordered).size !== ordered.length) throw new Error("排序数据无效");
-  const rows = await db.select({ id: forwardGroups.id, groupMode: forwardGroups.groupMode }).from(forwardGroups).where(inArray(forwardGroups.id, ordered));
+  const rows = await chunkedQuery(ordered, (c) => db.select({ id: forwardGroups.id, groupMode: forwardGroups.groupMode }).from(forwardGroups).where(inArray(forwardGroups.id, c)));
   if (rows.length !== ordered.length) throw new Error("排序中包含不存在的转发项目");
   if ((rows as any[]).some((r) => groupModeOf(r) !== mode)) throw new Error("排序项目类型不一致");
   const base = Math.max(0, Math.floor(Number(startIndex) || 0));
@@ -1146,7 +1206,7 @@ export async function runForwardGroupsForHostAddressChange(hostId: number, reaso
     db.select({ groupId: forwardGroupMembers.groupId }).from(forwardGroupMembers).innerJoin(tunnels, eq(forwardGroupMembers.tunnelId, tunnels.id)).where(and(eq(forwardGroupMembers.memberType, "tunnel"), eq(tunnels.entryHostId, id), eq(forwardGroupMembers.isEnabled, true))),
   ]);
   const gids = uniquePositiveIds([...(directRows as any[]), ...(tunnelRows as any[])].map((r) => r.groupId)); if (!gids.length) return 0;
-  const activeGids = ((await db.select({ id: forwardGroups.id, groupMode: forwardGroups.groupMode, isEnabled: forwardGroups.isEnabled }).from(forwardGroups).where(inArray(forwardGroups.id, gids))) as any[]).filter((g) => dbBool(g?.isEnabled) && supportsChinaHealth(groupModeOf(g))).map((g) => Number(g.id || 0));
+  const activeGids = ((await chunkedQuery(gids, (c) => db.select({ id: forwardGroups.id, groupMode: forwardGroups.groupMode, isEnabled: forwardGroups.isEnabled }).from(forwardGroups).where(inArray(forwardGroups.id, c)))) as any[]).filter((g) => dbBool(g?.isEnabled) && supportsChinaHealth(groupModeOf(g))).map((g) => Number(g.id || 0));
   if (!activeGids.length) return 0;
   appendPanelLog("info", `[HostAddress] host=${id} refreshing ${activeGids.length} DDNS group(s) reason=${reason}`);
   await runForwardGroupFailoverByIds(activeGids, { forceSync: true, suppressSwitchNotify: true });

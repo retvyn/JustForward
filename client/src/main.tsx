@@ -13,7 +13,7 @@ import { LOGIN_NOTICE_EVENT, LOGIN_NOTICE_STORAGE_KEY, pickLoginNotice, shouldRe
 import { readSiteBranding, saveSiteBranding } from "./lib/siteBranding";
 
 const queryClient = new QueryClient({
-  defaultOptions: { queries: { refetchOnWindowFocus: false, retry: shouldRetryQuery, staleTime: 5_000, gcTime: 30 * 60_000 } },
+  defaultOptions: { queries: { refetchOnWindowFocus: false, refetchIntervalInBackground: false, retry: shouldRetryQuery, staleTime: 5_000, gcTime: 30 * 60_000 } },
 });
 const dashboardCache = installDashboardCache(queryClient, () => window.location.origin);
 

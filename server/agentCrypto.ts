@@ -3,6 +3,7 @@ import crypto from "crypto";
 import { performance } from "node:perf_hooks";
 import { panelCryptoNowMs } from "./panelClock";
 import { consumeAgentAuthChallenge, validateAgentAuthChallenge } from "./agentAuthChallenge";
+import { registerDatabaseCloseHook } from "./dbRuntime";
 
 const IV_LEN = 16;
 const REPLAY_WINDOW_MS = 5 * 60 * 1000;
@@ -31,7 +32,6 @@ const MAC_SCRATCH_A = Buffer.allocUnsafe(32);
 const MAC_SCRATCH_B = Buffer.allocUnsafe(32);
 const V1_MAC_PREFIX = Buffer.from("v1");
 const HEX_IV_RE = /^[a-f0-9]{32}$/i;
-const NON_HEX_RE = /[^a-f0-9]/i;
 const HEX_MAC_RE = /^[a-f0-9]{64}$/i;
 const V1_PROOF_RE = /^v1\.([a-f0-9]{32})\.(\d{10,})\.([a-f0-9]{16,64})\.([a-f0-9]{64})$/i;
 const V2_PROOF_RE = /^v2\.([a-f0-9]{32})\.([A-Za-z0-9_-]{80,100})\.([a-f0-9]{16,64})\.([a-f0-9]{64})$/;
@@ -61,7 +61,11 @@ export function getAgentDerivedKeys(token: string): DerivedAgentKeys {
   return keys;
 }
 
-const isEvenHex = (v: unknown): v is string => typeof v === "string" && (v.length & 1) === 0 && !NON_HEX_RE.test(v);
+function decodeStrictHexBuffer(v: unknown): Buffer | null {
+  if (typeof v !== "string" || (v.length & 1) !== 0) return null;
+  const buf = Buffer.from(v, "hex");
+  return buf.length === (v.length >>> 1) ? buf : null;
+}
 export const agentTokenFingerprint = (token: string): string => getAgentDerivedKeys(token).fingerprint;
 
 export function findTokenByFingerprint(candidateTokens: string[], fingerprint: string): string | undefined {
@@ -78,23 +82,44 @@ export function findTokenByFingerprint(candidateTokens: string[], fingerprint: s
   return map.get(fingerprint);
 }
 
+export function decodeEncryptedEnvelope(body: any): { envelope: EncryptedEnvelope; ctBuffer: Buffer } | null {
+  if (
+    !body || typeof body !== "object" || body.v !== 1
+    || typeof body.iv !== "string" || !HEX_IV_RE.test(body.iv)
+    || typeof body.mac !== "string" || !HEX_MAC_RE.test(body.mac)
+    || typeof body.ts !== "number" || !Number.isSafeInteger(body.ts) || body.ts < 0
+  ) return null;
+  const ctBuffer = decodeStrictHexBuffer(body.ct);
+  return ctBuffer ? { envelope: body as EncryptedEnvelope, ctBuffer } : null;
+}
+
 export function isEncryptedEnvelope(body: any): body is EncryptedEnvelope {
-  return Boolean(
-    body && typeof body === "object" && body.v === 1
-    && typeof body.iv === "string" && HEX_IV_RE.test(body.iv)
-    && isEvenHex(body.ct)
-    && typeof body.mac === "string" && HEX_MAC_RE.test(body.mac)
-    && typeof body.ts === "number" && Number.isSafeInteger(body.ts) && body.ts >= 0,
-  );
+  return decodeEncryptedEnvelope(body) !== null;
 }
 
 const sweepExpired = (cache: Map<string, number>, now: number) => { for (const [k, exp] of cache) if (exp <= now) cache.delete(k); };
+let replaySweepTimer: ReturnType<typeof setInterval> | null = null;
+function stopReplaySweepTimer() {
+  if (replaySweepTimer) { clearInterval(replaySweepTimer); replaySweepTimer = null; }
+}
+function ensureReplaySweepTimer() {
+  if (replaySweepTimer) return;
+  replaySweepTimer = setInterval(() => {
+    const now = performance.now();
+    if (seenEnvelopeMacs.size > 0) sweepExpired(seenEnvelopeMacs, now);
+    if (seenAuthProofs.size > 0) sweepExpired(seenAuthProofs, now);
+    if (seenEnvelopeMacs.size === 0 && seenAuthProofs.size === 0) stopReplaySweepTimer();
+  }, 60_000);
+  replaySweepTimer.unref?.();
+}
+registerDatabaseCloseHook(() => { derivedKeyCache.clear(); });
 
 function rememberOnce(cache: Map<string, number>, key: string, errorMessage: string, now = performance.now()) {
   const exp = cache.get(key) || 0;
   if (exp > now) throw new Error(errorMessage);
   if (exp > 0) cache.delete(key);
-  if (now >= (replayCleanupAt.get(cache) || 0)) {
+  const nextCleanup = replayCleanupAt.get(cache) || 0;
+  if (now >= nextCleanup || nextCleanup - now > REPLAY_CLEANUP_INTERVAL_MS) {
     replayCleanupAt.set(cache, now + REPLAY_CLEANUP_INTERVAL_MS);
     replayCleanupSweeps += 1;
     sweepExpired(cache, now);
@@ -108,6 +133,7 @@ function rememberOnce(cache: Map<string, number>, key: string, errorMessage: str
     }
   }
   cache.set(key, now + REPLAY_TTL_MS);
+  ensureReplaySweepTimer();
 }
 
 export const getAgentCryptoCacheStats = () => ({
@@ -115,12 +141,14 @@ export const getAgentCryptoCacheStats = () => ({
   authReplayEntries: seenAuthProofs.size,
   derivedKeyEntries: derivedKeyCache.size,
   replayCleanupSweeps,
+  sweepTimerActive: replaySweepTimer !== null,
 });
 
 export function resetAgentCryptoCaches() {
   seenEnvelopeMacs.clear(); seenAuthProofs.clear(); derivedKeyCache.clear();
   replayCleanupAt.set(seenEnvelopeMacs, 0); replayCleanupAt.set(seenAuthProofs, 0);
   replayCleanupSweeps = 0;
+  stopReplaySweepTimer();
 }
 
 function timingSafeEqualHex32(aHex: string, bHex: string): boolean {
@@ -205,12 +233,21 @@ export function encryptPayload(payload: any, token: string, options: { timestamp
 export function decryptPayload(
   envelope: EncryptedEnvelope,
   token: string,
-  options: { rememberReplay?: boolean; validateTimestamp?: boolean; nowMs?: number; skipEnvelopeValidation?: boolean } = {},
+  options: { rememberReplay?: boolean; validateTimestamp?: boolean; nowMs?: number; skipEnvelopeValidation?: boolean; ctBuffer?: Buffer } = {},
 ): any {
   if (!options.skipEnvelopeValidation) {
     if (typeof envelope.iv !== "string" || !HEX_IV_RE.test(envelope.iv)) throw new Error("Invalid IV format");
-    if (!isEvenHex(envelope.ct)) throw new Error("Invalid ciphertext format");
     if (typeof envelope.mac !== "string" || !HEX_MAC_RE.test(envelope.mac)) throw new Error("Invalid MAC format");
+  }
+  let ct: Buffer;
+  if (options.ctBuffer) {
+    ct = options.ctBuffer;
+  } else if (!options.skipEnvelopeValidation) {
+    const decoded = decodeStrictHexBuffer(envelope.ct);
+    if (!decoded) throw new Error("Invalid ciphertext format");
+    ct = decoded;
+  } else {
+    ct = Buffer.from(envelope.ct, "hex");
   }
   const keys = getAgentDerivedKeys(token);
   if (IV_SCRATCH.write(envelope.iv, 0, IV_LEN, "hex") !== IV_LEN) throw new Error("Invalid IV length");
@@ -218,8 +255,9 @@ export function decryptPayload(
   if (options.validateTimestamp !== false && Math.abs(nowMs - envelope.ts) > REPLAY_WINDOW_MS) {
     throw new Error("Request timestamp out of window (replay protection)");
   }
-  const ct = Buffer.from(envelope.ct, "hex");
-  MAC_SCRATCH_A.write(envelope.mac, 0, 32, "hex");
+  if (typeof envelope.mac !== "string" || MAC_SCRATCH_A.write(envelope.mac, 0, 32, "hex") !== 32) {
+    throw new Error("Invalid MAC format");
+  }
   const macExpected = computeEnvelopeMac(keys.macKey, IV_SCRATCH, ct, envelope.ts);
   if (macExpected.length !== 32 || !crypto.timingSafeEqual(macExpected, MAC_SCRATCH_A)) {
     throw new Error("MAC verification failed");
@@ -234,7 +272,7 @@ export function decryptPayload(
 export function decryptPayloadWithCandidates(
   envelope: EncryptedEnvelope,
   tokens: string[],
-  options: { validateTimestamp?: boolean; nowMs?: number; skipEnvelopeValidation?: boolean } = {},
+  options: { validateTimestamp?: boolean; nowMs?: number; skipEnvelopeValidation?: boolean; ctBuffer?: Buffer } = {},
 ) {
   let lastError: Error | null = null;
   for (let i = 0; i < tokens.length; i += 1) {

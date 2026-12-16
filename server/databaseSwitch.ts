@@ -16,6 +16,7 @@ import { maintainPostgresqlDatabase } from "./postgresqlMaintenance";
 import { MYSQL_COMPATIBILITY_FLAGS } from "./mysqlCompatibility";
 import { guardDatabasePool, withDatabaseMaintenanceBudget } from "./databaseNetworkGuard";
 import { rowBool } from "./repositories/repositoryUtils";
+import { setBoundedMapValue } from "./boundedCache";
 
 export type DatabaseSwitchJobStatus = "pending" | "running" | "success" | "failed";
 export type DatabaseSwitchStage = "connection" | "permissions" | "schema" | "target-check" | "export" | "transfer" | "optimize" | "switch";
@@ -31,6 +32,7 @@ export interface DatabaseSwitchJob {
 type TargetHandle = { kind: "mysql"; pool: Pool } | { kind: "postgresql"; pool: pg.Pool } | { kind: "sqlite"; sqlite: SqliteDatabase };
 type TargetSession = { kind: "mysql"; executor: PoolConnection } | { kind: "postgresql"; executor: pg.PoolClient } | { kind: "sqlite"; executor: SqliteDatabase };
 
+const MAX_SWITCH_JOBS = 50;
 const jobs = new Map<string, DatabaseSwitchJob>();
 const tableDefs = new Map(getDatabaseTableDefs().map((t) => [t.name, t]));
 let activeJobId: string | null = null;
@@ -53,7 +55,7 @@ export const getDatabaseSwitchStagePlan = (targetType: DatabaseKind): DatabaseSw
 
 const setJob = (job: DatabaseSwitchJob, patch: Partial<DatabaseSwitchJob>) => {
   Object.assign(job, { ...patch, progress: patch.progress === undefined ? job.progress : Math.max(0, Math.min(100, Math.round(patch.progress))), updatedAt: Date.now() });
-  jobs.set(job.id, job);
+  setBoundedMapValue(jobs, job.id, job, MAX_SWITCH_JOBS);
 };
 const setStage = (job: DatabaseSwitchJob, stage: DatabaseSwitchStage, patch: Partial<DatabaseSwitchJob> = {}) => {
   const plan = getDatabaseSwitchStagePlan(job.targetType || "sqlite"), [label, detail] = STAGES[stage];
@@ -146,14 +148,14 @@ async function openTarget(cfg: DatabaseConfig): Promise<TargetHandle> {
     const c = normNet(cfg.mysql, 3306), mysql = await loadMysqlDriver();
     const opts: PoolOptions = { host: c.host, port: c.port, user: c.user, password: c.password, database: c.database, waitForConnections: true, connectionLimit: p.maxOpen, maxIdle: p.maxIdle, idleTimeout: p.idleTimeoutMillis, queueLimit: p.queueLimit, connectTimeout: p.connectTimeoutMillis, timezone: "+00:00", dateStrings: false, flags: MYSQL_COMPATIBILITY_FLAGS, ssl: c.ssl ? {} : undefined };
     const pool = guardDatabasePool(mysql.createPool(opts), "mysql", getDatabasePoolSettings);
-    try { await pool.query("SELECT 1"); } catch (e) { await pool.end(); throw e; }
+    try { await pool.query("SELECT 1"); } catch (e) { await pool.end().catch(() => undefined); throw e; }
     return { kind: "mysql", pool };
   }
   if (cfg.type === "postgresql") {
     const c = normNet(cfg.postgresql, 5432), pg = await loadPostgresqlDriver();
     const pool = guardDatabasePool(new pg.Pool({ host: c.host, port: c.port, user: c.user, password: c.password, database: c.database, max: p.maxOpen, min: p.maxIdle, idleTimeoutMillis: p.idleTimeoutMillis, connectionTimeoutMillis: p.connectTimeoutMillis, maxLifetimeSeconds: p.maxLifetimeSeconds, ssl: c.ssl ? true : undefined } as pg.PoolConfig), "postgresql", getDatabasePoolSettings);
     pool.on("error", () => {});
-    try { await pool.query("SELECT 1"); } catch (e) { await pool.end(); throw e; }
+    try { await pool.query("SELECT 1"); } catch (e) { await pool.end().catch(() => undefined); throw e; }
     return { kind: "postgresql", pool };
   }
   const sp = normSqlitePath(cfg), Database = await loadSqliteDriver();
@@ -268,7 +270,7 @@ export function startDatabaseSwitch(target: DatabaseConfig) {
   assertSwitchAllowed(target);
   const startedAt = Date.now();
   const job: DatabaseSwitchJob = { id: crypto.randomUUID(), status: "pending", progress: 0, step: "等待数据库切换开始", sourceType: readDatabaseConfig()?.type ?? null, targetType: target.type, startedAt, updatedAt: startedAt };
-  jobs.set(job.id, job); activeJobId = job.id;
+  setBoundedMapValue(jobs, job.id, job, MAX_SWITCH_JOBS); activeJobId = job.id;
 
   void withDatabaseMaintenanceBudget(async () => {
     let handle: TargetHandle | null = null;
@@ -301,6 +303,7 @@ export function startDatabaseSwitch(target: DatabaseConfig) {
               setStage(job, "transfer", { progress: 45 + Math.floor((processed / Math.max(1, totalRows)) * 46), detail: `正在写入 ${t}（本表 ${i + 1}/${rows.length}，总计 ${processed}/${totalRows} 行）`, currentTable: t, processedRows: processed, totalRows, processedTables: doneTables, totalTables: popTables.length });
             }
           }
+          if (snap.tables) snap.tables[t] = [];
           doneTables += 1;
           setStage(job, "transfer", { processedTables: doneTables, detail: `已完成 ${t}（${doneTables}/${popTables.length} 张表，总计 ${processed}/${totalRows} 行）` });
         }
@@ -328,13 +331,24 @@ export function startDatabaseSwitch(target: DatabaseConfig) {
 
       setStage(job, "switch", { progress: 97 });
       const restartRequired = getSchemaDialect() !== target.type;
+      const prevConfig = readDatabaseConfig();
       writeDatabaseConfig(target);
       if (restartRequired) {
         if (!restartScheduled) {
           restartScheduled = true;
           setTimeout(() => { console.info("[DatabaseSwitch] requesting graceful shutdown"); setTimeout(() => process.exit(0), 5000).unref?.(); try { process.kill(process.pid, "SIGTERM"); } catch { process.exit(0); } }, 1500).unref?.();
         }
-      } else { await reconnectDatabase(); await ensureDatabaseSchema(); }
+      } else {
+        try {
+          await reconnectDatabase();
+          await ensureDatabaseSchema();
+        } catch (switchErr) {
+          if (prevConfig) {
+            try { writeDatabaseConfig(prevConfig); await reconnectDatabase(); } catch {}
+          }
+          throw switchErr;
+        }
+      }
       setJob(job, { status: "success", progress: 100, step: restartRequired ? "迁移完成，正在重启面板" : "迁移完成，已切换数据库", detail: restartRequired ? "目标数据库已就绪，面板进程正在重启" : "目标数据库已就绪并已启用新连接", message: restartRequired ? "目标数据库已迁移完成，面板将自动重启以加载新的数据库类型。" : "目标数据库已迁移完成，面板已切换到新的数据库连接。", restartRequired, summary: result.summary, inserted: result.inserted, finishedAt: Date.now() });
     } catch (err) {
       const failedStep = job.step, f = err instanceof SwitchValidationError ? err.failure : describeDatabaseSwitchFailure(err, target);

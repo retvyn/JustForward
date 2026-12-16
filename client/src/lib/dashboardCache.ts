@@ -42,13 +42,14 @@ export function readDashboardSnapshot(scope: string, now = Date.now()): Entry[] 
 }
 
 export function installDashboardCache(client: QueryClient, panel: () => string) {
-  let scope = "", timer: ReturnType<typeof setTimeout> | undefined, restoring = false;
+  let scope = "", timer: ReturnType<typeof setTimeout> | undefined, restoring = false, disposed = false;
   const clear = () => {
-    clearTimeout(timer); scope = "";
+    if (timer !== undefined) { clearTimeout(timer); timer = undefined; }
+    scope = "";
     try { const st = storage(); if (!st) return; for (let i = st.length - 1; i >= 0; i--) { const k = st.key(i); if (k?.startsWith(PREFIX) || k?.startsWith("justforward.stat.")) st.removeItem(k); } } catch {}
   };
   const unsubscribe = client.getQueryCache().subscribe((ev) => {
-    if (ev.type !== "updated" || ev.action.type !== "success") return;
+    if (disposed || ev.type !== "updated" || ev.action.type !== "success") return;
     if (queryPath(ev.query.queryKey) === "auth.me") {
       if (ev.action.manual) return;
       const next = dashboardCacheScope(panel(), ev.query.state.data as Parameters<typeof dashboardCacheScope>[1]);
@@ -63,8 +64,10 @@ export function installDashboardCache(client: QueryClient, panel: () => string) 
       restoring = false; return;
     }
     if (!scope || restoring || !eligible(ev.query.queryKey) || ev.action.manual) return;
-    clearTimeout(timer);
+    if (timer !== undefined) clearTimeout(timer);
     timer = setTimeout(() => {
+      timer = undefined;
+      if (disposed || !scope) return;
       try {
         const entries = client.getQueryCache().getAll().filter((q) => eligible(q.queryKey) && q.state.data !== undefined).map((q) => ({ key: q.queryKey, data: q.state.data, at: q.state.dataUpdatedAt }));
         const raw = superjson.stringify({ version: 1, scope, entries });
@@ -72,5 +75,5 @@ export function installDashboardCache(client: QueryClient, panel: () => string) 
       } catch {}
     }, 250);
   });
-  return { clear, dispose() { clearTimeout(timer); unsubscribe(); } };
+  return { clear, dispose() { disposed = true; if (timer !== undefined) { clearTimeout(timer); timer = undefined; } unsubscribe(); } };
 }

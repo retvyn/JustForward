@@ -2,12 +2,26 @@ import { t as translateText } from "@/i18n";
 import { formatBytes } from "@/lib/formatBytes";
 export { formatBytes };
 
-const AGENT_UPGRADE_TIMEOUT_MS = 10 * 60 * 1000, HOST_METRICS_CACHE_PREFIX = "justforward.hosts.metrics.";
+const AGENT_UPGRADE_TIMEOUT_MS = 10 * 60 * 1000, HOST_METRICS_CACHE_PREFIX = "justforward.hosts.metrics.", HOST_METRICS_CACHE_SIG_MAX = 512;
+const HOST_METRICS_CACHE_SIGNATURES = new Map<string, string>();
 const readJsonCache = <T,>(key: string, fb: T): T => { if (typeof window === "undefined") return fb; try { const r = window.localStorage.getItem(key); return r ? JSON.parse(r) as T : fb; } catch { return fb; } };
 const writeJsonCache = (key: string, v: unknown) => { if (typeof window !== "undefined") try { window.localStorage.setItem(key, JSON.stringify(v)); } catch {} };
+const hostMetricsCacheSignature = (metrics: any[]) => metrics.map((m) => (
+  m && typeof m === "object"
+    ? `${m.recordedAt ?? ""}|${m.networkRecordedAt ?? ""}|${m.cpuUsage ?? ""}|${m.memoryUsage ?? ""}|${m.memoryUsed ?? ""}|${m.networkIn ?? ""}|${m.networkOut ?? ""}|${m.networkSpeedIn ?? ""}|${m.networkSpeedOut ?? ""}|${m.uptime ?? ""}`
+    : String(m ?? "")
+)).join(";");
 
-export const readCachedHostMetrics = (hostId: number | string) => { const m = readJsonCache<any[]>(`${HOST_METRICS_CACHE_PREFIX}${hostId}`, []); return Array.isArray(m) ? m : []; };
-export const writeCachedHostMetrics = (hostId: number | string, metrics: any[]) => writeJsonCache(`${HOST_METRICS_CACHE_PREFIX}${hostId}`, metrics.slice(0, 2));
+export const readCachedHostMetrics = (hostId: number | string) => { const m = readJsonCache<any[]>(`${HOST_METRICS_CACHE_PREFIX}${hostId}`, []); return Array.isArray(m) ? m.filter((x) => x && typeof x === "object" && !Array.isArray(x)) : []; };
+export const writeCachedHostMetrics = (hostId: number | string, metrics: any[]) => {
+  if (typeof window === "undefined") return;
+  const key = `${HOST_METRICS_CACHE_PREFIX}${hostId}`, top = metrics.slice(0, 2), sig = hostMetricsCacheSignature(top);
+  if (HOST_METRICS_CACHE_SIGNATURES.get(key) === sig) return;
+  if (HOST_METRICS_CACHE_SIGNATURES.size >= HOST_METRICS_CACHE_SIG_MAX) HOST_METRICS_CACHE_SIGNATURES.clear();
+  HOST_METRICS_CACHE_SIGNATURES.set(key, sig);
+  writeJsonCache(key, top);
+};
+export const resetHostMetricsCacheDedupForTests = () => { HOST_METRICS_CACHE_SIGNATURES.clear(); };
 export const metricUsageIndicatorClass = (isOnline: boolean) => (isOnline ? "bg-kumo-brand" : "bg-kumo-interact");
 export const formatNetworkSpeed = (v: number | null) => v === null ? "--/s" : `${formatBytes(v).replace(" ", "\u00a0")}/s`;
 export const metricBytesOrNull = (v: unknown) => { const n = v == null ? Number.NaN : Number(v); return Number.isFinite(n) ? Math.max(0, n) : null; };

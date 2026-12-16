@@ -1,6 +1,7 @@
 import { createHash, randomInt } from "node:crypto";
 import { nanoid } from "nanoid";
 import { setBoundedMapValue } from "./boundedCache";
+import { registerDatabaseCloseHook } from "./dbRuntime";
 import { normalizeClientIp } from "./trustProxy";
 import type { AuthCaptchaRuntimeConfig } from "./authCaptchaConfig";
 import { LOCAL_CAPTCHA_KINDS, type AuthCaptchaProvider, type LocalCaptchaKind } from "../shared/authCaptcha";
@@ -32,6 +33,7 @@ export class CaptchaRefreshRateLimitError extends Error {
 
 const hashToken = (t: string) => createHash("sha256").update(t).digest("hex");
 const angularDelta = (a: number, b: number) => Math.abs((((a - b) % 360) + 540) % 360 - 180);
+const boundUsernameKey = (u: string) => { const s = String(u || "").trim().toLowerCase(); return s.length > 128 ? `sha256:${hashToken(s)}` : s; };
 
 export class AuthCaptchaService {
   private readonly challenges = new Map<string, StoredChallenge>();
@@ -42,6 +44,8 @@ export class AuthCaptchaService {
   private readonly refreshWinMs: number; private readonly refreshMax: number; private readonly maxChallenges: number;
   private readonly maxRateKeys: number; private readonly replayTtlMs: number; private readonly maxReplayKeys: number;
   private readonly fetcher: TurnstileFetcher;
+  private lastReplayPruneAt = 0;
+  private pruneTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(opts: { challengeTtlMs?: number; requirementTtlMs?: number; failureThreshold?: number; refreshWindowMs?: number; refreshMaxPerWindow?: number; maxChallenges?: number; maxRateLimitKeys?: number; turnstileReplayTtlMs?: number; maxTurnstileReplayKeys?: number; turnstileFetcher?: TurnstileFetcher } = {}) {
     this.ttlMs = opts.challengeTtlMs ?? CAPTCHA_CHALLENGE_TTL_MS;
@@ -56,7 +60,14 @@ export class AuthCaptchaService {
     this.fetcher = opts.turnstileFetcher ?? ((u, i) => fetch(u, i));
   }
 
-  private loginKey = (ip: string, u: string) => `${normalizeClientIp(ip)}:${String(u || "").trim().toLowerCase()}`;
+  private loginKey = (ip: string, u: string) => `${normalizeClientIp(ip)}:${boundUsernameKey(u)}`;
+  private stopPruneTimer() { if (this.pruneTimer) { clearInterval(this.pruneTimer); this.pruneTimer = null; } }
+  private ensurePruneTimer() {
+    if (this.pruneTimer) return;
+    this.pruneTimer = setInterval(() => this.pruneExpired(), 300_000);
+    this.pruneTimer.unref?.();
+  }
+  private isEmpty() { return this.challenges.size === 0 && this.turnstileReplay.size === 0 && this.loginFailures.size === 0 && this.refreshTimes.size === 0; }
   pickRandomLocalKind = (): LocalCaptchaKind => LOCAL_CAPTCHA_KINDS[randomInt(LOCAL_CAPTCHA_KINDS.length)];
 
   createLocalChallenge(provider: AuthCaptchaProvider, ip: string, purpose: CaptchaPurpose, requestedType?: LocalCaptchaKind, now = Date.now()) {
@@ -65,9 +76,11 @@ export class AuthCaptchaService {
     const active = (this.refreshTimes.get(key) || []).filter((ts) => ts > cutoff);
     if (active.length >= this.refreshMax) {
       setBoundedMapValue(this.refreshTimes, key, active, this.maxRateKeys);
+      this.ensurePruneTimer();
       throw new CaptchaRefreshRateLimitError(Math.max(1, Math.ceil((active[0] + this.refreshWinMs - now) / 1000)));
     }
     active.push(now); setBoundedMapValue(this.refreshTimes, key, active, this.maxRateKeys);
+    this.ensurePruneTimer();
     if (this.challenges.size >= this.maxChallenges) {
       for (const [id, c] of this.challenges) if (c.expiresAt <= now) this.challenges.delete(id);
       while (this.challenges.size >= this.maxChallenges) { const k = this.challenges.keys().next().value; if (!k) break; this.challenges.delete(k); }
@@ -99,10 +112,14 @@ export class AuthCaptchaService {
   async verifyTurnstileToken(secretKey: string, token: string, now = Date.now()): Promise<boolean> {
     const sec = String(secretKey || "").trim(), tok = String(token || "").trim();
     if (!sec || !tok || tok.length > 2048) return false;
-    for (const [h, exp] of this.turnstileReplay) if (exp <= now) this.turnstileReplay.delete(h);
+    if (this.turnstileReplay.size > 0 && (now - this.lastReplayPruneAt >= 10_000 || now < this.lastReplayPruneAt || this.turnstileReplay.size >= this.maxReplayKeys)) {
+      this.lastReplayPruneAt = now;
+      for (const [h, exp] of this.turnstileReplay) if (exp <= now) this.turnstileReplay.delete(h);
+    }
     const dig = hashToken(tok);
     if ((this.turnstileReplay.get(dig) || 0) > now) return false;
     setBoundedMapValue(this.turnstileReplay, dig, now + this.replayTtlMs, this.maxReplayKeys);
+    this.ensurePruneTimer();
     try {
       const res = await this.fetcher(TURNSTILE_SITEVERIFY_URL, { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ secret: sec, response: tok }).toString(), signal: AbortSignal.timeout(TURNSTILE_VERIFY_TIMEOUT_MS) });
       return res.ok && ((await res.json()) as { success?: unknown } | null)?.success === true;
@@ -120,8 +137,8 @@ export class AuthCaptchaService {
 
   recordLoginFailure(ip: string, username: string, now = Date.now()) {
     const k = this.loginKey(ip, username), e = this.loginFailures.get(k);
-    if (!e || now - e.lastFailureAt >= this.reqTtlMs) { setBoundedMapValue(this.loginFailures, k, { count: 1, lastFailureAt: now }, this.maxRateKeys); return; }
-    e.count += 1; e.lastFailureAt = now; setBoundedMapValue(this.loginFailures, k, e, this.maxRateKeys);
+    if (!e || now - e.lastFailureAt >= this.reqTtlMs) { setBoundedMapValue(this.loginFailures, k, { count: 1, lastFailureAt: now }, this.maxRateKeys); this.ensurePruneTimer(); return; }
+    e.count += 1; e.lastFailureAt = now; setBoundedMapValue(this.loginFailures, k, e, this.maxRateKeys); this.ensurePruneTimer();
   }
   requiresLoginCaptcha(ip: string, username: string, now = Date.now()) {
     if (this.failThresh <= 0) return true;
@@ -138,11 +155,18 @@ export class AuthCaptchaService {
     for (const [k, e] of this.loginFailures) if (now - e.lastFailureAt >= this.reqTtlMs) this.loginFailures.delete(k);
     const cutoff = now - this.refreshWinMs;
     for (const [k, ts] of this.refreshTimes) { const a = ts.filter((t) => t > cutoff); if (a.length) this.refreshTimes.set(k, a); else this.refreshTimes.delete(k); }
+    if (this.isEmpty()) this.stopPruneTimer();
+  }
+  clear() {
+    this.challenges.clear(); this.loginFailures.clear(); this.refreshTimes.clear(); this.turnstileReplay.clear();
+    this.lastReplayPruneAt = 0;
+    this.stopPruneTimer();
   }
   peekChallengeForTest = (id: string) => this.challenges.get(id);
   stateSizesForTest = () => ({ challenges: this.challenges.size, loginFailures: this.loginFailures.size, refreshTimestamps: this.refreshTimes.size, turnstileReplayCache: this.turnstileReplay.size });
-  clearForTest() { this.challenges.clear(); this.loginFailures.clear(); this.refreshTimes.clear(); this.turnstileReplay.clear(); }
+  hasActivePruneTimerForTest = () => this.pruneTimer !== null;
+  clearForTest() { this.clear(); }
 }
 
 export const authCaptcha = new AuthCaptchaService();
-setInterval(() => authCaptcha.pruneExpired(), 300_000).unref?.();
+registerDatabaseCloseHook(() => authCaptcha.clear());

@@ -25,6 +25,7 @@ import { Table, TableBody, TableCell, TableRow } from "@/components/ui/table";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useAutoFitTableColumns } from "@/hooks/useAutoFitTableColumns";
 import { useLocalTableLayout } from "@/hooks/useLocalTableLayout";
+import { usePageVisible } from "@/hooks/usePageVisible";
 import { useUrlTab } from "@/hooks/useUrlTab";
 import { toast } from "@/lib/localizedToast";
 import { operationalBadgeClass, resolveTunnelOperationalStatus } from "@/lib/operationalStatus";
@@ -164,9 +165,10 @@ function TunnelsContent() {
   const defaultProto = useMemo<TunnelProtocol>(() => TUNNEL_PROTOCOLS.find((p) => isForwardProtocolEnabled(protoSettings, p)) ?? "tls", [protoSettings]);
   const { data: hosts = [] } = trpc.hosts.options.useQuery(undefined, { enabled: isAdmin, staleTime: 25_000 });
   const hostById = useMemo(() => buildIdMap(hosts as any[]), [hosts]);
-  const refreshMs = visiblePollingInterval("slow", true);
-  const sectionCounts = trpc.tunnels.sectionCounts.useQuery({ search: searchQuery }, { refetchInterval: adaptivePollingInterval(refreshMs), staleTime: 20_000 });
-  const pageQ = trpc.tunnels.listPage.useQuery({ search: searchQuery, page: pageReq.page, pageSize: PAGE_SIZE }, { enabled: activeSection === "tunnels", refetchInterval: adaptivePollingInterval(refreshMs), refetchOnWindowFocus: true, staleTime: 20_000, placeholderData: (p) => p });
+  const pageVisible = usePageVisible();
+  const refreshMs = visiblePollingInterval("slow", pageVisible);
+  const sectionCounts = trpc.tunnels.sectionCounts.useQuery({ search: searchQuery }, { refetchInterval: adaptivePollingInterval(refreshMs), refetchIntervalInBackground: false, staleTime: 20_000 });
+  const pageQ = trpc.tunnels.listPage.useQuery({ search: searchQuery, page: pageReq.page, pageSize: PAGE_SIZE }, { enabled: activeSection === "tunnels", refetchInterval: adaptivePollingInterval(refreshMs), refetchIntervalInBackground: false, refetchOnWindowFocus: true, staleTime: 20_000, placeholderData: (p) => p });
 
   const [showDialog, setShowDialog] = useState(false), [editingId, setEditingId] = useState<number | null>(null), [netTouched, setNetTouched] = useState(false);
   const [form, setForm] = useState<TunnelForm>(() => defaultForm(defaultProto));
@@ -194,11 +196,11 @@ function TunnelsContent() {
     onError: (e) => toast.error(e.message || translateText("删除隧道失败")),
   });
 
-  const [testingId, setTestingId] = useState<number | null>(null), testRunRef = useRef(0);
-  useEffect(() => () => { testRunRef.current += 1; }, []);
+  const [testingId, setTestingId] = useState<number | null>(null), testRunRef = useRef(0), pollTimerRef = useRef<number | null>(null);
+  useEffect(() => () => { testRunRef.current += 1; if (pollTimerRef.current !== null) { window.clearTimeout(pollTimerRef.current); pollTimerRef.current = null; } }, []);
   const pollTest = async (tid: number, runId: number) => {
     for (let i = 0; i < 35; i++) {
-      await new Promise((r) => window.setTimeout(r, 400));
+      await new Promise<void>((r) => { pollTimerRef.current = window.setTimeout(() => { pollTimerRef.current = null; r(); }, 400); });
       if (testRunRef.current !== runId) return;
       try {
         const row: any = await utils.tunnels.getById.fetch({ id: tid }, { staleTime: 0 });

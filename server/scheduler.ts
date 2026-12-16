@@ -119,17 +119,64 @@ async function runTcpingCleanup() {
   ], { shouldContinue: () => databaseHealth.snapshot().state !== "unavailable" });
 }
 
+let activeStopScheduler: (() => void) | null = null;
+export const isSchedulerRunning = () => activeStopScheduler !== null;
+export function stopScheduler() { activeStopScheduler?.(); }
+
+const MAX_MIDNIGHT_DELAY_MS = 86_460_000;
+
+export function computeNextMidnightDelayMs(nowMs = Date.now()) {
+  const safeNow = Number.isFinite(nowMs) ? nowMs : Date.now();
+  const target = billingStartOfCalendarDay(safeNow).getTime() + 86_401_000;
+  return Math.min(MAX_MIDNIGHT_DELAY_MS, Math.max(1_000, target - safeNow));
+}
+
 export function startScheduler() {
+  if (activeStopScheduler) return activeStopScheduler;
+  let stopped = false;
+  const timeouts = new Set<ReturnType<typeof setTimeout>>();
+  const intervals = new Set<ReturnType<typeof setInterval>>();
+  const cleanups: Array<() => void> = [];
+
+  const trackTimeout = (cb: () => void, ms: number) => {
+    const h = setTimeout(() => { timeouts.delete(h); if (!stopped) cb(); }, Math.min(2_147_483_647, Math.max(1, Math.floor(ms))));
+    h.unref?.();
+    timeouts.add(h);
+    return h;
+  };
+  const trackInterval = (cb: () => void, ms: number) => {
+    const h = setInterval(() => { if (!stopped) cb(); }, Math.min(2_147_483_647, Math.max(10, Math.floor(ms))));
+    h.unref?.();
+    intervals.add(h);
+    return h;
+  };
+
   const sched = (name: string, task: () => Promise<unknown>, opts: Parameters<typeof createScheduledTask>[2] = {}) =>
-    createScheduledTask(name, async () => { await task(); }, { ...opts, shouldRun: () => databaseHealth.snapshot().state !== "unavailable" });
+    createScheduledTask(name, async () => { if (!stopped) await task(); }, { ...opts, shouldRun: () => !stopped && databaseHealth.snapshot().state !== "unavailable" });
   const monthlyReset = sched("monthly traffic reset", runMonthlyTrafficReset);
   const selfTestSweep = sched("self-test timeout sweep", runSelfTestTimeoutSweep);
-  const repeatAfter = (task: () => Promise<boolean>, intervalMs: number, delayMs: number) => { setTimeout(() => { void task(); setInterval(() => { void task(); }, intervalMs).unref?.(); }, delayMs).unref?.(); };
-  const runAtMidnight = (task: () => Promise<boolean>) => { const next = () => { const now = Date.now(), target = billingStartOfCalendarDay(now).getTime() + 86_401_000; setTimeout(async () => { await task(); next(); }, Math.max(1_000, target - now)).unref?.(); }; next(); };
+  const repeatAfter = (task: () => Promise<boolean>, intervalMs: number, delayMs: number) => {
+    trackTimeout(() => {
+      void task();
+      if (!stopped) trackInterval(() => { void task(); }, intervalMs);
+    }, delayMs);
+  };
+  const runAtMidnight = (task: () => Promise<boolean>) => {
+    const next = () => {
+      if (stopped) return;
+      const delay = computeNextMidnightDelayMs();
+      trackTimeout(() => {
+        void (async () => {
+          try { if (!stopped) await task(); } finally { if (!stopped) next(); }
+        })();
+      }, delay);
+    };
+    next();
+  };
 
   repeatAfter(sched("rule quota and expiration", reconcileRuleLimits), 30_000, 7_000);
-  startSelfTestSweepTimer(async () => { await selfTestSweep(); });
-  void (async () => { try { await recoverAllProbeBatches(); if (await db.hasActiveForwardTests()) selfTestSweepActivity.markActive(); } catch (e) { console.error("[Scheduler] Self-test recovery check error:", e); selfTestSweepActivity.markActive(); } })();
+  cleanups.push(startSelfTestSweepTimer(async () => { await selfTestSweep(); }));
+  void (async () => { try { if (stopped) return; await recoverAllProbeBatches(); if (!stopped && await db.hasActiveForwardTests()) selfTestSweepActivity.markActive(); } catch (e) { if (!stopped) { console.error("[Scheduler] Self-test recovery check error:", e); selfTestSweepActivity.markActive(); } } })();
   repeatAfter(sched("account expiration", runExpirationCheck), 3_600_000, 16_000);
   repeatAfter(monthlyReset, 3_600_000, 20_000);
   runAtMidnight(monthlyReset);
@@ -137,4 +184,18 @@ export function startScheduler() {
   repeatAfter(sched("stale agent upgrade cleanup", () => db.clearStaleHostAgentUpgradeRequests(AGENT_UPGRADE_REQUEST_TTL_MS)), 60_000, 35_000);
   repeatAfter(sched("history cleanup", runTcpingCleanup, { slowTaskMs: 15_000 }), 300_000, 120_000);
   console.log("[Scheduler] Scheduled tasks started with overlap guards and staggered startup");
+
+  const stop = () => {
+    if (stopped) return;
+    stopped = true;
+    for (const h of timeouts) clearTimeout(h);
+    timeouts.clear();
+    for (const h of intervals) clearInterval(h);
+    intervals.clear();
+    for (const fn of cleanups) try { fn(); } catch {}
+    cleanups.length = 0;
+    if (activeStopScheduler === stop) activeStopScheduler = null;
+  };
+  activeStopScheduler = stop;
+  return stop;
 }

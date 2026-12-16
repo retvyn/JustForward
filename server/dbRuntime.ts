@@ -374,7 +374,7 @@ var databaseCloseHooks: Set<() => void> | undefined;
 export function registerDatabaseCloseHook(hook: () => void) { (databaseCloseHooks ??= new Set()).add(hook); }
 
 export async function closeDatabase() {
-  dashboardSummaries.clear(); operationsSummaries.clear(); displayQueries.invalidate();
+  dashboardSummaries.clear(); operationsSummaries.clear(); displayQueries.invalidate(); displayQueries.clearQueue();
   invalidateAgentAuthTokenCandidates(); clearAllHostOccupiedPorts(); clearRuleLatencyQueryCaches();
   latencyHistoryQueryCache.clear(); agentStatusOrderGuard.clear(); agentHeartbeatGate.clear();
   agentStableHeartbeatPlanCache.invalidate(); agentTcpingReportGate.clear();

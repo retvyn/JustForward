@@ -18,6 +18,15 @@ import { buildUserRuleLimitBadges } from "@/lib/userRuleLimits";
 import { resolveForwardRuleVisualStatus } from "@/lib/forwardRuleStatus";
 import { resolvePortForwardOperationalStatus, resolveTunnelOperationalStatus } from "@/lib/operationalStatus";
 import { dashboardCacheScope, installDashboardCache, readDashboardSnapshot } from "@/lib/dashboardCache";
+import { readCachedHostMetrics } from "@/components/hosts/hostDisplay";
+import { clearRuleStatusSnapshots, readRuleStatusSnapshots, RULE_STATUS_CACHE_STORAGE_PREFIX } from "@/lib/ruleStatusCache";
+import { readSidebarPresentation } from "@/lib/sidebarPresentation";
+import { buildStableRuleProbeMap, clearRuleProbeCache, resetRuleProbeCache, updateRuleProbeCache } from "@/lib/ruleProbeCache";
+import { getTunnelCardRouteSummary, tunnelEndpointName, tunnelHopHostName } from "@/lib/tunnelDisplay";
+import { configureRuleTasks, registerRuleTask, ruleTaskTracker } from "@/lib/ruleTaskTracker";
+import { createSidebarScrollMemory } from "@/lib/sidebarScroll";
+import { initializeLanguage } from "@/i18n";
+import { usePageVisible } from "@/hooks/usePageVisible";
 import { AUTH_SESSION_CHECK_INTERVAL_MS, pickLoginNotice, retryAuthCheck, SESSION_EXPIRED_NOTICE } from "@/lib/queryPolicy";
 import { ACCOUNT_DISABLED_ERR_MSG, SESSION_REPLACED_ERR_MSG, UNAUTHED_ERR_MSG } from "@shared/const";
 import { resolveClientRoute } from "@shared/clientRoutes";
@@ -288,6 +297,36 @@ test("reduced-motion policy and Dialog / ConfirmDialog Escape dismissal safety",
   assert.equal(resolved, false);
   await act(async () => { r2.unmount(); });
   c2.remove();
+
+  // Unmounting a never-opened Dialog must NOT pollute dialogMotionLockUntil or leak a window.setTimeout.
+  delete win.document.body.dataset.dialogMotionLock;
+  delete win.document.body.dataset.dialogMotionLockUntil;
+  delete win.document.body.dataset.dialogScrollLock;
+  const origSetTimeout = win.setTimeout;
+  let spawnedTimers = 0;
+  (win as any).setTimeout = ((...args: Parameters<typeof setTimeout>) => {
+    spawnedTimers += 1;
+    return origSetTimeout.apply(win, args);
+  }) as typeof win.setTimeout;
+  try {
+    const c3 = win.document.createElement("div");
+    win.document.body.appendChild(c3);
+    const r3 = createRoot(c3 as unknown as Element);
+    await act(async () => {
+      r3.render(
+        <KumoPortalProvider container={overlay}>
+          <Dialog open={false}><DialogContent><DialogTitle>Closed</DialogTitle></DialogContent></Dialog>
+        </KumoPortalProvider>,
+      );
+    });
+    spawnedTimers = 0;
+    await act(async () => { r3.unmount(); });
+    c3.remove();
+    assert.equal(spawnedTimers, 0, "unmounting a closed Dialog must not spawn orphan motion unlock timers");
+    assert.equal(win.document.body.dataset.dialogMotionLockUntil, undefined, "unmounting a closed Dialog must not set dialogMotionLockUntil");
+  } finally {
+    win.setTimeout = origSetTimeout;
+  }
 }, true));
 
 test("auth session polling policy, login notice precedence, and trailing-slash route resolution", () => {
@@ -310,4 +349,227 @@ test("auth session polling policy, login notice precedence, and trailing-slash r
   assert.equal(resolveClientRoute("/rules/?tab=local")?.page, "Rules");
   assert.equal(resolveClientRoute("/")?.page, "Home");
   assert.equal(resolveClientRoute("/nonexistent"), undefined);
+});
+
+test("corrupt, primitive, oversized, and SecurityError storage states fail safely without throwing", () => withDom(async (win) => {
+  // Corrupt host metrics arrays filter out null/primitive/nested-array entries cleanly.
+  win.localStorage.setItem("justforward.hosts.metrics.42", JSON.stringify([null, 123, "bad", [1, 2], { cpuUsage: 37 }]));
+  assert.deepEqual(readCachedHostMetrics(42), [{ cpuUsage: 37 }]);
+  win.localStorage.setItem("justforward.hosts.metrics.43", "{broken");
+  assert.deepEqual(readCachedHostMetrics(43), []);
+  win.localStorage.setItem("justforward.hosts.metrics.44", "null");
+  assert.deepEqual(readCachedHostMetrics(44), []);
+
+  // Corrupt/primitive/oversized ruleStatusCache storage entries are safely ignored.
+  clearRuleStatusSnapshots("u-prim");
+  win.localStorage.setItem(`${RULE_STATUS_CACHE_STORAGE_PREFIX}zh-CN.u-prim`, "12345");
+  assert.equal(readRuleStatusSnapshots("u-prim").size, 0);
+  clearRuleStatusSnapshots("u-arr");
+  win.localStorage.setItem(`${RULE_STATUS_CACHE_STORAGE_PREFIX}zh-CN.u-arr`, JSON.stringify(["bad"]));
+  assert.equal(readRuleStatusSnapshots("u-arr").size, 0);
+  clearRuleStatusSnapshots("u-huge");
+  win.localStorage.setItem(`${RULE_STATUS_CACHE_STORAGE_PREFIX}zh-CN.u-huge`, `{"entries":{"1":{"state":"running","title":"${"x".repeat(520_000)}","updatedAt":1700000000000}}}`);
+  assert.equal(readRuleStatusSnapshots("u-huge").size, 0);
+  clearRuleStatusSnapshots("u-prim");
+  clearRuleStatusSnapshots("u-arr");
+  clearRuleStatusSnapshots("u-huge");
+
+  // Corrupt sidebar presentation JSON fails closed to [].
+  win.sessionStorage.setItem("justforward.sidebar.presentation.v1:https://panel.example.com", "null");
+  assert.deepEqual(readSidebarPresentation("1:admin", "https://panel.example.com"), []);
+  win.sessionStorage.setItem("justforward.sidebar.presentation.v1:https://panel.example.com", "{bad");
+  assert.deepEqual(readSidebarPresentation("1:admin", "https://panel.example.com"), []);
+}));
+
+test("Wave 6 client bounds and worst-case null/NaN resilience (ruleProbeCache, tunnelDisplay, ruleTaskTracker, sidebarScroll)", () => withDom(() => {
+  // 1. ruleProbeCache bounds users (<=8) and rules per user, and resets cleanly.
+  resetRuleProbeCache();
+  const now = Date.now();
+  try {
+    for (let u = 1; u <= 12; u += 1) {
+      updateRuleProbeCache(u, new Map([[u * 10, { latestLatencyMs: 25, latestLatencyAt: now }]]));
+    }
+    // User 1 should have been evicted once >8 users populated the cache, while user 12 remains cached.
+    assert.equal(buildStableRuleProbeMap(1, [10], new Map(), now).size, 0, "oldest user must be evicted past MAX_USERS");
+    assert.equal(buildStableRuleProbeMap(12, [120], new Map(), now).get(120)?.latestLatencyMs, 25);
+
+    clearRuleProbeCache(12, [120]);
+    assert.equal(buildStableRuleProbeMap(12, [120], new Map(), now).size, 0);
+  } finally {
+    resetRuleProbeCache();
+  }
+
+  // 2. tunnelDisplay handles null/undefined/NaN tunnel & host records safely without throwing or rendering NaN.
+  assert.equal(tunnelEndpointName(null, "entry", [null, undefined]), "-");
+  assert.equal(tunnelEndpointName({ entryHostId: undefined, exitHostId: null }, "entry", [null]), "-");
+  assert.equal(tunnelEndpointName({ entryHostId: Number.NaN }, "entry", undefined), "-");
+  assert.equal(tunnelHopHostName({ hopHosts: [null] }, Number.NaN, [null]), "-");
+  assert.equal(tunnelHopHostName(undefined, 0, undefined), "-");
+  assert.equal(getTunnelCardRouteSummary({ entryHostId: null, exitHostId: undefined }, [null]), "- → -");
+
+  // 3. ruleTaskTracker keeps exactly 20 pending tasks without JS slice(-0) duplication when >= 20 active tasks exist.
+  configureRuleTasks(777);
+  for (let i = 1; i <= 22; i += 1) {
+    registerRuleTask(777, "inst-1", {
+      id: `00000000-0000-4000-8000-${String(i).padStart(12, "0")}`,
+      title: `Task ${i}`,
+      state: i <= 20 ? "running" : "completed",
+      total: 1, completed: i <= 20 ? 0 : 1, succeeded: i <= 20 ? 0 : 1, failed: 0, skipped: 0, cancelled: 0,
+      createdAt: now, updatedAt: now, finishedAt: i <= 20 ? null : now,
+    } as any);
+  }
+  const snap = ruleTaskTracker.snapshot();
+  assert.equal(snap.length, 20);
+  assert.equal(snap.every((r) => !r.task.finishedAt), true, "20 active pending tasks must not retain finished tasks via slice(-0)");
+
+  // 4. sidebarScroll bounds remembered keys to 64 entries.
+  const remember = createSidebarScrollMemory();
+  for (let i = 1; i <= 70; i += 1) {
+    const el = { scrollTop: i * 10 };
+    const ctrl = remember(el, `k-${i}`);
+    ctrl.interrupt();
+  }
+  const oldestEl = { scrollTop: 999 };
+  remember(oldestEl, "k-1").restore();
+  assert.equal(oldestEl.scrollTop, 0, "oldest scroll offset beyond 64-entry cap must be evicted");
+  const newestEl = { scrollTop: 0 };
+  remember(newestEl, "k-70").restore();
+  assert.equal(newestEl.scrollTop, 700, "most recent scroll offset must be preserved");
+}));
+
+test("Wave 7 client i18n inline locale hint tolerates null and corrupt JSON safely", () => withDom(async (win) => {
+  const script = win.document.createElement("script");
+  script.id = "justforward-locale";
+  script.type = "application/json";
+  script.textContent = "null";
+  win.document.head.appendChild(script);
+  await initializeLanguage("");
+
+  script.textContent = "{corrupt-json";
+  await initializeLanguage("");
+  script.remove();
+}));
+
+test("Wave 9 client usePageVisible cleans up visibilitychange listeners and responds to hidden/visible transitions", () => withDom(async (win) => {
+  let added = 0, removed = 0;
+  const origAdd = win.document.addEventListener.bind(win.document) as (...args: any[]) => void;
+  const origRem = win.document.removeEventListener.bind(win.document) as (...args: any[]) => void;
+  (win.document as any).addEventListener = (type: string, fn: any, opts?: any) => { if (type === "visibilitychange") added += 1; return origAdd(type, fn, opts); };
+  (win.document as any).removeEventListener = (type: string, fn: any, opts?: any) => { if (type === "visibilitychange") removed += 1; return origRem(type, fn, opts); };
+
+  let currentVisible = false;
+  function Probe() {
+    currentVisible = usePageVisible();
+    return <span>{currentVisible ? "vis" : "hid"}</span>;
+  }
+
+  const host = win.document.createElement("div");
+  win.document.body.appendChild(host);
+  const root = createRoot(host as unknown as Element);
+  try {
+    await act(async () => { root.render(<Probe />); });
+    assert.equal(currentVisible, true);
+    assert.ok(added >= 1, "usePageVisible must subscribe to visibilitychange");
+
+    Object.defineProperty(win.document, "visibilityState", { configurable: true, value: "hidden" });
+    await act(async () => { win.document.dispatchEvent(new win.Event("visibilitychange")); });
+    assert.equal(currentVisible, false, "usePageVisible must pause when tab becomes hidden");
+
+    Object.defineProperty(win.document, "visibilityState", { configurable: true, value: "visible" });
+    await act(async () => { win.document.dispatchEvent(new win.Event("visibilitychange")); });
+    assert.equal(currentVisible, true, "usePageVisible must resume when tab returns visible");
+
+    await act(async () => { root.unmount(); });
+    assert.equal(removed, added, "usePageVisible must remove every visibilitychange listener on unmount");
+  } finally {
+    host.remove();
+  }
+}));
+
+test("Wave 10 client useLatencyHistoryDays pauses 30s interval while hidden and cleans up on unmount", () => withDom(async (win) => {
+  const { useLatencyHistoryDays } = await import("@/components/LatencyHistoryDays");
+  const origSetInterval = globalThis.setInterval;
+  const origClearInterval = globalThis.clearInterval;
+  const activeTimers = new Set<any>();
+  (globalThis as any).setInterval = (fn: any, ms?: any, ...args: any[]) => {
+    const id = origSetInterval(fn, ms, ...args);
+    activeTimers.add(id);
+    return id;
+  };
+  (globalThis as any).clearInterval = (id: any) => {
+    activeTimers.delete(id);
+    return origClearInterval(id);
+  };
+
+  function Probe({ open }: { open: boolean }) {
+    const h = useLatencyHistoryDays(24, open, 30_000);
+    return <span>{h.label}</span>;
+  }
+
+  const host = win.document.createElement("div");
+  win.document.body.appendChild(host);
+  const root = createRoot(host as unknown as Element);
+  try {
+    await act(async () => { root.render(<Probe open={true} />); });
+    assert.equal(activeTimers.size, 1, "open visible dialog must register 1 30s interval");
+
+    Object.defineProperty(win.document, "visibilityState", { configurable: true, value: "hidden" });
+    await act(async () => { win.document.dispatchEvent(new win.Event("visibilitychange")); });
+    assert.equal(activeTimers.size, 0, "hiding tab must clear background 30s interval");
+
+    Object.defineProperty(win.document, "visibilityState", { configurable: true, value: "visible" });
+    await act(async () => { win.document.dispatchEvent(new win.Event("visibilitychange")); });
+    assert.equal(activeTimers.size, 1, "returning visible must resume 30s interval");
+
+    await act(async () => { root.unmount(); });
+    assert.equal(activeTimers.size, 0, "unmounting must clear 30s interval");
+  } finally {
+    for (const id of activeTimers) origClearInterval(id);
+    (globalThis as any).setInterval = origSetInterval;
+    (globalThis as any).clearInterval = origClearInterval;
+    host.remove();
+  }
+}));
+
+test("safety: Wave 17 panelUpgrade timer bounds/early-expiry, manualProbe pre-aborted guard, and ruleStatusCache scope bounds", async () => {
+  const { startPanelUpgradeRefresh } = await import("@/lib/panelUpgrade");
+  const { fetchManualProbe } = await import("@/lib/manualProbe");
+  const { readRuleStatusSnapshot, writeRuleStatusSnapshot } = await import("@/lib/ruleStatusCache");
+
+  // 1. startPanelUpgradeRefresh: expired deadline allocates 0 timers; far-future deadline clamps to 32-bit max.
+  let intervalCalls = 0, timeoutCalls = 0, lastTimeoutDelay = -1, refreshed = 0;
+  const fakeTimers = {
+    setInterval: () => { intervalCalls += 1; return 1; },
+    clearInterval: () => undefined,
+    setTimeout: (_cb: unknown, ms?: number) => { timeoutCalls += 1; lastTimeoutDelay = Number(ms); return 2; },
+    clearTimeout: () => undefined,
+  } as unknown as Parameters<typeof startPanelUpgradeRefresh>[1]["timers"];
+  startPanelUpgradeRefresh(1_000, { now: () => 2_000, timers: fakeTimers, onCountdown: () => undefined, onRefresh: () => { refreshed += 1; } });
+  assert.equal(refreshed, 1);
+  assert.equal(intervalCalls, 0, "expired deadline must not allocate wasted interval");
+  assert.equal(timeoutCalls, 0, "expired deadline must not allocate wasted timeout");
+
+  const h = startPanelUpgradeRefresh(9_000_000_000, { now: () => 1_000, timers: fakeTimers, onCountdown: () => undefined, onRefresh: () => undefined });
+  assert.equal(lastTimeoutDelay, 2_147_483_647, "timeout delay must clamp to 32-bit signed max");
+  h.dispose();
+
+  // 2. fetchManualProbe: already-aborted signal passes aborted signal immediately without leaking timeout.
+  const ac = new AbortController();
+  ac.abort(new Error("cancelled-before-fetch"));
+  let sawAborted = false;
+  await assert.rejects(
+    () => fetchManualProbe(async (_input, init) => {
+      sawAborted = Boolean(init?.signal?.aborted);
+      throw new Error("aborted");
+    }, "https://example.invalid/probe", { signal: ac.signal }, Number.NaN),
+    /aborted/,
+  );
+  assert.equal(sawAborted, true);
+
+  // 3. ruleStatusCache: evicts oldest scopes beyond MAX_SCOPES=16.
+  for (let u = 1; u <= 20; u += 1) {
+    writeRuleStatusSnapshot(`w17-user-${u}`, u, { state: "running", title: "ok", updatedAt: Date.now() });
+  }
+  assert.equal(readRuleStatusSnapshot("w17-user-20", 20)?.state, "running");
+  assert.equal(readRuleStatusSnapshot("w17-user-1", 1), null, "oldest evicted scope must not linger in ruleStatusCache");
 });

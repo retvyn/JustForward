@@ -137,8 +137,13 @@ function SystemInfoSection() {
   }, [settings]);
   useEffect(() => {
     if (!showWebPortConfirm) return;
-    setWebPortCountdown(5);
-    const t = window.setInterval(() => setWebPortCountdown((v) => (v <= 1 ? (window.clearInterval(t), 0) : v - 1)), 1000);
+    let remaining = 5;
+    setWebPortCountdown(remaining);
+    const t = window.setInterval(() => {
+      remaining -= 1;
+      setWebPortCountdown(Math.max(0, remaining));
+      if (remaining <= 0) window.clearInterval(t);
+    }, 1000);
     return () => window.clearInterval(t);
   }, [showWebPortConfirm]);
   useEffect(() => {

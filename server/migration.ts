@@ -131,9 +131,19 @@ export function summarizeMigrationSnapshot(snapshot: MigrationSnapshot): Migrati
 }
 
 const BACKUP_FORMAT = "justforward-panel-backup" as const, BACKUP_CIPHER = "aes-256-gcm" as const;
+const MAX_BACKUP_RAW_BYTES = 50 * 1024 * 1024;
+const FORBIDDEN_TABLE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const BACKUP_KDF = { name: "scrypt" as const, keyLength: 32 as const, cost: 16384, blockSize: 8, parallelization: 1 };
 const deriveKey = (pwd: string, salt: Buffer) => nodeCrypto.scryptSync(pwd, salt, 32, { N: 16384, r: 8, p: 1 });
-const assertSnap = (s: any): MigrationSnapshot => { if (!s || s.version !== 1 || !s.tables || typeof s.tables !== "object" || Array.isArray(s.tables)) throw new Error("备份内容无效"); return s; };
+const assertSnap = (s: any): MigrationSnapshot => {
+  if (!s || s.version !== 1 || !s.tables || typeof s.tables !== "object" || Array.isArray(s.tables)) throw new Error("备份内容无效");
+  for (const [k, rows] of Object.entries(s.tables)) {
+    if (FORBIDDEN_TABLE_KEYS.has(k)) throw new Error("备份内容无效");
+    if (rows === undefined) continue;
+    if (!Array.isArray(rows) || rows.some((r) => !r || typeof r !== "object" || Array.isArray(r))) throw new Error("备份内容无效");
+  }
+  return s;
+};
 
 export const createPlaintextPanelBackup = (snapshot: MigrationSnapshot): PlaintextPanelBackup => ({ format: BACKUP_FORMAT, version: 1, encrypted: false, exportedAt: snapshot.exportedAt || Date.now(), appVersion: APP_VERSION, snapshot });
 export function encryptMigrationSnapshot(snapshot: MigrationSnapshot, password: string): EncryptedPanelBackup {
@@ -145,19 +155,23 @@ export function encryptMigrationSnapshot(snapshot: MigrationSnapshot, password: 
 export const createPanelBackupEnvelope = (snapshot: MigrationSnapshot, password?: string): PanelBackupEnvelope => (String(password || "") ? encryptMigrationSnapshot(snapshot, String(password)) : createPlaintextPanelBackup(snapshot));
 
 export function decryptMigrationSnapshotBackup(raw: string, password = ""): MigrationSnapshot {
+  if (typeof raw !== "string" || !raw.length || Buffer.byteLength(raw, "utf8") > MAX_BACKUP_RAW_BYTES) throw new Error("备份文件过大或格式无效");
   let b: any; try { b = JSON.parse(raw); } catch { throw new Error("备份文件格式无效，无法解析 JSON"); }
   if (!b || String(b.format || "") !== BACKUP_FORMAT || b.version !== 1) throw new Error("备份文件格式无效或版本不受支持");
   if (b.encrypted === false) return assertSnap(b.snapshot);
   if (b.encrypted !== true) throw new Error("备份文件格式无效或版本不受支持");
   if (!String(password || "")) throw new Error("该备份文件已加密，请输入备份密码");
   if (b.cipher !== BACKUP_CIPHER || b.kdf?.name !== "scrypt" || typeof b.kdf?.salt !== "string" || typeof b.iv !== "string" || typeof b.tag !== "string" || typeof b.data !== "string") throw new Error("备份文件加密方式不受支持");
+  if (b.kdf.salt.length > 64 || b.iv.length > 64 || b.tag.length > 64 || b.data.length > MAX_BACKUP_RAW_BYTES) throw new Error("备份密码错误或备份文件已损坏");
   const salt = Buffer.from(b.kdf.salt, "base64"), iv = Buffer.from(b.iv, "base64"), tag = Buffer.from(b.tag, "base64");
   if (salt.length !== 16 || iv.length !== 12 || tag.length !== 16) throw new Error("备份密码错误或备份文件已损坏");
   try {
     const dec = nodeCrypto.createDecipheriv(BACKUP_CIPHER, deriveKey(String(password), salt), iv, { authTagLength: 16 });
     dec.setAuthTag(tag);
-    return assertSnap(JSON.parse(Buffer.concat([dec.update(Buffer.from(b.data, "base64")), dec.final()]).toString("utf8")));
-  } catch (e) { if (e instanceof Error && e.message === "备份内容无效") throw e; throw new Error("备份密码错误或备份文件已损坏"); }
+    const plain = Buffer.concat([dec.update(Buffer.from(b.data, "base64")), dec.final()]);
+    if (plain.length > MAX_BACKUP_RAW_BYTES) throw new Error("备份文件过大或格式无效");
+    return assertSnap(JSON.parse(plain.toString("utf8")));
+  } catch (e) { if (e instanceof Error && (e.message === "备份内容无效" || e.message === "备份文件过大或格式无效")) throw e; throw new Error("备份密码错误或备份文件已损坏"); }
 }
 
 async function findExisting(table: string, where: Record<string, any>) {
@@ -305,7 +319,7 @@ export async function importMigrationSnapshot(
   const targetPanelUrl = typeof options === "function" ? undefined : options.targetPanelUrl;
   const onImportedIds = typeof options === "function" ? undefined : options.onImportedIds;
   await connectDatabase(); await ensureDatabaseSchema();
-  if (!snapshot || snapshot.version !== 1 || !snapshot.tables || typeof snapshot.tables !== "object") throw new Error("迁移数据格式无效");
+  try { assertSnap(snapshot); } catch { throw new Error("迁移数据格式无效"); }
 
   const existing = await getPanelDataSummary({ useCache: false }), mode = existing.hasExistingData ? "incremental" : "restore";
   const dataScope = normalizePanelMigrationScope(snapshot.dataScope), summary = summarizeMigrationSnapshot(snapshot);

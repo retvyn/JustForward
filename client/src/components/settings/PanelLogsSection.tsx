@@ -19,7 +19,7 @@ const normSummary = (s?: Partial<PanelLogSummary> | null): PanelLogSummary => ({
 
 export default function PanelLogsSection() {
   const [level, setLevel] = useState<PanelLogLevel>("all"), summaryRef = useRef<PanelLogSummary>(EMPTY_SUMMARY);
-  const { data: panelLogs, isLoading, isFetching, refetch } = trpc.system.panelLogs.useQuery({ level, all: true }, { placeholderData: (p) => p, refetchInterval: adaptivePollingInterval(pollingInterval("log")) });
+  const { data: panelLogs, isLoading, isFetching, refetch } = trpc.system.panelLogs.useQuery({ level, all: true }, { placeholderData: (p) => p, refetchInterval: adaptivePollingInterval(pollingInterval("log")), refetchIntervalInBackground: false });
   const exportMut = trpc.system.exportPanelLogs.useMutation({
     onSuccess: (d) => { try { downloadTextFile(d.filename, d.content, d.mimeType || "text/plain;charset=utf-8"); toast.success(translateText("已导出 {0} 条日志", [d.count])); } catch (e) { toast.error(e instanceof Error ? e.message : translateText("日志已生成，但浏览器保存文件失败")); } },
     onError: (e) => toast.error(e.message || translateText("导出日志失败")),

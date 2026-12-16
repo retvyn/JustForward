@@ -99,7 +99,7 @@ export default function Login() {
 
   const loginMut = trpc.auth.login.useMutation({
     onSuccess: (d: any) => {
-      if (typeof window !== "undefined") window.sessionStorage.setItem(WELCOME_KEY, String(d?.name || d?.username || translateText("用户")).trim() || translateText("用户"));
+      if (typeof window !== "undefined") try { window.sessionStorage.setItem(WELCOME_KEY, String(d?.name || d?.username || translateText("用户")).trim() || translateText("用户")); } catch {}
       utils.auth.me.invalidate(); window.location.href = "/";
     },
     onError: (e) => {

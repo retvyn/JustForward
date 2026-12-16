@@ -19,7 +19,7 @@ import { clearHostOccupiedPorts } from "../hostOccupiedPorts";
 import { dashboardSummaries } from "../backgroundSummaryCache";
 import { clearLinkAccessScopeCache } from "../linkAccessView";
 import { deleteForwardRulesCascade } from "./forwardRuleRepository";
-import { chunkedQuery, likeExpr, likePattern, nowSec, posInt, searchTokens, sqlBool, sqlPlaceholders, touchTopology, uniquePositiveIds, validInt32Token } from "./repositoryUtils";
+import { chunkedQuery, inChunks, likeExpr, likePattern, nowSec, posInt, searchTokens, sqlBool, sqlPlaceholders, touchTopology, uniquePositiveIds, validInt32Token } from "./repositoryUtils";
 import { billingCalendarParts, billingMonthStart } from "../../shared/billingTime";
 
 export { HOST_ONLINE_TTL_MS };
@@ -139,8 +139,8 @@ export async function getHostSummaryScope(input: Omit<HostListQuery, keyof PageR
 
 export async function getHostStatusRows(input: Omit<HostListQuery, keyof PageRequest> & { hostIds: number[] }) {
   const db = await getDb(), ids = uniquePositiveIds(input.hostIds); if (!db || !ids.length) return [];
-  const sc = hostCond(input), ic = inArray(hosts.id, ids);
-  return (await db.select({ ...STATUS_SEL, updatedAt: hosts.updatedAt }).from(hosts).where(sc ? and(sc, ic) : ic)).map(withOnline);
+  const sc = hostCond(input);
+  return (await chunkedQuery<number, any>(ids, (c) => { const ic = inArray(hosts.id, c); return db.select({ ...STATUS_SEL, updatedAt: hosts.updatedAt }).from(hosts).where(sc ? and(sc, ic) : ic); })).map(withOnline);
 }
 export async function getHostUpgradeCandidates(input: Omit<HostListQuery, keyof PageRequest>) {
   const db = await getDb(); if (!db) return [];
@@ -156,7 +156,14 @@ export async function getHostOptions(ownerUserId?: number, allowedHostIds?: numb
   } catch (e) {
     console.warn(`[Hosts] compact options query failed; using compatibility fallback owner=${Number(ownerUserId || 0) || "all"}`, e instanceof Error ? e.message : String(e));
     const ids = uniquePositiveIds(allowedHostIds), scoped = Number(ownerUserId || 0) > 0, allowed = new Set(ids);
-    const raw = await queryRaw<Record<string, any>>(`SELECT * FROM ${q("hosts")}${scoped ? ` WHERE (${q("userId")} = ?${ids.length ? ` OR ${q("id")} IN (${sqlPlaceholders(ids.length)})` : ""})` : ""}`, scoped ? [Number(ownerUserId), ...ids] : []);
+    const raw = !scoped
+      ? await queryRaw<Record<string, any>>(`SELECT * FROM ${q("hosts")}`, [])
+      : ids.length <= 400
+        ? await queryRaw<Record<string, any>>(`SELECT * FROM ${q("hosts")} WHERE (${q("userId")} = ?${ids.length ? ` OR ${q("id")} IN (${sqlPlaceholders(ids.length)})` : ""})`, [Number(ownerUserId), ...ids])
+        : Array.from(new Map([
+          ...(await queryRaw<Record<string, any>>(`SELECT * FROM ${q("hosts")} WHERE ${q("userId")} = ?`, [Number(ownerUserId)])),
+          ...(await chunkedQuery(ids, (c) => queryRaw<Record<string, any>>(`SELECT * FROM ${q("hosts")} WHERE ${q("id")} IN (${sqlPlaceholders(c.length)})`, c), 400)),
+        ].map((r) => [Number(r.id), r])).values());
     const visible = raw.map((r): Record<string, any> => ({ ...r, lastHeartbeat: normRawDate(r.lastHeartbeat), createdAt: normRawDate(r.createdAt), updatedAt: normRawDate(r.updatedAt), geoUpdatedAt: normRawDate(r.geoUpdatedAt) })).filter((r) => !scoped || Number(r.userId) === Number(ownerUserId) || allowed.has(Number(r.id))).map(withOnline);
     return orderHostsForUser(visible, await getUserOrder(sortUserId).catch(() => [] as number[])).map(compactOption);
   }
@@ -180,7 +187,7 @@ export async function updateHost(id: number, data: Partial<InsertHost>) {
   const db = await getDb(); if (!db) return;
   const audit = shouldAuditConfigPatch(data as any), before = audit ? await getHostById(id).catch(() => undefined) : undefined;
   await db.update(hosts).set({ ...data, updatedAt: nowDate() }).where(eq(hosts.id, id));
-  if (Object.hasOwn(data, "agentToken") || Object.hasOwn(data, "name")) invalidateAgentAuthTokenCandidates();
+  if (Object.hasOwn(data, "agentToken") || Object.hasOwn(data, "name") || Object.hasOwn(data, "agentInstallationId")) invalidateAgentAuthTokenCandidates();
   touchTopology();
   if (audit && before) await recordConfigAuditEvent({ resourceType: "host", resourceId: id, hostId: id, action: "update", before, after: await getHostById(id).catch(() => undefined) });
 }
@@ -200,7 +207,13 @@ export async function reorderVisibleHostsForUser(ids: number[], userId: number, 
   if (!db) throw new Error("Database not available");
   const uid = posInt(userId), ordered = uniquePositiveIds(ids), allowed = uniquePositiveIds(allowedHostIds);
   if (!uid || !ordered.length || ordered.length !== ids.length) throw new Error("排序数据无效");
-  const rows = await db.select({ id: hosts.id, sortOrder: hosts.sortOrder, createdAt: hosts.createdAt }).from(hosts).where(allowed.length ? or(eq(hosts.userId, uid), inArray(hosts.id, allowed)) : eq(hosts.userId, uid));
+  const sel = { id: hosts.id, sortOrder: hosts.sortOrder, createdAt: hosts.createdAt };
+  const rows = allowed.length <= 400
+    ? await db.select(sel).from(hosts).where(allowed.length ? or(eq(hosts.userId, uid), inArray(hosts.id, allowed)) : eq(hosts.userId, uid))
+    : Array.from(new Map([
+      ...(await db.select(sel).from(hosts).where(eq(hosts.userId, uid))),
+      ...(await chunkedQuery(allowed, (c) => db.select(sel).from(hosts).where(inArray(hosts.id, c)))),
+    ].map((r) => [Number(r.id), r])).values());
   const cur = orderHostsForUser(rows, await getUserOrder(uid)).map((h) => Number(h.id)), vis = new Set(cur);
   if (ordered.some((id) => !vis.has(id))) throw new Error("排序中包含无权操作或不存在的主机");
   await setSetting(orderKey(uid), JSON.stringify(reorderWindow(cur, ordered, startIndex)));
@@ -253,8 +266,11 @@ export async function updateHostHeartbeat(id: number, metrics?: Partial<InsertHo
 export const touchHostHeartbeat = (id: number) => updateHostHeartbeat(id);
 export async function markHostsOffline(hostIds: number[]) {
   const ids = uniquePositiveIds(hostIds); if (!ids.length) return 0;
-  const l = inList(ids);
-  await executeRaw(`UPDATE ${q("hosts")} SET ${q("isOnline")} = ?, ${q("updatedAt")} = ? WHERE ${q("id")} IN ${l.sql}`, [boolValue(false), nowSec(), ...l.params]);
+  const now = nowSec();
+  for (const chunk of inChunks(ids, 400)) {
+    const l = inList(chunk);
+    await executeRaw(`UPDATE ${q("hosts")} SET ${q("isOnline")} = ?, ${q("updatedAt")} = ? WHERE ${q("id")} IN ${l.sql}`, [boolValue(false), now, ...l.params]);
+  }
   touchTopology(); return ids.length;
 }
 export async function requestHostAgentUpgrade(hostId: number, targetVersion: string | null, releaseVersion?: string | null, requestedAt?: Date | null) {

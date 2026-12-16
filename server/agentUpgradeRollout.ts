@@ -1,4 +1,8 @@
 import { isAgentVersionAtLeast, normalizeVersion } from "./agentRouteUtils";
+import { registerDatabaseCloseHook } from "./dbRuntime";
+
+const MAX_ACTIVE_ROLLOUTS = 64;
+const MAX_WAVE_CONSECUTIVE_ERRORS = 5;
 
 export const AGENT_UPGRADE_WAVE_SIZE = 5;
 export const AGENT_UPGRADE_WAVE_INTERVAL_MS = 15_000;
@@ -179,6 +183,7 @@ type ActiveRollout = {
   pendingWaves: Array<{ wave: number; hostIds: number[] }>;
   startedAt: number;
   phase: "waiting-canary" | "dispatching-waves";
+  consecutiveErrors: number;
   timer: RolloutTimerHandle | null;
   cancelled: boolean;
   deps: AgentUpgradeRolloutDeps;
@@ -282,6 +287,14 @@ export class AgentUpgradeRolloutManager {
       .sort((a, b) => a[0] - b[0])
       .map(([wave, hostIds]) => ({ wave, hostIds }));
 
+    // Re-cancel overlapping hosts after async awaits so concurrent startRollout calls cannot stack duplicate rollouts.
+    this.cancelHosts(planned.map((p) => Number(p.host.id)));
+    while (this.rollouts.size >= MAX_ACTIVE_ROLLOUTS) {
+      const oldest = this.rollouts.values().next().value;
+      if (!oldest) break;
+      this.cancelRollout(oldest);
+    }
+
     const rollout: ActiveRollout = {
       id: this.nextId++,
       targetVersion,
@@ -290,6 +303,7 @@ export class AgentUpgradeRolloutManager {
       pendingWaves,
       startedAt: now(),
       phase: canaryHostIds.length > 0 ? "waiting-canary" : "dispatching-waves",
+      consecutiveErrors: 0,
       timer: null,
       cancelled: false,
       deps,
@@ -338,9 +352,12 @@ export class AgentUpgradeRolloutManager {
         const msg = err instanceof Error ? err.message : String(err);
         console.warn(`[AgentUpgrade] rollout=${rollout.id} step failed: ${msg}`);
         if (!rollout.cancelled) {
+          rollout.consecutiveErrors += 1;
           const remaining = rollout.canaryTimeoutMs - (rollout.now() - rollout.startedAt);
           if (rollout.phase === "waiting-canary" && remaining <= 0) {
             void this.haltRollout(rollout, `canary health check errored past timeout: ${msg}`);
+          } else if (rollout.phase === "dispatching-waves" && rollout.consecutiveErrors >= MAX_WAVE_CONSECUTIVE_ERRORS) {
+            void this.haltRollout(rollout, `wave dispatch failed ${rollout.consecutiveErrors} consecutive times: ${msg}`);
           } else {
             this.arm(rollout, rollout.pollIntervalMs);
           }
@@ -385,6 +402,7 @@ export class AgentUpgradeRolloutManager {
         return;
       }
       if (verdict.status === "pending") {
+        rollout.consecutiveErrors = 0;
         const elapsed = rollout.now() - rollout.startedAt;
         const remaining = rollout.canaryTimeoutMs - elapsed;
         if (remaining <= 0) {
@@ -406,7 +424,7 @@ export class AgentUpgradeRolloutManager {
       }
     }
 
-    const nextWave = rollout.pendingWaves.shift();
+    const nextWave = rollout.pendingWaves[0];
     if (!nextWave) {
       this.cancelRollout(rollout);
       return;
@@ -414,18 +432,25 @@ export class AgentUpgradeRolloutManager {
 
     const latestAccel = await rollout.deps.readGithubAccelerator();
     if (rollout.cancelled) return;
+    if (rollout.pendingWaves[0] === nextWave) rollout.pendingWaves.shift();
+    rollout.consecutiveErrors = 0;
     const accelUrl = latestAccel.enabled ? latestAccel.url : undefined;
 
     for (const hostId of nextWave.hostIds) {
       if (rollout.cancelled) return;
-      const cur = await rollout.deps.getHostById(hostId);
-      if (rollout.cancelled) return;
-      if (!cur || cur.isOnline !== true) continue;
-      const curVer = normalizeVersion(cur.agentVersion);
-      if (curVer && isAgentVersionAtLeast(curVer, rollout.targetVersion)) continue;
-      await rollout.deps.requestHostAgentUpgrade(hostId, rollout.targetVersion, rollout.releaseVersion, new Date(rollout.now()));
-      if (rollout.cancelled) return;
-      rollout.deps.pushAgentUpgrade(hostId, rollout.targetVersion, rollout.releaseVersion, accelUrl);
+      try {
+        const cur = await rollout.deps.getHostById(hostId);
+        if (rollout.cancelled) return;
+        if (!cur || cur.isOnline !== true) continue;
+        const curVer = normalizeVersion(cur.agentVersion);
+        if (curVer && isAgentVersionAtLeast(curVer, rollout.targetVersion)) continue;
+        await rollout.deps.requestHostAgentUpgrade(hostId, rollout.targetVersion, rollout.releaseVersion, new Date(rollout.now()));
+        if (rollout.cancelled) return;
+        rollout.deps.pushAgentUpgrade(hostId, rollout.targetVersion, rollout.releaseVersion, accelUrl);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        rollout.deps.log?.("warn", `[AgentUpgrade] rollout=${rollout.id} host=${hostId} dispatch failed: ${msg}`);
+      }
     }
 
     if (rollout.cancelled) return;
@@ -438,3 +463,4 @@ export class AgentUpgradeRolloutManager {
 }
 
 export const agentUpgradeRolloutManager = new AgentUpgradeRolloutManager();
+registerDatabaseCloseHook(() => agentUpgradeRolloutManager.clearAll());

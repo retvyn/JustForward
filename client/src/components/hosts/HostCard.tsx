@@ -1,4 +1,4 @@
-import { t as translateText } from "@/i18n";
+import { t as translateText, useLanguage } from "@/i18n";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader } from "@/components/ui/card";
@@ -7,7 +7,7 @@ import { Progress } from "@/components/ui/progress";
 import { adaptivePollingInterval } from "@/lib/queryPolicy";
 import { trpc } from "@/lib/trpc";
 import { PulseIcon, ArrowDownIcon, ArrowsLeftRightIcon, ArrowUpIcon, ClockIcon, CpuIcon, DownloadSimpleIcon, MemoryIcon, MonitorIcon, DotsThreeIcon, GraphIcon, PencilSimpleIcon, TerminalWindowIcon, TrashIcon } from "@phosphor-icons/react";
-import { useEffect, useMemo, type ReactNode } from "react";
+import { memo, useEffect, useMemo, type ReactNode } from "react";
 import { cn } from "@/lib/utils";
 import { hostNetworkSpeed, stampHostNetworkMetrics } from "@shared/hostNetworkSpeed";
 import { hostTrafficExcluded, hostTrafficUsageBytes, normalizeHostTrafficResetDay } from "@shared/hostTrafficPolicy";
@@ -38,9 +38,10 @@ export function HostActionButtons({ host, onInstallCommand, onEdit, onDelete, on
   );
 }
 
-export default function HostCard({ host, traffic, onSelect, onInstallCommand, onEdit, onDelete, onUpgrade, metrics: externalMetrics, canUpgrade, isAdmin = true, latestAgentVersion, refreshInterval, compact = false, dragHandle, sortableClassName }: HostCardProps) {
+const HostCard = memo(function HostCard({ host, traffic, onSelect, onInstallCommand, onEdit, onDelete, onUpgrade, metrics: externalMetrics, canUpgrade, isAdmin = true, latestAgentVersion, refreshInterval, compact = false, dragHandle, sortableClassName }: HostCardProps) {
+  useLanguage();
   const hasExternal = externalMetrics !== undefined;
-  const { data: queriedRes, dataUpdatedAt } = trpc.hosts.metrics.useQuery({ hostId: host.id, limit: 2, live: !!refreshInterval }, { enabled: !hasExternal, refetchInterval: hasExternal ? false : adaptivePollingInterval(refreshInterval ?? false) });
+  const { data: queriedRes, dataUpdatedAt } = trpc.hosts.metrics.useQuery({ hostId: host.id, limit: 2, live: !!refreshInterval }, { enabled: !hasExternal, refetchInterval: hasExternal ? false : adaptivePollingInterval(refreshInterval ?? false), refetchIntervalInBackground: false });
   const queriedMetrics = useMemo(() => queriedRes ? stampHostNetworkMetrics(queriedRes, dataUpdatedAt) : undefined, [queriedRes, dataUpdatedAt]);
   const metrics = hasExternal ? externalMetrics : queriedMetrics, cached = useMemo(() => readCachedHostMetrics(host.id), [host.id]), displayMetrics = !metrics?.length ? cached : metrics;
   const [latest, prev] = [displayMetrics?.[0], displayMetrics?.[1]], memUsed = latest?.memoryUsed == null ? null : Number(latest.memoryUsed), memTotal = host.memoryTotal == null ? null : Number(host.memoryTotal);
@@ -122,4 +123,6 @@ export default function HostCard({ host, traffic, onSelect, onInstallCommand, on
       </CardContent>
     </Card>
   );
-}
+});
+
+export default HostCard;

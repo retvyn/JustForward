@@ -15,8 +15,8 @@ import { closeBackendListener, configureBackendListenerRuntime, getActiveDedicat
 import * as db from "./db";
 import { initDatabase } from "./db";
 import { closeDatabase } from "./dbRuntime";
-import { installPanelLogger } from "./_core/panelLogger";
-import { startBackgroundServices } from "./backgroundServices";
+import { installPanelLogger, stopPanelLoggerRetention } from "./_core/panelLogger";
+import { startBackgroundServices, stopBackgroundServices } from "./backgroundServices";
 import { initializePanelClock } from "./panelClock";
 import { ENV } from "./env";
 import { DEFAULT_TRUST_PROXY } from "./trustProxy";
@@ -130,12 +130,15 @@ async function startServer() {
 
   if (dbStatus.ready) startBackgroundServices();
   else console.warn("[Server] Database is not ready; Web diagnostics remain available and background tasks will start after database recovery");
-  startDatabaseHealthMonitor({ initialized: dbStatus.ready, initialize: initDatabase, onReady: () => { startBackgroundServices(); void syncStoredBackendPort(); } });
+  const dbHealthMonitor = startDatabaseHealthMonitor({ initialized: dbStatus.ready, initialize: initDatabase, onReady: () => { startBackgroundServices(); void syncStoredBackendPort(); } });
 
   let shuttingDown = false;
   const shutdown = (sig: string) => {
     if (shuttingDown) return;
     shuttingDown = true; console.info(`[Server] Received ${sig}, shutting down gracefully...`);
+    dbHealthMonitor.stop();
+    stopBackgroundServices();
+    stopPanelLoggerRetention();
     setTimeout(() => { console.warn("[Server] Forced exit after graceful shutdown timeout"); process.exit(0); }, 8_000).unref?.();
     void Promise.all([new Promise<void>((r) => { server.close(() => r()); server.closeIdleConnections?.(); }), closeBackendListener().catch((e) => console.error("[Server] Error closing agent backend listener:", e))])
       .then(() => closeDatabase()).catch((e) => console.error("[Server] Error closing database:", e)).finally(() => process.exit(0));

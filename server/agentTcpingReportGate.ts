@@ -11,7 +11,7 @@ type UnitLatency = { maxLatencyMs: number; hasTimeout: boolean };
 export type AgentTcpingReportGateInput = { hostId: number; force?: boolean; gateRules?: boolean; results: AgentTcpingResult[]; tunnels: AgentTunnelTcpingResult[]; forwardGroups: AgentForwardGroupLatencyResult[]; services: AgentHostProbeServiceResult[] };
 export type AgentTcpingReportGatePlan = { results: AgentTcpingResult[]; tunnels: AgentTunnelTcpingResult[]; forwardGroups: AgentForwardGroupLatencyResult[]; services: AgentHostProbeServiceResult[]; transitionRuleIds: Set<number>; commit: (acceptedReports?: Set<unknown>) => void };
 
-const text = (v: unknown) => String(v ?? "").trim();
+const text = (v: unknown, max = 128) => { const s = String(v ?? "").trim(); return s.length > max ? s.slice(0, max) : s; };
 const integer = (v: unknown) => (Number.isInteger(Number(v)) ? Number(v) : 0);
 const posLat = (v: unknown) => (Number.isFinite(Number(v)) && Number(v) > 0 ? Number(v) : 0);
 
@@ -59,7 +59,7 @@ export class AgentTcpingReportGate {
     ingest("tunnel", input.tunnels);
     ingest("forwardGroup", input.forwardGroups);
 
-    if (now - this.lastPrunedAt >= PRUNE_INTERVAL_MS && this.states.size > 0) { this.lastPrunedAt = now; pruneMapEntries(this.states, (s) => now - s.lastSeenAt > this.stateTtlMs); }
+    if ((now - this.lastPrunedAt >= PRUNE_INTERVAL_MS || now < this.lastPrunedAt) && this.states.size > 0) { this.lastPrunedAt = now; pruneMapEntries(this.states, (s) => now - s.lastSeenAt > this.stateTtlMs); }
     const selected = new Set<string>(), transitions = new Set<string>(), updates: Array<GateState & { key: string; reports: ProbeResult[] }> = [];
     for (const [key, vals] of units.entries()) {
       const sig = [...vals].sort().join("|"), prev = this.states.get(key);

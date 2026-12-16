@@ -2,7 +2,7 @@ import { and, asc, eq, inArray, isNull, notInArray, or, sql } from "drizzle-orm"
 import { forwardGroupLatencyStats, forwardGroupMembers, forwardGroups, forwardRules, type InsertForwardGroupLatencyStat, type InsertTcpingStat, type InsertTrafficStat, type InsertTunnelLatencyStat, tcpingStats, tunnelLatencyStats, tunnels } from "../../drizzle/schema";
 import { afterDatabaseCommit, executeRaw, getDatabaseKind, getDb, nowDate, queryRaw, rawAffectedRows, registerDatabaseCloseHook, withDatabaseTransaction } from "../dbRuntime";
 import { boolLiteral, bucketExpression, limitOffset, quoteIdentifier as q } from "../dbCompat";
-import { bulkInsertRows, chunkedQuery, clampPositiveInt, epochSeconds, inChunks, nowSec, rowBool, rowDate, sqlBool, sqlPlaceholders, uniquePositiveIds, upsertCounterRows } from "./repositoryUtils";
+import { bulkInsertRows, chunkedQuery, clampPositiveInt, epochSeconds, inChunks, nowSec, rowBool, rowDate, rowEpochSec, sqlBool, sqlPlaceholders, uniquePositiveIds, upsertCounterRows } from "./repositoryUtils";
 import { getSetting, setSetting } from "./settingsRepository";
 import { notifyTunnelLatencyRefresh } from "../tunnelLatencyRefresh";
 import { normalizeAgentProbeCounts } from "../../shared/agentDtos";
@@ -145,10 +145,16 @@ const getRuleCreatedAt = async (ruleId: number) => {
 export async function getTrafficStats(ruleId: number, limit = 60) {
   if (!await getDb()) return [];
   const rule = await getRuleCreatedAt(ruleId), { queryRuleIds, parentByChildRuleId } = await expandRuleIds([ruleId]), rids = queryRuleIds.length ? queryRuleIds : [ruleId];
-  const conds = [`${q("ruleId")} IN (${sqlPlaceholders(rids.length)})`], params: any[] = [...rids];
-  if (rule?.createdAt) { conds.push(`${q("recordedAt")} >= ?`); params.push(epochSeconds(rule.createdAt)); }
-  const lim = limitOffset(clampPositiveInt(limit, 60, 500));
-  return (await queryRaw<any>(`SELECT ${["id", "ruleId", "hostId", "bytesIn", "bytesOut", "connections", "recordedAt"].map(q).join(", ")} FROM ${q("traffic_stats")} WHERE ${conds.join(" AND ")} ORDER BY ${q("recordedAt")} DESC ${lim.sql}`, [...params, ...lim.params])).map((r) => ({ ...r, ruleId: parentByChildRuleId.get(Number(r.ruleId)) || Number(r.ruleId), recordedAt: rowDate(r.recordedAt) }));
+  const maxRows = clampPositiveInt(limit, 60, 500), lim = limitOffset(maxRows);
+  const runChunk = (ids: number[]) => {
+    const conds = [`${q("ruleId")} IN (${sqlPlaceholders(ids.length)})`], params: any[] = [...ids];
+    if (rule?.createdAt) { conds.push(`${q("recordedAt")} >= ?`); params.push(epochSeconds(rule.createdAt)); }
+    return queryRaw<any>(`SELECT ${["id", "ruleId", "hostId", "bytesIn", "bytesOut", "connections", "recordedAt"].map(q).join(", ")} FROM ${q("traffic_stats")} WHERE ${conds.join(" AND ")} ORDER BY ${q("recordedAt")} DESC ${lim.sql}`, [...params, ...lim.params]);
+  };
+  const rows = rids.length <= 400
+    ? await runChunk(rids)
+    : (await chunkedQuery(rids, runChunk, 400)).sort((a: any, b: any) => rowDate(b.recordedAt).getTime() - rowDate(a.recordedAt).getTime()).slice(0, maxRows);
+  return rows.map((r: any) => ({ ...r, ruleId: parentByChildRuleId.get(Number(r.ruleId)) || Number(r.ruleId), recordedAt: rowDate(r.recordedAt) }));
 }
 export async function resetRuleTrafficStats(ruleIds: number[]) {
   const req = uniquePositiveIds(ruleIds), out = { requestedRuleIds: req, clearedRuleIds: [] as number[], deletedStats: 0, deletedBuckets: 0, deletedCounters: 0, deletedTcping: 0, deletedForwardTests: 0, deletedGroupLatency: 0 };
@@ -226,13 +232,20 @@ export async function ensureUserTrafficCountersBackfilled(options: { force?: boo
 
 async function querySummary(spec: { table: "traffic_stat_buckets" | "traffic_stats" | "forward_rule_traffic_counters"; alias: string; hasOwnUser: boolean; innerRules?: boolean; extra?: string[]; extraP?: any[]; sinceCol?: string; sinceVal?: number; opts: { userId?: number; hostId?: number; ruleIds?: number[] }; swallow?: boolean }) {
   const { alias: a, opts } = spec, src = scopedTrafficSource(spec.table, a, opts.userId, spec.hasOwnUser);
-  const conds = [...(spec.extra || [])], params: any[] = [...(spec.extraP || [])];
-  if (opts.hostId) { conds.push(`${a}.${q("hostId")} = ?`); params.push(opts.hostId); }
-  if (spec.sinceCol && spec.sinceVal !== undefined) { conds.push(`${a}.${q(spec.sinceCol)} >= ?`); params.push(spec.sinceVal); }
-  if (opts.userId) { conds.push(`COALESCE(parent.${q("userId")}, fr.${q("userId")}${spec.hasOwnUser ? `, ${a}.${q("userId")}` : ""}) = ?`); params.push(opts.userId); }
-  if (opts.ruleIds?.length) { conds.push(`${a}.${q("ruleId")} IN (${sqlPlaceholders(opts.ruleIds.length)})`); params.push(...opts.ruleIds); }
+  const baseConds = [...(spec.extra || [])], baseParams: any[] = [...(spec.extraP || [])];
+  if (opts.hostId) { baseConds.push(`${a}.${q("hostId")} = ?`); baseParams.push(opts.hostId); }
+  if (spec.sinceCol && spec.sinceVal !== undefined) { baseConds.push(`${a}.${q(spec.sinceCol)} >= ?`); baseParams.push(spec.sinceVal); }
+  if (opts.userId) { baseConds.push(`COALESCE(parent.${q("userId")}, fr.${q("userId")}${spec.hasOwnUser ? `, ${a}.${q("userId")}` : ""}) = ?`); baseParams.push(opts.userId); }
   const join = spec.innerRules ? `INNER JOIN ${q("forward_rules")} fr ON fr.${q("id")} = ${a}.${q("ruleId")} ${parentJoin("fr")}` : opts.userId ? `LEFT JOIN ${q("forward_rules")} fr ON fr.${q("id")} = ${a}.${q("ruleId")} ${parentJoin("fr")}` : "";
-  const p = queryRaw<SummaryRow>(`SELECT ${a}.${q("ruleId")} AS ${q("ruleId")}, ${a}.${q("hostId")} AS ${q("hostId")}, COALESCE(SUM(${a}.${q("bytesIn")}), 0) AS ${q("bytesIn")}, COALESCE(SUM(${a}.${q("bytesOut")}), 0) AS ${q("bytesOut")}, COALESCE(SUM(${a}.${q("connections")}), 0) AS ${q("connections")} FROM ${src.sql} ${join}${conds.length ? ` WHERE ${conds.join(" AND ")}` : ""} GROUP BY ${a}.${q("ruleId")}, ${a}.${q("hostId")}`, [...src.params, ...params]);
+  const runOnce = (chunkRuleIds?: number[]) => {
+    const conds = [...baseConds], params = [...baseParams];
+    if (chunkRuleIds?.length) { conds.push(`${a}.${q("ruleId")} IN (${sqlPlaceholders(chunkRuleIds.length)})`); params.push(...chunkRuleIds); }
+    return queryRaw<SummaryRow>(`SELECT ${a}.${q("ruleId")} AS ${q("ruleId")}, ${a}.${q("hostId")} AS ${q("hostId")}, COALESCE(SUM(${a}.${q("bytesIn")}), 0) AS ${q("bytesIn")}, COALESCE(SUM(${a}.${q("bytesOut")}), 0) AS ${q("bytesOut")}, COALESCE(SUM(${a}.${q("connections")}), 0) AS ${q("connections")} FROM ${src.sql} ${join}${conds.length ? ` WHERE ${conds.join(" AND ")}` : ""} GROUP BY ${a}.${q("ruleId")}, ${a}.${q("hostId")}`, [...src.params, ...params]);
+  };
+  const uniqRuleIds = opts.ruleIds?.length ? uniquePositiveIds(opts.ruleIds) : null;
+  const p = uniqRuleIds && uniqRuleIds.length > 400
+    ? chunkedQuery(uniqRuleIds, (c) => runOnce(c), 400)
+    : runOnce(uniqRuleIds ?? undefined);
   const rows = spec.swallow ? await p.catch(() => null) : await p;
   return rows ? (rows as any[]).map((r) => ({ ruleId: Number(r.ruleId), hostId: Number(r.hostId), bytesIn: num(r.bytesIn), bytesOut: num(r.bytesOut), connections: num(r.connections) })).filter((r) => r.ruleId > 0 && r.hostId > 0) : null;
 }
@@ -249,7 +262,7 @@ async function summaryForPeriod(opts: { userId?: number; hostId?: number; since:
 }
 
 function mergeSummary(rows: SummaryRow[]) { const m = new Map<string, SummaryRow>(); for (const r of rows) { const k = `${r.ruleId}:${r.hostId}`, p = m.get(k); if (p) { p.bytesIn += r.bytesIn; p.bytesOut += r.bytesOut; p.connections += r.connections; } else m.set(k, { ...r }); } return Array.from(m.values()); }
-async function groupModeMap(groupIds: number[]) { const db = await getDb(), ids = uniquePositiveIds(groupIds); return !db || !ids.length ? new Map<number, string>() : new Map(((await db.select({ id: forwardGroups.id, groupMode: forwardGroups.groupMode }).from(forwardGroups).where(inArray(forwardGroups.id, ids))) as any[]).map((r) => [Number(r.id), String(r.groupMode || "failover")])); }
+async function groupModeMap(groupIds: number[]) { const db = await getDb(), ids = uniquePositiveIds(groupIds); return !db || !ids.length ? new Map<number, string>() : new Map(((await chunkedQuery(ids, (c) => db.select({ id: forwardGroups.id, groupMode: forwardGroups.groupMode }).from(forwardGroups).where(inArray(forwardGroups.id, c)))) as any[]).map((r) => [Number(r.id), String(r.groupMode || "failover")])); }
 async function chainGroupForTemplate(ruleId: number) {
   const db = await getDb(), id = Number(ruleId || 0); if (!db || !Number.isInteger(id) || id <= 0) return null;
   const gid = Number(((await db.select({ forwardGroupId: forwardRules.forwardGroupId }).from(forwardRules).innerJoin(forwardGroups, eq(forwardGroups.id, forwardRules.forwardGroupId)).where(and(eq(forwardRules.id, id), eq(forwardRules.pendingDelete, false), eq(forwardGroups.groupMode, "chain"))).limit(1)) as any[])[0]?.forwardGroupId || 0);
@@ -257,7 +270,7 @@ async function chainGroupForTemplate(ruleId: number) {
 }
 async function firstEnabledByGroup(groupIds: number[]) {
   const db = await getDb(), ids = uniquePositiveIds(groupIds), map = new Map<number, { id: number; hostId: number; priority: number }>(); if (!db || !ids.length) return map;
-  for (const r of await db.select({ id: forwardGroupMembers.id, groupId: forwardGroupMembers.groupId, hostId: forwardGroupMembers.hostId, priority: forwardGroupMembers.priority }).from(forwardGroupMembers).where(and(inArray(forwardGroupMembers.groupId, ids), eq(forwardGroupMembers.isEnabled, true))) as any[]) {
+  for (const r of await chunkedQuery(ids, (c) => db.select({ id: forwardGroupMembers.id, groupId: forwardGroupMembers.groupId, hostId: forwardGroupMembers.hostId, priority: forwardGroupMembers.priority }).from(forwardGroupMembers).where(and(inArray(forwardGroupMembers.groupId, c), eq(forwardGroupMembers.isEnabled, true)))) as any[]) {
     const gid = Number(r.groupId || 0), id = Number(r.id || 0), pri = Number(r.priority || 0), prev = map.get(gid);
     if (gid > 0 && id > 0 && (!prev || pri < prev.priority || (pri === prev.priority && id < prev.id))) map.set(gid, { id, hostId: Number(r.hostId || 0), priority: pri });
   }
@@ -265,7 +278,7 @@ async function firstEnabledByGroup(groupIds: number[]) {
 }
 async function activeMemberByGroup(groupIds: number[]) {
   const db = await getDb(), ids = uniquePositiveIds(groupIds), map = new Map<number, number>(); if (!db || !ids.length) return map;
-  for (const r of await db.select({ id: forwardGroups.id, activeMemberId: forwardGroups.activeMemberId }).from(forwardGroups).where(inArray(forwardGroups.id, ids)) as any[]) if (Number(r.id) > 0 && Number(r.activeMemberId) > 0) map.set(Number(r.id), Number(r.activeMemberId));
+  for (const r of await chunkedQuery(ids, (c) => db.select({ id: forwardGroups.id, activeMemberId: forwardGroups.activeMemberId }).from(forwardGroups).where(inArray(forwardGroups.id, c))) as any[]) if (Number(r.id) > 0 && Number(r.activeMemberId) > 0) map.set(Number(r.id), Number(r.activeMemberId));
   return map;
 }
 const pickLatencyChild = (rows: LatencyChild[], prefMemberIds: number[], fallback?: (r: LatencyChild) => boolean) => { for (const mid of uniquePositiveIds(prefMemberIds)) { const m = rows.find((r) => Number(r.memberId) === mid); if (m) return m; } return (fallback && rows.find(fallback)) || rows[0]; };
@@ -275,7 +288,7 @@ async function filterChainChildren<T extends { groupId: number; memberId: number
 }
 async function expandRuleIds(ruleIds: number[]) {
   const req = uniquePositiveIds(ruleIds), db = req.length ? await getDb() : null; if (!db) return { queryRuleIds: [] as number[], parentByChildRuleId: new Map<number, number>() };
-  const rows = await db.select({ id: forwardRules.id, parentId: forwardRules.forwardGroupRuleId, groupId: forwardRules.forwardGroupId, memberId: forwardRules.forwardGroupMemberId, hostId: forwardRules.hostId }).from(forwardRules).where(and(inArray(forwardRules.forwardGroupRuleId, req), sql`(${forwardRules.pendingDelete} = ${sqlBool(false)} OR EXISTS (SELECT 1 FROM ${forwardGroups} WHERE ${forwardGroups.id} = ${forwardRules.forwardGroupId} AND ${forwardGroups.groupMode} = 'port'))`));
+  const rows = await chunkedQuery(req, (c) => db.select({ id: forwardRules.id, parentId: forwardRules.forwardGroupRuleId, groupId: forwardRules.forwardGroupId, memberId: forwardRules.forwardGroupMemberId, hostId: forwardRules.hostId }).from(forwardRules).where(and(inArray(forwardRules.forwardGroupRuleId, c), sql`(${forwardRules.pendingDelete} = ${sqlBool(false)} OR EXISTS (SELECT 1 FROM ${forwardGroups} WHERE ${forwardGroups.id} = ${forwardRules.forwardGroupId} AND ${forwardGroups.groupMode} = 'port'))`)));
   const kids = await filterChainChildren((rows as any[]).map((r) => ({ id: Number(r.id || 0), parentId: Number(r.parentId || 0), groupId: Number(r.groupId || 0), memberId: Number(r.memberId || 0), hostId: Number(r.hostId || 0) })).filter((r) => r.id > 0 && r.parentId > 0));
   return { queryRuleIds: uniquePositiveIds([...req, ...kids.map((r) => r.id)]), parentByChildRuleId: new Map(kids.map((r) => [r.id, r.parentId])) };
 }
@@ -285,7 +298,7 @@ async function normalizeSummaryRows(rows: SummaryRow[], opts: { userId?: number;
   let res = rows;
   const childIds = uniquePositiveIds(res.map((r) => r.ruleId));
   if (childIds.length) {
-    const kids = await filterChainChildren(((await db.select({ id: forwardRules.id, parentId: forwardRules.forwardGroupRuleId, groupId: forwardRules.forwardGroupId, memberId: forwardRules.forwardGroupMemberId, hostId: forwardRules.hostId }).from(forwardRules).where(and(inArray(forwardRules.id, childIds), sql`${forwardRules.forwardGroupRuleId} IS NOT NULL`))) as any[]).map((r) => ({ id: Number(r.id), parentId: Number(r.parentId), groupId: Number(r.groupId || 0), memberId: Number(r.memberId || 0), hostId: Number(r.hostId || 0) })));
+    const kids = await filterChainChildren(((await chunkedQuery(childIds, (c) => db.select({ id: forwardRules.id, parentId: forwardRules.forwardGroupRuleId, groupId: forwardRules.forwardGroupId, memberId: forwardRules.forwardGroupMemberId, hostId: forwardRules.hostId }).from(forwardRules).where(and(inArray(forwardRules.id, c), sql`${forwardRules.forwardGroupRuleId} IS NOT NULL`)))) as any[]).map((r) => ({ id: Number(r.id), parentId: Number(r.parentId), groupId: Number(r.groupId || 0), memberId: Number(r.memberId || 0), hostId: Number(r.hostId || 0) })));
     const pMap = new Map(kids.map((r) => [r.id, { parentId: r.parentId, hostId: r.hostId }]));
     if (pMap.size) res = mergeSummary(res.map((it) => { const p = pMap.get(it.ruleId); return p ? { ...it, ruleId: p.parentId, hostId: p.hostId } : it; }));
   }
@@ -338,16 +351,19 @@ export async function resetPortForwardResourceTraffic(groupId: number) {
 async function getResourceTrafficSummaries(kind: "group" | "tunnel", resourceIds: number[], userId?: number, snapshot?: Map<string, ResourceBaseline>) {
   const ids = uniquePositiveIds(resourceIds), totals = new Map(ids.map((id) => [id, { bytesIn: 0, bytesOut: 0, totalBytes: 0, ruleCount: 0, daily: { bytesIn: 0, bytesOut: 0, totalBytes: 0 } }]));
   if (!await getDb() || !ids.length) return totals;
-  const ph = sqlPlaceholders(ids.length), bKey = (g: number, r: number, h: number) => `${g}:${r}:${h}`;
-  const baselines = new Map((kind === "group" && !snapshot ? await queryRaw<ResourceBaseline>(`SELECT * FROM ${q("resource_traffic_baselines")} WHERE ${q("groupId")} IN (${ph})`, ids) : []).map((r) => [bKey(Number(r.groupId), Number(r.ruleId), Number(r.hostId)), r]));
-  const rules = await queryRaw<any>(
-    `SELECT r.${q("id")}, COALESCE(p.${q("id")}, r.${q("id")}) AS ${q("logicalRuleId")}, r.${q("forwardGroupId")} AS ${q("groupId")}, r.${q("tunnelId")} AS ${q("tunnelId")}, g.${q("entryGroupId")} AS ${q("groupEntryId")}, t.${q("entryGroupId")} AS ${q("tunnelEntryId")}, t.${q("exitGroupId")} AS ${q("tunnelExitId")}
-     FROM ${q("forward_rules")} r LEFT JOIN ${q("forward_rules")} p ON p.${q("id")} = r.${q("forwardGroupRuleId")} AND p.${q("forwardGroupId")} = r.${q("forwardGroupId")} AND p.${q("isForwardGroupTemplate")} = ${boolLiteral(true)} AND p.${q("pendingDelete")} = ${boolLiteral(false)}
-     LEFT JOIN ${q("forward_groups")} g ON g.${q("id")} = r.${q("forwardGroupId")} LEFT JOIN ${q("forward_group_members")} m ON m.${q("id")} = r.${q("forwardGroupMemberId")} AND m.${q("groupId")} = r.${q("forwardGroupId")} AND m.${q("memberType")} = 'tunnel' AND m.${q("tunnelId")} = r.${q("tunnelId")}
-     LEFT JOIN ${q("tunnels")} t ON t.${q("id")} = r.${q("tunnelId")}
-     WHERE r.${q("pendingDelete")} = ${boolLiteral(false)} AND (r.${q("forwardGroupRuleId")} IS NULL OR (p.${q("id")} IS NOT NULL AND m.${q("id")} IS NOT NULL))${userId !== undefined ? ` AND COALESCE(p.${q("userId")}, r.${q("userId")}) = ?` : ""} AND ${kind === "tunnel" ? `r.${q("tunnelId")} IN (${ph})` : `((r.${q("forwardGroupRuleId")} IS NULL AND (r.${q("forwardGroupId")} IN (${ph}) OR g.${q("entryGroupId")} IN (${ph}))) OR t.${q("entryGroupId")} IN (${ph}) OR t.${q("exitGroupId")} IN (${ph}))`}`,
-    [...(userId !== undefined ? [userId] : []), ...ids, ...(kind === "group" ? [...ids, ...ids, ...ids] : [])],
-  );
+  const bKey = (g: number, r: number, h: number) => `${g}:${r}:${h}`;
+  const baselines = new Map((kind === "group" && !snapshot ? await chunkedQuery(ids, (c) => queryRaw<ResourceBaseline>(`SELECT * FROM ${q("resource_traffic_baselines")} WHERE ${q("groupId")} IN (${sqlPlaceholders(c.length)})`, c), 400) : []).map((r) => [bKey(Number(r.groupId), Number(r.ruleId), Number(r.hostId)), r]));
+  const rules = await chunkedQuery(ids, (c) => {
+    const ph = sqlPlaceholders(c.length);
+    return queryRaw<any>(
+      `SELECT r.${q("id")}, COALESCE(p.${q("id")}, r.${q("id")}) AS ${q("logicalRuleId")}, r.${q("forwardGroupId")} AS ${q("groupId")}, r.${q("tunnelId")} AS ${q("tunnelId")}, g.${q("entryGroupId")} AS ${q("groupEntryId")}, t.${q("entryGroupId")} AS ${q("tunnelEntryId")}, t.${q("exitGroupId")} AS ${q("tunnelExitId")}
+       FROM ${q("forward_rules")} r LEFT JOIN ${q("forward_rules")} p ON p.${q("id")} = r.${q("forwardGroupRuleId")} AND p.${q("forwardGroupId")} = r.${q("forwardGroupId")} AND p.${q("isForwardGroupTemplate")} = ${boolLiteral(true)} AND p.${q("pendingDelete")} = ${boolLiteral(false)}
+       LEFT JOIN ${q("forward_groups")} g ON g.${q("id")} = r.${q("forwardGroupId")} LEFT JOIN ${q("forward_group_members")} m ON m.${q("id")} = r.${q("forwardGroupMemberId")} AND m.${q("groupId")} = r.${q("forwardGroupId")} AND m.${q("memberType")} = 'tunnel' AND m.${q("tunnelId")} = r.${q("tunnelId")}
+       LEFT JOIN ${q("tunnels")} t ON t.${q("id")} = r.${q("tunnelId")}
+       WHERE r.${q("pendingDelete")} = ${boolLiteral(false)} AND (r.${q("forwardGroupRuleId")} IS NULL OR (p.${q("id")} IS NOT NULL AND m.${q("id")} IS NOT NULL))${userId !== undefined ? ` AND COALESCE(p.${q("userId")}, r.${q("userId")}) = ?` : ""} AND ${kind === "tunnel" ? `r.${q("tunnelId")} IN (${ph})` : `((r.${q("forwardGroupRuleId")} IS NULL AND (r.${q("forwardGroupId")} IN (${ph}) OR g.${q("entryGroupId")} IN (${ph}))) OR t.${q("entryGroupId")} IN (${ph}) OR t.${q("exitGroupId")} IN (${ph}))`}`,
+      [...(userId !== undefined ? [userId] : []), ...c, ...(kind === "group" ? [...c, ...c, ...c] : [])],
+    );
+  }, 200);
   const resByRule = new Map<number, { logicalRuleId: number; resourceIds: number[] }>();
   for (const r of rules) resByRule.set(Number(r.id), { logicalRuleId: Number(r.logicalRuleId), resourceIds: uniquePositiveIds(kind === "tunnel" ? [r.tunnelId] : [...(Number(r.id) === Number(r.logicalRuleId) ? [r.groupId, r.groupEntryId] : []), r.tunnelEntryId, r.tunnelExitId]).filter((id) => totals.has(id)) });
   const logicalByRes = new Map(ids.map((id) => [id, new Set<number>()]));
@@ -355,7 +371,10 @@ async function getResourceTrafficSummaries(kind: "group" | "tunnel", resourceIds
     if (rid !== link.logicalRuleId) { const root = resByRule.get(link.logicalRuleId)?.resourceIds || []; link.resourceIds = link.resourceIds.filter((id) => !root.includes(id)); }
     for (const id of link.resourceIds) logicalByRes.get(id)!.add(link.logicalRuleId);
   }
-  const refs = await queryRaw<any>(`SELECT DISTINCT r.${q("id")} AS ${q("logicalRuleId")}, t.${q("id")} AS ${q("tunnelId")}, t.${q("entryGroupId")} AS ${q("tunnelEntryId")}, t.${q("exitGroupId")} AS ${q("tunnelExitId")} FROM ${q("forward_rules")} r JOIN ${q("forward_group_members")} m ON m.${q("groupId")} = r.${q("forwardGroupId")} AND m.${q("memberType")} = 'tunnel' JOIN ${q("tunnels")} t ON t.${q("id")} = m.${q("tunnelId")} WHERE r.${q("pendingDelete")} = ${boolLiteral(false)} AND r.${q("forwardGroupRuleId")} IS NULL AND r.${q("isForwardGroupTemplate")} = ${boolLiteral(true)}${userId !== undefined ? ` AND r.${q("userId")} = ?` : ""} AND ${kind === "tunnel" ? `t.${q("id")} IN (${ph})` : `(t.${q("entryGroupId")} IN (${ph}) OR t.${q("exitGroupId")} IN (${ph}))`}`, [...(userId !== undefined ? [userId] : []), ...ids, ...(kind === "group" ? ids : [])]);
+  const refs = await chunkedQuery(ids, (c) => {
+    const ph = sqlPlaceholders(c.length);
+    return queryRaw<any>(`SELECT DISTINCT r.${q("id")} AS ${q("logicalRuleId")}, t.${q("id")} AS ${q("tunnelId")}, t.${q("entryGroupId")} AS ${q("tunnelEntryId")}, t.${q("exitGroupId")} AS ${q("tunnelExitId")} FROM ${q("forward_rules")} r JOIN ${q("forward_group_members")} m ON m.${q("groupId")} = r.${q("forwardGroupId")} AND m.${q("memberType")} = 'tunnel' JOIN ${q("tunnels")} t ON t.${q("id")} = m.${q("tunnelId")} WHERE r.${q("pendingDelete")} = ${boolLiteral(false)} AND r.${q("forwardGroupRuleId")} IS NULL AND r.${q("isForwardGroupTemplate")} = ${boolLiteral(true)}${userId !== undefined ? ` AND r.${q("userId")} = ?` : ""} AND ${kind === "tunnel" ? `t.${q("id")} IN (${ph})` : `(t.${q("entryGroupId")} IN (${ph}) OR t.${q("exitGroupId")} IN (${ph}))`}`, [...(userId !== undefined ? [userId] : []), ...c, ...(kind === "group" ? c : [])]);
+  }, 200);
   for (const l of refs) for (const id of (kind === "tunnel" ? [l.tunnelId] : [l.tunnelEntryId, l.tunnelExitId]).map(Number)) logicalByRes.get(id)?.add(Number(l.logicalRuleId));
   for (const [id, set] of logicalByRes) totals.get(id)!.ruleCount = set.size;
 
@@ -416,8 +435,8 @@ export async function getTrafficSummaryByRule(opts: { userId?: number; hostId?: 
 
   const rids = uniquePositiveIds(res.map((r) => r.ruleId));
   const [ruleLat, childLat] = rids.length ? await Promise.all([
-    db.select({ id: forwardRules.id, tunnelId: forwardRules.tunnelId }).from(forwardRules).where(and(inArray(forwardRules.id, rids), eq(forwardRules.pendingDelete, false))),
-    db.select({ id: forwardRules.id, groupId: forwardRules.forwardGroupId, parentId: forwardRules.forwardGroupRuleId, memberId: forwardRules.forwardGroupMemberId }).from(forwardRules).where(and(inArray(forwardRules.forwardGroupRuleId, rids), eq(forwardRules.pendingDelete, false))),
+    chunkedQuery(rids, (c) => db.select({ id: forwardRules.id, tunnelId: forwardRules.tunnelId }).from(forwardRules).where(and(inArray(forwardRules.id, c), eq(forwardRules.pendingDelete, false)))),
+    chunkedQuery(rids, (c) => db.select({ id: forwardRules.id, groupId: forwardRules.forwardGroupId, parentId: forwardRules.forwardGroupRuleId, memberId: forwardRules.forwardGroupMemberId }).from(forwardRules).where(and(inArray(forwardRules.forwardGroupRuleId, c), eq(forwardRules.pendingDelete, false)))),
   ]) : [[], []];
   const tunIds = new Set((ruleLat as any[]).filter((r) => Number(r.tunnelId || 0) > 0).map((r) => Number(r.id)));
   const modes = await groupModeMap((childLat as any[]).map((r) => Number(r.groupId || 0)));
@@ -428,7 +447,7 @@ export async function getTrafficSummaryByRule(opts: { userId?: number; hostId?: 
     if (modes.get(gid) === "chain") { chainParents.add(pid); const l = pChain.get(pid); if (l) l.push(cid); else pChain.set(pid, [cid]); }
     else { pByChild.set(cid, pid); const l = pFail.get(pid); if (l) l.push({ id: cid, groupId: gid, memberId: mid }); else pFail.set(pid, [{ id: cid, groupId: gid, memberId: mid }]); }
   }
-  const latRows = (await queryLatestHistoryRows("tcping_stats", "ruleId", uniquePositiveIds([...rids, ...pByChild.keys(), ...Array.from(pChain.values()).flat()]), { orderByTime: true })).sort((a, b) => Number(b.recordedAt) - Number(a.recordedAt));
+  const latRows = (await queryLatestHistoryRows("tcping_stats", "ruleId", uniquePositiveIds([...rids, ...pByChild.keys(), ...Array.from(pChain.values()).flat()]), { orderByTime: true })).sort((a, b) => rowDate(b.recordedAt).getTime() - rowDate(a.recordedAt).getTime());
   const byRule = new Map<number, any>(), byRaw = new Map<number, any>();
   for (const r of latRows as any[]) {
     r.isTimeout = rowBool(r.isTimeout); r.recordedAt = rowDate(r.recordedAt);
@@ -457,7 +476,7 @@ export async function getTrafficSummaryByRule(opts: { userId?: number; hostId?: 
   }
   const mergeTests = async (set: Set<number>, msgFilter: string, orderBy: string) => {
     const tids = Array.from(set); if (!tids.length) return;
-    const rows = await queryRaw<any>(`SELECT ft.${q("ruleId")} AS ${q("ruleId")}, ft.${q("latencyMs")} AS ${q("latencyMs")}, ft.${q("status")} AS ${q("status")}, ft.${q("updatedAt")} AS ${q("updatedAt")}, ft.${q("createdAt")} AS ${q("createdAt")} FROM ${q("forward_tests")} ft INNER JOIN (SELECT ${q("ruleId")}, MAX(${q("updatedAt")}) AS ${q("updatedAt")} FROM ${q("forward_tests")} WHERE ${q("ruleId")} IN (${sqlPlaceholders(tids.length)}) AND ${q("status")} IN ('success', 'failed', 'timeout')${msgFilter} GROUP BY ${q("ruleId")}) l ON l.${q("ruleId")} = ft.${q("ruleId")} AND l.${q("updatedAt")} = ft.${q("updatedAt")} WHERE ft.${q("status")} IN ('success', 'failed', 'timeout')${msgFilter.replaceAll(q("message"), `ft.${q("message")}`)} ORDER BY ${orderBy}`, tids);
+    const rows = await chunkedQuery(tids, (c) => queryRaw<any>(`SELECT ft.${q("ruleId")} AS ${q("ruleId")}, ft.${q("latencyMs")} AS ${q("latencyMs")}, ft.${q("status")} AS ${q("status")}, ft.${q("updatedAt")} AS ${q("updatedAt")}, ft.${q("createdAt")} AS ${q("createdAt")} FROM ${q("forward_tests")} ft INNER JOIN (SELECT ${q("ruleId")}, MAX(${q("updatedAt")}) AS ${q("updatedAt")} FROM ${q("forward_tests")} WHERE ${q("ruleId")} IN (${sqlPlaceholders(c.length)}) AND ${q("status")} IN ('success', 'failed', 'timeout')${msgFilter} GROUP BY ${q("ruleId")}) l ON l.${q("ruleId")} = ft.${q("ruleId")} AND l.${q("updatedAt")} = ft.${q("updatedAt")} WHERE ft.${q("status")} IN ('success', 'failed', 'timeout')${msgFilter.replaceAll(q("message"), `ft.${q("message")}`)} ORDER BY ${orderBy}`, c), 400);
     for (const r of rows as any[]) {
       const rid = Number(r.ruleId); if (!set.has(rid) || byRule.get(rid)?.source === "forward_test") continue;
       const st = String(r.status || "").toLowerCase(), cand = { ruleId: rid, latencyMs: st === "success" && r.latencyMs != null ? Number(r.latencyMs) : null, isTimeout: st !== "success", recordedAt: rowDate(r.updatedAt || r.createdAt), source: "forward_test" };
@@ -473,11 +492,21 @@ export async function getTrafficSeriesByRule(ruleId: number, opts: { bucketMinut
   if (!await getDb()) return [] as Array<{ bucket: Date; bytesIn: number; bytesOut: number; connections: number }>;
   const bucket = clampPositiveInt(opts.bucketMinutes, 1, 60), since = opts.since ?? new Date(Date.now() - 3_600_000), rule = await getRuleCreatedAt(ruleId);
   const sinceSec = epochSeconds(rule?.createdAt && rule.createdAt > since ? rule.createdAt : since), bSec = bucket * 60, startB = bucketOf(sinceSec, bSec);
-  const rids = (await expandRuleIds([ruleId])).queryRuleIds; const eff = rids.length ? rids : [ruleId], ph = sqlPlaceholders(eff.length);
+  const rids = (await expandRuleIds([ruleId])).queryRuleIds; const eff = rids.length ? rids : [ruleId];
+  const mergeBuckets = (list: any[]) => {
+    if (eff.length <= 400) return list;
+    const byB = new Map<number, { bucket: number; bytesIn: number; bytesOut: number; connections: number }>();
+    for (const r of list) {
+      const bk = Number(r.bucket), prev = byB.get(bk);
+      if (prev) { prev.bytesIn += num(r.bytesIn); prev.bytesOut += num(r.bytesOut); prev.connections += num(r.connections); }
+      else byB.set(bk, { bucket: bk, bytesIn: num(r.bytesIn), bytesOut: num(r.bytesOut), connections: num(r.connections) });
+    }
+    return Array.from(byB.values()).sort((a, b) => a.bucket - b.bucket);
+  };
   const bRows = bucket === BUCKET_MIN && await bucketsReady() && canUseBuckets(since)
-    ? await queryRaw<any>(`SELECT b.${q("bucketStart")} AS ${q("bucket")}, COALESCE(SUM(b.${q("bytesIn")}), 0) AS ${q("bytesIn")}, COALESCE(SUM(b.${q("bytesOut")}), 0) AS ${q("bytesOut")}, COALESCE(SUM(b.${q("connections")}), 0) AS ${q("connections")} FROM ${q("traffic_stat_buckets")} b WHERE b.${q("bucketMinutes")} = ? AND b.${q("ruleId")} IN (${ph}) AND b.${q("bucketStart")} >= ? GROUP BY b.${q("bucketStart")} ORDER BY b.${q("bucketStart")} ASC`, [BUCKET_MIN, ...eff, bucketOf(sinceSec)]).catch(() => null)
+    ? await chunkedQuery(eff, (c) => queryRaw<any>(`SELECT b.${q("bucketStart")} AS ${q("bucket")}, COALESCE(SUM(b.${q("bytesIn")}), 0) AS ${q("bytesIn")}, COALESCE(SUM(b.${q("bytesOut")}), 0) AS ${q("bytesOut")}, COALESCE(SUM(b.${q("connections")}), 0) AS ${q("connections")} FROM ${q("traffic_stat_buckets")} b WHERE b.${q("bucketMinutes")} = ? AND b.${q("ruleId")} IN (${sqlPlaceholders(c.length)}) AND b.${q("bucketStart")} >= ? GROUP BY b.${q("bucketStart")} ORDER BY b.${q("bucketStart")} ASC`, [BUCKET_MIN, ...c, bucketOf(sinceSec)]), 400).then(mergeBuckets).catch(() => null)
     : null;
-  const rows = bRows?.length ? bRows : await queryRaw<any>(`SELECT ${bucketExpr("ts", bSec)} AS ${q("bucket")}, COALESCE(SUM(ts.${q("bytesIn")}), 0) AS ${q("bytesIn")}, COALESCE(SUM(ts.${q("bytesOut")}), 0) AS ${q("bytesOut")}, COALESCE(SUM(ts.${q("connections")}), 0) AS ${q("connections")} FROM ${q("traffic_stats")} ts WHERE ts.${q("ruleId")} IN (${ph}) AND ts.${q("recordedAt")} >= ? GROUP BY ${bucketExpr("ts", bSec)} ORDER BY ${q("bucket")} ASC`, [...eff, sinceSec]);
+  const rows = bRows?.length ? bRows : mergeBuckets(await chunkedQuery(eff, (c) => queryRaw<any>(`SELECT ${bucketExpr("ts", bSec)} AS ${q("bucket")}, COALESCE(SUM(ts.${q("bytesIn")}), 0) AS ${q("bytesIn")}, COALESCE(SUM(ts.${q("bytesOut")}), 0) AS ${q("bytesOut")}, COALESCE(SUM(ts.${q("connections")}), 0) AS ${q("connections")} FROM ${q("traffic_stats")} ts WHERE ts.${q("ruleId")} IN (${sqlPlaceholders(c.length)}) AND ts.${q("recordedAt")} >= ? GROUP BY ${bucketExpr("ts", bSec)} ORDER BY ${q("bucket")} ASC`, [...c, sinceSec]), 400));
   return rows.map((r: any) => ({ bucket: new Date(Number(r.bucket) * 1000), bytesIn: num(r.bytesIn), bytesOut: num(r.bytesOut), connections: num(r.connections) })).filter((r) => r.bucket.getTime() / 1000 >= startB);
 }
 
@@ -522,12 +551,12 @@ const seriesRank = (k: string) => k === "total" ? [0, 0] : k === "primary" ? [1,
 
 export async function getLatestTunnelLatencies(tunnelIds: number[]) {
   const ids = uniquePositiveIds(tunnelIds), latest = new Map<number, ReturnType<typeof mapLatSample>>(); if (!await getDb() || !ids.length) return latest;
-  for (const r of await queryRaw<any>(`SELECT s.${q("tunnelId")} AS ${q("tunnelId")}, s.${q("latencyMs")} AS ${q("latencyMs")}, s.${q("isTimeout")} AS ${q("isTimeout")}, s.${q("probeCount")} AS ${q("probeCount")}, s.${q("probeSuccesses")} AS ${q("probeSuccesses")}, s.${q("recordedAt")} AS ${q("recordedAt")} FROM ${q("tunnel_latency_stats")} s INNER JOIN (SELECT ${q("tunnelId")}, MAX(CASE WHEN ${totalPred("")} THEN ${q("id")} ELSE NULL END) AS ${q("id")} FROM ${q("tunnel_latency_stats")} WHERE ${q("tunnelId")} IN (${sqlPlaceholders(ids.length)}) GROUP BY ${q("tunnelId")}) l ON l.${q("tunnelId")} = s.${q("tunnelId")} AND l.${q("id")} = s.${q("id")}`, ids)) latest.set(Number(r.tunnelId), mapLatSample(r));
+  for (const r of await chunkedQuery(ids, (c) => queryRaw<any>(`SELECT s.${q("tunnelId")} AS ${q("tunnelId")}, s.${q("latencyMs")} AS ${q("latencyMs")}, s.${q("isTimeout")} AS ${q("isTimeout")}, s.${q("probeCount")} AS ${q("probeCount")}, s.${q("probeSuccesses")} AS ${q("probeSuccesses")}, s.${q("recordedAt")} AS ${q("recordedAt")} FROM ${q("tunnel_latency_stats")} s INNER JOIN (SELECT ${q("tunnelId")}, MAX(CASE WHEN ${totalPred("")} THEN ${q("id")} ELSE NULL END) AS ${q("id")} FROM ${q("tunnel_latency_stats")} WHERE ${q("tunnelId")} IN (${sqlPlaceholders(c.length)}) GROUP BY ${q("tunnelId")}) l ON l.${q("tunnelId")} = s.${q("tunnelId")} AND l.${q("id")} = s.${q("id")}`, c), 400)) latest.set(Number(r.tunnelId), mapLatSample(r));
   return latest;
 }
 export async function getLatestTunnelLatencySeries(tunnelIds: number[]) {
   const ids = uniquePositiveIds(tunnelIds), grouped = new Map<number, Array<{ seriesKey: string; seriesLabel: string | null } & ReturnType<typeof mapLatSample>>>(); if (!await getDb() || !ids.length) return grouped;
-  for (const r of await queryRaw<any>(`SELECT s.${q("tunnelId")} AS ${q("tunnelId")}, COALESCE(NULLIF(s.${q("seriesKey")}, ''), 'total') AS ${q("seriesKey")}, s.${q("seriesLabel")} AS ${q("seriesLabel")}, s.${q("latencyMs")} AS ${q("latencyMs")}, s.${q("isTimeout")} AS ${q("isTimeout")}, s.${q("probeCount")} AS ${q("probeCount")}, s.${q("probeSuccesses")} AS ${q("probeSuccesses")}, s.${q("recordedAt")} AS ${q("recordedAt")} FROM ${q("tunnel_latency_stats")} s INNER JOIN (SELECT ${q("tunnelId")}, COALESCE(NULLIF(${q("seriesKey")}, ''), 'total') AS ${q("seriesKey")}, MAX(${q("id")}) AS ${q("id")} FROM ${q("tunnel_latency_stats")} WHERE ${q("tunnelId")} IN (${sqlPlaceholders(ids.length)}) GROUP BY ${q("tunnelId")}, COALESCE(NULLIF(${q("seriesKey")}, ''), 'total')) l ON l.${q("tunnelId")} = s.${q("tunnelId")} AND l.${q("id")} = s.${q("id")}`, ids)) {
+  for (const r of await chunkedQuery(ids, (c) => queryRaw<any>(`SELECT s.${q("tunnelId")} AS ${q("tunnelId")}, COALESCE(NULLIF(s.${q("seriesKey")}, ''), 'total') AS ${q("seriesKey")}, s.${q("seriesLabel")} AS ${q("seriesLabel")}, s.${q("latencyMs")} AS ${q("latencyMs")}, s.${q("isTimeout")} AS ${q("isTimeout")}, s.${q("probeCount")} AS ${q("probeCount")}, s.${q("probeSuccesses")} AS ${q("probeSuccesses")}, s.${q("recordedAt")} AS ${q("recordedAt")} FROM ${q("tunnel_latency_stats")} s INNER JOIN (SELECT ${q("tunnelId")}, COALESCE(NULLIF(${q("seriesKey")}, ''), 'total') AS ${q("seriesKey")}, MAX(${q("id")}) AS ${q("id")} FROM ${q("tunnel_latency_stats")} WHERE ${q("tunnelId")} IN (${sqlPlaceholders(c.length)}) GROUP BY ${q("tunnelId")}, COALESCE(NULLIF(${q("seriesKey")}, ''), 'total')) l ON l.${q("tunnelId")} = s.${q("tunnelId")} AND l.${q("id")} = s.${q("id")}`, c), 400)) {
     const tid = Number(r.tunnelId); if (!Number.isFinite(tid) || tid <= 0) continue;
     const item = { seriesKey: normSeriesKey(r.seriesKey), seriesLabel: r.seriesLabel ? String(r.seriesLabel) : null, ...mapLatSample(r) }, list = grouped.get(tid);
     if (list) list.push(item); else grouped.set(tid, [item]);
@@ -577,9 +606,12 @@ export async function getTcpingSeriesByRule(ruleId: number, opts: LatencyOpts = 
       const cids = uniquePositiveIds(chainKids.map((r) => r.id)), page = limitOffset(Math.max(limit * cids.length, limit));
       const raw = opts.bucketSeconds
         ? (await queryLatencyChartBuckets("tcping_stats", "ruleId", cids, since, opts.bucketSeconds, opts.until, opts.dayBoundaries, opts.includeTrend)).map((r) => ({ ...r, isTimeout: Number(r.probeSuccesses) <= 0 }))
-        : await queryRaw<any>(`SELECT ${["ruleId", "latencyMs", "isTimeout", "probeCount", "probeSuccesses", "recordedAt"].map(q).join(", ")} FROM ${q("tcping_stats")} WHERE ${q("ruleId")} IN (${sqlPlaceholders(cids.length)}) AND ${q("recordedAt")} >= ? ORDER BY ${q("recordedAt")} DESC, ${q("id")} DESC ${page.sql}`, [...cids, epochSeconds(since), ...page.params]);
+        : await chunkedQuery(cids, (c) => queryRaw<any>(`SELECT ${["ruleId", "latencyMs", "isTimeout", "probeCount", "probeSuccesses", "recordedAt"].map(q).join(", ")} FROM ${q("tcping_stats")} WHERE ${q("ruleId")} IN (${sqlPlaceholders(c.length)}) AND ${q("recordedAt")} >= ? ORDER BY ${q("recordedAt")} DESC, ${q("id")} DESC ${page.sql}`, [...c, epochSeconds(since), ...page.params]), 400);
       const bMs = opts.bucketSeconds ? opts.bucketSeconds * 1000 : 30_000, byB = new Map<number, any>();
-      for (const r of (raw as any[]).reverse()) {
+      const orderedRaw = !opts.bucketSeconds && cids.length > 400
+        ? [...(raw as any[])].sort((a, b) => rowDate(a.recordedAt).getTime() - rowDate(b.recordedAt).getTime())
+        : (raw as any[]).reverse();
+      for (const r of orderedRaw) {
         const at = rowDate(r.recordedAt), k = opts.bucketSeconds ? Number(r.bucketStart) * 1000 : Math.floor(at.getTime() / bMs) * bMs;
         const p = byB.get(k) || { latencyMs: 0, count: 0, probeCount: 0, probeSuccesses: 0, recordedAt: at, minLatencyMs: null, maxLatencyMs: null, dayStart: r.dayStart == null ? undefined : Number(r.dayStart) * 1000 };
         const rpc = Number(r.probeCount), pc = Number.isSafeInteger(rpc) && rpc >= 1 && rpc <= (opts.bucketSeconds ? 1e9 : 1024) ? rpc : 1, rs = Number(r.probeSuccesses);
@@ -636,12 +668,12 @@ export async function timeoutStaleForwardTests(ttlSeconds = 60, timeoutForTest?:
   const toById = new Map<number, number>();
   for (const c of await queryRaw<any>(`SELECT ${["id", "ruleId", "hostId", "message", "requestMessage", "batchId", "firstDispatchedAt", "status", "createdAt", "updatedAt"].map(q).join(", ")} FROM ${q("forward_tests")} WHERE ${stale}`, [baseCut, baseCut, maxLife])) {
     const id = Number(c.id); if (!Number.isFinite(id) || id <= 0) continue;
-    const req = Number(timeoutForTest?.(c)), eff = Number.isFinite(req) && req > 0 ? Math.max(baseTtl, Math.floor(req)) : baseTtl, ref = String(c.status) === "running" ? Number(c.firstDispatchedAt ?? c.updatedAt) : Number(c.createdAt);
-    if (Number(c.createdAt) < maxLife || (Number.isFinite(ref) && ref < Math.floor((nowMs - eff * 1000) / 1000))) toById.set(id, eff);
+    const req = Number(timeoutForTest?.(c)), eff = Number.isFinite(req) && req > 0 ? Math.max(baseTtl, Math.floor(req)) : baseTtl, ref = String(c.status) === "running" ? rowEpochSec(c.firstDispatchedAt ?? c.updatedAt) : rowEpochSec(c.createdAt);
+    if (rowEpochSec(c.createdAt) < maxLife || (Number.isFinite(ref) && ref < Math.floor((nowMs - eff * 1000) / 1000))) toById.set(id, eff);
   }
   if (!toById.size) return [];
   const msgExpr = getDatabaseKind() === "mysql" ? "CONCAT('自测超时：Agent 未在', ?, '秒内上报结果，请检查 Agent 是否在线或已升级到最新版本')" : "('自测超时：Agent 未在' || ? || '秒内上报结果，请检查 Agent 是否在线或已升级到最新版本')", changed: number[] = [];
   for (const [id, eff] of toById) { const cut = Math.floor((nowMs - eff * 1000) / 1000); if (rawAffectedRows(await executeRaw(`UPDATE ${q("forward_tests")} SET ${q("status")} = 'timeout', ${q("message")} = COALESCE(NULLIF(${q("message")}, ''), ${msgExpr}), ${q("updatedAt")} = ? WHERE ${q("id")} = ? AND ${stale}`, [eff, now, id, cut, cut, maxLife])) > 0) changed.push(id); }
   if (!changed.length) return [];
-  return (await queryRaw<TimedOutForwardTest>(`SELECT ${["id", "ruleId", "hostId", "message", "requestMessage", "batchId"].map(q).join(", ")} FROM ${q("forward_tests")} WHERE ${q("id")} IN (${sqlPlaceholders(changed.length)}) AND ${q("status")} = 'timeout' AND ${q("updatedAt")} = ?`, [...changed, now])).map((t) => ({ ...t, timeoutSeconds: toById.get(Number(t.id)) || baseTtl }));
+  return (await chunkedQuery(changed, (c) => queryRaw<TimedOutForwardTest>(`SELECT ${["id", "ruleId", "hostId", "message", "requestMessage", "batchId"].map(q).join(", ")} FROM ${q("forward_tests")} WHERE ${q("id")} IN (${sqlPlaceholders(c.length)}) AND ${q("status")} = 'timeout' AND ${q("updatedAt")} = ?`, [...c, now]), 400)).map((t) => ({ ...t, timeoutSeconds: toById.get(Number(t.id)) || baseTtl }));
 }

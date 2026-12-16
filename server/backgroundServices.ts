@@ -3,17 +3,27 @@ import { isDevPanelMode } from "./devPanel";
 import { startDashboardSummaryRefresh } from "./dashboardSummaryRefresh";
 
 let backgroundServicesStarted = false;
+let stopSummaryRefresh: (() => void) | null = null;
+let stopSchedulerHandle: (() => void) | null = null;
 
 export function startBackgroundServices() {
   if (backgroundServicesStarted) return false;
   // Safe local summary work is also needed in dev mode.
-  startDashboardSummaryRefresh();
+  stopSummaryRefresh = startDashboardSummaryRefresh();
   if (isDevPanelMode()) {
     backgroundServicesStarted = true;
     console.info("[DevPanel] Background scheduler is disabled in local development panel mode");
     return true;
   }
   backgroundServicesStarted = true;
-  startScheduler();
+  stopSchedulerHandle = startScheduler();
   return true;
+}
+
+export function stopBackgroundServices() {
+  backgroundServicesStarted = false;
+  stopSchedulerHandle?.();
+  stopSchedulerHandle = null;
+  stopSummaryRefresh?.();
+  stopSummaryRefresh = null;
 }

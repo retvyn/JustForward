@@ -1,4 +1,6 @@
+import { createHash } from "node:crypto";
 import { pruneMapEntries, setBoundedMapValue } from "./boundedCache";
+import { registerDatabaseCloseHook } from "./dbRuntime";
 import { normalizeClientIp } from "./trustProxy";
 
 export type AuthRateLimitState = { limited: boolean; retryAfterSeconds: number };
@@ -8,7 +10,17 @@ export const LOGIN_FAIL_WINDOW_MS = 30 * 60 * 1000, LOGIN_BLOCK_MS = 15 * 60 * 1
 export const LOGIN_BLOCK_THRESHOLD_PER_ACCOUNT = 8, LOGIN_BLOCK_THRESHOLD_PER_IP = 40;
 
 const pairStore = new Map<string, FailureEntry>(), accountStore = new Map<string, FailureEntry>(), ipStore = new Map<string, FailureEntry>(), MAX_KEYS = 50_000;
-const normUser = (u: string) => String(u || "").trim().toLowerCase();
+let pruneTimer: ReturnType<typeof setInterval> | null = null;
+const stopPruneTimer = () => { if (pruneTimer) { clearInterval(pruneTimer); pruneTimer = null; } };
+const ensurePruneTimer = () => {
+  if (pruneTimer) return;
+  pruneTimer = setInterval(() => pruneAuthRateLimitState(), 5 * 60 * 1000);
+  pruneTimer.unref?.();
+};
+const normUser = (u: string) => {
+  const s = String(u || "").trim().toLowerCase();
+  return s.length > 128 ? `sha256:${createHash("sha256").update(s).digest("hex")}` : s;
+};
 export const getAuthAttemptKey = (ip: string, user: string) => `${normalizeClientIp(ip)}:${normUser(user)}`;
 
 function activeEntry(store: Map<string, FailureEntry>, key: string, now = Date.now()) {
@@ -21,6 +33,7 @@ function activeEntry(store: Map<string, FailureEntry>, key: string, now = Date.n
 function record(store: Map<string, FailureEntry>, key: string, now = Date.now()) {
   const e = activeEntry(store, key, now);
   setBoundedMapValue(store, key, e ? (e.count += 1, e.lastFailAt = now, e) : { count: 1, lastFailAt: now }, MAX_KEYS);
+  ensurePruneTimer();
 }
 
 export function recordAuthFailure(ip: string, user: string, now = Date.now()) {
@@ -41,9 +54,18 @@ export function authRateLimitState(ip: string, user: string, now = Date.now()): 
   return { limited: false, retryAfterSeconds: 0 };
 }
 
-export function clearAuthAccountFailures(ip: string, user: string) { pairStore.delete(getAuthAttemptKey(ip, user)); accountStore.delete(normUser(user)); }
-export function pruneAuthRateLimitState(now = Date.now()) { const exp = (e: FailureEntry) => now - e.lastFailAt >= LOGIN_FAIL_WINDOW_MS; pruneMapEntries(pairStore, exp); pruneMapEntries(accountStore, exp); pruneMapEntries(ipStore, exp); }
-export function clearAuthRateLimitStateForTests() { pairStore.clear(); accountStore.clear(); ipStore.clear(); }
+export function clearAuthAccountFailures(ip: string, user: string) {
+  pairStore.delete(getAuthAttemptKey(ip, user)); accountStore.delete(normUser(user));
+  if (pairStore.size === 0 && accountStore.size === 0 && ipStore.size === 0) stopPruneTimer();
+}
+export function pruneAuthRateLimitState(now = Date.now()) {
+  const exp = (e: FailureEntry) => now - e.lastFailAt >= LOGIN_FAIL_WINDOW_MS;
+  pruneMapEntries(pairStore, exp); pruneMapEntries(accountStore, exp); pruneMapEntries(ipStore, exp);
+  if (pairStore.size === 0 && accountStore.size === 0 && ipStore.size === 0) stopPruneTimer();
+}
+export function clearAuthRateLimitState() { pairStore.clear(); accountStore.clear(); ipStore.clear(); stopPruneTimer(); }
+export function clearAuthRateLimitStateForTests() { clearAuthRateLimitState(); }
 export const authRateLimitStoreSizesForTests = () => ({ failures: pairStore.size + accountStore.size + ipStore.size });
+export const hasAuthRateLimitPruneTimerForTests = () => pruneTimer !== null;
 
-setInterval(() => pruneAuthRateLimitState(), 5 * 60 * 1000).unref?.();
+registerDatabaseCloseHook(clearAuthRateLimitState);

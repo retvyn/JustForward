@@ -26,6 +26,12 @@ export type LinkSpeedHostOption = { id: number; name: string; isOnline?: boolean
 
 const DIRECTION_COLOR: Record<LinkSpeedDirection, string> = { upload: LINK_SPEED_UPLOAD_COLOR, download: LINK_SPEED_DOWNLOAD_COLOR };
 const UNITS = ["B", "KB", "MB", "GB", "TB"];
+const SPEED_CHART_MARGIN = { top: 8, right: 12, left: 0, bottom: 0 } as const;
+const SPEED_AXIS_TICK = { fontSize: 11, fill: "var(--text-color-kumo-subtle)" } as const;
+const SPEED_AXIS_LINE = { stroke: "var(--color-kumo-hairline)" } as const;
+const SPEED_TOOLTIP_CONTENT_STYLE = { backgroundColor: "var(--color-kumo-overlay)", borderColor: "var(--color-kumo-line)", borderRadius: "0.5rem", color: "var(--text-color-kumo-default)" } as const;
+const SPEED_TOOLTIP_LABEL_STYLE = { color: "var(--text-color-kumo-subtle)" } as const;
+const formatSpeedSecond = (v: unknown) => `${v}s`;
 const bytes = (v: number) => { let u = 0; while (v >= 1024 && u < 4) { v /= 1024; u++; } return `${v.toFixed(u ? 2 : 0)} ${UNITS[u]}`; };
 const rate = (v?: number) => `${(v || 0).toFixed(2)} Mbps`;
 const compactMbps = (v?: number) => { const m = v || 0; return m.toFixed(m >= 1000 ? 0 : m >= 100 ? 1 : 2); };
@@ -96,7 +102,7 @@ export function LinkSpeedTestButton({ resourceType, resourceId, name, entryHosts
   const motionEnabled = useMotionEnabled(), { user } = useAuth(), utils = trpc.useUtils();
   const last = trpc.linkSpeed.latest.useQuery({ resourceType, resourceId }, { enabled: open, staleTime: 0 });
   useEffect(() => { setInitial(null); }, [resourceType, resourceId]);
-  const query = trpc.linkSpeed.status.useQuery({ id: initial?.id || "00000000-0000-0000-0000-000000000000" }, { enabled: open && !!initial, refetchInterval: (q) => (q.state.error?.data?.code === "NOT_FOUND" || !linkSpeedActive(q.state.data?.state || initial?.state) ? false : adaptivePollingInterval(500)(q)) });
+  const query = trpc.linkSpeed.status.useQuery({ id: initial?.id || "00000000-0000-0000-0000-000000000000" }, { enabled: open && !!initial, refetchInterval: (q) => (q.state.error?.data?.code === "NOT_FOUND" || !linkSpeedActive(q.state.data?.state || initial?.state) ? false : adaptivePollingInterval(500)(q)), refetchIntervalInBackground: false });
   const status = query.data?.id === initial?.id ? query.data : initial, jobLost = query.error?.data?.code === "NOT_FOUND", active = !jobLost && linkSpeedActive(status?.state);
   useEffect(() => { setInitial((prev) => { const next = resolveLinkSpeedInitialJob(prev, last.data, { open, isFetching: last.isFetching, active }); return next === prev ? prev : next; }); }, [open, last.data, last.isFetching, active]);
   const start = trpc.linkSpeed.start.useMutation({
@@ -112,9 +118,14 @@ export function LinkSpeedTestButton({ resourceType, resourceId, name, entryHosts
   const liveDirection = !jobLost && (active || playback.pending) && (displayState === "upload" || displayState === "download") ? displayState : undefined;
   const liveMbps = liveDirection && latest?.direction === liveDirection ? latest.mbps : 0, phaseSeconds = status?.duration || Number(duration) || 10;
   const phasePercent = (dir: LinkSpeedDirection) => !status ? 0 : displayState === "completed" || (dir === "upload" && displayState === "download") ? 100 : displayState !== dir ? (status[dir] ? 100 : 0) : Math.min(100, ((latest?.direction === dir ? latest.elapsedMs : 0) / (status.duration * 1000)) * 100);
-  const uploadPeak = status?.upload?.peakMbps ?? peakOfSamples(samples, "upload"), downloadPeak = status?.download?.peakMbps ?? peakOfSamples(samples, "download");
-  const stops = gaugeStops(Math.max(uploadPeak, downloadPeak, status?.upload?.mbps || 0, status?.download?.mbps || 0));
-  const chart = samples.map((s) => ({ second: Number(((s.elapsedMs + (s.direction === "download" ? (status?.duration || 10) * 1000 : 0)) / 1000).toFixed(2)), [s.direction]: s.mbps }));
+  const uploadPeak = useMemo(() => (open ? (status?.upload?.peakMbps ?? peakOfSamples(samples, "upload")) : 0), [open, status?.upload?.peakMbps, samples]);
+  const downloadPeak = useMemo(() => (open ? (status?.download?.peakMbps ?? peakOfSamples(samples, "download")) : 0), [open, status?.download?.peakMbps, samples]);
+  const stops = useMemo(() => (open ? gaugeStops(Math.max(uploadPeak, downloadPeak, status?.upload?.mbps || 0, status?.download?.mbps || 0)) : []), [open, uploadPeak, downloadPeak, status?.upload?.mbps, status?.download?.mbps]);
+  const chart = useMemo(() => {
+    if (!open || !samples.length) return [];
+    const offsetMs = (status?.duration || 10) * 1000;
+    return samples.map((s) => ({ second: Number(((s.elapsedMs + (s.direction === "download" ? offsetMs : 0)) / 1000).toFixed(2)), [s.direction]: s.mbps }));
+  }, [open, samples, status?.duration]);
   const stateLabel = status ? ({ preparing: t("准备链路"), upload: t("上传测速中"), download: t("下载测速中"), completed: t("测速完成"), cancelled: t("已取消"), error: t("测速失败") })[displayState || status.state] : t("等待测速数据");
   const gaugeLabel = [stateLabel, status?.upload ? `${t("上传")} ${rate(status.upload.mbps)}` : "", status?.download ? `${t("下载")} ${rate(status.download.mbps)}` : "", liveDirection ? rate(liveMbps) : ""].filter(Boolean).join("，");
   const locked = active || start.isPending;
@@ -126,7 +137,6 @@ export function LinkSpeedTestButton({ resourceType, resourceId, name, entryHosts
   };
   if (user?.role !== "admin") return null;
   const durId = `speed-duration-${resourceType}-${resourceId}`, rateId = `speed-rate-${resourceType}-${resourceId}`;
-  const axisTick = { fontSize: 11, fill: "var(--text-color-kumo-subtle)" }, axisLine = { stroke: "var(--color-kumo-hairline)" };
   const invalidInput = start.isPending || !!hostPairIssue || !Number.isInteger(Number(duration)) || Number(duration) < 3 || Number(duration) > 30 || (protocol === "udp" && (!Number.isFinite(Number(offeredRate)) || Number(offeredRate) < 1 || Number(offeredRate) > 1000));
   return <>
     <Button variant="ghost" size="icon" className="h-8 w-8" title={t("链路测速")} aria-label={t("链路测速")} onClick={() => setOpen(true)}><GaugeIcon className="h-3.5 w-3.5" /></Button>
@@ -188,7 +198,7 @@ export function LinkSpeedTestButton({ resourceType, resourceId, name, entryHosts
           </div>
           {status && <>
             <div className="grid gap-3 sm:grid-cols-2"><Measurement direction="upload" title={t("上传（入口 → 出口）")} result={status.upload} udp={status.protocol === "udp"} /><Measurement direction="download" title={t("下载（出口 → 入口）")} result={status.download} udp={status.protocol === "udp"} /></div>
-            {chart.length > 0 && <div className="h-36 min-w-0" aria-label={t("实时速度曲线")}><ResponsiveContainer width="100%" height="100%"><AreaChart data={chart} margin={{ top: 8, right: 12, left: 0, bottom: 0 }}><CartesianGrid stroke="var(--color-kumo-hairline)" strokeDasharray="3 3" vertical={false} /><XAxis dataKey="second" type="number" domain={[0, status.duration * 2]} tickFormatter={(v) => `${v}s`} tick={axisTick} axisLine={axisLine} tickLine={false} /><YAxis width={52} tick={axisTick} axisLine={axisLine} tickLine={false} /><Tooltip contentStyle={{ backgroundColor: "var(--color-kumo-overlay)", borderColor: "var(--color-kumo-line)", borderRadius: "0.5rem", color: "var(--text-color-kumo-default)" }} labelStyle={{ color: "var(--text-color-kumo-subtle)" }} labelFormatter={(v) => `${v}s`} formatter={(v, key) => [rate(Number(v ?? 0)), key === "upload" ? t("上传") : t("下载")]} />{(["upload", "download"] as const).map((dir) => <Area key={dir} dataKey={dir} name={dir} stroke={DIRECTION_COLOR[dir]} fill={DIRECTION_COLOR[dir]} fillOpacity={0.12} isAnimationActive={false} />)}</AreaChart></ResponsiveContainer></div>}
+            {chart.length > 0 && <div className="h-36 min-w-0" aria-label={t("实时速度曲线")}><ResponsiveContainer width="100%" height="100%"><AreaChart data={chart} margin={SPEED_CHART_MARGIN}><CartesianGrid stroke="var(--color-kumo-hairline)" strokeDasharray="3 3" vertical={false} /><XAxis dataKey="second" type="number" domain={[0, status.duration * 2]} tickFormatter={formatSpeedSecond} tick={SPEED_AXIS_TICK} axisLine={SPEED_AXIS_LINE} tickLine={false} /><YAxis width={52} tick={SPEED_AXIS_TICK} axisLine={SPEED_AXIS_LINE} tickLine={false} /><Tooltip contentStyle={SPEED_TOOLTIP_CONTENT_STYLE} labelStyle={SPEED_TOOLTIP_LABEL_STYLE} labelFormatter={formatSpeedSecond} formatter={(v, key) => [rate(Number(v ?? 0)), key === "upload" ? t("上传") : t("下载")]} />{(["upload", "download"] as const).map((dir) => <Area key={dir} dataKey={dir} name={dir} stroke={DIRECTION_COLOR[dir]} fill={DIRECTION_COLOR[dir]} fillOpacity={0.12} isAnimationActive={false} />)}</AreaChart></ResponsiveContainer></div>}
             <div className="space-y-2.5 text-xs text-muted-foreground">
               <ol className="flex flex-wrap items-center gap-x-1.5 gap-y-2">{status.route.map((node, i) => <li key={`${node.hostId}-${i}`} className="flex min-w-0 items-center gap-1.5">{i > 0 && <CaretRightIcon className="h-3.5 w-3.5 shrink-0" aria-hidden />}<span className="min-w-0 break-words rounded-lg border border-border/60 bg-muted/30 px-2 py-1"><span className="font-medium text-foreground">{node.name}</span> {node.transport}{node.agentVersion && <span className="ml-1 text-muted-foreground">Agent {formatVersionLabel(node.agentVersion)}</span>}{node.osInfo && <span className="ml-1 text-muted-foreground">{node.osInfo}</span>}</span></li>)}</ol>
               <div className="flex flex-wrap gap-x-4 gap-y-1"><span>{status.protocol.toUpperCase()}</span><span>{status.duration}s ↑ / {status.duration}s ↓</span>{status.rateMbps > 0 && <span>{t("发送上限")} {rate(status.rateMbps)}</span>}<span>{new Date(status.createdAt).toLocaleString(getFormatLocale())}</span>{status.finishedAt && <span>{t("结束时间")} {new Date(status.finishedAt).toLocaleTimeString(getFormatLocale())}</span>}</div>

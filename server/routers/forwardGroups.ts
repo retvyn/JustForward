@@ -52,9 +52,24 @@ async function hydrateGroups(groups: any[], s: LinkAccessScope | null, userId: n
   return { visibleGroups: hydrate(groups), visibleSupporting: hydrate(s ? supporting.filter((g) => s.groupIds.has(Number(g?.id || 0))) : supporting), hasSupporting: supporting.length > 0 };
 }
 const withGroupLock = <T>(id: number, fn: () => Promise<T>) => withKeyedTaskLock(`forward-group:${id}`, fn);
+export function parseForwardGroupFailoverTargets(raw: unknown): Array<{ targetIp: string; targetPort: number }> {
+  let list: unknown = raw;
+  if (typeof raw === "string") {
+    try { list = JSON.parse(raw); } catch { return []; }
+  }
+  if (!Array.isArray(list)) return [];
+  return list
+    .map((t: any) => ({ targetIp: String(t?.targetIp || "").trim(), targetPort: Math.floor(Number(t?.targetPort || 0)) }))
+    .filter((t) => t.targetIp.length > 0 && t.targetIp.length <= 253 && Number.isInteger(t.targetPort) && t.targetPort >= 1 && t.targetPort <= 65535)
+    .slice(0, 10);
+}
 
 export const forwardGroupsRouter = router({
-  toolPreflight: adminProcedure.input(z.object({ hostIds: z.array(z.number().int().positive()).max(MAX_FORWARD_GROUP_MEMBERS).default([]), forwardType: forwardTypeSchema })).query(async ({ input }) => portForwardToolPreflight((await Promise.all(Array.from(new Set<number>(input.hostIds)).map((id) => db.getHostById(id)))).filter(Boolean), input.forwardType)),
+  toolPreflight: adminProcedure.input(z.object({ hostIds: z.array(z.number().int().positive()).max(MAX_FORWARD_GROUP_MEMBERS).default([]), forwardType: forwardTypeSchema })).query(async ({ input }) => {
+    const ids = Array.from(new Set<number>(input.hostIds));
+    const hosts = ids.length ? (await db.getHostsByIds(ids) as any[]) : [];
+    return portForwardToolPreflight(hosts, input.forwardType);
+  }),
   list: protectedProcedure.query(async ({ ctx }) => {
     const [all, s] = await Promise.all([db.getForwardGroups(undefined, { includeRuntime: true }) as Promise<any[]>, getLinkAccessScope(ctx.user)]);
     const groups = all.filter((g: any) => String(g.groupMode || "") === "port"), idx = await buildForwardGroupAvailabilitySummaryIndex(groups);
@@ -69,13 +84,13 @@ export const forwardGroupsRouter = router({
     const byId = new Map(visibleSupporting.map((g: any) => [Number(g.id), g]));
     return visibleGroups.map((g: any) => { const eg = Number(g?.entryGroupId || 0) > 0 ? byId.get(Number(g.entryGroupId)) : null; return eg ? { ...g, entryGroup: eg } : g; });
   }),
-  listPage: protectedProcedure.input(z.object({ page: z.number().int().positive().default(1), pageSize: z.number().int().min(1).max(100).default(12), groupMode: z.literal("port").default("port"), search: z.string().trim().max(200).optional().default("") })).query(async ({ input, ctx }) => {
+  listPage: protectedProcedure.input(z.object({ page: z.number().int().positive().max(100_000).default(1), pageSize: z.number().int().min(1).max(100).default(12), groupMode: z.literal("port").default("port"), search: z.string().trim().max(200).optional().default("") })).query(async ({ input, ctx }) => {
     const s = await getLinkAccessScope(ctx.user), result = await db.getForwardGroupsPage({ ...input, allowedGroupIds: s ? Array.from(s.useGroupIds || s.groupIds) : undefined });
     const { visibleGroups, visibleSupporting } = await hydrateGroups(result.items as any[], s, ctx.user.id), ids = visibleGroups.map((g: any) => Number(g.id)).sort((a, b) => a - b);
     const traffic = await displayQueries.get(ctx.user, "groups.traffic", [ids, Math.floor((Date.now() + 8 * 3600_000) / 86_400_000)], () => db.getForwardGroupTrafficSummaries(ids, ctx.user.role === "admin" ? undefined : ctx.user.id));
     return { ...result, items: visibleGroups.map((g: any) => ({ ...g, trafficSummary: traffic.get(Number(g.id)) })), relatedGroups: visibleSupporting };
   }),
-  reorderGroups: adminProcedure.input(z.object({ groupMode: z.literal("port").default("port"), ids: z.array(z.number().int().positive()).min(1), startIndex: z.number().int().min(0).max(1_000_000).optional().default(0) })).mutation(async ({ input }) => { await db.reorderForwardGroups(input.groupMode, input.ids, input.startIndex); return { success: true }; }),
+  reorderGroups: adminProcedure.input(z.object({ groupMode: z.literal("port").default("port"), ids: z.array(z.number().int().positive()).min(1).max(2000), startIndex: z.number().int().min(0).max(1_000_000).optional().default(0) })).mutation(async ({ input }) => { await db.reorderForwardGroups(input.groupMode, input.ids, input.startIndex); return { success: true }; }),
   probeStatistics: protectedProcedure.input(z.object({ groupId: z.number().int().positive(), ...latencyHistoryWindowInput })).query(async ({ input, ctx }) => {
     const g = await assertGroupAccess(input.groupId, ctx.user);
     if (String(g.groupMode || "failover") !== "chain") throw new Error("仅转发链支持链路探测统计");
@@ -101,14 +116,14 @@ export const forwardGroupsRouter = router({
   updateFields: adminProcedure.input(baseSchema.partial().extend({ id: z.number().int().positive() }).strict()).mutation(({ input }) => withGroupLock(input.id, async () => {
     const ex = await db.getForwardGroupById(input.id) as any; if (!ex) throw new Error("转发资源不存在");
     const cur = Object.fromEntries(Object.keys(baseSchema.shape).filter((k) => ex[k] !== undefined && ex[k] !== null).map((k) => [k, ex[k]]));
-    if (typeof cur.failoverTargets === "string") cur.failoverTargets = JSON.parse(cur.failoverTargets);
+    if (cur.failoverTargets !== undefined) cur.failoverTargets = parseForwardGroupFailoverTargets(cur.failoverTargets);
     const group = await updateForwardGroupFromInput(input.id, baseSchema.parse({ ...cur, ...input }));
     forwardGroupQueryCache.clear(); return { success: true, group };
   })),
   toggle: adminProcedure.input(z.object({ id: z.number().int().positive(), isEnabled: z.boolean() })).mutation(({ input }) => withGroupLock(input.id, () => db.setForwardGroupEnabled(input.id, input.isEnabled))),
   deleteImpact: adminProcedure.input(z.object({ id: z.number() })).query(async ({ input }) => { if (!await db.getForwardGroupById(input.id)) throw new Error("转发组不存在"); return getForwardGroupDeleteImpact(input.id); }),
   delete: adminProcedure.input(z.object({ id: z.number(), confirmRules: z.boolean().optional() })).mutation(({ input }) => withGroupLock(input.id, async () => { const res = await deleteForwardGroupWithImpact(input.id, input.confirmRules); forwardGroupQueryCache.clear(); return res; })),
-  reorder: adminProcedure.input(z.object({ groupId: z.number(), memberIds: z.array(z.number()).min(1) })).mutation(({ input }) => withGroupLock(input.groupId, async () => { await db.reorderForwardGroupMembers(input.groupId, input.memberIds); await db.runForwardGroupFailover(input.groupId, { forcePriority: true, forceSync: true }); return { success: true }; })),
+  reorder: adminProcedure.input(z.object({ groupId: z.number(), memberIds: z.array(z.number()).min(1).max(MAX_FORWARD_GROUP_MEMBERS) })).mutation(({ input }) => withGroupLock(input.groupId, async () => { await db.reorderForwardGroupMembers(input.groupId, input.memberIds); await db.runForwardGroupFailover(input.groupId, { forcePriority: true, forceSync: true }); return { success: true }; })),
   resetTraffic: adminProcedure.input(z.object({ id: z.number().int().positive() })).mutation(({ input, ctx }) => withGroupLock(input.id, async () => { const res = await db.resetPortForwardResourceTraffic(input.id); appendPanelLog("info", `[ResourceTraffic] reset group=${input.id} actor=${ctx.user.id} rules=${res.ruleCount} scope=display-only`); return res; })),
   sync: adminProcedure.input(z.object({ id: z.number() })).mutation(({ input }) => withGroupLock(input.id, async () => { await db.syncForwardGroupRules(input.id); await db.runForwardGroupFailover(input.id, { forcePriority: true, forceSync: true }); return { success: true }; })),
   runFailover: adminProcedure.mutation(async () => { await db.runForwardGroupFailoverSweep({ manual: true }); return { success: true }; }),

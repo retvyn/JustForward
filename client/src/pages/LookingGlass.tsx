@@ -14,6 +14,7 @@ import { copyTextToClipboard } from "@/lib/clipboard";
 import { toast } from "@/lib/localizedToast";
 import { getHostPortPolicyView, isPortInHostPolicy } from "@/lib/portRange";
 import { adaptivePollingInterval } from "@/lib/queryPolicy";
+import { usePageVisible } from "@/hooks/usePageVisible";
 import { trpc } from "@/lib/trpc";
 import { cn } from "@/lib/utils";
 import { buildIdMap } from "@/lib/viewModelIndex";
@@ -133,7 +134,7 @@ export function Iperf3Output({ status, loading, onCopy }: { status?: Iperf3Statu
 }
 
 export default function LookingGlass() {
-  const language = useLanguage(), utils = trpc.useUtils();
+  const language = useLanguage(), utils = trpc.useUtils(), pageVisible = usePageVisible();
   const [method, setMethod] = useState<Method>("ping"), [target, setTarget] = useState(""), [port, setPort] = useState("443"), [iperf3Port, setIperf3Port] = useState(""), [hostId, setHostId] = useState("");
   const [activeTaskId, setActiveTaskId] = useState(""), [activeTaskHostId, setActiveTaskHostId] = useState(0), [runStartedAt, setRunStartedAt] = useState<number | null>(null), [runTick, setRunTick] = useState(0);
   const [latestResult, setLatestResult] = useState<LookingGlassResult | null>(null), [history, setHistory] = useState<LookingGlassResult[]>([]), [runState, setRunState] = useState<RunState>("idle"), [liveOutput, setLiveOutput] = useState("");
@@ -145,9 +146,9 @@ export default function LookingGlass() {
   const selectedHost = hostById.get(Number(hostId)) as any;
   const portPolicy = useMemo(() => getHostPortPolicyView(selectedHost), [selectedHost?.portAllowlist, selectedHost?.portRangeEnd, selectedHost?.portRangeStart]);
   const clientInfo = trpc.lookingGlass.clientInfo.useQuery(undefined, { staleTime: 60_000, refetchOnWindowFocus: false });
-  const iperf3StatusQ = trpc.lookingGlass.iperf3Status.useQuery({ hostId: Number(hostId) }, { enabled: Number(hostId) > 0, refetchOnWindowFocus: false, retry: false, refetchInterval: (q) => { const s = (q.state.data as Iperf3Status | undefined)?.state; return adaptivePollingInterval(s === "queued" || s === "starting" || s === "stopping" ? 1000 : s === "running" ? 5000 : false)(q); } });
+  const iperf3StatusQ = trpc.lookingGlass.iperf3Status.useQuery({ hostId: Number(hostId) }, { enabled: Number(hostId) > 0, refetchOnWindowFocus: false, refetchIntervalInBackground: false, retry: false, refetchInterval: (q) => { const s = (q.state.data as Iperf3Status | undefined)?.state; return adaptivePollingInterval(s === "queued" || s === "starting" || s === "stopping" ? 1000 : s === "running" ? 5000 : false)(q); } });
   const taskHostId = activeTaskHostId || Number(hostId);
-  const taskStatusQ = trpc.lookingGlass.status.useQuery({ hostId: taskHostId, taskId: activeTaskId }, { enabled: taskHostId > 0 && !!activeTaskId, refetchOnWindowFocus: false, retry: false, refetchInterval: (q) => adaptivePollingInterval((q.state.data as any)?.status === "queued" || (q.state.data as any)?.status === "running" ? 1000 : false)(q) });
+  const taskStatusQ = trpc.lookingGlass.status.useQuery({ hostId: taskHostId, taskId: activeTaskId }, { enabled: taskHostId > 0 && !!activeTaskId, refetchOnWindowFocus: false, refetchIntervalInBackground: false, retry: false, refetchInterval: (q) => adaptivePollingInterval((q.state.data as any)?.status === "queued" || (q.state.data as any)?.status === "running" ? 1000 : false)(q) });
 
   const selected = methodMeta(method), Icon = selected.icon, curIperf3 = iperf3StatusQ.data as Iperf3Status | undefined, ipState = curIperf3?.state || "idle";
   const netBusy = runState === "queued" || runState === "running" || !!activeTaskId, ipBusy = ipState === "queued" || ipState === "starting" || ipState === "stopping", ipRunning = ipState === "running", isIp = method === "iperf3";
@@ -158,24 +159,24 @@ export default function LookingGlass() {
   const startMut = trpc.lookingGlass.start.useMutation({
     onMutate: () => { setRunState("queued"); setLatestResult(null); setActiveTaskId(""); },
     onSuccess: (r) => { const next = r as LookingGlassResult; setActiveTaskId(next.taskId); setLiveOutput(next.output || translateText("任务已创建，等待 Agent 拉取执行...")); setRunState(next.status === "running" ? "running" : "queued"); },
-    onError: (e) => { setRunState("error"); setRunStartedAt(null); setLiveOutput((v) => `${v}\n${translateText("执行失败: {0}", [e.message || translateText("测试失败")])}`); toast.error(e.message || translateText("测试失败")); },
+    onError: (e) => { setRunState("error"); setRunStartedAt(null); setActiveTaskHostId(0); setLiveOutput((v) => `${v}\n${translateText("执行失败: {0}", [e.message || translateText("测试失败")])}`); toast.error(e.message || translateText("测试失败")); },
   });
   const ipMutOpts = (ok: string, err: string) => ({ onSuccess: (r: unknown, v: { hostId: number }) => { utils.lookingGlass.iperf3Status.setData({ hostId: v.hostId }, r as Iperf3Status); utils.lookingGlass.iperf3Status.invalidate({ hostId: v.hostId }); toast.success(translateText(ok)); }, onError: (e: { message?: string }) => toast.error(e.message || translateText(err)) });
   const ipStart = trpc.lookingGlass.iperf3Start.useMutation(ipMutOpts("iperf3 服务端启动任务已下发", "iperf3 服务端启动失败"));
   const ipStop = trpc.lookingGlass.iperf3Stop.useMutation(ipMutOpts("iperf3 服务端停止任务已下发", "iperf3 服务端停止失败"));
 
   useEffect(() => {
-    const s = taskStatusQ.data as LookingGlassResult | undefined; if (!s) return;
+    const s = taskStatusQ.data as LookingGlassResult | undefined; if (!activeTaskId || !s || s.taskId !== activeTaskId) return;
     setLiveOutput(s.output || "");
     if (s.status === "queued" || s.status === "running") { setRunState(s.status); return; }
     const done = { ...s, clientIp: clientInfo.data?.ip || s.clientIp }, seen = doneIdsRef.current.has(s.taskId);
     setLatestResult(done);
-    if (!seen) { doneIdsRef.current.add(s.taskId); setHistory((p) => [done, ...p].slice(0, 4)); if (s.status === "success") toast.success(translateText("网络测试完成")); else if (s.status === "timeout") toast.warning(translateText("网络测试超时")); else toast.warning(s.error || translateText("测试返回异常状态")); }
+    if (!seen) { doneIdsRef.current.add(s.taskId); if (doneIdsRef.current.size > 100) { const oldest = doneIdsRef.current.values().next().value; if (oldest !== undefined) doneIdsRef.current.delete(oldest); } setHistory((p) => [done, ...p].slice(0, 4)); if (s.status === "success") toast.success(translateText("网络测试完成")); else if (s.status === "timeout") toast.warning(translateText("网络测试超时")); else toast.warning(s.error || translateText("测试返回异常状态")); }
     setRunState(resultOk(s) ? "success" : "warning"); setRunStartedAt(null); setActiveTaskId(""); setActiveTaskHostId(0);
-  }, [clientInfo.data?.ip, taskStatusQ.data]);
+  }, [activeTaskId, clientInfo.data?.ip, taskStatusQ.data]);
   useEffect(() => { if (!taskStatusQ.error || !activeTaskId) return; setRunState("error"); setRunStartedAt(null); setLiveOutput((v) => `${v}\n${translateText("状态查询失败: {0}", [taskStatusQ.error.message])}`); toast.error(taskStatusQ.error.message || translateText("状态查询失败")); setActiveTaskId(""); setActiveTaskHostId(0); }, [activeTaskId, taskStatusQ.error]);
   useEffect(() => { if (!hostId && availableHosts.length > 0) setHostId(String((availableHosts[0] as any).id)); }, [availableHosts, hostId]);
-  useEffect(() => { if (runState !== "queued" && runState !== "running") return; const t = window.setInterval(() => setRunTick((v) => v + 1), 1000); return () => window.clearInterval(t); }, [runState]);
+  useEffect(() => { if (!pageVisible || (runState !== "queued" && runState !== "running")) return; setRunTick((v) => v + 1); const t = window.setInterval(() => setRunTick((v) => v + 1), 1000); return () => window.clearInterval(t); }, [pageVisible, runState]);
 
   const copyText = async (text: string) => { if (await copyTextToClipboard(text)) toast.success(translateText("已复制")); else toast.error(translateText("复制失败")); };
   const runTest = () => {

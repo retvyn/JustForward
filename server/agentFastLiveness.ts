@@ -1,5 +1,6 @@
 import { supportsAgentFeature } from "./agentRouteUtils";
 import { clearAuthenticatedAgentActivity } from "./agentActivity";
+import { registerDatabaseCloseHook } from "./dbRuntime";
 
 export const AGENT_FAST_LIVENESS_MIN_VERSION = "2.2.171";
 export const AGENT_FAST_LIVENESS_SILENCE_MS = 90_000;
@@ -112,6 +113,7 @@ export class AgentFastLivenessTracker {
 }
 
 export const agentFastLivenessTracker = new AgentFastLivenessTracker();
+registerDatabaseCloseHook(() => agentFastLivenessTracker.clear());
 export const registerPresenceCapableHost = (id: unknown, t: unknown = Date.now()) => agentFastLivenessTracker.registerPresenceCapableHost(id, t);
 export const observePresenceCapableHostActivity = (id: unknown, t: unknown = Date.now()) => agentFastLivenessTracker.observeActivity(id, t);
 export const primePresenceCapableHosts = (h: Iterable<AgentFastLivenessHost>) => agentFastLivenessTracker.primeHosts(h);

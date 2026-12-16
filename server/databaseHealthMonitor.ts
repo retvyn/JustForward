@@ -17,18 +17,21 @@ export const databaseHealthMonitorSettings = (env: NodeJS.ProcessEnv = process.e
 });
 
 export async function probeDatabase(config: DatabaseConfig, options: { timeoutMs?: number } = {}) {
-  const timeout = options.timeoutMs ?? databaseHealthMonitorSettings().timeoutMs;
+  const rawTimeout = Number(options.timeoutMs);
+  const timeout = options.timeoutMs !== undefined && Number.isFinite(rawTimeout) && rawTimeout > 0
+    ? Math.min(2_147_483_647, Math.max(1, Math.floor(rawTimeout)))
+    : databaseHealthMonitorSettings().timeoutMs;
   if (config.type === "postgresql") {
     const pg = await loadPostgresqlDriver();
     const pool = guardDatabasePool(new pg.Pool({ ...config.postgresql, ssl: config.postgresql.ssl ? true : undefined, max: 1, connectionTimeoutMillis: timeout }), "postgresql", () => ({ maxOpen: 1, queueLimit: 1, connectTimeoutMillis: timeout }), { queryTimeoutMs: timeout });
     pool.on("error", () => {});
-    try { await pool.query("SELECT 1"); } finally { await pool.end(); }
+    try { await pool.query("SELECT 1"); } finally { await pool.end().catch(() => {}); }
     return;
   }
   if (config.type === "mysql") {
     const mysql = await loadMysqlDriver();
     const pool = guardDatabasePool(mysql.createPool({ ...config.mysql, flags: MYSQL_COMPATIBILITY_FLAGS, ssl: config.mysql.ssl ? {} : undefined, connectTimeout: timeout, connectionLimit: 1, maxIdle: 1 }), "mysql", () => ({ maxOpen: 1, queueLimit: 1, connectTimeoutMillis: timeout }), { queryTimeoutMs: timeout });
-    try { await pool.query("SELECT 1"); } finally { await pool.end(); }
+    try { await pool.query("SELECT 1"); } finally { await pool.end().catch(() => {}); }
     return;
   }
   if (getSqlite()) await withSqliteExclusive((sqlite) => { sqlite.prepare("SELECT 1").get(); });
@@ -55,9 +58,10 @@ export function startDatabaseHealthMonitor(opts: {
       failures = 0;
       if (/^SQLITE_(FULL|READONLY|CORRUPT|NOTADB|IOERR)$/.test(databaseHealth.snapshot().reason?.code || "")) return;
       if (!initialized) {
-        if (!databaseHealth.canRetryInitialization() || !(await opts.initialize()).ready) return;
+        if (!databaseHealth.canRetryInitialization() || !(await opts.initialize()).ready || stopped) return;
         initialized = true; opts.onReady();
       }
+      if (stopped) return;
       databaseHealth.healthy();
     } catch (err) {
       if (stopped) return;
@@ -65,16 +69,19 @@ export function startDatabaseHealthMonitor(opts: {
       const reason = describeDatabaseError(err);
       const transient = isDatabaseBusyError(err) || reason?.code === "ETIMEDOUT" || /^(ECONNREFUSED|ECONNRESET|EPIPE|ENETUNREACH|EHOSTUNREACH|ENOTFOUND|EAI_AGAIN|CONNECTION_LOST|PROTOCOL_CONNECTION_LOST|57P0[123]|08[A-Z0-9]{3})$/.test(reason?.code || "");
       if (initialized && transient && databaseHealth.snapshot().state === "healthy" && failures < threshold) {
-        if (Date.now() - lastWarn >= 60_000) {
-          lastWarn = Date.now();
-          logger.warn(`[DatabaseHealth] probe delayed code=${reason?.code || "DATABASE_BUSY"} failures=${failures}/${threshold} durationMs=${Math.round(performance.now() - t0)} eventLoopUtilization=${performance.eventLoopUtilization(elu).utilization.toFixed(3)}; awaiting confirmation, last healthy state retained`);
+        const nowMono = performance.now();
+        if (nowMono - lastWarn >= 60_000) {
+          lastWarn = nowMono;
+          logger.warn(`[DatabaseHealth] probe delayed code=${reason?.code || "DATABASE_BUSY"} failures=${failures}/${threshold} durationMs=${Math.round(nowMono - t0)} eventLoopUtilization=${performance.eventLoopUtilization(elu).utilization.toFixed(3)}; awaiting confirmation, last healthy state retained`);
         }
         return;
       }
       databaseHealth.unavailable(err, !initialized, true);
     } finally { running = false; }
   };
-  const timer = setInterval(() => { void check(); }, opts.intervalMs || settings.intervalMs);
-  timer.unref();
-  return { check, stop: () => { stopped = true; clearInterval(timer); } };
+  const rawInterval = Number(opts.intervalMs);
+  const intervalMs = Number.isFinite(rawInterval) && rawInterval > 0 ? Math.min(2_147_483_647, Math.max(1, Math.floor(rawInterval))) : settings.intervalMs;
+  const timer = setInterval(() => { void check(); }, intervalMs);
+  timer.unref?.();
+  return { check, stop: () => { if (stopped) return; stopped = true; clearInterval(timer); } };
 }

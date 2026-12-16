@@ -8,8 +8,24 @@ export type PanelLogEntry = { id: string | number; level: PanelLogLevel; message
 const LEVELS: PanelLogLevel[] = ["log", "info", "warn", "error"];
 const NOISY_RE = /^\[AgentEvent\].*(?:event=agent-refresh\b|\b(?:dis)?connected\b)|^\[Agent TCPing\]|^\[(?:TunnelTraffic|Traffic)\]/;
 const PANEL_LOG_FILE = getLogFilePath("panel.jsonl");
+const MAX_RETENTION_DELAY_MS = 86_460_000;
 let nextLogId = 1;
 let installed = false;
+let retentionStopped = false;
+let retentionTimer: ReturnType<typeof setTimeout> | null = null;
+let retentionRunning = false;
+
+export function computeNextPanelLogRetentionDelayMs(nowMs = Date.now()) {
+  const safeNow = Number.isFinite(nowMs) ? nowMs : Date.now();
+  const next = new Date(safeNow);
+  next.setHours(24, 0, 0, 0);
+  return Math.min(MAX_RETENTION_DELAY_MS, Math.max(1_000, next.getTime() - safeNow));
+}
+export const isPanelLoggerRetentionActive = () => retentionTimer !== null;
+export function stopPanelLoggerRetention() {
+  retentionStopped = true;
+  if (retentionTimer) { clearTimeout(retentionTimer); retentionTimer = null; }
+}
 
 const stringifyArg = (arg: unknown) => {
   if (arg instanceof Error) return arg.stack || arg.message;
@@ -73,15 +89,27 @@ export async function formatPanelLogsForExport(level: PanelLogFilterLevel = "all
 }
 
 export function installPanelLogger() {
-  if (installed) return;
+  if (installed) return stopPanelLoggerRetention;
   installed = true;
-  const runRetention = () => void pruneJsonLogFile(PANEL_LOG_FILE).catch((err) => {
-    process.stderr.write(`[JustForward] panel log retention failed: ${err instanceof Error ? err.message : String(err)}\n`);
-  });
+  retentionStopped = false;
+  const runRetention = () => {
+    if (retentionStopped || retentionRunning) return;
+    retentionRunning = true;
+    void pruneJsonLogFile(PANEL_LOG_FILE).catch((err) => {
+      process.stderr.write(`[JustForward] panel log retention failed: ${err instanceof Error ? err.message : String(err)}\n`);
+    }).finally(() => { retentionRunning = false; });
+  };
   const scheduleRetention = () => {
-    const next = new Date();
-    next.setHours(24, 0, 0, 0);
-    setTimeout(() => { runRetention(); scheduleRetention(); }, Math.max(1_000, next.getTime() - Date.now())).unref?.();
+    if (retentionStopped) return;
+    if (retentionTimer) { clearTimeout(retentionTimer); retentionTimer = null; }
+    const timer = setTimeout(() => {
+      if (retentionTimer === timer) retentionTimer = null;
+      if (retentionStopped) return;
+      runRetention();
+      scheduleRetention();
+    }, computeNextPanelLogRetentionDelayMs());
+    timer.unref?.();
+    retentionTimer = timer;
   };
   runRetention();
   scheduleRetention();
@@ -89,4 +117,5 @@ export function installPanelLogger() {
     const orig = console[level].bind(console);
     console[level] = (...args: unknown[]) => { appendPanelLog(level, ...args); orig(...args); };
   }
+  return stopPanelLoggerRetention;
 }

@@ -31,13 +31,13 @@ const assertNotRateLimited = (ip: string, u: string, subject: string) => {
 const retireOwnLegacyCookie = (ctx: any) => {
   const legacy = typeof ctx?.req?.cookies?.[COOKIE_NAME] === "string" ? ctx.req.cookies[COOKIE_NAME].trim() : "";
   if (!legacy || !ENV.cookieSecret || typeof ctx?.res?.clearCookie !== "function") return;
-  try { jwt.verify(legacy, ENV.cookieSecret); clearRequestSessionCookie(ctx.res, ctx.req, COOKIE_NAME); } catch {}
+  try { jwt.verify(legacy, ENV.cookieSecret, { algorithms: ["HS256"] }); clearRequestSessionCookie(ctx.res, ctx.req, COOKIE_NAME); } catch {}
 };
 export async function issueLoginSession(ctx: any, user: any, sessionKind: SessionKind, mobile?: boolean) {
   if (user?.accountEnabled === false) throw new TRPCError({ code: "UNAUTHORIZED", message: ACCOUNT_DISABLED_ERR_MSG });
   const sid = nanoid(24);
   await createLoginAuthSession({ userId: user.id, sid, kind: sessionKind, expiresAt: new Date(Date.now() + SESSION_TOKEN_TTL_MS) });
-  const token = jwt.sign({ userId: user.id, sid, kind: sessionKind, scope: getSessionCookieName(ctx.req) }, ENV.cookieSecret, { expiresIn: SESSION_TOKEN_TTL_SECONDS });
+  const token = jwt.sign({ userId: user.id, sid, kind: sessionKind, scope: getSessionCookieName(ctx.req) }, ENV.cookieSecret, { algorithm: "HS256", expiresIn: SESSION_TOKEN_TTL_SECONDS });
   setSessionCookie(ctx.res, ctx.req, token); retireOwnLegacyCookie(ctx);
   return { ...stripSessionSensitiveFields(user), mobileToken: mobile ? token : null };
 }
@@ -65,12 +65,12 @@ export const authRouter = router({
       throw err;
     }
   }),
-  needsCaptcha: publicProcedure.input(z.object({ username: z.string().optional().default("") }).optional()).query(async ({ input, ctx }) => {
+  needsCaptcha: publicProcedure.input(z.object({ username: z.string().max(256).optional().default("") }).optional()).query(async ({ input, ctx }) => {
     const cfg = await getAuthCaptchaConfig();
     return { ...toPublicAuthCaptchaConfig(cfg), required: cfg.enabled && authCaptcha.requiresLoginCaptcha(getClientIp(ctx.req), input?.username ?? "") };
   }),
   login: publicProcedure.input(z.object({
-    username: z.string().min(1, "请输入用户名"), password: z.string().min(1, "请输入密码"), turnstileToken: z.string().trim().min(1).max(2048).optional(),
+    username: z.string().min(1, "请输入用户名").max(256), password: z.string().min(1, "请输入密码").max(1024), turnstileToken: z.string().trim().min(1).max(2048).optional(),
     captchaId: z.string().trim().min(1).max(64).optional(), captchaType: captchaTypeSchema.optional(), sliderValue: z.number().finite().optional(),
     clickPoints: z.array(z.object({ x: z.number().finite(), y: z.number().finite() })).max(6).optional(), mobile: z.boolean().optional(),
   })).mutation(async ({ input, ctx }) => {
@@ -112,7 +112,7 @@ export const authRouter = router({
       return createLoginSession(ctx, updated);
     } catch (err) { if (err instanceof TRPCError) throw err; throw new TRPCError({ code: "BAD_REQUEST", message: err instanceof Error ? err.message : "密码修改失败" }); }
   }),
-  changePassword: protectedProcedure.input(z.object({ oldPassword: z.string().min(1, "请输入当前密码"), newPassword: z.string().min(8, "新密码至少 8 个字符").max(128, "新密码最多 128 个字符") })).mutation(async ({ input, ctx }) => {
+  changePassword: protectedProcedure.input(z.object({ oldPassword: z.string().min(1, "请输入当前密码").max(1024), newPassword: z.string().min(8, "新密码至少 8 个字符").max(128, "新密码最多 128 个字符") })).mutation(async ({ input, ctx }) => {
     if (!await db.changeUserPassword(ctx.user.id, input.oldPassword, input.newPassword)) { console.warn(`[Auth] Change password failed userId=${ctx.user.id}`); throw new TRPCError({ code: "BAD_REQUEST", message: "当前密码错误" }); }
     if (typeof ctx.res?.cookie === "function") {
       const refreshed = await db.getUserById(ctx.user.id);

@@ -52,15 +52,15 @@ export async function resolveAgentTokenFromAuthorization(req: Request, bodyText:
   const cred = auth.substring(7).trim();
   if (!cred) return null;
   if (!cred.startsWith("v1.") && !cred.startsWith("v2.")) {
+    if (cred.length > 256) throw new Error("Invalid Agent auth proof");
     if (await db.isKnownAgentAuthToken(cred) || await db.isKnownAgentAuthToken(cred, { force: true })) return cred;
     throw new Error("Invalid Agent auth proof");
   }
   (req as any).agentSignedAuthAttempted = true;
+  if (cred.length > 512) return null;
   const proof = parseAgentAuthProof(cred);
   if (!proof) return null;
-  const verify = (tokens: string[]) => {
-    const candidate = findTokenByFingerprint(tokens, proof.fingerprint);
-    if (!candidate) return null;
+  const verifyCandidate = (candidate: string) => {
     const verified = verifyAgentAuthProofDetails({
       raw: cred, candidateTokens: [candidate], method: req.method, path: getAgentAuthRequestPath(req),
       bodyText: cred.startsWith("v2.") ? challengeBodyText : bodyText, nowMs,
@@ -68,5 +68,9 @@ export async function resolveAgentTokenFromAuthorization(req: Request, bodyText:
     if (verified) (req as any).agentAuthVersion = verified.version;
     return verified?.token || null;
   };
-  return verify(await getCandidateAgentTokens()) || verify(await db.getAgentAuthTokenCandidates({ force: true }));
+  const cachedTokens = await getCandidateAgentTokens();
+  const cachedCandidate = findTokenByFingerprint(cachedTokens, proof.fingerprint);
+  if (cachedCandidate) return verifyCandidate(cachedCandidate);
+  const refreshedCandidate = findTokenByFingerprint(await db.getAgentAuthTokenCandidates({ force: true }), proof.fingerprint);
+  return refreshedCandidate ? verifyCandidate(refreshedCandidate) : null;
 }

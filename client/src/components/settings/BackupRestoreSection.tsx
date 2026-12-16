@@ -43,12 +43,14 @@ function ConfirmActionDialog({ open, onOpenChange, title, desc, alertTitle, aler
   return <Dialog open={open} onOpenChange={onOpenChange}><DialogContent><DialogHeader><DialogTitle className="flex items-center gap-2"><WarningIcon className="h-5 w-5 text-amber-500" />{title}</DialogTitle><DialogDescription>{desc}</DialogDescription></DialogHeader><Alert><ShieldCheckIcon className="h-4 w-4" /><AlertTitle>{alertTitle}</AlertTitle><AlertDescription>{alertDesc}</AlertDescription></Alert>{body}<DialogFooter><Button variant="outline" onClick={() => onOpenChange(false)} disabled={cancelDisabled}>{translateText("取消")}</Button><Button onClick={onConfirm} disabled={confirmDisabled}>{confirmLabel}</Button></DialogFooter></DialogContent></Dialog>;
 }
 function useTaskTicker(pending: boolean, setProgress: React.Dispatch<React.SetStateAction<BackupTaskProgress | null>>, opts: { cap: number; fastBelow: number; slowAt: number; step: string; detail: string }) {
-  useEffect(() => { if (!pending) return; const id = window.setInterval(() => setProgress((cur) => { if (!cur || cur.status !== "running") return cur; const pct = Math.min(opts.cap, cur.percent + (cur.percent < opts.fastBelow ? 3 : 1)); return { percent: pct, step: pct >= opts.slowAt ? opts.step : cur.step, detail: pct >= opts.slowAt ? opts.detail : cur.detail, status: "running" }; }), 1800); return () => window.clearInterval(id); }, [pending]);
+  const optsRef = useRef(opts);
+  optsRef.current = opts;
+  useEffect(() => { if (!pending) return; const id = window.setInterval(() => setProgress((cur) => { if (!cur || cur.status !== "running") return cur; const o = optsRef.current, pct = Math.min(o.cap, cur.percent + (cur.percent < o.fastBelow ? 3 : 1)); return { percent: pct, step: pct >= o.slowAt ? o.step : cur.step, detail: pct >= o.slowAt ? o.detail : cur.detail, status: "running" }; }), 1800); return () => window.clearInterval(id); }, [pending, setProgress]);
 }
 
 export default function BackupRestoreSection({ panelUrl }: { panelUrl: string }) {
   const utils = trpc.useUtils(), fileInputRef = useRef<HTMLInputElement | null>(null), readSeqRef = useRef(0);
-  const timersRef = useRef<{ cooldown: number | null; exportStage: number | null; importStage: number | null }>({ cooldown: null, exportStage: null, importStage: null });
+  const timersRef = useRef<{ cooldown: number | null; exportStage: number | null; importStage: number | null; reload: number | null }>({ cooldown: null, exportStage: null, importStage: null, reload: null });
   const [backupPassword, setBackupPassword] = useState(""), [backupPasswordConfirm, setBackupPasswordConfirm] = useState("");
   const [importPassword, setImportPassword] = useState(""), [importContent, setImportContent] = useState(""), [importFilename, setImportFilename] = useState("");
   const [importFileEncrypted, setImportFileEncrypted] = useState<boolean | null>(null), [showImportConfirm, setShowImportConfirm] = useState(false);
@@ -59,9 +61,9 @@ export default function BackupRestoreSection({ panelUrl }: { panelUrl: string })
   const [dbJobId, setDbJobId] = useState<string | null>(null), [reportedJobId, setReportedJobId] = useState<string | null>(null), [showDbConfirm, setShowDbConfirm] = useState(false);
   const [cachedSummary, setCachedSummary] = useState<BackupSummaryCache | null>(() => readCache());
 
-  const { data: dbStatus } = trpc.system.databaseSwitchStatus.useQuery(undefined, { refetchInterval: adaptivePollingInterval(pollingInterval("normal")) });
+  const { data: dbStatus } = trpc.system.databaseSwitchStatus.useQuery(undefined, { refetchInterval: adaptivePollingInterval(pollingInterval("normal")), refetchIntervalInBackground: false });
   const { data: backupSummary } = trpc.system.backupSummary.useQuery(undefined, { staleTime: 60_000, gcTime: 5 * 60_000, refetchOnWindowFocus: false });
-  const { data: dbJob } = trpc.system.databaseSwitchJob.useQuery({ jobId: dbJobId || "" }, { enabled: !!dbJobId, refetchInterval: (q) => (q.state.data?.status === "success" || q.state.data?.status === "failed" ? false : adaptivePollingInterval(1200)(q)) });
+  const { data: dbJob } = trpc.system.databaseSwitchJob.useQuery({ jobId: dbJobId || "" }, { enabled: !!dbJobId, refetchInterval: (q) => (q.state.data?.status === "success" || q.state.data?.status === "failed" ? false : adaptivePollingInterval(1200)(q)), refetchIntervalInBackground: false });
 
   const actualSqlite = dbStatus?.defaultSqlitePath || DEFAULT_SQLITE;
   const dbCfg = useMemo(() => (dbType === "mysql" ? { type: "mysql" as const, mysql: mysqlCfg } : dbType === "postgresql" ? { type: "postgresql" as const, postgresql: pgCfg } : { type: "sqlite" as const, sqlite: { path: sqlitePath || actualSqlite } }), [actualSqlite, mysqlCfg, pgCfg, sqlitePath, dbType]);
@@ -72,7 +74,7 @@ export default function BackupRestoreSection({ panelUrl }: { panelUrl: string })
   useEffect(() => { if (!backupSummary) return; const n = normSummary(backupSummary); setCachedSummary(n); writeCache(n); }, [backupSummary]);
   useEffect(() => { if (!dbJobId && dbStatus?.activeJob?.id) setDbJobId(dbStatus.activeJob.id); }, [dbJobId, dbStatus?.activeJob]);
   useEffect(() => { if (dbStatus?.defaultSqlitePath) setSqlitePath((c) => (!c || c === DEFAULT_SQLITE ? dbStatus.defaultSqlitePath : c)); }, [dbStatus?.defaultSqlitePath]);
-  useEffect(() => { if (!dbJob || reportedJobId === dbJob.id) return; if (dbJob.status === "success") { toast.success(dbJob.message || translateText("数据库切换完成")); utils.system.backupSummary.invalidate(); utils.system.databaseSwitchStatus.invalidate(); setReportedJobId(dbJob.id); if (dbJob.restartRequired) window.setTimeout(() => window.location.reload(), 3000); } else if (dbJob.status === "failed") { toast.error(dbJob.error || translateText("数据库切换失败")); setReportedJobId(dbJob.id); } }, [dbJob, reportedJobId, utils.system.backupSummary, utils.system.databaseSwitchStatus]);
+  useEffect(() => { if (!dbJob || reportedJobId === dbJob.id) return; if (dbJob.status === "success") { toast.success(dbJob.message || translateText("数据库切换完成")); utils.system.backupSummary.invalidate(); utils.system.databaseSwitchStatus.invalidate(); setReportedJobId(dbJob.id); if (dbJob.restartRequired) { if (timersRef.current.reload !== null) window.clearTimeout(timersRef.current.reload); timersRef.current.reload = window.setTimeout(() => { timersRef.current.reload = null; window.location.reload(); }, 3000); } } else if (dbJob.status === "failed") { toast.error(dbJob.error || translateText("数据库切换失败")); setReportedJobId(dbJob.id); } }, [dbJob, reportedJobId, utils.system.backupSummary, utils.system.databaseSwitchStatus]);
   useEffect(() => { setDbValErr(""); }, [dbCfgKey]);
   useEffect(() => () => { Object.values(timersRef.current).forEach((id) => { if (id !== null) window.clearTimeout(id); }); }, []);
 

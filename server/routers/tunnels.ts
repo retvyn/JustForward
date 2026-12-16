@@ -42,7 +42,7 @@ const tunnelCommonFields = {
   entryGroupId: z.null().optional(), exitGroupId: z.null().optional(), entryHostId: z.number().int().positive().optional(), exitHostId: z.number().int().positive().optional(),
   entryHostIds: z.array(z.number().int().positive()).min(1).max(32).optional(), exitHostIds: z.array(z.number().int().positive()).min(1).max(32).optional(),
   portRangeStart: z.number().int().min(1).max(65535).nullable().optional(), portRangeEnd: z.number().int().min(1).max(65535).nullable().optional(),
-  certDomain: z.string().trim().max(128).nullable().optional(), hopHostIds: z.array(z.number().int().positive()).optional(),
+  certDomain: z.string().trim().max(128).nullable().optional(), hopHostIds: z.array(z.number().int().positive()).max(32).optional(),
 };
 const tunnelBaseCreateSchema = z.object({
   ...tunnelCommonFields, name: z.string().trim().min(1).max(128), loadBalanceStrategy: z.enum(["round_robin", "fallback", "random", "ip_hash"]).optional().default("round_robin"),
@@ -175,7 +175,7 @@ export const tunnelsRouter = router({
     const usable = s?.useTunnelIds || s?.tunnelIds;
     return hydrateTunnelsForResponse(usable ? rows.filter((t) => usable.has(Number(t.id))) : rows, s, { includeLatencySeries: false, compact: true });
   }),
-  listPage: protectedProcedure.input(z.object({ page: z.number().int().positive().default(1), pageSize: z.number().int().min(1).max(100).default(12), search: z.string().trim().max(200).optional().default("") })).query(async ({ input, ctx }) => {
+  listPage: protectedProcedure.input(z.object({ page: z.number().int().positive().max(100_000).default(1), pageSize: z.number().int().min(1).max(100).default(12), search: z.string().trim().max(200).optional().default("") })).query(async ({ input, ctx }) => {
     const s = await getLinkAccessScope(ctx.user), pageData = await db.getTunnelsPage({ ...input, ...visibleTunnelScope(ctx.user, s) });
     const items = await hydrateTunnelsForResponse(pageData.items as any[], s), ids = items.map((t: any) => Number(t.id)).sort((a, b) => a - b);
     const traffic = await displayQueries.get(ctx.user, "tunnels.traffic", [ids, Math.floor((Date.now() + 8 * 3600_000) / 86_400_000)], () => db.getTunnelTrafficSummaries(ids, ctx.user.role === "admin" ? undefined : ctx.user.id));
@@ -187,7 +187,7 @@ export const tunnelsRouter = router({
     return (await hydrateTunnelsForResponse([t], await getLinkAccessScope(ctx.user)))[0] || null;
   }),
   listAll: adminProcedure.query(async () => hydrateTunnelsForResponse(await db.getTunnels() as any[], null)),
-  reorder: adminProcedure.input(z.object({ ids: z.array(z.number().int().positive()).min(1), startIndex: z.number().int().min(0).max(1_000_000).optional().default(0) })).mutation(async ({ input }) => { await db.reorderTunnels(input.ids, input.startIndex); return { success: true }; }),
+  reorder: adminProcedure.input(z.object({ ids: z.array(z.number().int().positive()).min(1).max(2000), startIndex: z.number().int().min(0).max(1_000_000).optional().default(0) })).mutation(async ({ input }) => { await db.reorderTunnels(input.ids, input.startIndex); return { success: true }; }),
   probeStatistics: protectedProcedure.input(z.object({ tunnelId: z.number().int().positive(), ...latencyHistoryWindowInput })).query(async ({ input, ctx }) => {
     await requireTunnelView(input.tunnelId, ctx.user);
     const w = resolveLatencyHistoryWindow(input);

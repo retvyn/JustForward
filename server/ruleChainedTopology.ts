@@ -1,5 +1,6 @@
 import * as db from "./db";
 import { registerDatabaseCloseHook } from "./dbRuntime";
+import { getTopologyEpoch } from "./topologyEpoch";
 import { canUseForwardRuleResource, getLinkAccessScope, type LinkAccessScope } from "./linkAccessView";
 import { planManualTunnelProbes, type ManualTunnelProbe } from "./tunnelManualProbe";
 import { tunnelProbeMethod } from "./linkTestMessages";
@@ -24,10 +25,26 @@ export type ViewerContext = { id: number; role: string } | null | undefined;
 type Candidate = { rule: any; routeType: RuleChainedRouteType; sourcePort: number; isActive: boolean; entryHostIds: number[]; domainTokens: string[]; group: any | null; entryGroup: any | null; tunnel: any | null; effectiveForwardType: string; runtimeRule: any | null };
 type EdgeDraft = { kind: "tunnel-hop" | "forward-via-tunnel"; dispatchHostId: number; fromHostId: number | null; toHostId: number | null; from: string; to: string; targetIp: string; targetPort: number; method: LinkProbeMethod; dnatPassthrough?: boolean; preFailedError?: string | null; downstreamRuleId?: number | null; probeTunnelId?: number | null };
 type CompletePath = { key: string; edges: EdgeDraft[]; chainItems: RuleChainedHopItem[]; finalTarget: string; finalTargetIp: string; finalTargetLabel: string; periodicLegs: ChainedPeriodicLeg[] };
-type TopoCtx = { hostById: Map<number, any>; hostTokensById: Map<number, Set<string>>; viewerVisibleHostIds: Set<number> | null; tunnelById: Map<number, any>; groupById: Map<number, any>; tunnelHopsById: Map<number, any[]>; tunnelExitsById: Map<number, any[]>; childRulesByTemplateId: Map<number, any[]>; candidates: Candidate[]; nodeMeta: Record<string, ChainedNodeMeta>; nodeTooltips: Record<string, ChainedNodeTooltip> };
+type TopoSnapshot = { hostById: Map<number, any>; hostTokensById: Map<number, Set<string>>; hostIdsByToken: Map<string, number[]>; viewerVisibleHostIds: Set<number> | null; tunnelById: Map<number, any>; groupById: Map<number, any>; tunnelHopsById: Map<number, any[]>; tunnelExitsById: Map<number, any[]>; childRulesByTemplateId: Map<number, any[]>; candidates: Candidate[]; candidatesByPort: Map<number, Candidate[]> };
+type TopoCtx = TopoSnapshot & { nodeMeta: Record<string, ChainedNodeMeta>; nodeTooltips: Record<string, ChainedNodeTooltip> };
 
-const periodicCache = new Map<string, { expiresAt: number; value: { isChained: boolean; legs: ChainedPeriodicLeg[] } }>();
-registerDatabaseCloseHook(() => periodicCache.clear());
+const PERIODIC_CACHE_TTL_MS = 30_000, PERIODIC_CACHE_MAX = 1024;
+const TOPO_SNAPSHOT_TTL_MS = 10_000, TOPO_SNAPSHOT_MAX = 64;
+const OWNER_ROLE_TTL_MS = 30_000, OWNER_ROLE_MAX = 512;
+const periodicCache = new Map<string, { epoch: number; expiresAt: number; value: { isChained: boolean; legs: ChainedPeriodicLeg[] } }>();
+const periodicInFlight = new Map<string, Promise<{ isChained: boolean; legs: ChainedPeriodicLeg[] }>>();
+const topoSnapshotCache = new Map<string, { epoch: number; expiresAt: number; value: TopoSnapshot }>();
+const topoSnapshotInFlight = new Map<string, Promise<TopoSnapshot>>();
+const ownerRoleCache = new Map<number, { epoch: number; expiresAt: number; viewer: { id: number; role: string } }>();
+const ownerRoleInFlight = new Map<string, Promise<{ id: number; role: string }>>();
+registerDatabaseCloseHook(() => {
+  periodicCache.clear();
+  periodicInFlight.clear();
+  topoSnapshotCache.clear();
+  topoSnapshotInFlight.clear();
+  ownerRoleCache.clear();
+  ownerRoleInFlight.clear();
+});
 
 const posId = (v: unknown) => { const n = Number(v || 0); return Number.isInteger(n) && n > 0 ? n : 0; };
 export function normalizeAddressToken(v: unknown): string {
@@ -99,16 +116,37 @@ function buildTunnelSeqs(tunnel: any, probes: ManualTunnelProbe[], hostById: Map
   }).filter((x): x is NonNullable<typeof x> => !!x);
 }
 
-async function buildTopoCtx(viewer: ViewerContext): Promise<TopoCtx> {
+async function buildTopoSnapshot(viewer: ViewerContext): Promise<TopoSnapshot> {
   const isAdmin = !viewer || viewer.role === "admin", scope: LinkAccessScope | null = isAdmin ? null : await getLinkAccessScope(viewer);
-  const [rawRules, hostRows, tunnelRows, groupRows] = await Promise.all([db.getForwardRules(isAdmin ? undefined : viewer.id), db.getHosts(), db.getTunnels(), db.getForwardGroups()]);
+  const [rawRules, hostRows, tunnelRows, groupRows] = await Promise.all([db.getForwardRules(isAdmin ? undefined : viewer.id), db.getHosts(), db.getTunnels(), db.getForwardGroups(undefined, { includeRuntime: false, full: false })]);
   const visRules = isAdmin ? (rawRules as any[]) : (rawRules as any[]).filter((r) => Number(r?.userId) === Number(viewer.id) && canUseForwardRuleResource(r, scope!));
-  const hostById = new Map<number, any>(), hostTokensById = new Map<number, Set<string>>();
-  for (const rh of hostRows as any[]) { const id = posId(rh?.id); if (id > 0) { const h = hostGeoForDisplay(rh); hostById.set(id, h); hostTokensById.set(id, hostTokens(h)); } }
+  const hostById = new Map<number, any>(), hostTokensById = new Map<number, Set<string>>(), hostIdsByToken = new Map<string, number[]>();
+  for (const rh of hostRows as any[]) {
+    const id = posId(rh?.id);
+    if (id > 0) {
+      const h = hostGeoForDisplay(rh), toks = hostTokens(h);
+      hostById.set(id, h); hostTokensById.set(id, toks);
+      for (const tok of toks) {
+        const list = hostIdsByToken.get(tok);
+        if (list) list.push(id); else hostIdsByToken.set(tok, [id]);
+      }
+    }
+  }
   let visHosts: Set<number> | null = null;
   if (!isAdmin && scope) { visHosts = new Set<number>(scope.hostIds); for (const gh of scope.groupHostIds?.values() || []) for (const hid of gh) visHosts.add(hid); }
   const idxMap = (rows: any[]) => new Map<number, any>(rows.map((r) => [posId(r?.id), r]).filter(([id]) => id > 0) as Array<[number, any]>);
   const tunnelById = idxMap(tunnelRows as any[]), groupById = idxMap(groupRows as any[]), candidates: Candidate[] = [];
+  const allTunnelIds = Array.from(tunnelById.keys());
+  const tunnelHopsById = new Map<number, any[]>(), tunnelExitsById = new Map<number, any[]>();
+  if (allTunnelIds.length > 0) {
+    const [allHops, allExits] = await Promise.all([
+      db.getTunnelHopsByTunnelIds(allTunnelIds).catch(() => [] as any[]),
+      db.getTunnelExitNodesByTunnelIds(allTunnelIds).catch(() => [] as any[]),
+    ]);
+    for (const tid of allTunnelIds) { tunnelHopsById.set(tid, []); tunnelExitsById.set(tid, []); }
+    for (const row of allHops as any[]) { const tid = posId(row?.tunnelId); if (tid > 0) tunnelHopsById.get(tid)?.push(row); }
+    for (const row of allExits as any[]) { const tid = posId(row?.tunnelId); if (tid > 0) tunnelExitsById.get(tid)?.push(row); }
+  }
 
   for (const rule of visRules) {
     const sp = Number(rule?.sourcePort || 0); if (!Number.isInteger(sp) || sp <= 0 || sp > 65535) continue;
@@ -145,16 +183,45 @@ async function buildTopoCtx(viewer: ViewerContext): Promise<TopoCtx> {
     if (hid > 0) candidates.push({ rule, routeType: "port", sourcePort: sp, isActive: isActiveRule(rule), entryHostIds: [hid], domainTokens: [], group: null, entryGroup: null, tunnel: null, effectiveForwardType: String(rule.forwardType || "").trim().toLowerCase(), runtimeRule: rule });
   }
   candidates.sort((a, b) => (a.isActive !== b.isActive ? (a.isActive ? -1 : 1) : Number(a.rule.id) - Number(b.rule.id)));
-  return { hostById, hostTokensById, viewerVisibleHostIds: visHosts, tunnelById, groupById, tunnelHopsById: new Map(), tunnelExitsById: new Map(), childRulesByTemplateId: new Map(), candidates, nodeMeta: {}, nodeTooltips: {} };
+  const candidatesByPort = new Map<number, Candidate[]>();
+  for (const c of candidates) {
+    const list = candidatesByPort.get(c.sourcePort);
+    if (list) list.push(c); else candidatesByPort.set(c.sourcePort, [c]);
+  }
+  return { hostById, hostTokensById, hostIdsByToken, viewerVisibleHostIds: visHosts, tunnelById, groupById, tunnelHopsById, tunnelExitsById, childRulesByTemplateId: new Map(), candidates, candidatesByPort };
+}
+
+async function getTopoSnapshot(viewer: ViewerContext): Promise<TopoSnapshot> {
+  const epoch = getTopologyEpoch(), now = Date.now();
+  const viewerKey = !viewer || viewer.role === "admin" ? "admin" : `user:${viewer.id}`;
+  const cached = topoSnapshotCache.get(viewerKey);
+  if (cached && cached.epoch === epoch && cached.expiresAt > now) return cached.value;
+  const flightKey = `${epoch}:${viewerKey}`;
+  let flight = topoSnapshotInFlight.get(flightKey);
+  if (!flight) {
+    flight = buildTopoSnapshot(viewer).then((value) => {
+      if (getTopologyEpoch() === epoch) {
+        if (topoSnapshotCache.size >= TOPO_SNAPSHOT_MAX) topoSnapshotCache.clear();
+        topoSnapshotCache.set(viewerKey, { epoch, expiresAt: Date.now() + TOPO_SNAPSHOT_TTL_MS, value });
+      }
+      return value;
+    }).finally(() => {
+      if (topoSnapshotInFlight.get(flightKey) === flight) topoSnapshotInFlight.delete(flightKey);
+    });
+    topoSnapshotInFlight.set(flightKey, flight);
+  }
+  return flight;
 }
 
 function matchDownstream(ctx: TopoCtx, fromHid: number, targetIp: unknown, targetPort: unknown, upProto: unknown, visited: Set<number>) {
   const port = Number(targetPort || 0), token = normalizeAddressToken(targetIp);
   if (!Number.isInteger(port) || port <= 0 || port > 65535 || !token) return null;
+  const cands = ctx.candidatesByPort.get(port);
+  if (!cands) return null;
   const lo = isLoopbackAddressToken(token);
-  for (const d of ctx.candidates) {
+  for (const d of cands) {
     const cid = posId(d.rule?.id);
-    if (cid <= 0 || visited.has(cid) || d.sourcePort !== port || !protoOverlap(upProto, d.rule?.protocol)) continue;
+    if (cid <= 0 || visited.has(cid) || !protoOverlap(upProto, d.rule?.protocol)) continue;
     if (lo) { if (fromHid > 0 && d.entryHostIds.includes(fromHid)) return { descriptor: d, matchedEntryHostIds: [fromHid] }; continue; }
     const mIds = d.entryHostIds.filter((hid) => ctx.hostTokensById.get(hid)?.has(token));
     if (mIds.length) return { descriptor: d, matchedEntryHostIds: mIds };
@@ -177,7 +244,9 @@ export async function resolveRuleChainedPlan(rootRule: any, viewer: ViewerContex
     }
   }
   const rootTid = posId(rtRule?.tunnelId); if (rootTid <= 0) return emptyPlan();
-  const ctx = await buildTopoCtx(viewer), rootTun = ctx.tunnelById.get(rootTid) || await db.getTunnelById(rootTid).catch(() => null);
+  const snap = await getTopoSnapshot(viewer);
+  const ctx: TopoCtx = { ...snap, nodeMeta: {}, nodeTooltips: {} };
+  const rootTun = ctx.tunnelById.get(rootTid) || await db.getTunnelById(rootTid).catch(() => null);
   if (!rootTun) return emptyPlan();
   const [rootHops, rootExits] = await Promise.all([cachedRows(ctx.tunnelHopsById, rootTid, () => db.getTunnelHops(rootTid)), cachedRows(ctx.tunnelExitsById, rootTid, () => db.getTunnelExitNodes(rootTid))]);
   let rootProbes: ManualTunnelProbe[];
@@ -202,7 +271,13 @@ export async function resolveRuleChainedPlan(rootRule: any, viewer: ViewerContex
     if (!matched) {
       const tok = normalizeAddressToken(tip);
       let tHost: any = null;
-      if (tok && !isLoopbackAddressToken(tok)) for (const [hid, toks] of ctx.hostTokensById) if ((ctx.viewerVisibleHostIds === null || ctx.viewerVisibleHostIds.has(hid)) && toks.has(tok)) { tHost = ctx.hostById.get(hid) || null; break; }
+      if (tok && !isLoopbackAddressToken(tok)) {
+        const hids = ctx.hostIdsByToken.get(tok);
+        if (hids) for (let i = 0; i < hids.length; i += 1) {
+          const hid = hids[i];
+          if (ctx.viewerVisibleHostIds === null || ctx.viewerVisibleHostIds.has(hid)) { tHost = ctx.hostById.get(hid) || null; break; }
+        }
+      }
       const tAddr = fmtAddrPort(tip, tport), tLbl = tHost ? hostLabel(tHost) : tAddr ? `目标 ${tAddr}` : "目标";
       if (tHost) recHostMeta(ctx.nodeMeta, tHost); else addMetaAliases(ctx.nodeMeta, [tLbl, tAddr, tip, `目标 ${tAddr}`], { label: tLbl, address: tAddr || tip || null });
       pushPath({ edges: [...st.edges, mkEdge(tLbl, tHost ? Number(tHost.id) : null)], chainItems: st.items, finalTarget: tAddr || tip, finalTargetIp: tip, finalTargetLabel: tLbl, periodicLegs: st.legs });
@@ -320,16 +395,54 @@ export async function resolveRuleChainedPlan(rootRule: any, viewer: ViewerContex
   return { isChained: true, chainItems: primary.chainItems, finalTarget: primary.finalTarget, finalTargetIp: primary.finalTargetIp, sourceLabel: sources.join(" / ") || primary.edges[0]?.from || "", targetLabel: primary.finalTargetLabel, nodeMeta: ctx.nodeMeta, nodeTooltips: ctx.nodeTooltips, plannedSegments, probes, downstreamPeriodicLegs: Array.from(legByRid.values()) };
 }
 
+async function resolveOwnerViewerCached(userId: number, epoch: number, nowMs: number): Promise<{ id: number; role: string }> {
+  if (userId <= 0) return { id: 0, role: "user" };
+  const hit = ownerRoleCache.get(userId);
+  if (hit && hit.epoch === epoch && hit.expiresAt > nowMs) return hit.viewer;
+  const fKey = `${epoch}:${userId}`;
+  let flight = ownerRoleInFlight.get(fKey);
+  if (!flight) {
+    flight = (async () => {
+      const owner = await db.getUserById(userId).catch(() => null);
+      const viewer = owner ? { id: Number(owner.id), role: String(owner.role || "user") } : { id: userId, role: "user" };
+      if (getTopologyEpoch() === epoch) {
+        if (ownerRoleCache.size >= OWNER_ROLE_MAX) ownerRoleCache.clear();
+        ownerRoleCache.set(userId, { epoch, expiresAt: nowMs + OWNER_ROLE_TTL_MS, viewer });
+      }
+      return viewer;
+    })().finally(() => {
+      if (ownerRoleInFlight.get(fKey) === flight) ownerRoleInFlight.delete(fKey);
+    });
+    ownerRoleInFlight.set(fKey, flight);
+  }
+  return flight;
+}
+
 export async function resolveChainedPeriodicDownstreamLatency(rule: any, nowMs = Date.now()): Promise<{ latencyMs: number | null; isTimeout: boolean } | null> {
   const rid = posId(rule?.id), tid = posId(rule?.tunnelId); if (rid <= 0 || tid <= 0) return null;
+  const epoch = getTopologyEpoch();
   const k = `${rid}:${tid}:${String(rule.targetIp || "").trim().toLowerCase()}:${Number(rule.targetPort || 0)}`;
   let cached = periodicCache.get(k);
-  if (!cached || cached.expiresAt <= nowMs) {
-    const owner = posId(rule?.userId) > 0 ? await db.getUserById(posId(rule.userId)).catch(() => null) : null;
-    const plan = await resolveRuleChainedPlan(rule, owner ? { id: Number(owner.id), role: String(owner.role || "user") } : { id: Number(rule.userId || 0), role: "user" }).catch(() => emptyPlan());
-    if (periodicCache.size >= 1024) periodicCache.clear();
-    cached = { expiresAt: nowMs + 5_000, value: { isChained: plan.isChained, legs: plan.downstreamPeriodicLegs } };
-    periodicCache.set(k, cached);
+  if (!cached || cached.epoch !== epoch || cached.expiresAt <= nowMs) {
+    const flightKey = `${epoch}:${k}`;
+    let flight = periodicInFlight.get(flightKey);
+    if (!flight) {
+      flight = (async () => {
+        const viewer = await resolveOwnerViewerCached(posId(rule?.userId), epoch, nowMs);
+        const plan = await resolveRuleChainedPlan(rule, viewer).catch(() => emptyPlan());
+        const value = { isChained: plan.isChained, legs: plan.downstreamPeriodicLegs };
+        if (getTopologyEpoch() === epoch) {
+          if (periodicCache.size >= PERIODIC_CACHE_MAX) periodicCache.clear();
+          periodicCache.set(k, { epoch, expiresAt: nowMs + PERIODIC_CACHE_TTL_MS, value });
+        }
+        return value;
+      })().finally(() => {
+        if (periodicInFlight.get(flightKey) === flight) periodicInFlight.delete(flightKey);
+      });
+      periodicInFlight.set(flightKey, flight);
+    }
+    const value = await flight;
+    cached = { epoch, expiresAt: nowMs + PERIODIC_CACHE_TTL_MS, value };
   }
   if (!cached.value.isChained) return null;
   const legs = cached.value.legs.filter((l) => !l.isDnatPassthrough);

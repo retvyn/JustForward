@@ -7,7 +7,9 @@ import { deleteExpiredHistoryRows } from "./historyRetention";
 import { buildRuleTunnelProbeResult } from "../ruleTunnelProbeResult";
 import { buildPortEntrySelfTestResult } from "../portEntrySelfTest";
 import { buildForwardChainProbeResult } from "../forwardChainManualProbe";
-import { nowSec } from "./repositoryUtils";
+import { nowSec, rowEpochSec } from "./repositoryUtils";
+import { bumpTopologyEpoch } from "../topologyEpoch";
+import { agentHeartbeatGate } from "../agentHeartbeatGate";
 
 const FORWARD_TEST_LEASE_SECONDS = 8;
 
@@ -20,6 +22,11 @@ export async function createForwardTest(data: InsertForwardTest) {
   if (!await getDb()) throw new Error("DB not available");
   const id = await insertAndGetId("forward_tests", { ...data, requestMessage: data.requestMessage ?? data.message } as any);
   selfTestSweepActivity.markActive();
+  const hid = Number((data as any)?.hostId || 0);
+  if (hid > 0 && String((data as any)?.status || "pending") !== "failed") {
+    agentHeartbeatGate.clear(hid);
+    bumpTopologyEpoch(hid);
+  }
   return id;
 }
 
@@ -36,7 +43,7 @@ export async function getPendingForwardTestsByHost(hostId: number, leaseSeconds 
      ORDER BY ${q("createdAt")} ASC, ${q("id")} ASC`,
     [hostId, now - SELF_TEST_MAX_LIFETIME_SECONDS, cutoff],
   );
-  return rows.filter((r) => r.status !== "running" || Number(r.firstDispatchedAt ?? r.updatedAt) >= now - dispatchTimeout(r));
+  return rows.filter((r) => r.status !== "running" || rowEpochSec(r.firstDispatchedAt ?? r.updatedAt) >= now - dispatchTimeout(r));
 }
 
 export async function markForwardTestRunning(id: number, leaseSeconds = FORWARD_TEST_LEASE_SECONDS) {

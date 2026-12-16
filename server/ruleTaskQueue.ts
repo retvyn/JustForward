@@ -11,8 +11,28 @@ export class RuleTaskAuthorizationError extends RuleTaskStopError {}
 
 export class RuleTaskQueue {
   private jobs = new Map<string, Job>(); private ready: string[] = []; private active: string | null = null; private draining = false;
+  private pruneTimer: ReturnType<typeof setInterval> | null = null;
   constructor(private execute: (actor: RuleTaskActor, action: RuleTaskAction) => Promise<RuleTaskResult["value"]>, private options: Options = {}) {}
-  private prune() { const cut = Date.now() - (this.options.retentionMs ?? 900_000); for (const [id, j] of this.jobs) if (j.snapshot.finishedAt && j.snapshot.finishedAt < cut) this.jobs.delete(id); }
+  private stopPruneTimer() { if (this.pruneTimer) { clearInterval(this.pruneTimer); this.pruneTimer = null; } }
+  private ensurePruneTimer() {
+    if (this.pruneTimer) return;
+    this.pruneTimer = setInterval(() => this.prune(), 60_000);
+    this.pruneTimer.unref?.();
+  }
+  private prune(now = Date.now()) {
+    const retention = this.options.retentionMs ?? 900_000;
+    for (const [id, j] of this.jobs) if (j.snapshot.finishedAt && (now - j.snapshot.finishedAt > retention || now < j.snapshot.finishedAt - 60_000)) this.jobs.delete(id);
+    if (this.jobs.size === 0) this.stopPruneTimer();
+  }
+  clear() {
+    for (const j of this.jobs.values()) j.cancel = true;
+    this.ready.length = 0;
+    this.jobs.clear();
+    this.active = null;
+    this.stopPruneTimer();
+  }
+  size() { return this.jobs.size; }
+  hasPruneTimer() { return this.pruneTimer !== null; }
   enqueue(actor: RuleTaskActor, request: { requestId: string; title: string; actions: RuleTaskAction[] }) {
     this.prune();
     const json = JSON.stringify(request), payloadBytes = Buffer.byteLength(json);
@@ -27,7 +47,7 @@ export class RuleTaskQueue {
     if (this.jobs.size >= maxJobs || retained + request.actions.length > 20_000) throw Error("执行队列已满，请稍后再试");
     const id = randomUUID();
     const job: Job = { actor: { ...actor }, hash, actions: structuredClone(request.actions), results: [], cancel: false, payloadBytes, snapshot: { id, requestId: request.requestId, title: request.title, state: "queued", total: request.actions.length, completed: 0, succeeded: 0, failed: 0, skipped: 0, cancelled: 0, queuePosition: 0, createdAt: Date.now() } };
-    this.jobs.set(id, job); this.ready.push(id); setImmediate(() => { void this.drain(); }); return this.snapshot(job);
+    this.jobs.set(id, job); this.ready.push(id); this.ensurePruneTimer(); setImmediate(() => { void this.drain(); }); return this.snapshot(job);
   }
   private snapshot(j: Job): RuleTaskSnapshot {
     return { ...j.snapshot, queuePosition: j.snapshot.finishedAt || this.active === j.snapshot.id ? 0 : this.ready.indexOf(j.snapshot.id) + 1, ...(j.snapshot.finishedAt ? { results: j.results.map((r) => ({ ...r, ...(r.value ? { value: { ...r.value } } : {}) })) } : {}) };
@@ -40,7 +60,9 @@ export class RuleTaskQueue {
     this.draining = true;
     try {
       while (this.ready.length) {
-        const id = this.ready.shift()!, job = this.jobs.get(id)!; this.active = id;
+        const id = this.ready.shift()!, job = this.jobs.get(id);
+        if (!job || job.snapshot.finishedAt) { this.active = null; continue; }
+        this.active = id;
         if (!job.cancel) {
           const idx = job.snapshot.completed; job.snapshot.state = "running"; let res: RuleTaskResult;
           try { const val = await this.execute(job.actor, job.actions[idx]); res = { index: idx, status: val?.skipped ? "skipped" : "succeeded", value: val }; }
@@ -51,7 +73,7 @@ export class RuleTaskQueue {
         }
         if (job.cancel) while (job.snapshot.completed < job.snapshot.total) { job.results.push({ index: job.snapshot.completed++, status: "cancelled" }); job.snapshot.cancelled++; }
         if (job.snapshot.completed === job.snapshot.total) { job.snapshot.state = job.snapshot.cancelled > 0 ? "cancelled" : "completed"; job.snapshot.finishedAt = Date.now(); job.actions = []; job.payloadBytes = 0; }
-        else this.ready.push(id);
+        else if (this.jobs.get(id) === job) this.ready.push(id);
         this.active = null; await new Promise<void>((r) => setImmediate(r));
       }
     } finally { this.active = null; this.draining = false; }

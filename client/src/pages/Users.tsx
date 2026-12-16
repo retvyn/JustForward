@@ -109,7 +109,7 @@ function UsersContent() {
   const permReady = showTraffic && !!trafficUserId && !permError && hostPerms.data !== undefined && fgPerms.data !== undefined && tunPerms.data !== undefined;
   const closeTraffic = () => { setShowTraffic(false); setTrafficUserId(null); };
 
-  const { data: userSummary, isLoading: summaryLoading } = trpc.users.summary.useQuery(undefined, { enabled: currentUser?.role === "admin", refetchInterval: adaptivePollingInterval(pollingInterval("slow")), placeholderData: (p) => p });
+  const { data: userSummary, isLoading: summaryLoading } = trpc.users.summary.useQuery(undefined, { enabled: currentUser?.role === "admin", refetchInterval: adaptivePollingInterval(pollingInterval("slow")), refetchIntervalInBackground: false, placeholderData: (p) => p });
   const invalidateLists = (opts?: { options?: boolean; summary?: boolean; rules?: boolean }) => Promise.all([
     utils.users.list.invalidate(), utils.users.listPage.invalidate(),
     ...(opts?.options ? [utils.users.options.invalidate()] : []), ...(opts?.summary ? [utils.users.summary.invalidate()] : []),
@@ -133,7 +133,7 @@ function UsersContent() {
   const userTableRef = useRef<HTMLTableElement | null>(null), userLayout = useLocalTableLayout("justforward.users.tableLayout", USER_TABLE_COLUMNS);
   const effectiveCols = useAutoFitTableColumns({ tableRef: userTableRef, columns: userLayout.columns, userWidths: userLayout.widths, deps: [isLoading, pagedUsers, currentUser?.id] });
 
-  const patchCachedUser = (userId: number, patch: Record<string, unknown>) => { const cur = utils.users.listPage.getData(userPageInput); if (cur) utils.users.listPage.setData(userPageInput, { ...cur, items: cur.items.map((u: any) => (Number(u.id) === Number(userId) ? { ...u, ...patch } : u)) }); };
+  const patchCachedUser = (userId: number, patch: Record<string, unknown>, input = userPageInput) => { const cur = utils.users.listPage.getData(input); if (cur) utils.users.listPage.setData(input, { ...cur, items: cur.items.map((u: any) => (Number(u.id) === Number(userId) ? { ...u, ...patch } : u)) }); };
   const createUserMutation = trpc.users.create.useMutation({ onSuccess: () => { void invalidateLists({ options: true, summary: true }); toast.success(translateText("用户创建成功")); setShowCreateUser(false); setCreateForm(EMPTY_CREATE); }, onError: (e) => toast.error(e.message || translateText("创建用户失败")) });
   const resetPwdMutation = trpc.users.resetPassword.useMutation({ onSuccess: () => { void invalidateLists({ options: true }); toast.success(translateText("账户信息已更新")); setAccountEdit(null); }, onError: (e) => toast.error(e.message || translateText("更新账户信息失败")) });
   const deleteMutation = trpc.users.delete.useMutation({ onSuccess: () => { void invalidateLists({ options: true, summary: true }); toast.success(translateText("用户已删除")); closeConfirm(); }, onError: (e) => toast.error(e.message || translateText("删除用户失败")) });
@@ -147,9 +147,9 @@ function UsersContent() {
   });
   const resetTrafficMutation = trpc.users.resetTraffic.useMutation({ onSuccess: (_, v) => { patchCachedUser(v.userId, { trafficUsed: 0 }); void invalidateLists(); toast.success(translateText("流量统计已重置")); closeConfirm(); }, onError: (e) => toast.error(e.message || translateText("重置流量失败")) });
   const toggleOpts = (patch: (on: boolean) => Record<string, unknown>, onMsg: string, offMsg: string, errMsg: string) => ({
-    onMutate: async (v: { userId: number; enabled: boolean }) => { await utils.users.listPage.cancel(userPageInput); const prev = utils.users.listPage.getData(userPageInput); patchCachedUser(v.userId, patch(v.enabled)); return { prev }; },
-    onSuccess: (_: unknown, v: { userId: number; enabled: boolean }) => { patchCachedUser(v.userId, patch(v.enabled)); void utils.rules.list.invalidate(); toast.success(v.enabled ? onMsg : offMsg); },
-    onError: (e: { message?: string }, _v: unknown, ctx?: { prev?: any }) => { if (ctx?.prev) utils.users.listPage.setData(userPageInput, ctx.prev); toast.error(e.message || errMsg); },
+    onMutate: async (v: { userId: number; enabled: boolean }) => { const input = userPageInput; await utils.users.listPage.cancel(input); const prev = utils.users.listPage.getData(input); patchCachedUser(v.userId, patch(v.enabled), input); return { prev, input }; },
+    onSuccess: (_: unknown, v: { userId: number; enabled: boolean }, ctx?: { prev?: any; input?: typeof userPageInput }) => { patchCachedUser(v.userId, patch(v.enabled), ctx?.input ?? userPageInput); void utils.rules.list.invalidate(); toast.success(v.enabled ? onMsg : offMsg); },
+    onError: (e: { message?: string }, _v: unknown, ctx?: { prev?: any; input?: typeof userPageInput }) => { if (ctx?.prev && ctx.input) utils.users.listPage.setData(ctx.input, ctx.prev); toast.error(e.message || errMsg); },
     onSettled: () => invalidateLists({ rules: true }),
   });
   const updateForwardAccess = trpc.users.setForwardAccess.useMutation(toggleOpts((e) => ({ canAddRules: e, manualCanAddRules: e }), translateText("用户转发已开启"), translateText("用户转发已关闭"), translateText("更新转发权限失败")));

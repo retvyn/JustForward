@@ -37,13 +37,13 @@ function TcpingTooltipContent({ active, payload, label }: any) {
 export function TcpingDetailDialog({ ruleId, ruleName, isForwardChain = false, open, onOpenChange }: { ruleId: number; ruleName: string; isForwardChain?: boolean; open: boolean; onOpenChange: (v: boolean) => void }) {
   const [peakCutEnabled, setPeakCutEnabled] = useState(false), [timeRangeHours, setTimeRangeHours] = useState<LatencyTimeRangeHours>(DEFAULT_LATENCY_TIME_RANGE_HOURS);
   const history = useLatencyHistoryDays(timeRangeHours, open, pollingInterval("slow", open)), refetchMs = adaptivePollingInterval(history.refetchInterval);
-  const qOpts = { enabled: open, refetchInterval: refetchMs, refetchOnMount: "always" as const, refetchOnWindowFocus: false };
+  const qOpts = { enabled: open, refetchInterval: refetchMs, refetchIntervalInBackground: false, refetchOnMount: "always" as const, refetchOnWindowFocus: false };
   const { data: counterStatistics } = trpc.rules.probeStatistics.useQuery({ ruleId, ...history.input }, qOpts);
   const { data, isLoading, isFetching, isFetchedAfterMount } = trpc.rules.tcpingSeries.useQuery({ ruleId, ...history.input }, qOpts);
-  const daily = trpc.rules.tcpingSeries.useQuery({ ruleId, ...history.summaryInput }, { enabled: open, staleTime: 60_000, refetchInterval: adaptivePollingInterval(open ? 300_000 : false), refetchOnWindowFocus: false });
+  const daily = trpc.rules.tcpingSeries.useQuery({ ruleId, ...history.summaryInput }, { enabled: open, staleTime: 60_000, refetchInterval: adaptivePollingInterval(open ? 300_000 : false), refetchIntervalInBackground: false, refetchOnWindowFocus: false });
   const { data: linkTopology } = trpc.rules.linkTopology.useQuery({ ruleId }, { enabled: open, staleTime: 10_000, refetchOnMount: "always", refetchOnWindowFocus: false });
   const isChained = !!linkTopology?.isChained && Array.isArray(linkTopology.plannedSegments) && linkTopology.plannedSegments.length > 0;
-  const { data: latestChained } = trpc.rules.latestTest.useQuery({ ruleId, includeActive: false }, { enabled: open && isChained, staleTime: 10_000, refetchOnMount: "always", refetchInterval: refetchMs, refetchOnWindowFocus: false });
+  const { data: latestChained } = trpc.rules.latestTest.useQuery({ ruleId, includeActive: false }, { enabled: open && isChained, staleTime: 10_000, refetchOnMount: "always", refetchInterval: refetchMs, refetchIntervalInBackground: false, refetchOnWindowFocus: false });
   const chainedIp = isChained ? String(linkTopology?.finalTargetIp || "").trim() : "";
   const { data: chainedGeo } = trpc.rules.targetGeoBatch.useQuery({ targets: chainedIp ? [chainedIp] : [] }, { enabled: open && isChained && !!chainedIp, staleTime: 86_400_000, refetchOnWindowFocus: false });
 

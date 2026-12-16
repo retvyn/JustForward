@@ -30,9 +30,10 @@ export function gostTunnelProxyProtocolPlan(options: GostTunnelProxyProtocolOpti
   return { entryListener: eff.entryReceive ? gostProxyProtocolMetadata(eff.version) : undefined, entryHandler: eff.entrySend ? gostProxyProtocolMetadata(eff.version) : undefined };
 }
 
-export function planGuardAndBackendProxyProtocol(input: { useGuard: boolean; hasLocalBackend: boolean; receive: boolean; send: boolean; version: unknown }): GuardAndBackendProxyProtocolPlan {
+export function planGuardAndBackendProxyProtocol(input: { useGuard: boolean; hasLocalBackend: boolean; receive: boolean; send: boolean; version: unknown; preserveClientIp?: boolean }): GuardAndBackendProxyProtocolPlan {
   const version: 1 | 2 = Number(input.version) === 2 ? 2 : 1, receive = input.receive === true, send = input.send === true;
   if (!input.useGuard) return { backendReceive: receive, backendSend: send, guardReceive: false, guardSend: false, version };
   if (!input.hasLocalBackend) return { backendReceive: false, backendSend: false, guardReceive: receive, guardSend: send, version };
-  return { backendReceive: send, backendSend: send, guardReceive: receive, guardSend: send, version };
+  const internalProxy = send || input.preserveClientIp === true;
+  return { backendReceive: internalProxy, backendSend: send, guardReceive: receive, guardSend: internalProxy, version };
 }

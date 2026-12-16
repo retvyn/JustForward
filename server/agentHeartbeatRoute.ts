@@ -34,7 +34,7 @@ import { runAgentRuntimeRecovery } from "./agentRuntimeRecovery";
 import { pruneMapEntries, setBoundedMapValue } from "./boundedCache";
 import { gostMuxKeepaliveMetadata, gostTunnelHandlerMetadata, planGostTunnelExitRelay } from "./gostTunnelProtocol";
 import { gostProxyProtocolMetadata, gostTunnelProxyProtocolPlan, planGuardAndBackendProxyProtocol, resolveRuleProxyProtocolOptions } from "./gostProxyProtocol";
-import { formatRealmBalance, isRealmTunnelMode, planRealmTunnelTransport, realmTunnelSupportsUdp, renderRealmTunnelExitToml, type RealmTunnelExitEndpoint } from "./realmTunnelProtocol";
+import { formatRealmBalance, isIpHashStrategy, isRealmTunnelMode, needsInternalRealmExitProxy, planRealmTunnelTransport, realmTunnelSupportsUdp, renderRealmTunnelExitToml, type RealmTunnelExitEndpoint } from "./realmTunnelProtocol";
 import { gostTunnelTransportType } from "./tunnelRuntimePlan";
 import { gostExitSelector, shouldUseFastTunnelFailover } from "./tunnelExitStrategy";
 import { selectTunnelDialAddress } from "./tunnelAddressSelection";
@@ -815,14 +815,16 @@ export function registerAgentHeartbeatRoute(agentRouter: Router) {
             if (!dials.length) continue;
             const tp = getRealmTp(tunnel), effProto = realmTunnelSupportsUdp(tunnel.mode) ? protocol : "tcp";
             const useGuard = (rHttp || rSocks || rTls) && effProto !== "udp", gPort = useGuard ? allocateGuardBackendPort(ruleId, reservedPorts) : 0;
-            const gp = planGuardAndBackendProxyProtocol({ useGuard, hasLocalBackend: useGuard, receive: proxyOpts.proxyProtocolReceive, send: proxyOpts.proxyProtocolSend, version: proxyOpts.proxyProtocolVersion });
+            const needInternalRealmExitProxy = needsInternalRealmExitProxy({ tunnelMode: tunnel.mode, protocol, targetCount: targets.length, strategy: rule.failoverStrategy });
+            const preserveClientIp = (dials.length > 1 && isIpHashStrategy(tunnel.loadBalanceStrategy)) || needInternalRealmExitProxy;
+            const gp = planGuardAndBackendProxyProtocol({ useGuard, hasLocalBackend: useGuard, receive: proxyOpts.proxyProtocolReceive, send: proxyOpts.proxyProtocolSend, version: proxyOpts.proxyProtocolVersion, preserveClientIp });
             const extraRemotes = dials.slice(1).map((d) => hostPort(d.addr, d.port));
             rawActions.push({
               op: "apply", ruleId, tunnelId, forwardType: "realm", protocol: effProto, sourcePort, targetIp: dials[0].addr, targetPort: dials[0].port, networkInterface: ruleIface || undefined,
               portForward: buildPortForwardSpec({
                 ruleId, tool: "realm", protocol: effProto, listenPort: useGuard ? gPort : sourcePort, bindIp: useGuard ? "127.0.0.1" : "", targetHost: dials[0].addr, targetPort: dials[0].port,
                 ...(extraRemotes.length ? { extraRemotes, balance: formatRealmBalance(tunnel.loadBalanceStrategy, dials.length) } : {}),
-                interfaceName: ruleIface, proxyProtocolReceive: gp.backendReceive, proxyProtocolSend: gp.backendSend, proxyProtocolVersion: gp.version, rateLimitMbps: scalarMbps(limits), remoteTransport: tp.entryRemoteTransport,
+                interfaceName: ruleIface, proxyProtocolReceive: gp.backendReceive, proxyProtocolSend: gp.backendSend || needInternalRealmExitProxy, proxyProtocolVersion: gp.version, rateLimitMbps: scalarMbps(limits), remoteTransport: tp.entryRemoteTransport,
               }),
               ...(runtimeBool(rule.isRunning) ? {} : { reportStatus: true }),
             });
@@ -840,7 +842,8 @@ export function registerAgentHeartbeatRoute(agentRouter: Router) {
           }
           if (!exitNodes.length) continue;
           const useGuard = (rHttp || rSocks || rTls) && protocol !== "udp", gPort = useGuard ? allocateGuardBackendPort(ruleId, reservedPorts) : 0;
-          const gp = planGuardAndBackendProxyProtocol({ useGuard, hasLocalBackend: useGuard, receive: proxyOpts.proxyProtocolReceive, send: proxyOpts.proxyProtocolSend, version: proxyOpts.proxyProtocolVersion });
+          const preserveClientIp = (exitNodes.length > 1 && isIpHashStrategy(tunnel.loadBalanceStrategy)) || (targets.length > 1 && isIpHashStrategy(rule.failoverStrategy));
+          const gp = planGuardAndBackendProxyProtocol({ useGuard, hasLocalBackend: useGuard, receive: proxyOpts.proxyProtocolReceive, send: proxyOpts.proxyProtocolSend, version: proxyOpts.proxyProtocolVersion, preserveClientIp });
           const tp = gostTunnelProxyProtocolPlan({ entryReceive: gp.backendReceive, entrySend: gp.backendSend, exitReceive: proxyOpts.proxyProtocolExitReceive, exitSend: proxyOpts.proxyProtocolExitSend, version: gp.version });
           const limName = addLimiter(ruleId, limits), chainName = `chain-tunnel-${ruleId}`;
           gostChains.push({ name: chainName, hops: [{ name: `hop-tunnel-${ruleId}`, ...(exitNodes.length > 1 ? { selector: gostExitSelector(tunnel.loadBalanceStrategy || "round_robin") } : {}), nodes: exitNodes }] });
@@ -876,7 +879,8 @@ export function registerAgentHeartbeatRoute(agentRouter: Router) {
         const isPortForwardGroup = String(group?.groupMode || "") === "port";
         const willApply = isRuleEnabled && allowed && !(Number(rule.forwardGroupId || 0) > 0 && !isPortForwardGroup && !rule.isForwardGroupTemplate && localTrafficExcluded);
         const gPort = useGuard && isProc && (willApply || isPendingDelete || runtimeBool(rule.isRunning)) ? allocateGuardBackendPort(ruleId, willApply ? reservedPorts : new Set(reservedPorts)) : 0;
-        const gp = planGuardAndBackendProxyProtocol({ useGuard, hasLocalBackend: (fType === "gost" || fType === "realm") && gPort > 0, receive: proxyOpts.proxyProtocolReceive, send: proxyOpts.proxyProtocolSend, version: proxyOpts.proxyProtocolVersion });
+        const preserveClientIp = (fType === "gost" || fType === "realm") && targets.length > 1 && isIpHashStrategy(rule.failoverStrategy);
+        const gp = planGuardAndBackendProxyProtocol({ useGuard, hasLocalBackend: (fType === "gost" || fType === "realm") && gPort > 0, receive: proxyOpts.proxyProtocolReceive, send: proxyOpts.proxyProtocolSend, version: proxyOpts.proxyProtocolVersion, preserveClientIp });
         const spec = buildPortForwardSpec({
           ruleId, tool: fType, protocol, listenPort: gPort > 0 ? gPort : sourcePort, targetHost: effTip, targetPort,
           ...(extraRemotes.length ? { extraRemotes, balance: formatRealmBalance(rule.failoverStrategy || "fallback", targets.length) } : {}),
@@ -998,6 +1002,7 @@ export function registerAgentHeartbeatRoute(agentRouter: Router) {
               const extras = tgs.slice(1).map((t) => t.addr);
               const erProxy = resolveRuleProxyProtocolOptions(er, tunnel);
               const erProxySend = Boolean(erProxy.proxyProtocolSend);
+              const erNeedInternalProxy = needsInternalRealmExitProxy({ tunnelMode: tunnel.mode, protocol: er.protocol, targetCount: tgs.length, strategy: er.failoverStrategy });
               for (const ep of localExits) {
                 const port = ep.primary ? Number(er.tunnelExitPort || 0) : Number(realmExitMap.get(`${Number(er.id)}:${logHostId}`) || 0);
                 if (port <= 0 || port === ep.listenPort) continue;
@@ -1006,7 +1011,7 @@ export function registerAgentHeartbeatRoute(agentRouter: Router) {
                   ...(extras.length ? { extraRemotes: extras, balance: formatRealmBalance(er.failoverStrategy || "fallback", tgs.length) } : {}),
                   listenTransport: tp.exitListenTransport,
                   useUdp: tp.supportsUdp && normalizeForwardRuleProtocol(er.protocol, "tcp") !== "tcp",
-                  ...(erProxySend ? { acceptProxy: true, sendProxy: true, sendProxyVersion: erProxy.proxyProtocolVersion === 2 ? 2 : 1 } : {}),
+                  ...(erProxySend || erNeedInternalProxy ? { acceptProxy: true, ...(erProxySend ? { sendProxy: true, sendProxyVersion: erProxy.proxyProtocolVersion === 2 ? 2 : 1 } : {}) } : {}),
                 });
               }
             }

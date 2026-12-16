@@ -59,7 +59,7 @@ export type ForwardGroupProbeTopologyForHost = { chainGroups: Array<{ groupId: n
 class PortEntryConfigurationError extends Error {}
 
 const FORWARD_GROUP_ORDER = [asc(forwardGroups.sortOrder), desc(forwardGroups.createdAt), desc(forwardGroups.id)] as const;
-const MAIN_BACKUP_GOST_MODES = new Set(["tls", "wss", "tcp", "mtls", "mwss", "mtcp"]);
+const MAIN_BACKUP_GOST_MODES = new Set(["tls", "wss", "tcp", "mtls", "mwss", "mtcp", "realm_tls", "realm_wss", "realm_ws", "realm_tcp"]);
 const CHILD_NUM_KEYS = ["hostId", "sourcePort", "targetPort", "tunnelId", "tunnelExitPort", "forwardGroupId", "forwardGroupRuleId", "forwardGroupMemberId", "proxyProtocolVersion", "failoverSeconds", "recoverSeconds", "gostRelayPort", "udpOverTcpPort"] as const;
 const CHILD_STR_KEYS = ["forwardType", "protocol", "gostMode", "gostRelayHost", "targetIp", "failoverStrategy", "failoverTargets", "protocolBlockReason"] as const;
 const CHILD_BOOL_KEYS = ["proxyProtocolReceive", "proxyProtocolSend", "proxyProtocolExitReceive", "proxyProtocolExitSend", "tcpFastOpen", "zeroCopy", "udpOverTcp", "failoverEnabled", "autoFailback", "isEnabled", "disabledByGroup", "disabledByTunnel", "disabledByUser", "isForwardGroupTemplate", "blockHttp", "blockSocks", "blockTls"] as const;
@@ -907,7 +907,7 @@ async function ensureMemberRuleForTemplate(g: any, tpl: any, m: any, opts: SyncF
       tunnelExitPort = exitRes.port;
     }
     const proto = String(tpl.protocol || "both"), tcp = proto === "tcp" || proto === "both", udp = proto === "udp" || proto === "both", gFt = String((g as any)?.forwardType || "").trim().toLowerCase(), isT = m.memberType === "tunnel", tMode = String(t?.mode || "").toLowerCase();
-    const dSrc = mode === "port" || (mode === "failover" && dbBool((g as any)?.failoverRuntimeInheritanceEnabled) && (gFt === "gost" || gFt === "realm")) ? g : tpl, dFt = normFt((dSrc as any).forwardType), dProxy = tcp && (dFt === "gost" || dFt === "realm"), tProxy = isT && !!t && isProxyProtocolTunnelMode(tMode), tJf = isT && tMode === "justforward", childFo = dbBool((tpl as any).failoverEnabled) && tcp && (isT ? MAIN_BACKUP_GOST_MODES.has(tMode) : (dFt === "gost" || dFt === "realm"));
+    const dSrc = mode === "port" || (mode === "failover" && dbBool((g as any)?.failoverRuntimeInheritanceEnabled) && (gFt === "gost" || gFt === "realm")) ? g : tpl, dFt = normFt((dSrc as any).forwardType), dProxy = tcp && (dFt === "gost" || dFt === "realm"), tProxy = isT && !!t && isProxyProtocolTunnelMode(tMode), tJf = isT && tMode === "justforward", childFo = dbBool((tpl as any).failoverEnabled) && (isT ? MAIN_BACKUP_GOST_MODES.has(tMode) : (dFt === "gost" || dFt === "realm"));
     const payload: any = {
       ...baseChildPayload(g, tpl, m, ex), hostId: hid, name: `[Group:${g.name}] ${tpl.name}`, forwardType: isT ? "gost" : dFt, protocol: proto, tunnelId, tunnelExitPort, sourcePort: Number(tpl.sourcePort), targetIp: tpl.targetIp, targetPort: Number(tpl.targetPort),
       proxyProtocolReceive: isT ? tProxy && tcp && dbBool(t.proxyProtocolReceive) : dProxy && dbBool((dSrc as any).proxyProtocolReceive), proxyProtocolSend: isT ? tProxy && tcp && dbBool(t.proxyProtocolSend) : dProxy && dbBool((dSrc as any).proxyProtocolSend),

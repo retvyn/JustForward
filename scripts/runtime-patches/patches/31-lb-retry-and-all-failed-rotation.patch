@@ -1,0 +1,235 @@
+--- a/hop/hop.go
++++ b/hop/hop.go
+@@ -11,6 +11,7 @@
+ 	"io"
+ 	"sort"
+ 	"sync"
++	"sync/atomic"
+ 	"time"
+ 
+ 	"github.com/go-gost/core/bypass"
+@@ -21,6 +22,7 @@
+ 	"github.com/go-gost/core/selector"
+ 	"github.com/go-gost/x/config"
+ 	node_parser "github.com/go-gost/x/config/parsing/node"
++	ictx "github.com/go-gost/x/internal/ctx"
+ 	"github.com/go-gost/x/internal/loader"
+ 	xlogger "github.com/go-gost/x/logger"
+ 	mdutil "github.com/go-gost/x/metadata/util"
+@@ -141,6 +143,7 @@
+ 	mu         sync.RWMutex
+ 	cancelFunc context.CancelFunc
+ 	stopOnce   sync.Once
++	lastResort atomic.Uint64
+ }
+ 
+ // NewHop creates a new hop with the given options and starts periodic reloading.
+@@ -209,14 +212,23 @@
+ 		opt(&options)
+ 	}
+ 
+-	log := p.logger
+-
+ 	// Stage 1: hop-level bypass.
+ 	if p.options.bypass != nil &&
+ 		p.options.bypass.Contains(ctx, options.Network, options.Addr, bypass.WithHostOption(options.Host)) {
+ 		return nil
+ 	}
+ 
++	if tried := ictx.TriedNodesFromContext(ctx); len(tried) > 0 {
++		if node := p.selectFromNodes(ctx, &options, tried); node != nil {
++			return node
++		}
++	}
++	return p.selectFromNodes(ctx, &options, nil)
++}
++
++func (p *chainHop) selectFromNodes(ctx context.Context, options *hop.SelectOptions, tried map[*chain.Node]struct{}) *chain.Node {
++	log := p.logger
++
+ 	// Stage 2: build candidate pool — each node must pass one of two gates.
+ 	// Track priority stats and backup presence during the scan so we can
+ 	// skip a separate sort/scan in the common all-equal-priority case.
+@@ -231,6 +243,11 @@
+ 	for _, node := range p.Nodes() {
+ 		if node == nil {
+ 			continue
++		}
++		if len(tried) > 0 {
++			if _, skipped := tried[node]; skipped {
++				continue
++			}
+ 		}
+ 		// A node currently marked failed (http.failCodes match, probe failure)
+ 		// is never selected, regardless of its priority or matcher. Checked
+@@ -241,7 +258,7 @@
+ 			sawFailed = true
+ 			continue
+ 		}
+-		if !p.nodeMatches(ctx, node, &options) {
++		if !p.nodeMatches(ctx, node, options) {
+ 			continue
+ 		}
+ 		if matcher := node.Options().Matcher; matcher != nil {
+@@ -265,20 +282,40 @@
+ 	}
+ 	if len(nodes) == 0 {
+ 		if sawFailed {
+-			// All candidates are marked failed. Best-effort last resort: return
+-			// the first candidate that matches this request, so a transient
+-			// failure (e.g. a single 429) doesn't take the hop fully down — a
+-			// successful dial in the caller resets the marker, so the node
+-			// recovers as soon as it works again. Requests matching no node
+-			// still yield nil (no route).
++			// All candidates are marked failed. Best-effort last resort: rotate
++			// across all failed candidates that match this request (honoring
++			// selectors like JustForwardFailoverNodeSelector when they return a
++			// candidate) so retries can discover whichever node recovers first.
++			var failedNodes []*chain.Node
+ 			for _, node := range p.Nodes() {
+-				if node != nil &&
+-					xs.IsFailed(node, p.options.failMaxFails, p.options.failTimeout) &&
+-					p.nodeMatches(ctx, node, &options) {
+-					log.Debugf("last resort: node %s selected (all candidates failed)", node.Name)
+-					return node
++				if node == nil {
++					continue
+ 				}
++				if len(tried) > 0 {
++					if _, skipped := tried[node]; skipped {
++						continue
++					}
++				}
++				if xs.IsFailed(node, p.options.failMaxFails, p.options.failTimeout) &&
++					p.nodeMatches(ctx, node, options) {
++					failedNodes = append(failedNodes, node)
++				}
+ 			}
++			if len(failedNodes) == 1 {
++				log.Debugf("last resort: node %s selected (all candidates failed)", failedNodes[0].Name)
++				return failedNodes[0]
++			}
++			if len(failedNodes) > 1 {
++				if s := p.options.selector; s != nil {
++					if v := s.Select(ctx, failedNodes...); v != nil {
++						log.Debugf("last resort: node %s selected (all candidates failed)", v.Name)
++						return v
++					}
++				}
++				node := failedNodes[(p.lastResort.Add(1)-1)%uint64(len(failedNodes))]
++				log.Debugf("last resort: node %s selected (all candidates failed)", node.Name)
++				return node
++			}
+ 		}
+ 		return nil
+ 	}
+--- a/chain/router.go
++++ b/chain/router.go
+@@ -122,6 +122,7 @@
+ 
+ 	log.Debugf("dial %s/%s", address, network)
+ 
++	var triedNodes map[*chain.Node]struct{}
+ 	for i := 0; i < count; i++ {
+ 		func() {
+ 			ctx := ctx
+@@ -149,12 +150,32 @@
+ 
+ 			var route chain.Route
+ 			if r.options.Chain != nil {
+-				route = r.options.Chain.Route(ctx, network, ipAddr, chain.WithHostRouteOption(address))
++				routeCtx := ctx
++				if len(triedNodes) > 0 {
++					routeCtx = ictx.ContextWithTriedNodes(ctx, triedNodes)
++				}
++				route = r.options.Chain.Route(routeCtx, network, ipAddr, chain.WithHostRouteOption(address))
+ 			}
+ 
+ 			if r.requireChain && (route == nil || len(route.Nodes()) == 0) {
+ 				err = ErrEmptyRoute
+ 				return
++			}
++
++			var routeNodes []*chain.Node
++			var preFailCounts []int64
++			if i+1 < count && route != nil {
++				routeNodes = route.Nodes()
++				if len(routeNodes) > 1 {
++					preFailCounts = make([]int64, len(routeNodes))
++					for idx, n := range routeNodes {
++						if n != nil {
++							if m := n.Marker(); m != nil {
++								preFailCounts[idx] = m.Count()
++							}
++						}
++					}
++				}
+ 			}
+ 
+ 			if buf == nil {
+@@ -205,6 +226,29 @@
+ 			if err == nil {
+ 				return
+ 			}
++			if i+1 < count && len(routeNodes) > 0 {
++				if triedNodes == nil {
++					triedNodes = make(map[*chain.Node]struct{}, count)
++				}
++				if len(routeNodes) == 1 {
++					if routeNodes[0] != nil {
++						triedNodes[routeNodes[0]] = struct{}{}
++					}
++				} else {
++					markedAny := false
++					for idx, n := range routeNodes {
++						if n != nil {
++							if m := n.Marker(); m != nil && m.Count() > preFailCounts[idx] {
++								triedNodes[n] = struct{}{}
++								markedAny = true
++							}
++						}
++					}
++					if !markedAny && routeNodes[len(routeNodes)-1] != nil {
++						triedNodes[routeNodes[len(routeNodes)-1]] = struct{}{}
++					}
++				}
++			}
+ 			log.Errorf("route(retry=%d) %s", i, err)
+ 		}()
+ 		if conn != nil || err == nil {
+--- a/handler/forward/local/forward.go
++++ b/handler/forward/local/forward.go
+@@ -41,6 +41,7 @@
+ 		maxTries = 1
+ 	}
+ 	tried := make(map[string]struct{}, maxTries)
++	var triedNodes map[*chain.Node]struct{}
+ 	var lastErr error
+ 
+ 	for attempt := 1; attempt <= maxTries; attempt++ {
+@@ -53,7 +54,11 @@
+ 
+ 		target := &chain.Node{}
+ 		if curHop := h.getHop(); curHop != nil {
+-			target = curHop.Select(ctx,
++			selectCtx := ctx
++			if len(triedNodes) > 0 {
++				selectCtx = ictx.ContextWithTriedNodes(ctx, triedNodes)
++			}
++			target = curHop.Select(selectCtx,
+ 				hop.ProtocolSelectOption(proto),
+ 			)
+ 		}
+@@ -123,6 +128,12 @@
+ 			if marker := target.Marker(); marker != nil {
+ 				marker.Mark()
+ 			}
++			if attempt < maxTries {
++				if triedNodes == nil {
++					triedNodes = make(map[*chain.Node]struct{}, maxTries)
++				}
++				triedNodes[target] = struct{}{}
++			}
+ 			continue
+ 		}
+ 		if marker := target.Marker(); marker != nil {

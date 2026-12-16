@@ -30,10 +30,20 @@ export function planRealmTunnelTransport(tunnel: { id?: unknown; mode?: unknown;
   if (mode === "realm_tls") return { mode, sniHost, wsPath, entryRemoteTransport: `tls;sni=${sniHost};insecure`, exitListenTransport: `tls;servername=${sniHost}`, supportsUdp: false };
   return { mode: "realm_wss", sniHost, wsPath, entryRemoteTransport: `${ws};tls;sni=${sniHost};insecure`, exitListenTransport: `${ws};tls;servername=${sniHost}`, supportsUdp: false };
 }
+export function isIpHashStrategy(strategy: unknown): boolean {
+  const n = String(strategy || "").trim().toLowerCase();
+  return n === "ip_hash" || n === "hash" || n === "iphash";
+}
+export function needsInternalRealmExitProxy(input: { tunnelMode: unknown; protocol: unknown; targetCount: number; strategy: unknown }): boolean {
+  if (Math.floor(Number(input.targetCount) || 0) <= 1 || !isIpHashStrategy(input.strategy)) return false;
+  const proto = String(input.protocol || "both").trim().toLowerCase();
+  const effProto = realmTunnelSupportsUdp(input.tunnelMode) ? (proto === "tcp" || proto === "udp" ? proto : "both") : "tcp";
+  return effProto !== "udp";
+}
 export function formatRealmBalance(strategy: unknown, totalRemotes: number): string {
   const count = Math.max(1, Math.floor(Number(totalRemotes) || 1)); if (count <= 1) return "";
   const n = String(strategy || "round_robin").trim().toLowerCase(), w = Array.from({ length: count }, () => "1").join(", ");
-  return n === "ip_hash" || n === "hash" || n === "iphash" ? `iphash: ${w}` : n === "fallback" || n === "fifo" || n === "ha" || n === "failover" ? `ha: ${w}` : `roundrobin: ${w}`;
+  return isIpHashStrategy(n) ? `iphash: ${w}` : n === "fallback" || n === "fifo" || n === "ha" || n === "failover" ? `ha: ${w}` : `roundrobin: ${w}`;
 }
 export function renderRealmTunnelExitToml(endpoints: readonly RealmTunnelExitEndpoint[]): string {
   const lines = ["[log]", 'level = "warn"', "", "[network]", "no_tcp = false", "use_udp = false", "ipv6_only = false", "tcp_timeout = 10", "udp_timeout = 60", "tcp_keepalive = 30", "tcp_keepalive_probe = 5", ""];

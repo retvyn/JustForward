@@ -1,7 +1,10 @@
 use std::fmt::Write as _;
 use std::io::{self, Read};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+
+const PROXY_STOP_POLL_SLICE: Duration = Duration::from_millis(50);
 
 pub const V2_SIGNATURE: [u8; 12] = [0x0d, 0x0a, 0x0d, 0x0a, 0x00, 0x0d, 0x0a, 0x51, 0x55, 0x49, 0x54, 0x0a];
 const V2_SIG_HI: u64 = u64::from_be_bytes([0x0d, 0x0a, 0x0d, 0x0a, 0x00, 0x0d, 0x0a, 0x51]);
@@ -96,11 +99,19 @@ pub fn parse_proxy_protocol_slice(data: &[u8]) -> Result<ParsedProxy<'_>, &'stat
 fn parse_v1_slice(data: &[u8]) -> Result<ParsedProxy<'_>, &'static str> {
     let scan_end = data.len().min(PROXY_V1_MAX_LEN);
     let (mut crlf, mut i) = (None, 6usize);
-    while i + 1 < scan_end {
+    while i < scan_end {
         match data[i] {
-            b'\r' if data[i + 1] == b'\n' => { crlf = Some(i); break; }
-            b'\r' => return Err("invalid bare CR in proxy protocol v1 header"),
-            b'\n' | 0 | b'\t' => return Err("invalid control byte in proxy protocol v1 header"),
+            b'\r' => {
+                if i + 1 < scan_end {
+                    if data[i + 1] == b'\n' {
+                        crlf = Some(i);
+                        break;
+                    }
+                    return Err("invalid bare CR in proxy protocol v1 header");
+                }
+                break;
+            }
+            b if !(0x20..0x7f).contains(&b) => return Err("invalid control byte in proxy protocol v1 header"),
             _ => i += 1,
         }
     }
@@ -110,15 +121,17 @@ fn parse_v1_slice(data: &[u8]) -> Result<ParsedProxy<'_>, &'static str> {
         None => return Err("incomplete proxy protocol header"),
     };
     let rem = &data[end + 2..];
+    let body = &data[6..end];
+    if body == b"UNKNOWN" || body.starts_with(b"UNKNOWN ") {
+        return Ok(ParsedProxy { info: ProxyProtocolInfo::default(), remainder: rem, consumed: true });
+    }
     let (mut parts, mut count) = ([&b""[..]; 6], 0usize);
     for tok in data[..end].split(|&b| b == b' ') {
         if tok.is_empty() { return Err("invalid proxy protocol v1 spacing"); }
         if count < 6 { parts[count] = tok; }
         count += 1;
     }
-    if count < 2 || parts[0] != b"PROXY" { return Err("invalid proxy protocol header"); }
-    if parts[1] == b"UNKNOWN" { return Ok(ParsedProxy { info: ProxyProtocolInfo::default(), remainder: rem, consumed: true }); }
-    if count != 6 { return Err("unsupported proxy protocol header"); }
+    if count != 6 || parts[0] != b"PROXY" { return Err("unsupported proxy protocol header"); }
     let sport = parse_u16_strict(parts[4]).ok_or("invalid proxy protocol source port")?;
     let dport = parse_u16_strict(parts[5]).ok_or("invalid proxy protocol destination port")?;
     let src_s = std::str::from_utf8(parts[2]).map_err(|_| "invalid proxy protocol source ip")?;
@@ -133,15 +146,26 @@ fn parse_v1_slice(data: &[u8]) -> Result<ParsedProxy<'_>, &'static str> {
 
 #[inline(always)]
 fn parse_v2_slice(data: &[u8]) -> Result<ParsedProxy<'_>, &'static str> {
+    if data.len() >= 13 {
+        let vc = data[12];
+        if vc >> 4 != 0x2 { return Err("invalid proxy protocol v2 version"); }
+        let cmd = vc & 0x0f;
+        if cmd > 0x1 { return Err("unsupported proxy protocol v2 command"); }
+        if data.len() >= 14 && cmd == 0x1 && !matches!(data[13], 0x00 | 0x11 | 0x21) {
+            return Err("unsupported proxy protocol v2 address family");
+        }
+    }
     if data.len() < 16 { return Err("incomplete proxy protocol v2 header"); }
     let vc = data[12];
-    if vc >> 4 != 0x2 { return Err("invalid proxy protocol v2 version"); }
     let (cmd, fam, length) = (vc & 0x0f, data[13], u16::from_be_bytes([data[14], data[15]]) as usize);
     if length > PROXY_V2_MAX_PAYLOAD { return Err("oversized proxy protocol v2 payload"); }
+    if cmd == 0x1 {
+        if fam == 0x11 && length < 12 { return Err("invalid proxy protocol v2 tcp4 payload"); }
+        if fam == 0x21 && length < 36 { return Err("invalid proxy protocol v2 tcp6 payload"); }
+    }
     if data.len() < 16 + length { return Err("incomplete proxy protocol v2 payload"); }
     let (p, rem) = (&data[16..16 + length], &data[16 + length..]);
     if cmd == 0x0 { return Ok(ParsedProxy { info: ProxyProtocolInfo::default(), remainder: rem, consumed: true }); }
-    if cmd != 0x1 { return Err("unsupported proxy protocol v2 command"); }
     match fam {
         0x11 => {
             if p.len() < 12 { return Err("invalid proxy protocol v2 tcp4 payload"); }
@@ -243,10 +267,14 @@ fn remaining_timeout(deadline: Instant) -> Result<Duration, String> {
     deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()).ok_or_else(|| "proxy protocol header read timed out".to_string())
 }
 
-fn read_more(mut stream: &TcpStream, deadline: Instant, limit: usize, buf: &mut Vec<u8>) -> Result<(), String> {
+fn read_more(mut stream: &TcpStream, deadline: Instant, limit: usize, buf: &mut Vec<u8>, stop: &AtomicBool) -> Result<(), String> {
     let mut tmp = [0u8; 256];
     loop {
-        let _ = stream.set_read_timeout(Some(remaining_timeout(deadline)?));
+        if stop.load(Ordering::Acquire) {
+            return Err("proxy protocol read aborted".to_string());
+        }
+        let rem = remaining_timeout(deadline)?;
+        let _ = stream.set_read_timeout(Some(rem.min(PROXY_STOP_POLL_SLICE)));
         let want = limit.min(256);
         let res = stream.read(&mut tmp[..want]);
         let _ = stream.set_read_timeout(None);
@@ -254,26 +282,175 @@ fn read_more(mut stream: &TcpStream, deadline: Instant, limit: usize, buf: &mut 
             Ok(0) => return Err("incomplete proxy protocol v2 header".to_string()),
             Ok(n) => { buf.extend_from_slice(&tmp[..n]); return Ok(()); }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+                if stop.load(Ordering::Acquire) {
+                    return Err("proxy protocol read aborted".to_string());
+                }
+                let _ = remaining_timeout(deadline)?;
+            }
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Err("incomplete proxy protocol v2 header".to_string()),
             Err(e) => return Err(e.to_string()),
         }
     }
 }
 
-pub fn consume_proxy_protocol_from_stream(mut stream: &TcpStream, initial: &[u8], timeout: Duration) -> Result<(ProxyProtocolInfo, Vec<u8>, bool), String> {
+fn has_invalid_v1_prefix_byte(buf: &[u8]) -> bool {
+    if buf.len() <= 6 || !buf.starts_with(b"PROXY ") {
+        return false;
+    }
+    let body = &buf[6..];
+    if body[0] == b' ' {
+        return true;
+    }
+    let mut first_space: Option<usize> = None;
+    let mut space_count = 0usize;
+    let mut trailing_cr_pos: Option<usize> = None;
+    for (i, &b) in body.iter().enumerate() {
+        match b {
+            b' ' => {
+                if first_space.is_none() {
+                    first_space = Some(i);
+                }
+                space_count += 1;
+            }
+            b'\r' => {
+                if let Some(&next) = body.get(i + 1) {
+                    if next != b'\n' {
+                        return true;
+                    }
+                    return false;
+                }
+                trailing_cr_pos = Some(i);
+            }
+            c if !(0x20..0x7f).contains(&c) => return true,
+            _ => {}
+        }
+    }
+    if let Some(sp) = first_space {
+        let proto = &body[..sp];
+        if !matches!(proto, b"TCP4" | b"TCP6" | b"UNKNOWN") {
+            return true;
+        }
+        if proto != b"UNKNOWN" && (space_count > 4 || body.windows(2).any(|w| w == b"  ")) {
+            return true;
+        }
+    } else if let Some(cr_pos) = trailing_cr_pos {
+        if &body[..cr_pos] != b"UNKNOWN" {
+            return true;
+        }
+    } else if ![b"TCP4".as_slice(), b"TCP6".as_slice(), b"UNKNOWN".as_slice()]
+        .iter()
+        .any(|p| p.starts_with(body))
+    {
+        return true;
+    }
+    false
+}
+
+fn is_v2_ready_without_read(buf: &[u8]) -> bool {
+    if !is_v2_sig(buf) {
+        return false;
+    }
+    if buf.len() >= 13 {
+        let vc = buf[12];
+        let cmd = vc & 0x0f;
+        if (vc >> 4) != 0x2 || cmd > 0x1 {
+            return true;
+        }
+        if buf.len() >= 14 && cmd == 0x1 && !matches!(buf[13], 0x00 | 0x11 | 0x21) {
+            return true;
+        }
+    }
+    if buf.len() < 16 {
+        return false;
+    }
+    let vc = buf[12];
+    let (cmd, fam, plen) = (vc & 0x0f, buf[13], u16::from_be_bytes([buf[14], buf[15]]) as usize);
+    if plen > PROXY_V2_MAX_PAYLOAD {
+        return true;
+    }
+    let valid_len = cmd == 0x0
+        || match fam {
+            0x11 => plen >= 12,
+            0x21 => plen >= 36,
+            0x00 => true,
+            _ => false,
+        };
+    !valid_len || buf.len() >= 16 + plen
+}
+
+#[cfg(test)]
+pub fn consume_proxy_protocol_from_stream(stream: &TcpStream, initial: &[u8], timeout: Duration) -> Result<(ProxyProtocolInfo, Vec<u8>, bool), String> {
+    let no_stop = AtomicBool::new(false);
+    consume_proxy_protocol_from_stream_with_stop(stream, initial, timeout, &no_stop)
+}
+
+#[cfg(test)]
+pub fn consume_proxy_protocol_from_stream_with_stop(
+    stream: &TcpStream,
+    initial: &[u8],
+    timeout: Duration,
+    stop: &AtomicBool,
+) -> Result<(ProxyProtocolInfo, Vec<u8>, bool), String> {
+    consume_proxy_protocol_from_stream_deadline(stream, initial, Instant::now() + timeout, stop)
+}
+
+pub fn consume_proxy_protocol_from_stream_deadline(
+    mut stream: &TcpStream,
+    initial: &[u8],
+    deadline: Instant,
+    stop: &AtomicBool,
+) -> Result<(ProxyProtocolInfo, Vec<u8>, bool), String> {
+    if initial.is_empty() {
+        return Ok((ProxyProtocolInfo::default(), Vec::new(), false));
+    }
+    let maybe_v1 = matches_prefix(initial, b"PROXY ");
+    let maybe_v2 = !maybe_v1 && matches_prefix(initial, &V2_SIGNATURE);
+    // Zero-alloc fast path when initial stack buffer already holds a complete or definitively invalid header
+    // (or non-PROXY payload), avoiding an intermediate initial.to_vec() heap copy on 99%+ of connections.
+    if !maybe_v1 && !maybe_v2 {
+        return Ok((ProxyProtocolInfo::default(), initial.to_vec(), false));
+    }
+    let v1_ready = maybe_v1
+        && initial.starts_with(b"PROXY ")
+        && (initial.windows(2).any(|w| w == b"\r\n")
+            || initial.len() >= PROXY_V1_MAX_LEN
+            || has_invalid_v1_prefix_byte(initial));
+    if v1_ready || (maybe_v2 && is_v2_ready_without_read(initial)) {
+        let parsed = parse_proxy_protocol_slice(initial).map_err(str::to_string)?;
+        let rem = if parsed.remainder.is_empty() { Vec::new() } else { parsed.remainder.to_vec() };
+        return Ok((parsed.info, rem, parsed.consumed));
+    }
     let mut buf = initial.to_vec();
-    if buf.is_empty() { return Ok((ProxyProtocolInfo::default(), buf, false)); }
-    let deadline = Instant::now() + timeout;
-    if matches_prefix(&buf, b"PROXY ") {
+    if maybe_v1 {
         let mut tmp = [0u8; PROXY_V1_MAX_LEN];
-        while !buf.is_empty() && buf.len() < PROXY_V1_MAX_LEN && matches_prefix(&buf, b"PROXY ") && !buf.windows(2).any(|w| w == b"\r\n") {
-            let _ = stream.set_read_timeout(Some(remaining_timeout(deadline)?));
+        while !buf.is_empty()
+            && buf.len() < PROXY_V1_MAX_LEN
+            && matches_prefix(&buf, b"PROXY ")
+            && !buf.windows(2).any(|w| w == b"\r\n")
+            && !has_invalid_v1_prefix_byte(&buf)
+        {
+            if stop.load(Ordering::Acquire) {
+                return Err("proxy protocol read aborted".to_string());
+            }
+            let rem = remaining_timeout(deadline)?;
+            let _ = stream.set_read_timeout(Some(rem.min(PROXY_STOP_POLL_SLICE)));
             let res = stream.read(&mut tmp[..PROXY_V1_MAX_LEN - buf.len()]);
             let _ = stream.set_read_timeout(None);
             match res {
                 Ok(0) => break,
                 Ok(n) => buf.extend_from_slice(&tmp[..n]),
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+                    if stop.load(Ordering::Acquire) {
+                        return Err("proxy protocol read aborted".to_string());
+                    }
+                    if deadline.checked_duration_since(Instant::now()).is_none_or(|d| d.is_zero()) {
+                        if buf.starts_with(b"PROXY ") && buf.windows(2).any(|w| w == b"\r\n") { break; }
+                        if matches_prefix(&buf, b"PROXY ") { return Err("proxy protocol header read timed out".to_string()); }
+                        break;
+                    }
+                }
                 Err(e) => {
                     if buf.starts_with(b"PROXY ") && buf.windows(2).any(|w| w == b"\r\n") { break; }
                     if matches_prefix(&buf, b"PROXY ") { return Err(e.to_string()); }
@@ -281,14 +458,39 @@ pub fn consume_proxy_protocol_from_stream(mut stream: &TcpStream, initial: &[u8]
                 }
             }
         }
-    } else if matches_prefix(&buf, &V2_SIGNATURE) {
-        while buf.len() < 16 && matches_prefix(&buf, &V2_SIGNATURE) { read_more(stream, deadline, 16 - buf.len(), &mut buf)?; }
-        if buf.len() >= 16 && is_v2_sig(&buf) && (buf[12] >> 4) == 0x2 {
-            let plen = u16::from_be_bytes([buf[14], buf[15]]) as usize;
-            if plen > PROXY_V2_MAX_PAYLOAD { return Err("oversized proxy protocol v2 payload".to_string()); }
-            while buf.len() < 16 + plen { read_more(stream, deadline, 16 + plen - buf.len(), &mut buf)?; }
+    } else if maybe_v2 {
+        while buf.len() < 16 && matches_prefix(&buf, &V2_SIGNATURE) {
+            if buf.len() >= 13 && is_v2_sig(&buf) {
+                let vc = buf[12];
+                let cmd = vc & 0x0f;
+                if (vc >> 4) != 0x2 || cmd > 0x1 {
+                    break;
+                }
+                if buf.len() >= 14 && cmd == 0x1 && !matches!(buf[13], 0x00 | 0x11 | 0x21) {
+                    break;
+                }
+            }
+            read_more(stream, deadline, 16 - buf.len(), &mut buf, stop)?;
+        }
+        if buf.len() >= 16 && is_v2_sig(&buf) {
+            let vc = buf[12];
+            let (cmd, fam, plen) = (vc & 0x0f, buf[13], u16::from_be_bytes([buf[14], buf[15]]) as usize);
+            if (vc >> 4) == 0x2 && cmd <= 0x1 {
+                if plen > PROXY_V2_MAX_PAYLOAD { return Err("oversized proxy protocol v2 payload".to_string()); }
+                let valid_len = cmd == 0x0
+                    || match fam {
+                        0x11 => plen >= 12,
+                        0x21 => plen >= 36,
+                        0x00 => true,
+                        _ => false,
+                    };
+                if valid_len {
+                    while buf.len() < 16 + plen { read_more(stream, deadline, 16 + plen - buf.len(), &mut buf, stop)?; }
+                }
+            }
         }
     }
     let parsed = parse_proxy_protocol_slice(&buf).map_err(str::to_string)?;
-    Ok((parsed.info, parsed.remainder.to_vec(), parsed.consumed))
+    let rem = if parsed.remainder.is_empty() { Vec::new() } else { parsed.remainder.to_vec() };
+    Ok((parsed.info, rem, parsed.consumed))
 }

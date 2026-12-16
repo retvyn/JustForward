@@ -9,25 +9,36 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::inspect::ProtocolInspection;
 use crate::protocol::{format_blocked, GuardRuleSpec, GuardTrafficStat};
-use crate::proxy_proto::{consume_proxy_protocol_from_stream, encode_proxy_protocol_stack, ProxyProtocolInfo};
+use crate::proxy_proto::{
+    consume_proxy_protocol_from_stream_deadline, encode_proxy_protocol_stack, ProxyProtocolInfo,
+};
 use crate::ratelimit::{
     lock_unpoison, rate_burst, read_unpoison, write_unpoison, GuardRateHandle, RateDirection,
     RateLimiterRegistry, ShardedIpRateLimiter,
 };
-use crate::sys::{bind_tcp_dual_stack, bind_udp_dual_stack, copy_fastpath, set_tcp_keepalive, WakePipe};
+use crate::sys::{
+    bind_tcp_dual_stack, bind_udp_dual_stack, connect_tcp_with_stop, copy_fastpath_paced,
+    set_tcp_keepalive, write_all_counted_paced, PooledCopyBuf, WakePipe,
+};
 
 const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const UDP_SWEEP_INTERVAL: Duration = Duration::from_secs(5);
 const UDP_MAX_SESSIONS: usize = 4096;
 const CONN_THREAD_STACK_SIZE: usize = 256 * 1024;
-const WORKER_POOL_MAX_IDLE: usize = 32;
+const WORKER_POOL_MIN_IDLE: usize = 32;
+const WORKER_POOL_MAX_IDLE: usize = 256;
 const WORKER_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 const HALF_CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(60);
 const TCP_READ_POLL_SLICE: Duration = Duration::from_secs(5);
+const INITIAL_PROXY_RECEIVE_TIMEOUT: Duration = Duration::from_secs(5);
+const INITIAL_BACKEND_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const INITIAL_IO_STOP_SLICE: Duration = Duration::from_millis(50);
 const DNS_CACHE_TTL: Duration = Duration::from_secs(30);
 const DNS_NEGATIVE_TTL: Duration = Duration::from_secs(5);
+const DNS_MAX_RESOLVED_ADDRS: usize = 16;
 const UDP_DNS_COLD_WAIT: Duration = Duration::from_millis(150);
 const BLOCK_REPORT_COOLDOWN: Duration = Duration::from_secs(30);
+pub(crate) const BLOCK_COOLDOWN_MAX_ENTRIES: usize = 2048;
 const MIN_TCP_CONNS_CAP: usize = 16;
 const MAX_TCP_CONNS_CAP: usize = 8192;
 static EPOCH_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -141,25 +152,71 @@ type WorkerTask = Box<dyn FnOnce() + Send + 'static>;
 struct WorkerPoolState {
     queue: VecDeque<WorkerTask>,
     waiting: usize,
+    live_threads: usize,
+    evict_gen: u64,
+    draining_idle: usize,
     closed: bool,
 }
 
-struct WorkerPool {
+pub(crate) struct WorkerPool {
     state: Mutex<WorkerPoolState>,
     cv: Condvar,
+    exit_cv: Condvar,
     max_idle: usize,
+    max_threads: usize,
+    idle_timeout: Duration,
+}
+
+struct WorkerExitGuard {
+    pool: Arc<WorkerPool>,
+}
+
+impl Drop for WorkerExitGuard {
+    fn drop(&mut self) {
+        let mut st = lock_unpoison(&self.pool.state);
+        st.live_threads = st.live_threads.saturating_sub(1);
+        let empty = st.live_threads == 0;
+        drop(st);
+        if empty {
+            self.pool.exit_cv.notify_all();
+        }
+    }
 }
 
 impl WorkerPool {
-    fn new(max_idle: usize) -> Arc<Self> {
+    fn new(max_idle: usize, max_threads: usize) -> Arc<Self> {
+        Self::with_idle_timeout(max_idle, max_threads, WORKER_IDLE_TIMEOUT)
+    }
+
+    pub(crate) fn with_idle_timeout(max_idle: usize, max_threads: usize, idle_timeout: Duration) -> Arc<Self> {
         Arc::new(Self {
-            state: Mutex::new(WorkerPoolState { queue: VecDeque::new(), waiting: 0, closed: false }),
+            state: Mutex::new(WorkerPoolState {
+                queue: VecDeque::new(),
+                waiting: 0,
+                live_threads: 0,
+                evict_gen: 0,
+                draining_idle: 0,
+                closed: false,
+            }),
             cv: Condvar::new(),
+            exit_cv: Condvar::new(),
             max_idle,
+            max_threads: max_threads.max(1),
+            idle_timeout: idle_timeout.max(Duration::from_millis(1)),
         })
     }
 
-    fn execute(self: &Arc<Self>, task: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
+    #[cfg(test)]
+    pub(crate) fn live_threads(&self) -> usize {
+        lock_unpoison(&self.state).live_threads
+    }
+
+    #[cfg(test)]
+    pub(crate) fn waiting_threads(&self) -> usize {
+        lock_unpoison(&self.state).waiting
+    }
+
+    pub(crate) fn execute(self: &Arc<Self>, task: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
         let boxed: WorkerTask = Box::new(task);
         {
             let mut st = lock_unpoison(&self.state);
@@ -168,68 +225,158 @@ impl WorkerPool {
             }
             if st.waiting > st.queue.len() {
                 st.queue.push_back(boxed);
+                drop(st);
                 self.cv.notify_one();
                 return Ok(());
             }
+            if st.live_threads >= self.max_threads {
+                return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "worker pool saturated"));
+            }
+            st.live_threads += 1;
         }
         let pool = self.clone();
-        thread::Builder::new().stack_size(CONN_THREAD_STACK_SIZE).spawn(move || {
+        if let Err(e) = thread::Builder::new().stack_size(CONN_THREAD_STACK_SIZE).spawn(move || {
+            let _exit = WorkerExitGuard { pool: Arc::clone(&pool) };
             boxed();
             let mut st = lock_unpoison(&pool.state);
             loop {
-                if let Some(next) = st.queue.pop_front() {
-                    drop(st);
-                    next();
-                    st = lock_unpoison(&pool.state);
-                    continue;
-                }
-                if st.closed || st.waiting >= pool.max_idle {
+                if st.closed {
                     break;
                 }
-                st.waiting += 1;
-                let (next_st, timeout) = pool.cv.wait_timeout(st, WORKER_IDLE_TIMEOUT).unwrap_or_else(|e| e.into_inner());
-                st = next_st;
-                st.waiting -= 1;
                 if let Some(next) = st.queue.pop_front() {
+                    if st.queue.is_empty() && st.queue.capacity() > pool.max_idle.saturating_mul(2).max(16) {
+                        st.queue.shrink_to_fit();
+                    }
                     drop(st);
                     next();
                     st = lock_unpoison(&pool.state);
                     continue;
                 }
-                if timeout.timed_out() || st.closed {
+                if st.draining_idle > 0 || st.waiting >= pool.max_idle {
+                    break;
+                }
+                let my_gen = st.evict_gen;
+                st.waiting += 1;
+                let (next_st, timeout) = pool.cv.wait_timeout(st, pool.idle_timeout).unwrap_or_else(|e| e.into_inner());
+                st = next_st;
+                st.waiting -= 1;
+                if st.closed {
+                    break;
+                }
+                if let Some(next) = st.queue.pop_front() {
+                    if st.queue.is_empty() && st.queue.capacity() > pool.max_idle.saturating_mul(2).max(16) {
+                        st.queue.shrink_to_fit();
+                    }
+                    drop(st);
+                    next();
+                    st = lock_unpoison(&pool.state);
+                    continue;
+                }
+                if timeout.timed_out() || st.draining_idle > 0 || st.evict_gen != my_gen {
                     break;
                 }
             }
-        })?;
+        }) {
+            let mut st = lock_unpoison(&self.state);
+            st.live_threads = st.live_threads.saturating_sub(1);
+            let empty = st.live_threads == 0;
+            drop(st);
+            if empty {
+                self.exit_cv.notify_all();
+            }
+            return Err(e);
+        }
         Ok(())
     }
 
-    fn close(&self) {
+    pub(crate) fn notify_evict_idle(&self) {
         let mut st = lock_unpoison(&self.state);
-        st.closed = true;
+        st.evict_gen = st.evict_gen.wrapping_add(1);
+        let has_waiting = st.waiting > 0;
+        drop(st);
+        if has_waiting {
+            self.cv.notify_all();
+        }
+    }
+
+    pub(crate) fn evict_idle_and_wait(&self, wait_budget: Duration) {
+        {
+            let mut st = lock_unpoison(&self.state);
+            st.evict_gen = st.evict_gen.wrapping_add(1);
+            st.draining_idle += 1;
+        }
         self.cv.notify_all();
+        let deadline = Instant::now() + wait_budget;
+        let mut st = lock_unpoison(&self.state);
+        while st.live_threads > 0 {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) else {
+                break;
+            };
+            let (next_st, _) = self.exit_cv.wait_timeout(st, rem).unwrap_or_else(|e| e.into_inner());
+            st = next_st;
+        }
+        st.draining_idle = st.draining_idle.saturating_sub(1);
+    }
+
+    pub(crate) fn close_and_wait(&self, wait_budget: Duration) {
+        let dropped: VecDeque<WorkerTask> = {
+            let mut st = lock_unpoison(&self.state);
+            st.closed = true;
+            st.evict_gen = st.evict_gen.wrapping_add(1);
+            std::mem::take(&mut st.queue)
+        };
+        drop(dropped);
+        self.cv.notify_all();
+        let deadline = Instant::now() + wait_budget;
+        let mut st = lock_unpoison(&self.state);
+        while st.live_threads > 0 {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) else {
+                break;
+            };
+            let (next_st, _) = self.exit_cv.wait_timeout(st, rem).unwrap_or_else(|e| e.into_inner());
+            st = next_st;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn queued_tasks(&self) -> usize {
+        lock_unpoison(&self.state).queue.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn push_queued_for_test(&self, task: impl FnOnce() + Send + 'static) {
+        lock_unpoison(&self.state).queue.push_back(Box::new(task));
     }
 }
 
-struct DoneSignal {
+pub(crate) struct DoneSignal {
     done: Mutex<bool>,
     cv: Condvar,
 }
 
 impl DoneSignal {
-    fn new() -> Arc<Self> {
-        Arc::new(Self { done: Mutex::new(false), cv: Condvar::new() })
+    pub(crate) fn new_inline() -> Self {
+        Self { done: Mutex::new(false), cv: Condvar::new() }
     }
-    fn finish(&self) {
-        let mut g = lock_unpoison(&self.done);
-        *g = true;
-        self.cv.notify_all();
+    pub(crate) fn finish(&self) {
+        {
+            let mut g = lock_unpoison(&self.done);
+            *g = true;
+        }
+        self.cv.notify_one();
     }
-    fn wait(&self) {
+    pub(crate) fn wait(&self) {
         let mut g = lock_unpoison(&self.done);
         while !*g {
             g = self.cv.wait(g).unwrap_or_else(|e| e.into_inner());
         }
+    }
+}
+
+struct DoneFinishGuard(Arc<TcpConnShared>);
+impl Drop for DoneFinishGuard {
+    fn drop(&mut self) {
+        self.0.done.finish();
     }
 }
 
@@ -240,17 +387,101 @@ fn next_epoch() -> String {
 
 pub type EventEmitter = Arc<dyn Fn(String) + Send + Sync>;
 
-struct BlockCooldown { last: Mutex<HashMap<(i64, &'static str), Instant>> }
+struct BlockCooldownState {
+    last: HashMap<(i64, &'static str), Instant>,
+    order: VecDeque<(i64, &'static str)>,
+    last_sweep: Option<Instant>,
+}
+
+pub(crate) struct BlockCooldown {
+    state: Mutex<BlockCooldownState>,
+}
 
 impl BlockCooldown {
-    fn new() -> Self { Self { last: Mutex::new(HashMap::new()) } }
-    fn should_emit(&self, rule_id: i64, proto: &'static str) -> bool {
-        let now = Instant::now();
-        let mut map = lock_unpoison(&self.last);
-        if map.len() > 2048 { map.retain(|_, ts| now.duration_since(*ts) < Duration::from_secs(3600)); }
-        if map.get(&(rule_id, proto)).is_some_and(|p| now.duration_since(*p) < BLOCK_REPORT_COOLDOWN) { return false; }
-        map.insert((rule_id, proto), now);
+    pub(crate) fn new() -> Self {
+        Self {
+            state: Mutex::new(BlockCooldownState {
+                last: HashMap::new(),
+                order: VecDeque::new(),
+                last_sweep: None,
+            }),
+        }
+    }
+
+    pub(crate) fn should_emit(&self, rule_id: i64, proto: &'static str) -> bool {
+        self.should_emit_at(rule_id, proto, Instant::now())
+    }
+
+    pub(crate) fn should_emit_at(&self, rule_id: i64, proto: &'static str, now: Instant) -> bool {
+        let key = (rule_id, proto);
+        let mut guard = lock_unpoison(&self.state);
+        let st = &mut *guard;
+        if let Some(&prev) = st.last.get(&key) {
+            if now.saturating_duration_since(prev) < BLOCK_REPORT_COOLDOWN {
+                return false;
+            }
+            st.last.insert(key, now);
+            return true;
+        }
+        if st.last.len() >= BLOCK_COOLDOWN_MAX_ENTRIES {
+            let should_sweep = st
+                .last_sweep
+                .is_none_or(|ts| now.saturating_duration_since(ts) >= BLOCK_REPORT_COOLDOWN);
+            if should_sweep {
+                st.last.retain(|_, ts| now.saturating_duration_since(*ts) < BLOCK_REPORT_COOLDOWN);
+                let alive = &st.last;
+                st.order.retain(|k| alive.contains_key(k));
+                if (st.last.is_empty() && st.last.capacity() > 64)
+                    || (st.last.capacity() > 256 && st.last.len().saturating_mul(4) < st.last.capacity())
+                {
+                    st.last.shrink_to_fit();
+                }
+                if (st.order.is_empty() && st.order.capacity() > 64)
+                    || (st.order.capacity() > 256 && st.order.len().saturating_mul(4) < st.order.capacity())
+                {
+                    st.order.shrink_to_fit();
+                }
+                st.last_sweep = Some(now);
+            }
+            while st.last.len() >= BLOCK_COOLDOWN_MAX_ENTRIES {
+                let Some(old_key) = st.order.pop_front() else {
+                    st.last.clear();
+                    break;
+                };
+                st.last.remove(&old_key);
+            }
+        }
+        st.last.insert(key, now);
+        st.order.push_back(key);
         true
+    }
+
+    pub(crate) fn clear(&self) {
+        let mut st = lock_unpoison(&self.state);
+        st.last.clear();
+        st.order.clear();
+        st.last_sweep = None;
+        if st.last.capacity() > 64 {
+            st.last.shrink_to_fit();
+        }
+        if st.order.capacity() > 64 {
+            st.order.shrink_to_fit();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        lock_unpoison(&self.state).last.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn order_len(&self) -> usize {
+        lock_unpoison(&self.state).order.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_capacity(&self) -> usize {
+        lock_unpoison(&self.state).last.capacity()
     }
 }
 
@@ -273,6 +504,11 @@ impl Drop for ConnTrackGuard {
     fn drop(&mut self) {
         let mut st = lock_unpoison(&self.active.state);
         st.streams.remove(&self.id);
+        if (st.streams.is_empty() && st.streams.capacity() > 64)
+            || (st.streams.capacity() > 256 && st.streams.len().saturating_mul(4) < st.streams.capacity())
+        {
+            st.streams.shrink_to_fit();
+        }
     }
 }
 
@@ -285,6 +521,11 @@ impl ActiveTcpConns {
                 streams: HashMap::new(),
             }),
         })
+    }
+
+    #[cfg(test)]
+    fn capacity(&self) -> usize {
+        lock_unpoison(&self.state).streams.capacity()
     }
 
     fn register(self: &Arc<Self>, stream: &Arc<TcpStream>) -> Option<ConnTrackGuard> {
@@ -302,7 +543,11 @@ impl ActiveTcpConns {
         let streams: Vec<Weak<TcpStream>> = {
             let mut st = lock_unpoison(&self.state);
             st.closed = true;
-            st.streams.drain().map(|(_, w)| w).collect()
+            let drained = st.streams.drain().map(|(_, w)| w).collect();
+            if st.streams.capacity() > 64 {
+                st.streams.shrink_to_fit();
+            }
+            drained
         };
         for weak in streams {
             if let Some(stream) = weak.upgrade() {
@@ -313,26 +558,56 @@ impl ActiveTcpConns {
 }
 
 struct DnsCacheState {
-    addrs: Vec<SocketAddr>,
+    addrs: Arc<[SocketAddr]>,
     updated_at: Option<Instant>,
     last_failed_at: Option<Instant>,
     resolving: bool,
 }
 
-struct CachedHostname {
-    host: String,
-    port: u16,
+pub(crate) struct CachedHostname {
+    host_port: String,
     state: Mutex<DnsCacheState>,
     cv: Condvar,
 }
 
+struct DnsRefreshGuard {
+    entry: Arc<CachedHostname>,
+    finished: bool,
+}
+
+impl Drop for DnsRefreshGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            let mut st = lock_unpoison(&self.entry.state);
+            st.resolving = false;
+            st.last_failed_at = Some(Instant::now());
+            drop(st);
+            self.entry.cv.notify_all();
+        }
+    }
+}
+
+pub(crate) fn dedup_cap_resolved_addrs(addrs: impl IntoIterator<Item = SocketAddr>) -> Vec<SocketAddr> {
+    let mut out = Vec::new();
+    for raw in addrs {
+        let norm = SocketAddr::new(normalize_target_ip(raw.ip()), raw.port());
+        if !out.contains(&norm) {
+            out.push(norm);
+            if out.len() >= DNS_MAX_RESOLVED_ADDRS {
+                break;
+            }
+        }
+    }
+    out
+}
+
 impl CachedHostname {
-    fn new(host: String, port: u16) -> Arc<Self> {
+    pub(crate) fn new(host: String, port: u16) -> Arc<Self> {
+        let host_port = format_host_port(&host, port);
         Arc::new(Self {
-            host,
-            port,
+            host_port,
             state: Mutex::new(DnsCacheState {
-                addrs: Vec::new(),
+                addrs: Arc::from([]),
                 updated_at: None,
                 last_failed_at: None,
                 resolving: false,
@@ -342,54 +617,77 @@ impl CachedHostname {
     }
 
     fn spawn_refresh(self: &Arc<Self>, workers: &Arc<WorkerPool>) -> bool {
-        let entry = Arc::clone(self);
+        let mut guard = DnsRefreshGuard { entry: Arc::clone(self), finished: false };
         workers.execute(move || {
-            let resolved = format_host_port(&entry.host, entry.port)
+            let resolved = guard
+                .entry
+                .host_port
                 .to_socket_addrs()
-                .map(|it| it.collect::<Vec<_>>())
+                .map(dedup_cap_resolved_addrs)
                 .unwrap_or_default();
             let now = Instant::now();
-            let mut st = lock_unpoison(&entry.state);
-            if !resolved.is_empty() {
-                st.addrs = resolved;
-                st.updated_at = Some(now);
-                st.last_failed_at = None;
-            } else {
-                st.last_failed_at = Some(now);
+            {
+                let mut st = lock_unpoison(&guard.entry.state);
+                if !resolved.is_empty() {
+                    st.addrs = Arc::from(resolved);
+                    st.updated_at = Some(now);
+                    st.last_failed_at = None;
+                } else {
+                    st.last_failed_at = Some(now);
+                }
+                st.resolving = false;
             }
-            st.resolving = false;
-            entry.cv.notify_all();
+            guard.finished = true;
+            guard.entry.cv.notify_all();
         }).is_ok()
     }
 
-    fn resolve(
+    #[cfg(test)]
+    pub(crate) fn enqueue_refresh_for_test(self: &Arc<Self>, workers: &Arc<WorkerPool>) {
+        {
+            let mut st = lock_unpoison(&self.state);
+            st.resolving = true;
+        }
+        let mut guard = DnsRefreshGuard { entry: Arc::clone(self), finished: false };
+        workers.push_queued_for_test(move || {
+            let mut st = lock_unpoison(&guard.entry.state);
+            st.resolving = false;
+            guard.finished = true;
+            guard.entry.cv.notify_all();
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_resolving(&self) -> bool {
+        lock_unpoison(&self.state).resolving
+    }
+
+    pub(crate) fn resolve(
         self: &Arc<Self>,
         workers: &Arc<WorkerPool>,
         stop: &AtomicBool,
         cold_wait: Duration,
         wait_if_in_flight: bool,
-    ) -> Vec<SocketAddr> {
+    ) -> Arc<[SocketAddr]> {
+        if stop.load(Ordering::Acquire) {
+            return Arc::from([]);
+        }
         let mut st = lock_unpoison(&self.state);
         if !st.addrs.is_empty() {
             let stale = st.updated_at.is_none_or(|t| t.elapsed() >= DNS_CACHE_TTL);
             let retry_ok = st.last_failed_at.is_none_or(|t| t.elapsed() >= DNS_NEGATIVE_TTL);
-            if stale && retry_ok && !st.resolving {
+            if stale && retry_ok && !st.resolving && !stop.load(Ordering::Acquire) {
                 st.resolving = true;
-                let cached = st.addrs.clone();
+                let cached = Arc::clone(&st.addrs);
                 drop(st);
-                if !self.spawn_refresh(workers) {
-                    let mut st = lock_unpoison(&self.state);
-                    st.resolving = false;
-                    st.last_failed_at = Some(Instant::now());
-                    self.cv.notify_all();
-                }
+                let _ = self.spawn_refresh(workers);
                 return cached;
             }
-            return st.addrs.clone();
+            return Arc::clone(&st.addrs);
         }
         if st.resolving {
             if !wait_if_in_flight || cold_wait.is_zero() {
-                return Vec::new();
+                return Arc::from([]);
             }
             let deadline = Instant::now() + cold_wait;
             while st.resolving && !stop.load(Ordering::Acquire) {
@@ -397,22 +695,18 @@ impl CachedHostname {
                 let (next_st, _) = self.cv.wait_timeout(st, rem.min(Duration::from_millis(25))).unwrap_or_else(|e| e.into_inner());
                 st = next_st;
             }
-            return st.addrs.clone();
+            return Arc::clone(&st.addrs);
         }
         if st.last_failed_at.is_some_and(|t| t.elapsed() < DNS_NEGATIVE_TTL) {
-            return Vec::new();
+            return Arc::from([]);
         }
         st.resolving = true;
         drop(st);
         if !self.spawn_refresh(workers) {
-            let mut st = lock_unpoison(&self.state);
-            st.resolving = false;
-            st.last_failed_at = Some(Instant::now());
-            self.cv.notify_all();
-            return Vec::new();
+            return Arc::from([]);
         }
         if cold_wait.is_zero() {
-            return Vec::new();
+            return Arc::from([]);
         }
         let deadline = Instant::now() + cold_wait;
         let mut st = lock_unpoison(&self.state);
@@ -421,20 +715,31 @@ impl CachedHostname {
             let (next_st, _) = self.cv.wait_timeout(st, rem.min(Duration::from_millis(25))).unwrap_or_else(|e| e.into_inner());
             st = next_st;
         }
-        st.addrs.clone()
+        Arc::clone(&st.addrs)
     }
 }
 
-enum TargetEndpoint {
+pub(crate) enum TargetEndpoint {
     Literal(SocketAddr),
     Hostname(Arc<CachedHostname>),
+}
+
+const TARGET_FAIL_COOLDOWN_MS: u64 = 10_000;
+const FAILOVER_PER_TARGET_DIAL_CAP: Duration = Duration::from_secs(2);
+
+#[inline]
+pub(crate) fn normalize_target_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
+        IpAddr::V4(_) => ip,
+    }
 }
 
 impl TargetEndpoint {
     fn new(host: &str, port: u16) -> Self {
         let clean = clean_host(host);
         if let Ok(ip) = clean.parse::<IpAddr>() {
-            Self::Literal(SocketAddr::new(ip, port))
+            Self::Literal(SocketAddr::new(normalize_target_ip(ip), port))
         } else {
             Self::Hostname(CachedHostname::new(clean.to_string(), port))
         }
@@ -442,19 +747,29 @@ impl TargetEndpoint {
 
     fn dial_tcp(&self, timeout: Duration, workers: &Arc<WorkerPool>, stop: &AtomicBool) -> std::io::Result<TcpStream> {
         match self {
-            Self::Literal(addr) => TcpStream::connect_timeout(addr, timeout),
+            Self::Literal(addr) => connect_tcp_with_stop(*addr, timeout, stop),
             Self::Hostname(entry) => {
                 let deadline = Instant::now() + timeout;
                 let addrs = entry.resolve(workers, stop, timeout, true);
+                if addrs.is_empty() && stop.load(Ordering::Acquire) {
+                    return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "guard stopped"));
+                }
                 let mut last = std::io::Error::new(std::io::ErrorKind::AddrNotAvailable, "no resolved address");
-                for addr in addrs {
+                let total = addrs.len();
+                for (pos, &addr) in addrs.iter().enumerate() {
                     if stop.load(Ordering::Acquire) {
                         return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "guard stopped"));
                     }
                     let Some(rem) = deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) else {
                         return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "tcp dial timed out"));
                     };
-                    match TcpStream::connect_timeout(&addr, rem) {
+                    let slice = if total > 1 {
+                        let left = (total - pos) as u32;
+                        (rem / left).max(Duration::from_millis(250)).min(rem)
+                    } else {
+                        rem
+                    };
+                    match connect_tcp_with_stop(addr, slice, stop) {
                         Ok(s) => return Ok(s),
                         Err(e) => last = e,
                     }
@@ -470,7 +785,7 @@ impl TargetEndpoint {
             Self::Hostname(entry) => {
                 let addrs = entry.resolve(workers, stop, UDP_DNS_COLD_WAIT, false);
                 let mut last = std::io::Error::new(std::io::ErrorKind::AddrNotAvailable, "no resolved address");
-                for addr in addrs {
+                for &addr in addrs.iter() {
                     if stop.load(Ordering::Acquire) {
                         return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "guard stopped"));
                     }
@@ -485,7 +800,12 @@ impl TargetEndpoint {
     }
 }
 
-pub struct FailoverTargets { targets: Vec<TargetEndpoint>, active: AtomicUsize }
+pub struct FailoverTargets {
+    targets: Vec<TargetEndpoint>,
+    active: AtomicUsize,
+    failed_at_ms: Vec<AtomicU64>,
+    epoch: Instant,
+}
 
 impl FailoverTargets {
     pub fn from_rule(rule: &GuardRuleSpec) -> Self {
@@ -494,58 +814,191 @@ impl FailoverTargets {
         for (h, p) in &rule.backup_targets {
             targets.push(TargetEndpoint::new(h, *p));
         }
-        Self { targets, active: AtomicUsize::new(0) }
+        let failed_at_ms = (0..targets.len()).map(|_| AtomicU64::new(0)).collect();
+        Self { targets, active: AtomicUsize::new(0), failed_at_ms, epoch: Instant::now() }
     }
 
     #[cfg(test)]
     pub fn active_index(&self) -> usize { self.active.load(Ordering::Acquire) }
 
-    fn dial_each<T>(&self, stop: &AtomicBool, mut attempt: impl FnMut(&TargetEndpoint) -> std::io::Result<T>) -> std::io::Result<T> {
+    #[inline]
+    fn now_ms(&self) -> u64 {
+        (self.epoch.elapsed().as_millis() as u64).max(1)
+    }
+
+    #[inline]
+    fn is_in_cooldown(&self, idx: usize, now_ms: u64) -> bool {
+        let ts = self.failed_at_ms[idx].load(Ordering::Acquire);
+        ts != 0 && now_ms.saturating_sub(ts) < TARGET_FAIL_COOLDOWN_MS
+    }
+
+    #[inline]
+    pub(crate) fn mark_failed(&self, idx: usize) {
+        if let Some(slot) = self.failed_at_ms.get(idx) {
+            slot.store(self.now_ms(), Ordering::Release);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn mark_healthy(&self, idx: usize) {
+        if let Some(slot) = self.failed_at_ms.get(idx) {
+            if slot.load(Ordering::Acquire) != 0 {
+                slot.store(0, Ordering::Release);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_target_cooled(&self, idx: usize) -> bool {
+        self.is_in_cooldown(idx, self.now_ms())
+    }
+
+    fn dial_each_indexed<T>(
+        &self,
+        stop: &AtomicBool,
+        deadline: Option<Instant>,
+        clear_cooldown_on_pass2_ok: bool,
+        mut attempt: impl FnMut(&TargetEndpoint, Option<Duration>) -> std::io::Result<T>,
+    ) -> std::io::Result<(T, usize)> {
         let n = self.targets.len();
         let start = self.active.load(Ordering::Acquire) % n;
+        let now_ms = self.now_ms();
         let mut last = std::io::Error::new(std::io::ErrorKind::AddrNotAvailable, "no target");
+        let mut skipped: Vec<(usize, u64, usize)> = Vec::new();
+        // Pass 1: try targets not currently in failure cooldown.
         for off in 0..n {
             if stop.load(Ordering::Acquire) {
                 return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "guard stopped"));
             }
             let idx = (start + off) % n;
-            match attempt(&self.targets[idx]) {
-                Ok(v) => { if idx != start { self.active.store(idx, Ordering::Release); } return Ok(v); }
-                Err(e) => last = e,
+            if n > 1 && self.is_in_cooldown(idx, now_ms) {
+                let ts = self.failed_at_ms[idx].load(Ordering::Acquire);
+                skipped.push((idx, ts, off));
+                continue;
+            }
+            let rem = if let Some(dl) = deadline {
+                let Some(r) = dl.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) else {
+                    return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "tcp dial budget exhausted"));
+                };
+                Some(r)
+            } else {
+                None
+            };
+            match attempt(&self.targets[idx], rem) {
+                Ok(v) => {
+                    self.failed_at_ms[idx].store(0, Ordering::Release);
+                    if idx != start { self.active.store(idx, Ordering::Release); }
+                    return Ok((v, idx));
+                }
+                Err(e) => {
+                    if !stop.load(Ordering::Acquire) {
+                        self.failed_at_ms[idx].store(self.now_ms(), Ordering::Release);
+                    }
+                    last = e;
+                }
+            }
+        }
+        // Pass 2: all non-cooled targets failed or all were cooled; probe oldest-failed cooled targets first
+        // (preferring non-start targets on ties so connectionless UDP does not stay pinned to a just-failed target).
+        if skipped.len() > 1 {
+            skipped.sort_by_key(|&(idx, ts, off)| (ts, idx == start, off));
+        }
+        for (idx, _, _) in skipped {
+            if stop.load(Ordering::Acquire) {
+                return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "guard stopped"));
+            }
+            let rem = if let Some(dl) = deadline {
+                let Some(r) = dl.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) else {
+                    return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "tcp dial budget exhausted"));
+                };
+                Some(r)
+            } else {
+                None
+            };
+            match attempt(&self.targets[idx], rem) {
+                Ok(v) => {
+                    if clear_cooldown_on_pass2_ok {
+                        self.failed_at_ms[idx].store(0, Ordering::Release);
+                    }
+                    if idx != start { self.active.store(idx, Ordering::Release); }
+                    return Ok((v, idx));
+                }
+                Err(e) => {
+                    if !stop.load(Ordering::Acquire) {
+                        self.failed_at_ms[idx].store(self.now_ms(), Ordering::Release);
+                    }
+                    last = e;
+                }
             }
         }
         Err(last)
     }
 
-    fn dial_tcp(&self, timeout: Duration, workers: &Arc<WorkerPool>, stop: &AtomicBool) -> std::io::Result<TcpStream> {
-        self.dial_each(stop, |ep| ep.dial_tcp(timeout, workers, stop))
+    #[cfg(test)]
+    pub(crate) fn dial_each<T>(&self, stop: &AtomicBool, mut attempt: impl FnMut(&TargetEndpoint) -> std::io::Result<T>) -> std::io::Result<T> {
+        self.dial_each_indexed(stop, None, true, |ep, _| attempt(ep)).map(|(v, _)| v)
     }
 
-    fn connect_udp(&self, workers: &Arc<WorkerPool>, stop: &AtomicBool) -> std::io::Result<UdpSocket> {
-        self.dial_each(stop, |ep| ep.connect_udp(workers, stop))
+    #[cfg(test)]
+    pub(crate) fn dial_each_udp_probe<T>(
+        &self,
+        stop: &AtomicBool,
+        mut attempt: impl FnMut(&TargetEndpoint) -> std::io::Result<T>,
+    ) -> std::io::Result<(T, usize)> {
+        self.dial_each_indexed(stop, None, false, |ep, _| attempt(ep))
+    }
+
+    fn dial_tcp(&self, timeout: Duration, workers: &Arc<WorkerPool>, stop: &AtomicBool) -> std::io::Result<TcpStream> {
+        let deadline = Instant::now() + timeout;
+        let per_attempt_cap = if self.targets.len() > 1 {
+            (timeout / (self.targets.len() as u32))
+                .max(Duration::from_millis(50))
+                .min(FAILOVER_PER_TARGET_DIAL_CAP)
+                .min(timeout)
+        } else {
+            timeout
+        };
+        self.dial_each_indexed(stop, Some(deadline), true, |ep, rem| {
+            let budget = rem.unwrap_or(timeout).min(per_attempt_cap);
+            ep.dial_tcp(budget, workers, stop)
+        })
+        .map(|(s, _)| s)
+    }
+
+    fn connect_udp(&self, workers: &Arc<WorkerPool>, stop: &AtomicBool) -> std::io::Result<(UdpSocket, usize)> {
+        self.dial_each_indexed(stop, None, false, |ep, _| ep.connect_udp(workers, stop))
     }
 }
 
-#[derive(Clone)]
-struct GuardRuntime {
-    rule: Arc<GuardRuleSpec>,
-    targets: Arc<FailoverTargets>,
-    stop: Arc<AtomicBool>,
-    rates: Arc<GuardRateHandle>,
-    has_ip_limit: Arc<AtomicBool>,
-    ip_limiter: Arc<RwLock<Option<Arc<ShardedIpRateLimiter>>>>,
+#[repr(align(64))]
+struct AlignedCounter(AtomicU64);
+
+impl AlignedCounter {
+    fn new() -> Self { Self(AtomicU64::new(0)) }
+}
+
+struct GuardRuntimeInner {
+    rule: GuardRuleSpec,
+    targets: FailoverTargets,
+    stop: AtomicBool,
+    rates: GuardRateHandle,
+    has_ip_limit: AtomicBool,
+    ip_limiter: RwLock<Option<Arc<ShardedIpRateLimiter>>>,
     workers: Arc<WorkerPool>,
     conn_limiter: Arc<ConnLimiter>,
     active_conns: Arc<ActiveTcpConns>,
     half_close_timeout: Duration,
-    traffic_in: Arc<AtomicU64>,
-    traffic_out: Arc<AtomicU64>,
-    traffic_conns: Arc<AtomicU64>,
+    initial_write_timeout: Duration,
+    traffic_in: AlignedCounter,
+    traffic_out: AlignedCounter,
+    traffic_conns: AlignedCounter,
     emitter: EventEmitter,
     cooldown: Arc<BlockCooldown>,
 }
 
-impl GuardRuntime {
+type GuardRuntime = Arc<GuardRuntimeInner>;
+
+impl GuardRuntimeInner {
     fn emit_blocked(&self, proto: &'static str) {
         if self.cooldown.should_emit(self.rule.rule_id, proto) {
             (self.emitter)(format_blocked(self.rule.rule_id, self.rule.tunnel_id, self.rule.listen_port, proto));
@@ -557,9 +1010,9 @@ impl GuardRuntime {
         if !self.has_ip_limit.load(Ordering::Acquire) {
             return true;
         }
-        let ip_lim = read_unpoison(&self.ip_limiter).clone();
-        match ip_lim {
-            Some(ref lim) => lim.allow(ip, cost),
+        let guard = read_unpoison(&self.ip_limiter);
+        match guard.as_deref() {
+            Some(lim) => lim.allow(ip, cost),
             None => true,
         }
     }
@@ -578,12 +1031,14 @@ pub struct GuardServer {
 }
 
 impl GuardServer {
+    #[allow(clippy::too_many_arguments)]
     fn start(
         rule: GuardRuleSpec,
         registry: Arc<RateLimiterRegistry>,
         workers: Arc<WorkerPool>,
         conn_limiter: Arc<ConnLimiter>,
         half_close_timeout: Duration,
+        initial_write_timeout: Duration,
         emitter: EventEmitter,
         cooldown: Arc<BlockCooldown>,
     ) -> Result<Self, String> {
@@ -601,23 +1056,34 @@ impl GuardServer {
         } else { None };
 
         let signature = rule.routing_signature();
-        let targets = Arc::new(FailoverTargets::from_rule(&rule));
-        let rates = Arc::new(GuardRateHandle::new(registry));
+        let targets = FailoverTargets::from_rule(&rule);
+        let rates = GuardRateHandle::new(registry);
         let per_ip = rule.rate_limit_scope.trim().eq_ignore_ascii_case("per-ip");
         let rate_scope = if per_ip { format!("guard:{}:{}", rule.rule_id, rule.listen_port) } else { rule.normalized_rate_scope() };
         rates.update(rate_scope, rule.limit_in, rule.limit_out);
         let ip_limit_enabled = rule.limit_in > 0 && per_ip;
-        let ip_limiter = Arc::new(RwLock::new(
+        let ip_limiter = RwLock::new(
             ip_limit_enabled
                 .then(|| Arc::new(ShardedIpRateLimiter::new(rule.limit_in as u64, rate_burst(rule.limit_in) as u64))),
-        ));
-        let rt = GuardRuntime {
-            rule: Arc::new(rule), targets, stop: Arc::new(AtomicBool::new(false)), rates,
-            has_ip_limit: Arc::new(AtomicBool::new(ip_limit_enabled)), ip_limiter, workers, conn_limiter,
-            active_conns: ActiveTcpConns::new(), half_close_timeout,
-            traffic_in: Arc::new(AtomicU64::new(0)), traffic_out: Arc::new(AtomicU64::new(0)),
-            traffic_conns: Arc::new(AtomicU64::new(0)), emitter, cooldown,
-        };
+        );
+        let rt: GuardRuntime = Arc::new(GuardRuntimeInner {
+            rule,
+            targets,
+            stop: AtomicBool::new(false),
+            rates,
+            has_ip_limit: AtomicBool::new(ip_limit_enabled),
+            ip_limiter,
+            workers,
+            conn_limiter,
+            active_conns: ActiveTcpConns::new(),
+            half_close_timeout,
+            initial_write_timeout,
+            traffic_in: AlignedCounter::new(),
+            traffic_out: AlignedCounter::new(),
+            traffic_conns: AlignedCounter::new(),
+            emitter,
+            cooldown,
+        });
         let (mut tcp_wake, mut udp_wake, mut tcp_handle, mut udp_handle) = (None, None, None, None);
         let (tcp_ready, udp_ready) = (tcp_parts.is_some(), udp_parts.is_some());
 
@@ -646,18 +1112,36 @@ impl GuardServer {
         let rate_scope = if per_ip { format!("guard:{}:{}", rule.rule_id, rule.listen_port) } else { rule.normalized_rate_scope() };
         self.rt.rates.update(rate_scope, rule.limit_in, rule.limit_out);
         let ip_limit_enabled = rule.limit_in > 0 && per_ip;
-        let mut guard = write_unpoison(&self.rt.ip_limiter);
-        if ip_limit_enabled {
-            let target_rate = rule.limit_in as u64;
-            let same = guard.as_ref().is_some_and(|lim| lim.rate() == target_rate);
-            if !same {
-                *guard = Some(Arc::new(ShardedIpRateLimiter::new(target_rate, rate_burst(rule.limit_in) as u64)));
+        if !ip_limit_enabled {
+            if !self.rt.has_ip_limit.load(Ordering::Acquire) {
+                return;
             }
-        } else {
+            let mut guard = write_unpoison(&self.rt.ip_limiter);
             *guard = None;
+            drop(guard);
+            self.rt.has_ip_limit.store(false, Ordering::Release);
+            return;
+        }
+        let target_rate = rule.limit_in as u64;
+        if self.rt.has_ip_limit.load(Ordering::Acquire)
+            && read_unpoison(&self.rt.ip_limiter)
+                .as_ref()
+                .is_some_and(|lim| lim.rate() == target_rate)
+        {
+            return;
+        }
+        let mut guard = write_unpoison(&self.rt.ip_limiter);
+        let same = guard.as_ref().is_some_and(|lim| lim.rate() == target_rate);
+        if !same {
+            *guard = Some(Arc::new(ShardedIpRateLimiter::new(target_rate, rate_burst(rule.limit_in) as u64)));
         }
         drop(guard);
-        self.rt.has_ip_limit.store(ip_limit_enabled, Ordering::Release);
+        self.rt.has_ip_limit.store(true, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_conns_capacity(&self) -> usize {
+        self.rt.active_conns.capacity()
     }
 
     #[cfg(test)]
@@ -669,8 +1153,8 @@ impl GuardServer {
             rule_id: self.rt.rule.rule_id, listen_port: self.rt.rule.listen_port,
             protocol: self.rt.rule.normalized_protocol().to_string(),
             tcp_ready: self.tcp_ready && running, udp_ready: self.udp_ready && running,
-            bytes_in: self.rt.traffic_in.load(Ordering::Relaxed), bytes_out: self.rt.traffic_out.load(Ordering::Relaxed),
-            connections: self.rt.traffic_conns.load(Ordering::Relaxed), epoch: self.epoch.clone(),
+            bytes_in: self.rt.traffic_in.0.load(Ordering::Relaxed), bytes_out: self.rt.traffic_out.0.load(Ordering::Relaxed),
+            connections: self.rt.traffic_conns.0.load(Ordering::Relaxed), epoch: self.epoch.clone(),
         }
     }
 
@@ -690,6 +1174,7 @@ pub struct GuardManager {
     workers: Arc<WorkerPool>,
     conn_limiter: Arc<ConnLimiter>,
     half_close_timeout: Duration,
+    initial_write_timeout: Duration,
     emitter: EventEmitter,
     cooldown: Arc<BlockCooldown>,
     servers: HashMap<String, GuardServer>,
@@ -697,15 +1182,28 @@ pub struct GuardManager {
 
 impl GuardManager {
     pub fn new(emitter: EventEmitter) -> Self {
-        Self::with_limits_inner(emitter, default_max_tcp_conns(), HALF_CLOSE_DRAIN_TIMEOUT)
+        Self::with_limits_inner(
+            emitter,
+            default_max_tcp_conns(),
+            HALF_CLOSE_DRAIN_TIMEOUT,
+            INITIAL_BACKEND_WRITE_TIMEOUT,
+        )
     }
 
-    fn with_limits_inner(emitter: EventEmitter, max_tcp_conns: usize, half_close_timeout: Duration) -> Self {
+    fn with_limits_inner(
+        emitter: EventEmitter,
+        max_tcp_conns: usize,
+        half_close_timeout: Duration,
+        initial_write_timeout: Duration,
+    ) -> Self {
+        let worker_idle = (max_tcp_conns / 4).clamp(WORKER_POOL_MIN_IDLE, WORKER_POOL_MAX_IDLE);
+        let worker_max_threads = max_tcp_conns.saturating_mul(2).saturating_add(64);
         Self {
             registry: Arc::new(RateLimiterRegistry::new()),
-            workers: WorkerPool::new(WORKER_POOL_MAX_IDLE),
+            workers: WorkerPool::new(worker_idle, worker_max_threads),
             conn_limiter: ConnLimiter::new(max_tcp_conns),
             half_close_timeout,
+            initial_write_timeout,
             emitter,
             cooldown: Arc::new(BlockCooldown::new()),
             servers: HashMap::new(),
@@ -714,12 +1212,36 @@ impl GuardManager {
 
     #[cfg(test)]
     pub(crate) fn with_max_tcp_conns(emitter: EventEmitter, max_tcp_conns: usize) -> Self {
-        Self::with_limits_inner(emitter, max_tcp_conns, HALF_CLOSE_DRAIN_TIMEOUT)
+        Self::with_limits_inner(
+            emitter,
+            max_tcp_conns,
+            HALF_CLOSE_DRAIN_TIMEOUT,
+            INITIAL_BACKEND_WRITE_TIMEOUT,
+        )
     }
 
     #[cfg(test)]
     pub(crate) fn with_half_close_timeout(emitter: EventEmitter, max_tcp_conns: usize, half_close_timeout: Duration) -> Self {
-        Self::with_limits_inner(emitter, max_tcp_conns, half_close_timeout)
+        Self::with_limits_inner(
+            emitter,
+            max_tcp_conns,
+            half_close_timeout,
+            INITIAL_BACKEND_WRITE_TIMEOUT,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_initial_write_timeout(
+        emitter: EventEmitter,
+        max_tcp_conns: usize,
+        initial_write_timeout: Duration,
+    ) -> Self {
+        Self::with_limits_inner(
+            emitter,
+            max_tcp_conns,
+            HALF_CLOSE_DRAIN_TIMEOUT,
+            initial_write_timeout,
+        )
     }
 
     #[cfg(test)]
@@ -727,7 +1249,13 @@ impl GuardManager {
         self.conn_limiter.active()
     }
 
+    #[cfg(test)]
+    pub(crate) fn live_worker_threads(&self) -> usize {
+        self.workers.live_threads()
+    }
+
     pub fn apply(&mut self, rules: Vec<GuardRuleSpec>) -> (Vec<String>, Option<String>) {
+        let had_servers = !self.servers.is_empty();
         let mut wanted = HashMap::with_capacity(rules.len());
         let mut first_err: Option<String> = None;
         for rule in rules {
@@ -738,7 +1266,10 @@ impl GuardManager {
             .filter_map(|(id, srv)| match wanted.get(id) { Some((sig, _)) if &srv.signature == sig => None, _ => Some(id.clone()) })
             .collect();
         for id in stale { if let Some(mut srv) = self.servers.remove(&id) { srv.stop(); } }
-        for (id, (_sig, rule)) in wanted {
+        let mut wanted_ids: Vec<String> = wanted.keys().cloned().collect();
+        wanted_ids.sort();
+        for id in wanted_ids {
+            let Some((_sig, rule)) = wanted.remove(&id) else { continue; };
             if let Some(existing) = self.servers.get_mut(&id) { existing.update_rates(&rule); continue; }
             match GuardServer::start(
                 rule,
@@ -746,6 +1277,7 @@ impl GuardManager {
                 self.workers.clone(),
                 self.conn_limiter.clone(),
                 self.half_close_timeout,
+                self.initial_write_timeout,
                 self.emitter.clone(),
                 self.cooldown.clone(),
             ) {
@@ -754,25 +1286,60 @@ impl GuardManager {
                 Err(_) => {}
             }
         }
+        if (self.servers.is_empty() && self.servers.capacity() > 64)
+            || (self.servers.capacity() > 256 && self.servers.len().saturating_mul(4) < self.servers.capacity())
+        {
+            self.servers.shrink_to_fit();
+        }
+        if had_servers && self.servers.is_empty() {
+            self.cooldown.clear();
+            self.workers.notify_evict_idle();
+            crate::sys::drain_splice_pipe_pool();
+        }
         let mut active: Vec<String> = self.servers.keys().cloned().collect();
         active.sort();
         (active, first_err)
     }
 
-    pub fn snapshot(&self) -> Vec<GuardTrafficStat> { self.servers.values().map(GuardServer::stats).collect() }
+    pub fn snapshot(&self) -> Vec<GuardTrafficStat> {
+        let mut stats: Vec<GuardTrafficStat> = self.servers.values().map(GuardServer::stats).collect();
+        stats.sort_by_key(|s| (s.rule_id, s.listen_port));
+        stats
+    }
     pub fn stop_all(&mut self) {
         for (_, mut srv) in self.servers.drain() { srv.stop(); }
+        if self.servers.capacity() > 64 {
+            self.servers.shrink_to_fit();
+        }
+        self.cooldown.clear();
+        self.workers.evict_idle_and_wait(Duration::from_millis(250));
         crate::sys::drain_splice_pipe_pool();
     }
 
     #[cfg(test)]
     pub(crate) fn active_target_index(&self, guard_id: &str) -> Option<usize> { self.servers.get(guard_id).map(GuardServer::active_target_index) }
+
+    #[cfg(test)]
+    pub(crate) fn active_conns_capacity(&self, guard_id: &str) -> Option<usize> {
+        self.servers.get(guard_id).map(GuardServer::active_conns_capacity)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn servers_capacity(&self) -> usize {
+        self.servers.capacity()
+    }
 }
 
 impl Drop for GuardManager {
     fn drop(&mut self) {
-        self.stop_all();
-        self.workers.close();
+        if !self.servers.is_empty() {
+            for (_, mut srv) in self.servers.drain() { srv.stop(); }
+            if self.servers.capacity() > 64 {
+                self.servers.shrink_to_fit();
+            }
+        }
+        self.cooldown.clear();
+        self.workers.close_and_wait(Duration::from_millis(500));
         crate::sys::drain_splice_pipe_pool();
     }
 }
@@ -808,14 +1375,28 @@ pub(crate) fn format_host_port(host: &str, port: u16) -> String {
     if h.is_empty() { format!("[::]:{}", port) } else if h.contains(':') { format!("[{}]:{}", h, port) } else { format!("{}:{}", h, port) }
 }
 
+const ACCEPT_BACKOFF_MIN_MS: i32 = 5;
+const ACCEPT_BACKOFF_MAX_MS: i32 = 1000;
+
+#[inline]
+pub(crate) fn next_accept_backoff_ms(cur_ms: i32) -> i32 {
+    if cur_ms < ACCEPT_BACKOFF_MIN_MS {
+        ACCEPT_BACKOFF_MIN_MS
+    } else {
+        cur_ms.saturating_mul(2).min(ACCEPT_BACKOFF_MAX_MS)
+    }
+}
+
 fn serve_tcp(listener: TcpListener, wake: Arc<WakePipe>, rt: GuardRuntime) {
     let fd = listener.as_raw_fd();
+    let mut backoff_ms: i32 = 0;
     while !rt.stop.load(Ordering::Acquire) {
         match wake.wait_readable(fd, -1) { Ok(true) => {}, Ok(false) => continue, Err(_) => break }
         loop {
             if rt.stop.load(Ordering::Acquire) { return; }
             match listener.accept() {
                 Ok((stream, _)) => {
+                    backoff_ms = 0;
                     let Some(permit) = rt.conn_limiter.try_acquire() else {
                         drop(stream);
                         continue;
@@ -828,47 +1409,120 @@ fn serve_tcp(listener: TcpListener, wake: Arc<WakePipe>, rt: GuardRuntime) {
                     set_tcp_keepalive(&stream);
                     let rt_c = rt.clone();
                     if rt.workers.execute(move || handle_tcp_conn(stream, rt_c, permit)).is_err() {
-                        if rt.stop.load(Ordering::Acquire) || wake.wait_timeout(25) { return; }
+                        backoff_ms = next_accept_backoff_ms(backoff_ms);
+                        if rt.stop.load(Ordering::Acquire) || wake.wait_timeout(backoff_ms) { return; }
                         break;
                     }
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    backoff_ms = 0;
+                    break;
+                }
                 Err(e) if matches!(e.kind(), std::io::ErrorKind::Interrupted | std::io::ErrorKind::ConnectionAborted | std::io::ErrorKind::ConnectionReset) => {
                     if rt.stop.load(Ordering::Acquire) { return; }
                 }
-                Err(_) => { if rt.stop.load(Ordering::Acquire) || wake.wait_timeout(25) { return; } break; }
+                Err(_) => {
+                    backoff_ms = next_accept_backoff_ms(backoff_ms);
+                    if rt.stop.load(Ordering::Acquire) || wake.wait_timeout(backoff_ms) { return; }
+                    break;
+                }
             }
         }
     }
 }
 
-#[inline(never)]
-fn read_initial_proxy_bytes(mut client: &TcpStream, timeout: Duration, stop: &AtomicBool) -> Option<Vec<u8>> {
+struct ClearReadTimeout<'a>(&'a TcpStream);
+impl Drop for ClearReadTimeout<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.set_read_timeout(None);
+    }
+}
+
+struct ClearWriteTimeout<'a>(&'a TcpStream);
+impl Drop for ClearWriteTimeout<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.set_write_timeout(None);
+    }
+}
+
+pub(crate) fn write_initial_bounded(
+    mut dst: &TcpStream,
+    mut data: &[u8],
+    timeout: Duration,
+    stop: &AtomicBool,
+    counter: Option<&AtomicU64>,
+) -> std::io::Result<()> {
+    if data.is_empty() {
+        return Ok(());
+    }
+    let _clear = ClearWriteTimeout(dst);
     let deadline = Instant::now() + timeout;
-    let mut head = vec![0u8; 4096];
-    loop {
+    while !data.is_empty() {
         if stop.load(Ordering::Acquire) {
-            let _ = client.set_read_timeout(None);
-            return None;
+            return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "guard stopped"));
         }
         let Some(rem) = deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) else {
-            let _ = client.set_read_timeout(None);
-            return None;
+            return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "initial backend write timed out"));
         };
-        let _ = client.set_read_timeout(Some(rem));
-        match client.read(&mut head) {
-            Ok(n) if n > 0 => {
-                let _ = client.set_read_timeout(None);
-                head.truncate(n);
-                return Some(head);
+        let _ = dst.set_write_timeout(Some(rem.min(INITIAL_IO_STOP_SLICE)));
+        match dst.write(data) {
+            Ok(0) => return Err(std::io::Error::new(std::io::ErrorKind::WriteZero, "write zero")),
+            Ok(w) => {
+                if let Some(c) = counter {
+                    c.fetch_add(w as u64, Ordering::Relaxed);
+                }
+                data = &data[w..];
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            _ => {
-                let _ = client.set_read_timeout(None);
-                return None;
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                if stop.load(Ordering::Acquire) {
+                    return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "guard stopped"));
+                }
+                if deadline.checked_duration_since(Instant::now()).is_none_or(|d| d.is_zero()) {
+                    return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "initial backend write timed out"));
+                }
             }
+            Err(e) => return Err(e),
         }
     }
+    Ok(())
+}
+
+fn read_initial_proxy_bytes(mut client: &TcpStream, head: &mut [u8], deadline: Instant, stop: &AtomicBool) -> Option<usize> {
+    let _clear = ClearReadTimeout(client);
+    loop {
+        if stop.load(Ordering::Acquire) {
+            return None;
+        }
+        let rem = deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero())?;
+        let _ = client.set_read_timeout(Some(rem.min(INITIAL_IO_STOP_SLICE)));
+        match client.read(head) {
+            Ok(n) if n > 0 => return Some(n),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                if stop.load(Ordering::Acquire)
+                    || deadline.checked_duration_since(Instant::now()).is_none_or(|d| d.is_zero())
+                {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+}
+
+#[inline(never)]
+pub(crate) fn receive_proxy_protocol(
+    client: &TcpStream,
+    timeout: Duration,
+    stop: &AtomicBool,
+) -> Option<(ProxyProtocolInfo, Vec<u8>, bool)> {
+    // Share a single deadline across initial read + PROXY framing parse (1:1 parity with Go proxyDeadline)
+    // and keep the 4 KiB read buffer on this non-inlined stack frame (0 heap allocs on complete headers).
+    let deadline = Instant::now() + timeout;
+    let mut head = [0u8; 4096];
+    let n = read_initial_proxy_bytes(client, &mut head, deadline, stop)?;
+    consume_proxy_protocol_from_stream_deadline(client, &head[..n], deadline, stop).ok()
 }
 
 fn handle_tcp_conn(client: TcpStream, rt: GuardRuntime, _permit: ConnPermit) {
@@ -880,19 +1534,26 @@ fn handle_tcp_conn(client: TcpStream, rt: GuardRuntime, _permit: ConnPermit) {
             if !rt.allow_ip(peer.ip(), 1) { return; }
         }
     }
-    rt.traffic_conns.fetch_add(1, Ordering::Relaxed);
+    rt.traffic_conns.0.fetch_add(1, Ordering::Relaxed);
     let mut proxy_info = ProxyProtocolInfo::from_stream(&client);
     let mut first = Vec::new();
     if rt.rule.proxy_protocol_receive {
-        let Some(initial) = read_initial_proxy_bytes(&client, Duration::from_secs(5), &rt.stop) else { return; };
-        match consume_proxy_protocol_from_stream(&client, &initial, Duration::from_secs(5)) {
-            Ok((parsed, rem, consumed)) => { if consumed && parsed.source_ip.is_some() { proxy_info = parsed; } first = rem; }
-            Err(_) => return,
+        let Some((parsed, rem, consumed)) =
+            receive_proxy_protocol(&client, INITIAL_PROXY_RECEIVE_TIMEOUT, &rt.stop)
+        else {
+            return;
+        };
+        if consumed && parsed.source_ip.is_some() {
+            proxy_info = parsed;
         }
+        first = rem;
     }
-    let inspection = Arc::new(ProtocolInspection::new(rt.rule.policy));
+    let inspection = rt.rule.policy.enabled().then(|| ProtocolInspection::new(rt.rule.policy));
     if !first.is_empty() {
-        if let Some(proto) = inspection.inspect_client(&first) { rt.emit_blocked(proto); return; }
+        if let Some(proto) = inspection.as_ref().and_then(|insp| insp.inspect_client(&first)) {
+            rt.emit_blocked(proto);
+            return;
+        }
     }
     if rt.stop.load(Ordering::Acquire) { return; }
     let Ok(target) = rt.targets.dial_tcp(Duration::from_secs(5), &rt.workers, &rt.stop) else { return; };
@@ -903,43 +1564,58 @@ fn handle_tcp_conn(client: TcpStream, rt: GuardRuntime, _permit: ConnPermit) {
     if rt.stop.load(Ordering::Acquire) { return; }
     if rt.rule.proxy_protocol_send {
         let hdr = encode_proxy_protocol_stack(rt.rule.normalized_proxy_version(), &proxy_info, client.peer_addr().ok(), target.local_addr().ok(), target.peer_addr().ok());
-        if !hdr.is_empty() && (&*target).write_all(hdr.as_slice()).is_err() { return; }
+        if !hdr.is_empty() && write_initial_bounded(&target, hdr.as_slice(), rt.initial_write_timeout, &rt.stop, None).is_err() {
+            return;
+        }
     }
-    let conn_stop = Arc::new(AtomicBool::new(false));
-    if !first.is_empty() {
-        if rt.stop.load(Ordering::Acquire) || !rt.rates.wait(RateDirection::In, first.len(), &conn_stop) || (&*target).write_all(&first).is_err() { return; }
-        rt.traffic_in.fetch_add(first.len() as u64, Ordering::Relaxed);
+    let shared = Arc::new(TcpConnShared {
+        rt,
+        inspection,
+        conn_stop: AtomicBool::new(false),
+        half_closed_at: OnceLock::new(),
+        done: DoneSignal::new_inline(),
+    });
+    if !first.is_empty()
+        && (shared.rt.stop.load(Ordering::Acquire)
+            || !shared.rt.rates.wait(RateDirection::In, first.len(), &shared.conn_stop)
+            || write_initial_bounded(
+                &target,
+                &first,
+                shared.rt.initial_write_timeout,
+                &shared.rt.stop,
+                Some(&shared.rt.traffic_in.0),
+            )
+            .is_err())
+    {
+        return;
     }
-    let rcv_slice = rt.half_close_timeout.min(TCP_READ_POLL_SLICE).max(Duration::from_millis(1));
+    let rcv_slice = shared.rt.half_close_timeout.min(TCP_READ_POLL_SLICE).max(Duration::from_millis(1));
     let _ = client.set_read_timeout(Some(rcv_slice));
     let _ = target.set_read_timeout(Some(rcv_slice));
-    let workers = rt.workers.clone();
+    let _ = client.set_write_timeout(Some(rcv_slice));
+    let _ = target.set_write_timeout(Some(rcv_slice));
     let client_in = Arc::clone(&client);
     let target_in = Arc::clone(&target);
-    let half_closed_at = Arc::new(OnceLock::new());
-    let ctx_out = TcpCopyCtx { rt, inspection, conn_stop, half_closed_at };
-    let ctx_in = ctx_out.clone();
-    let done = DoneSignal::new();
-    let done_c = done.clone();
-    if workers.execute(move || {
-        run_tcp_direction(&client_in, &target_in, RateDirection::In, &ctx_in);
-        done_c.finish();
+    let finish_guard = DoneFinishGuard(Arc::clone(&shared));
+    if shared.rt.workers.execute(move || {
+        let finish_guard = finish_guard;
+        run_tcp_direction(&client_in, &target_in, RateDirection::In, &finish_guard.0);
     }).is_err() {
         return;
     }
-    run_tcp_direction(&target, &client, RateDirection::Out, &ctx_out);
-    done.wait();
+    run_tcp_direction(&target, &client, RateDirection::Out, &shared);
+    shared.done.wait();
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CopyExit { Eof, Abort }
 
-#[derive(Clone)]
-struct TcpCopyCtx {
+struct TcpConnShared {
     rt: GuardRuntime,
-    inspection: Arc<ProtocolInspection>,
-    conn_stop: Arc<AtomicBool>,
-    half_closed_at: Arc<OnceLock<Instant>>,
+    inspection: Option<ProtocolInspection>,
+    conn_stop: AtomicBool,
+    half_closed_at: OnceLock<Instant>,
+    done: DoneSignal,
 }
 
 pub(crate) fn idle_poll_slice_ms(half_close_timeout: Duration, half_closed_elapsed: Option<Duration>) -> Option<i32> {
@@ -958,7 +1634,7 @@ pub(crate) fn idle_poll_slice_ms(half_close_timeout: Duration, half_closed_elaps
     }
 }
 
-impl TcpCopyCtx {
+impl TcpConnShared {
     fn mark_half_closed(&self) {
         let _ = self.half_closed_at.set(Instant::now());
     }
@@ -968,10 +1644,15 @@ impl TcpCopyCtx {
     }
 }
 
-fn run_tcp_direction(src: &TcpStream, dst: &TcpStream, dir: RateDirection, ctx: &TcpCopyCtx) {
-    let traffic = match dir { RateDirection::In => &ctx.rt.traffic_in, RateDirection::Out => &ctx.rt.traffic_out };
+fn run_tcp_direction(src: &TcpStream, dst: &TcpStream, dir: RateDirection, ctx: &TcpConnShared) {
+    let traffic = match dir { RateDirection::In => &ctx.rt.traffic_in.0, RateDirection::Out => &ctx.rt.traffic_out.0 };
     match copy_tcp_direction(src, dst, dir, traffic, ctx) {
         CopyExit::Eof => {
+            if dir == RateDirection::In {
+                if let Some(insp) = ctx.inspection.as_ref() {
+                    insp.on_client_eof();
+                }
+            }
             let _ = dst.shutdown(Shutdown::Write);
             // Bound how long the opposite direction can stay blocked waiting on a silent half-closed peer.
             ctx.mark_half_closed();
@@ -980,29 +1661,37 @@ fn run_tcp_direction(src: &TcpStream, dst: &TcpStream, dir: RateDirection, ctx: 
     }
 }
 
-fn copy_tcp_direction(mut src: &TcpStream, mut dst: &TcpStream, dir: RateDirection, traffic: &AtomicU64, ctx: &TcpCopyCtx) -> CopyExit {
-    let mut buf: Option<Vec<u8>> = None;
+fn copy_tcp_direction(mut src: &TcpStream, dst: &TcpStream, dir: RateDirection, traffic: &AtomicU64, ctx: &TcpConnShared) -> CopyExit {
+    let mut buf: Option<PooledCopyBuf> = None;
     let stopped = || ctx.conn_stop.load(Ordering::Acquire) || ctx.rt.stop.load(Ordering::Acquire);
     let eof_or_abort = || if stopped() { CopyExit::Abort } else { CopyExit::Eof };
     loop {
         if stopped() { return CopyExit::Abort; }
-        let fast = match dir { RateDirection::In => ctx.inspection.can_promote_client_fastpath(), RateDirection::Out => ctx.inspection.can_promote_server_fastpath() };
-        if fast && !ctx.rt.rates.has_limit(dir) {
+        let fast = match ctx.inspection.as_ref() {
+            None => true,
+            Some(insp) => match dir {
+                RateDirection::In => insp.can_promote_client_fastpath(),
+                RateDirection::Out => insp.can_promote_server_fastpath(),
+            },
+        };
+        if fast {
             buf = None;
-            match copy_fastpath(
+            match copy_fastpath_paced(
                 src,
                 dst,
                 traffic,
                 &ctx.conn_stop,
-                || ctx.rt.stop.load(Ordering::Acquire) || ctx.rt.rates.has_limit(dir),
+                || ctx.rt.stop.load(Ordering::Acquire),
                 || ctx.idle_poll_ms(),
+                || ctx.rt.rates.has_limit(dir),
+                |n| ctx.rt.rates.wait(dir, n, &ctx.conn_stop),
             ) {
                 Ok(true) => return eof_or_abort(),
                 Ok(false) => continue,
                 Err(_) => return CopyExit::Abort,
             }
         }
-        let slice = buf.get_or_insert_with(|| vec![0u8; 32 * 1024]);
+        let slice = buf.get_or_insert_with(PooledCopyBuf::acquire).as_mut_slice();
         let n = match src.read(slice) {
             Ok(0) => return eof_or_abort(),
             Ok(n) => n,
@@ -1013,20 +1702,32 @@ fn copy_tcp_direction(mut src: &TcpStream, mut dst: &TcpStream, dir: RateDirecti
             }
             Err(_) => return CopyExit::Abort,
         };
-        let blocked = match dir { RateDirection::In => ctx.inspection.inspect_client(&slice[..n]), RateDirection::Out => ctx.inspection.inspect_server(&slice[..n]) };
+        let blocked = ctx.inspection.as_ref().and_then(|insp| match dir {
+            RateDirection::In => insp.inspect_client(&slice[..n]),
+            RateDirection::Out => insp.inspect_server(&slice[..n]),
+        });
         if let Some(proto) = blocked { ctx.rt.emit_blocked(proto); return CopyExit::Abort; }
-        if stopped() || !ctx.rt.rates.wait(dir, n, &ctx.conn_stop) || dst.write_all(&slice[..n]).is_err() { return CopyExit::Abort; }
-        traffic.fetch_add(n as u64, Ordering::Relaxed);
+        if stopped()
+            || !ctx.rt.rates.wait(dir, n, &ctx.conn_stop)
+            || write_all_counted_paced(dst, &slice[..n], traffic, stopped, || ctx.idle_poll_ms()).is_err()
+        {
+            return CopyExit::Abort;
+        }
     }
 }
 
-struct UdpSlot {
+const UDP_LRU_NONE: u32 = u32::MAX;
+
+struct UdpSlot<S = UdpSocket> {
     client_addr: SocketAddr,
-    upstream: UdpSocket,
+    upstream: S,
     upstream_fd: RawFd,
+    target_idx: usize,
     generation: u32,
     last_active: Instant,
     transient_errs: u8,
+    lru_prev: u32,
+    lru_next: u32,
 }
 
 #[cfg(target_os = "linux")]
@@ -1041,23 +1742,52 @@ fn unpack_udp_token(token: u64) -> (usize, u32) {
     ((token & 0xffff_ffff) as usize, (token >> 32) as u32)
 }
 
-struct UdpSessionTable {
-    slots: Vec<Option<UdpSlot>>,
+pub(crate) struct UdpSessionTable<S = UdpSocket> {
+    slots: Vec<Option<UdpSlot<S>>>,
     free_slots: Vec<usize>,
     by_client: HashMap<SocketAddr, usize>,
     active_count: usize,
     next_gen: u32,
+    lru_head: u32,
+    lru_tail: u32,
 }
 
-impl UdpSessionTable {
-    fn new() -> Self {
+impl<S> UdpSessionTable<S> {
+    pub(crate) fn new() -> Self {
         Self {
             slots: Vec::new(),
             free_slots: Vec::new(),
             by_client: HashMap::new(),
             active_count: 0,
             next_gen: 1,
+            lru_head: UDP_LRU_NONE,
+            lru_tail: UDP_LRU_NONE,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_count(&self) -> usize {
+        self.active_count
+    }
+
+    #[cfg(test)]
+    pub(crate) fn slots_len(&self) -> usize {
+        self.slots.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn by_client_capacity(&self) -> usize {
+        self.by_client.capacity()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lookup(&self, client_addr: &SocketAddr) -> Option<usize> {
+        self.by_client.get(client_addr).copied()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn slot_client_addr(&self, slot_idx: usize) -> Option<SocketAddr> {
+        self.slots.get(slot_idx).and_then(Option::as_ref).map(|s| s.client_addr)
     }
 
     fn alloc_gen(&mut self) -> u32 {
@@ -1068,34 +1798,139 @@ impl UdpSessionTable {
         g
     }
 
-    fn evict(&mut self, slot_idx: usize, mut on_del: impl FnMut(RawFd)) -> bool {
+    fn lru_push_tail(&mut self, idx: usize) {
+        let idx_u32 = idx as u32;
+        let old_tail = self.lru_tail;
+        if let Some(slot) = self.slots.get_mut(idx).and_then(Option::as_mut) {
+            slot.lru_prev = old_tail;
+            slot.lru_next = UDP_LRU_NONE;
+        }
+        if old_tail != UDP_LRU_NONE {
+            if let Some(tail_slot) = self.slots.get_mut(old_tail as usize).and_then(Option::as_mut) {
+                tail_slot.lru_next = idx_u32;
+            }
+        } else {
+            self.lru_head = idx_u32;
+        }
+        self.lru_tail = idx_u32;
+    }
+
+    fn lru_unlink(&mut self, prev: u32, next: u32) {
+        if prev != UDP_LRU_NONE {
+            if let Some(p) = self.slots.get_mut(prev as usize).and_then(Option::as_mut) {
+                p.lru_next = next;
+            }
+        } else {
+            self.lru_head = next;
+        }
+        if next != UDP_LRU_NONE {
+            if let Some(n) = self.slots.get_mut(next as usize).and_then(Option::as_mut) {
+                n.lru_prev = prev;
+            }
+        } else {
+            self.lru_tail = prev;
+        }
+    }
+
+    pub(crate) fn touch(&mut self, slot_idx: usize, now: Instant) {
+        let idx_u32 = slot_idx as u32;
+        let (prev, next) = {
+            let Some(slot) = self.slots.get_mut(slot_idx).and_then(Option::as_mut) else {
+                return;
+            };
+            slot.last_active = now;
+            if self.lru_tail == idx_u32 {
+                return;
+            }
+            (slot.lru_prev, slot.lru_next)
+        };
+        self.lru_unlink(prev, next);
+        self.lru_push_tail(slot_idx);
+    }
+
+    pub(crate) fn evict(&mut self, slot_idx: usize, mut on_del: impl FnMut(RawFd)) -> bool {
         let Some(entry) = self.slots.get_mut(slot_idx).and_then(Option::take) else {
             return false;
         };
-        self.by_client.remove(&entry.client_addr);
+        self.lru_unlink(entry.lru_prev, entry.lru_next);
+        if self.by_client.get(&entry.client_addr).copied() == Some(slot_idx) {
+            self.by_client.remove(&entry.client_addr);
+        }
         self.free_slots.push(slot_idx);
         self.active_count = self.active_count.saturating_sub(1);
         on_del(entry.upstream_fd);
         drop(entry);
+        self.compact_if_needed();
         true
     }
 
-    fn oldest_slot(&self) -> Option<usize> {
-        let mut oldest: Option<(usize, Instant)> = None;
-        for (idx, slot) in self.slots.iter().enumerate() {
-            if let Some(ref s) = slot {
-                if oldest.is_none_or(|(_, ts)| s.last_active < ts) {
-                    oldest = Some((idx, s.last_active));
-                }
-            }
-        }
-        oldest.map(|(idx, _)| idx)
+    #[inline]
+    pub(crate) fn oldest_slot(&self) -> Option<usize> {
+        (self.lru_head != UDP_LRU_NONE).then_some(self.lru_head as usize)
     }
 
-    fn insert(&mut self, client_addr: SocketAddr, upstream: UdpSocket, now: Instant) -> (usize, u32, RawFd) {
-        let upstream_fd = upstream.as_raw_fd();
+    pub(crate) fn compact_if_needed(&mut self) {
+        if self.active_count == 0 {
+            self.slots.clear();
+            self.free_slots.clear();
+            self.lru_head = UDP_LRU_NONE;
+            self.lru_tail = UDP_LRU_NONE;
+            if self.slots.capacity() > 64 {
+                self.slots.shrink_to_fit();
+            }
+            if self.free_slots.capacity() > 64 {
+                self.free_slots.shrink_to_fit();
+            }
+            if self.by_client.capacity() > 64 {
+                self.by_client.shrink_to_fit();
+            }
+            return;
+        }
+        if self.by_client.capacity() > 256 && self.by_client.len().saturating_mul(4) < self.by_client.capacity() {
+            self.by_client.shrink_to_fit();
+        }
+        if self.slots.len() > 64
+            && matches!(self.slots.last(), Some(None))
+            && self.active_count.saturating_mul(4) < self.slots.len()
+        {
+            while matches!(self.slots.last(), Some(None)) {
+                self.slots.pop();
+            }
+            let new_len = self.slots.len();
+            self.free_slots.retain(|&idx| idx < new_len);
+            if self.slots.capacity() > 256 && self.slots.len().saturating_mul(4) < self.slots.capacity() {
+                self.slots.shrink_to_fit();
+            }
+            if self.free_slots.capacity() > 256 && self.free_slots.len().saturating_mul(4) < self.free_slots.capacity() {
+                self.free_slots.shrink_to_fit();
+            }
+        }
+    }
+
+    pub(crate) fn insert_with_fd_and_target(
+        &mut self,
+        client_addr: SocketAddr,
+        upstream: S,
+        upstream_fd: RawFd,
+        target_idx: usize,
+        now: Instant,
+        on_del: impl FnMut(RawFd),
+    ) -> (usize, u32, RawFd) {
+        if let Some(&existing_idx) = self.by_client.get(&client_addr) {
+            self.evict(existing_idx, on_del);
+        }
         let generation = self.alloc_gen();
-        let entry = UdpSlot { client_addr, upstream, upstream_fd, generation, last_active: now, transient_errs: 0 };
+        let entry = UdpSlot {
+            client_addr,
+            upstream,
+            upstream_fd,
+            target_idx,
+            generation,
+            last_active: now,
+            transient_errs: 0,
+            lru_prev: UDP_LRU_NONE,
+            lru_next: UDP_LRU_NONE,
+        };
         let slot_idx = if let Some(idx) = self.free_slots.pop() {
             self.slots[idx] = Some(entry);
             idx
@@ -1104,22 +1939,55 @@ impl UdpSessionTable {
             self.slots.push(Some(entry));
             idx
         };
+        self.lru_push_tail(slot_idx);
         self.by_client.insert(client_addr, slot_idx);
         self.active_count += 1;
         (slot_idx, generation, upstream_fd)
     }
+
+    #[cfg(test)]
+    pub(crate) fn insert_with_fd(
+        &mut self,
+        client_addr: SocketAddr,
+        upstream: S,
+        upstream_fd: RawFd,
+        now: Instant,
+    ) -> (usize, u32, RawFd) {
+        self.insert_with_fd_and_target(client_addr, upstream, upstream_fd, 0, now, |_| {})
+    }
+}
+
+impl UdpSessionTable<UdpSocket> {
+    pub(crate) fn insert_for_target(
+        &mut self,
+        client_addr: SocketAddr,
+        upstream: UdpSocket,
+        target_idx: usize,
+        now: Instant,
+        on_del: impl FnMut(RawFd),
+    ) -> (usize, u32, RawFd) {
+        let upstream_fd = upstream.as_raw_fd();
+        self.insert_with_fd_and_target(client_addr, upstream, upstream_fd, target_idx, now, on_del)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert(&mut self, client_addr: SocketAddr, upstream: UdpSocket, now: Instant) -> (usize, u32, RawFd) {
+        self.insert_for_target(client_addr, upstream, 0, now, |_| {})
+    }
 }
 
 fn connect_udp_addr(addr: SocketAddr) -> std::io::Result<UdpSocket> {
-    UdpSocket::bind(if addr.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" })
-        .and_then(|u| u.connect(addr).map(|()| u))
+    let norm = SocketAddr::new(normalize_target_ip(addr.ip()), addr.port());
+    UdpSocket::bind(if norm.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" })
+        .and_then(|u| u.connect(norm).map(|()| u))
 }
 
-enum UdpSend { Ok, Stopped, Failed }
+enum UdpSend { Ok, ConnRefused, Stopped, Failed }
 
 struct UdpClientDrain {
     keep_going: bool,
     progressed: bool,
+    fd_exhausted: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -1142,7 +2010,7 @@ fn send_udp_retry(send: impl Fn() -> std::io::Result<usize>, counter: &AtomicU64
                 if wb_retries > 4 { return UdpSend::Ok; }
                 thread::yield_now();
             }
-            Err(e) if matches!(e.kind(), std::io::ErrorKind::ConnectionRefused) => return UdpSend::Ok,
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::ConnectionRefused) => return UdpSend::ConnRefused,
             Err(_) => return UdpSend::Failed,
         }
     }
@@ -1157,11 +2025,12 @@ fn drain_udp_client_packets(
     mut on_add: impl FnMut(usize, u32, RawFd) -> bool,
     mut on_del: impl FnMut(RawFd),
 ) -> UdpClientDrain {
-    let now = Instant::now();
+    let mut now = Instant::now();
     let mut progressed = false;
+    let mut fd_exhausted = false;
     for _ in 0..64 {
         if rt.stop.load(Ordering::Acquire) || wake.is_woken() {
-            return UdpClientDrain { keep_going: false, progressed };
+            return UdpClientDrain { keep_going: false, progressed, fd_exhausted };
         }
         let (n, client_addr) = match sock.recv_from(buf) {
             Ok(v) if v.0 > 0 => { progressed = true; v }
@@ -1170,48 +2039,88 @@ fn drain_udp_client_packets(
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => {
                 if rt.stop.load(Ordering::Acquire) || wake.wait_timeout(25) {
-                    return UdpClientDrain { keep_going: false, progressed };
+                    return UdpClientDrain { keep_going: false, progressed, fd_exhausted };
                 }
                 break;
             }
         };
         if !rt.allow_ip(client_addr.ip(), n as u64) { continue; }
+        let limited = rt.rates.has_limit(RateDirection::In);
         if !rt.rates.wait(RateDirection::In, n, &rt.stop) {
-            return UdpClientDrain { keep_going: false, progressed };
+            return UdpClientDrain { keep_going: false, progressed, fd_exhausted };
+        }
+        if limited {
+            now = Instant::now();
         }
         let slot_idx = if let Some(&idx) = table.by_client.get(&client_addr) {
-            if let Some(Some(slot)) = table.slots.get_mut(idx) {
-                slot.last_active = now;
-            }
+            table.touch(idx, now);
             idx
         } else {
+            let (up, target_idx) = match rt.targets.connect_udp(&rt.workers, &rt.stop) {
+                Ok(v) => v,
+                Err(e) if matches!(e.raw_os_error(), Some(23 | 24)) => {
+                    if let Some(oldest_idx) = table.oldest_slot() {
+                        table.evict(oldest_idx, &mut on_del);
+                    }
+                    match rt.targets.connect_udp(&rt.workers, &rt.stop) {
+                        Ok(v) => v,
+                        Err(e2) if matches!(e2.raw_os_error(), Some(23 | 24)) => {
+                            fd_exhausted = true;
+                            break;
+                        }
+                        Err(_) => continue,
+                    }
+                }
+                Err(_) => continue,
+            };
+            if up.set_nonblocking(true).is_err() { continue; }
             if table.active_count >= UDP_MAX_SESSIONS {
                 if let Some(oldest_idx) = table.oldest_slot() {
                     table.evict(oldest_idx, &mut on_del);
                 }
             }
-            let Ok(up) = rt.targets.connect_udp(&rt.workers, &rt.stop) else { continue; };
-            if up.set_nonblocking(true).is_err() { continue; }
-            let (idx, gen, up_fd) = table.insert(client_addr, up, now);
+            let (idx, gen, up_fd) = table.insert_for_target(client_addr, up, target_idx, now, &mut on_del);
             if !on_add(idx, gen, up_fd) {
                 table.evict(idx, |_| {});
                 continue;
             }
-            rt.traffic_conns.fetch_add(1, Ordering::Relaxed);
+            rt.traffic_conns.0.fetch_add(1, Ordering::Relaxed);
             idx
         };
-        let send_res = if let Some(Some(slot)) = table.slots.get(slot_idx) {
-            send_udp_retry(|| slot.upstream.send(&buf[..n]), &rt.traffic_in, || rt.stop.load(Ordering::Acquire))
+        let (send_res, target_idx) = if let Some(Some(slot)) = table.slots.get(slot_idx) {
+            (
+                send_udp_retry(|| slot.upstream.send(&buf[..n]), &rt.traffic_in.0, || rt.stop.load(Ordering::Acquire)),
+                Some(slot.target_idx),
+            )
         } else {
-            UdpSend::Ok
+            (UdpSend::Ok, None)
         };
         match send_res {
             UdpSend::Ok => {}
-            UdpSend::Stopped => return UdpClientDrain { keep_going: false, progressed },
-            UdpSend::Failed => { table.evict(slot_idx, &mut on_del); }
+            UdpSend::ConnRefused => {
+                let should_evict = if let Some(Some(slot)) = table.slots.get_mut(slot_idx) {
+                    slot.transient_errs = slot.transient_errs.saturating_add(1);
+                    slot.transient_errs > 5
+                } else {
+                    false
+                };
+                if should_evict {
+                    if let Some(tidx) = target_idx {
+                        rt.targets.mark_failed(tidx);
+                    }
+                    table.evict(slot_idx, &mut on_del);
+                }
+            }
+            UdpSend::Stopped => return UdpClientDrain { keep_going: false, progressed, fd_exhausted },
+            UdpSend::Failed => {
+                if let Some(tidx) = target_idx {
+                    rt.targets.mark_failed(tidx);
+                }
+                table.evict(slot_idx, &mut on_del);
+            }
         }
     }
-    UdpClientDrain { keep_going: true, progressed }
+    UdpClientDrain { keep_going: true, progressed, fd_exhausted }
 }
 
 fn drain_udp_upstream_replies(
@@ -1224,21 +2133,27 @@ fn drain_udp_upstream_replies(
     on_del: impl FnMut(RawFd),
 ) {
     let is_stopped = || rt.stop.load(Ordering::Acquire) || wake.is_woken();
-    let now = Instant::now();
     let mut should_evict = false;
+    let mut upstream_failed_target: Option<usize> = None;
     let mut progressed = false;
+    let mut got_reply = false;
     for _ in 0..64 {
         if is_stopped() { return; }
         let Some(Some(slot)) = table.slots.get_mut(ev.slot_idx) else { return; };
         if slot.generation != ev.expected_gen { return; }
         let client_addr = slot.client_addr;
+        let target_idx = slot.target_idx;
         match slot.upstream.recv(buf) {
             Ok(n) if n > 0 => {
                 progressed = true;
+                got_reply = true;
                 slot.transient_errs = 0;
-                slot.last_active = now;
+                rt.targets.mark_healthy(target_idx);
                 if !rt.rates.wait(RateDirection::Out, n, &rt.stop) { return; }
-                if !matches!(send_udp_retry(|| sock.send_to(&buf[..n], client_addr), &rt.traffic_out, is_stopped), UdpSend::Ok) {
+                if !matches!(
+                    send_udp_retry(|| sock.send_to(&buf[..n], client_addr), &rt.traffic_out.0, is_stopped),
+                    UdpSend::Ok | UdpSend::ConnRefused
+                ) {
                     should_evict = true;
                     break;
                 }
@@ -1249,28 +2164,71 @@ fn drain_udp_upstream_replies(
             Err(e) if matches!(e.kind(), std::io::ErrorKind::ConnectionRefused) => {
                 progressed = true;
                 slot.transient_errs = slot.transient_errs.saturating_add(1);
-                if slot.transient_errs > 5 { should_evict = true; }
+                if slot.transient_errs > 5 {
+                    should_evict = true;
+                    upstream_failed_target = Some(target_idx);
+                }
                 break;
             }
-            Err(_) => { should_evict = true; break; }
+            Err(_) => {
+                should_evict = true;
+                upstream_failed_target = Some(target_idx);
+                break;
+            }
         }
     }
     let stale_err = ev.had_hup || (ev.had_err && !progressed);
     if (should_evict || stale_err)
         && table.slots.get(ev.slot_idx).and_then(Option::as_ref).is_some_and(|s| s.generation == ev.expected_gen)
     {
+        if let Some(tidx) = upstream_failed_target {
+            rt.targets.mark_failed(tidx);
+        }
         table.evict(ev.slot_idx, on_del);
+    } else if got_reply
+        && table.slots.get(ev.slot_idx).and_then(Option::as_ref).is_some_and(|s| s.generation == ev.expected_gen)
+    {
+        table.touch(ev.slot_idx, Instant::now());
     }
 }
 
-fn sweep_idle_udp_sessions(table: &mut UdpSessionTable, mut on_del: impl FnMut(RawFd)) {
-    let now = Instant::now();
-    for idx in 0..table.slots.len() {
-        let expired = table.slots[idx].as_ref().is_some_and(|s| now.duration_since(s.last_active) > UDP_IDLE_TIMEOUT);
-        if expired {
-            table.evict(idx, &mut on_del);
+pub(crate) fn sweep_idle_udp_sessions_at<S>(
+    table: &mut UdpSessionTable<S>,
+    now: Instant,
+    idle_timeout: Duration,
+    mut on_del: impl FnMut(RawFd),
+) -> usize {
+    let mut evicted = 0usize;
+    while let Some(head_idx) = table.oldest_slot() {
+        let expired = table.slots[head_idx]
+            .as_ref()
+            .is_some_and(|s| now.saturating_duration_since(s.last_active) > idle_timeout);
+        if !expired {
+            break;
         }
+        if !table.evict(head_idx, &mut on_del) {
+            break;
+        }
+        evicted += 1;
     }
+    table.compact_if_needed();
+    evicted
+}
+
+#[inline]
+fn udp_poll_timeout_ms(active_count: usize, last_sweep: Instant) -> i32 {
+    if active_count == 0 {
+        -1
+    } else {
+        UDP_SWEEP_INTERVAL
+            .saturating_sub(last_sweep.elapsed())
+            .as_millis()
+            .clamp(1, UDP_SWEEP_INTERVAL.as_millis()) as i32
+    }
+}
+
+fn sweep_idle_udp_sessions(table: &mut UdpSessionTable, on_del: impl FnMut(RawFd)) {
+    let _ = sweep_idle_udp_sessions_at(table, Instant::now(), UDP_IDLE_TIMEOUT, on_del);
 }
 
 #[cfg(target_os = "linux")]
@@ -1287,14 +2245,18 @@ fn serve_udp(sock: UdpSocket, wake: Arc<WakePipe>, rt: GuardRuntime) {
     let mut buf = vec![0u8; 65535];
     let mut events = [EpollEvent { events: 0, data: 0 }; 128];
     let mut last_sweep = Instant::now();
+    let mut fd_backoff_ms: i32 = 0;
 
     while !rt.stop.load(Ordering::Acquire) && !wake.is_woken() {
-        let timeout_ms = if table.active_count == 0 { -1 } else { 1000 };
+        let timeout_ms = udp_poll_timeout_ms(table.active_count, last_sweep);
         let count = match epoll.wait(&mut events, timeout_ms) {
             Ok(n) => n,
             Err(_) => break,
         };
         for ev in &events[..count] {
+            if rt.stop.load(Ordering::Acquire) || wake.is_woken() {
+                return;
+            }
             let token = ev.data;
             if token == TOKEN_WAKE {
                 return;
@@ -1306,6 +2268,12 @@ fn serve_udp(sock: UdpSocket, wake: Arc<WakePipe>, rt: GuardRuntime) {
                     |fd| epoll.del(fd),
                 );
                 if !drain.keep_going { return; }
+                if drain.fd_exhausted {
+                    fd_backoff_ms = next_accept_backoff_ms(fd_backoff_ms);
+                    if wake.wait_timeout(fd_backoff_ms) { return; }
+                } else {
+                    fd_backoff_ms = 0;
+                }
                 if !drain.progressed && (ev.events & (EPOLLERR | EPOLLHUP)) != 0 && wake.wait_timeout(25) {
                     return;
                 }
@@ -1339,6 +2307,7 @@ fn serve_udp(sock: UdpSocket, wake: Arc<WakePipe>, rt: GuardRuntime) {
     let mut poll_fds: Vec<PollFd> = Vec::with_capacity(64);
     let mut poll_slots: Vec<(usize, u32)> = Vec::with_capacity(64);
     let mut last_sweep = Instant::now();
+    let mut fd_backoff_ms: i32 = 0;
 
     while !rt.stop.load(Ordering::Acquire) && !wake.is_woken() {
         poll_fds.clear();
@@ -1351,7 +2320,7 @@ fn serve_udp(sock: UdpSocket, wake: Arc<WakePipe>, rt: GuardRuntime) {
                 poll_slots.push((idx, s.generation));
             }
         }
-        let timeout_ms = if table.active_count == 0 { -1 } else { 1000 };
+        let timeout_ms = udp_poll_timeout_ms(table.active_count, last_sweep);
         let rc = match poll_retry(&mut poll_fds, timeout_ms) {
             Ok(n) => n,
             Err(_) => break,
@@ -1371,11 +2340,20 @@ fn serve_udp(sock: UdpSocket, wake: Arc<WakePipe>, rt: GuardRuntime) {
                     |_| {},
                 );
                 if !drain.keep_going { return; }
+                if drain.fd_exhausted {
+                    fd_backoff_ms = next_accept_backoff_ms(fd_backoff_ms);
+                    if wake.wait_timeout(fd_backoff_ms) { return; }
+                } else {
+                    fd_backoff_ms = 0;
+                }
                 if !drain.progressed && (lrev & (POLLERR | POLLHUP)) != 0 && wake.wait_timeout(25) {
                     return;
                 }
             }
             for (pos, &(slot_idx, expected_gen)) in poll_slots.iter().enumerate() {
+                if rt.stop.load(Ordering::Acquire) || wake.is_woken() {
+                    return;
+                }
                 let rev = poll_fds[pos + 2].revents;
                 if (rev & (POLLIN | POLLERR | POLLHUP | POLLNVAL)) != 0 {
                     drain_udp_upstream_replies(
@@ -1393,6 +2371,10 @@ fn serve_udp(sock: UdpSocket, wake: Arc<WakePipe>, rt: GuardRuntime) {
         if table.active_count > 0 && last_sweep.elapsed() >= UDP_SWEEP_INTERVAL {
             sweep_idle_udp_sessions(&mut table, |_| {});
             last_sweep = Instant::now();
+        }
+        if table.active_count == 0 && poll_fds.capacity() > 128 {
+            poll_fds = Vec::with_capacity(64);
+            poll_slots = Vec::with_capacity(64);
         }
     }
 }

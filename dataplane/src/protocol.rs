@@ -6,6 +6,7 @@ pub enum JsonValue {
     Null,
     Bool(bool),
     Int(i64),
+    UInt(u64),
     Float(f64),
     Str(String),
     Array(Vec<JsonValue>),
@@ -20,11 +21,33 @@ impl JsonValue {
     pub fn as_i64(&self) -> Option<i64> {
         match self {
             JsonValue::Int(i) => Some(*i),
-            JsonValue::Float(f) if f.is_finite() => Some(*f as i64),
+            JsonValue::UInt(u) => i64::try_from(*u).ok(),
+            JsonValue::Float(f)
+                if f.is_finite()
+                    && f.fract() == 0.0
+                    && *f >= (i64::MIN as f64)
+                    && *f < 9_223_372_036_854_775_808.0 =>
+            {
+                Some(*f as i64)
+            }
             _ => None,
         }
     }
-    pub fn as_u64(&self) -> Option<u64> { self.as_i64().and_then(|v| u64::try_from(v).ok()) }
+    pub fn as_u64(&self) -> Option<u64> {
+        match self {
+            JsonValue::Int(i) => u64::try_from(*i).ok(),
+            JsonValue::UInt(u) => Some(*u),
+            JsonValue::Float(f)
+                if f.is_finite()
+                    && f.fract() == 0.0
+                    && *f >= 0.0
+                    && *f < 18_446_744_073_709_551_616.0 =>
+            {
+                Some(*f as u64)
+            }
+            _ => None,
+        }
+    }
     pub fn get(&self, key: &str) -> Option<&JsonValue> { self.as_object()?.get(key) }
     pub fn str_or(&self, key: &str, default: &str) -> String { self.get(key).and_then(JsonValue::as_str).unwrap_or(default).to_string() }
     pub fn i64_or(&self, key: &str, default: i64) -> i64 { self.get(key).and_then(JsonValue::as_i64).unwrap_or(default) }
@@ -99,6 +122,9 @@ impl<'a> JsonParser<'a> {
     fn parse_hex4(&mut self) -> Result<u16, String> {
         let slice = self.pos.checked_add(4).and_then(|end| self.bytes.get(self.pos..end))
             .ok_or_else(|| "truncated unicode escape".to_string())?;
+        if !slice.iter().all(u8::is_ascii_hexdigit) {
+            return Err("invalid hex in unicode escape".to_string());
+        }
         let s = std::str::from_utf8(slice).map_err(|_| "invalid utf8 in unicode escape".to_string())?;
         self.pos += 4;
         u16::from_str_radix(s, 16).map_err(|_| "invalid hex in unicode escape".to_string())
@@ -131,14 +157,25 @@ impl<'a> JsonParser<'a> {
                         b't' => out.push('\t'),
                         b'u' => {
                             let code = self.parse_hex4()?;
-                            if (0xD800..=0xDBFF).contains(&code) && self.bytes[self.pos..].starts_with(b"\\u") {
+                            if (0xD800..=0xDBFF).contains(&code) {
+                                if !self.bytes[self.pos..].starts_with(b"\\u") {
+                                    return Err("lone leading unicode surrogate escape".to_string());
+                                }
                                 self.pos += 2;
                                 let low = self.parse_hex4()?;
-                                if (0xDC00..=0xDFFF).contains(&low) {
-                                    if let Some(ch) = char::from_u32(0x10000 + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00))) { out.push(ch); }
+                                if !(0xDC00..=0xDFFF).contains(&low) {
+                                    return Err("invalid trailing unicode surrogate escape".to_string());
                                 }
+                                let cp = 0x10000 + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
+                                let ch = char::from_u32(cp)
+                                    .ok_or_else(|| "invalid unicode surrogate codepoint".to_string())?;
+                                out.push(ch);
+                            } else if (0xDC00..=0xDFFF).contains(&code) {
+                                return Err("unexpected trailing unicode surrogate escape".to_string());
                             } else if let Some(ch) = char::from_u32(code as u32) {
                                 out.push(ch);
+                            } else {
+                                return Err("invalid unicode codepoint".to_string());
                             }
                         }
                         esc => return Err(format!("invalid escape \\{}", esc as char)),
@@ -155,17 +192,49 @@ impl<'a> JsonParser<'a> {
     fn parse_number(&mut self) -> Result<JsonValue, String> {
         let start = self.pos;
         if self.peek() == Some(b'-') { self.pos += 1; }
+        match self.peek() {
+            Some(b'0') => {
+                self.pos += 1;
+                if matches!(self.peek(), Some(b'0'..=b'9')) {
+                    return Err(format!("invalid leading zero in json number at {}", start));
+                }
+            }
+            Some(b'1'..=b'9') => {
+                self.pos += 1;
+                while matches!(self.peek(), Some(b'0'..=b'9')) { self.pos += 1; }
+            }
+            _ => return Err(format!("invalid json number at {}", start)),
+        }
         let mut is_float = false;
-        while let Some(b) = self.peek() {
-            match b {
-                b'0'..=b'9' => self.pos += 1,
-                b'.' | b'e' | b'E' | b'+' | b'-' if self.pos > start => { is_float = true; self.pos += 1; }
-                _ => break,
+        if self.peek() == Some(b'.') {
+            is_float = true;
+            self.pos += 1;
+            let frac_start = self.pos;
+            while matches!(self.peek(), Some(b'0'..=b'9')) { self.pos += 1; }
+            if self.pos == frac_start {
+                return Err(format!("missing fractional digits in json number at {}", start));
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            is_float = true;
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) { self.pos += 1; }
+            let exp_start = self.pos;
+            while matches!(self.peek(), Some(b'0'..=b'9')) { self.pos += 1; }
+            if self.pos == exp_start {
+                return Err(format!("missing exponent digits in json number at {}", start));
             }
         }
         let s = std::str::from_utf8(&self.bytes[start..self.pos]).map_err(|_| "invalid number".to_string())?;
-        if !is_float { if let Ok(i) = s.parse::<i64>() { return Ok(JsonValue::Int(i)); } }
-        s.parse::<f64>().map(JsonValue::Float).map_err(|_| format!("invalid json number {}", s))
+        if !is_float {
+            if let Ok(i) = s.parse::<i64>() { return Ok(JsonValue::Int(i)); }
+            if let Ok(u) = s.parse::<u64>() { return Ok(JsonValue::UInt(u)); }
+        }
+        let f = s.parse::<f64>().map_err(|_| format!("invalid json number {}", s))?;
+        if !f.is_finite() {
+            return Err(format!("json number out of range {}", s));
+        }
+        Ok(JsonValue::Float(f))
     }
 }
 
@@ -261,6 +330,9 @@ impl GuardRuleSpec {
     }
 
     pub fn from_json(val: &JsonValue) -> Result<Self, String> {
+        if val.as_object().is_none() {
+            return Err("guard spec must be a json object".to_string());
+        }
         let raw_listen = val.get("listenPort").and_then(JsonValue::as_i64).filter(|&v| v > 0)
             .unwrap_or_else(|| val.i64_or("sourcePort", 0));
         let policy_obj = val.get("policy");
@@ -268,7 +340,8 @@ impl GuardRuleSpec {
         let mut backup_targets = Vec::new();
         if let Some(arr) = val.get("backupTargets").and_then(JsonValue::as_array) {
             for item in arr {
-                let ip = item.str_or("targetIp", "").trim().to_string();
+                let raw_ip = item.str_or("targetIp", "");
+                let ip = raw_ip.trim().trim_start_matches('[').trim_end_matches(']').to_string();
                 let port = item.u16_or("targetPort");
                 if !ip.is_empty() && port > 0 { backup_targets.push((ip, port)); }
             }
@@ -305,13 +378,23 @@ pub enum Command {
 
 pub fn parse_command(line: &str) -> Result<Command, String> {
     let val = parse_json(line)?;
+    if val.as_object().is_none() {
+        return Err("command must be a json object".to_string());
+    }
     let op = val.get("op").and_then(JsonValue::as_str).ok_or_else(|| "missing op".to_string())?;
-    let id = val.get("id").and_then(JsonValue::as_u64).unwrap_or(0);
+    let id = match val.get("id") {
+        None | Some(JsonValue::Null) => 0,
+        Some(v) => v.as_u64().ok_or_else(|| "invalid command id".to_string())?,
+    };
     match op {
         "apply" => {
             let mut guards = Vec::new();
-            if let Some(arr) = val.get("guards").and_then(JsonValue::as_array) {
-                for item in arr { guards.push(GuardRuleSpec::from_json(item)?); }
+            match val.get("guards") {
+                None | Some(JsonValue::Null) => {}
+                Some(JsonValue::Array(arr)) => {
+                    for item in arr { guards.push(GuardRuleSpec::from_json(item)?); }
+                }
+                Some(_) => return Err("guards must be an array".to_string()),
             }
             Ok(Command::Apply { id, guards })
         }

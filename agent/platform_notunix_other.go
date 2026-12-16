@@ -48,3 +48,5 @@ func signalOrphanProcessGroup(int, syscall.Signal) error {
 func execReplaceProcess(string, []string, []string) error {
 	return errors.New("process replacement unsupported on this platform")
 }
+
+func isProcessTerminatedBySIGTERM(error) bool { return false }

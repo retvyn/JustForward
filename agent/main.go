@@ -967,6 +967,17 @@ func runAgentLoop(cfg Config) string {
 		stopActionWorkersAndWait(5 * time.Second)
 		flushDesiredActionRecordsOnce()
 		processSupervisor.stopAll()
+		if getReexec() != "" {
+			rtUpgraded, realmUpgraded := consumePendingForegroundRuntimeReclaim()
+			if rtUpgraded {
+				reclaimOrphanedManagedServiceByName(runtimeServiceName)
+				reclaimOrphanedManagedServiceByName(tunnelRuntimeServiceName)
+			}
+			if realmUpgraded {
+				reclaimOrphanedManagedServiceByName(realmRuntimeServiceName)
+				reclaimOrphanedManagedServiceByName(realmTunnelExitServiceName)
+			}
+		}
 		stopRustDataplane()
 		stopAllProtocolGuards()
 		stopAllFailoverProxies()

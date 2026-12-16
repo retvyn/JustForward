@@ -46,38 +46,46 @@ type swappedExecutable struct {
 }
 
 var (
-	agentBinaryPath               = "/usr/local/bin/justforward-agent"
-	runtimeBinaryPath             = "/usr/local/bin/justforward-runtime"
-	dataplaneBinaryPath           = primaryDataplaneBinaryPath
-	agentServiceName              = "justforward-agent"
-	safeReleaseVersionPattern     = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
-	uninstallLegacyServicePattern = regexp.MustCompile(`^justforward-(runtime|tunnel-runtime|gost|tunnels|(?:socat|realm|gost)-[A-Za-z0-9_.-]+)$`)
-	upgradeStateMu                sync.Mutex
-	uninstallStarted              int32
-	upgradeReleaseRepoURL         = defaultAgentReleaseRepoURL
-	upgradeBinaryDestPath         = agentBinaryPath
-	upgradeRuntimeDestPath        = runtimeBinaryPath
-	upgradeDataplaneDestPath      = dataplaneBinaryPath
-	upgradeRealmDestPath          = primaryRealmBinaryPath
-	upgradeServiceRestart         = restartAgentServiceNative
-	upgradeFetchSumsTimeout       = 30 * time.Second
-	upgradeDirectSumsTimeout      = 6 * time.Second
-	upgradeReadStallTimeout       = 30 * time.Second
-	upgradeAssetMaxTimeout        = 15 * time.Minute
-	upgradeRetryBaseDelay         = 15 * time.Second
-	upgradeRetryTarget            = ""
-	upgradeRetryCount             = 0
-	upgradeRetryTimer             *time.Timer
-	upgradeStartedMono            time.Time
-	uninstallRootDir              = "/"
-	upgradeForegroundMu           sync.Mutex
-	upgradeForegroundReexec       func(string) error
-	foregroundReexecTriggered     bool
-	pendingForegroundDestPath     string
-	pendingForegroundRollback     []swappedExecutable
-	uninstallAgentUnitFiles       = []string{"/etc/systemd/system/justforward-agent.service", "/lib/systemd/system/justforward-agent.service", "/etc/init.d/justforward-agent", "/etc/conf.d/justforward-agent"}
-	uninstallManagedFiles         = []string{agentBinaryPath, agentBinaryPath + ".bak", runtimeBinaryPath, runtimeBinaryPath + ".bak", dataplaneBinaryPath, dataplaneBinaryPath + ".bak", "/run/justforward-agent.pid"}
-	uninstallManagedDirectories   = []string{"/etc/justforward", "/etc/justforward-agent", "/etc/justforward-runtime", "/etc/justforward-tunnel-runtime", "/etc/justforward-gost", "/etc/justforward-tunnels", "/var/lib/justforward-agent", "/var/log/justforward-agent", "/run/justforward-agent"}
+	agentBinaryPath                 = "/usr/local/bin/justforward-agent"
+	runtimeBinaryPath               = "/usr/local/bin/justforward-runtime"
+	dataplaneBinaryPath             = primaryDataplaneBinaryPath
+	agentServiceName                = "justforward-agent"
+	safeReleaseVersionPattern       = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
+	uninstallLegacyServicePattern   = regexp.MustCompile(`^justforward-(runtime|tunnel-runtime|gost|tunnels|(?:socat|realm|gost)-[A-Za-z0-9_.-]+)$`)
+	upgradeStateMu                  sync.Mutex
+	uninstallStarted                int32
+	upgradeReleaseRepoURL                 = defaultAgentReleaseRepoURL
+	upgradeBinaryDestPath                 = agentBinaryPath
+	upgradeRuntimeDestPath                = runtimeBinaryPath
+	upgradeDataplaneDestPath              = dataplaneBinaryPath
+	upgradeRealmDestPath                  = primaryRealmBinaryPath
+	upgradeServiceRestart                 = restartAgentServiceNative
+	upgradeFetchSumsTimeout               = 30 * time.Second
+	upgradeDirectSumsTimeout              = 6 * time.Second
+	upgradeDirectProbeTimeout             = 4 * time.Second
+	upgradeDirectProbeMaxTotal            = 3 * time.Second
+	upgradeDirectProbeBytes         int64 = 256 << 10
+	upgradeDirectProbeMinBPS        int64 = 512 << 10
+	upgradeFallbackLowSpeed         int64 = 64 << 10
+	upgradeFallbackSpeedWin               = 10 * time.Second
+	upgradeReadStallTimeout               = 30 * time.Second
+	upgradeAssetMaxTimeout                = 15 * time.Minute
+	upgradeRetryBaseDelay                 = 15 * time.Second
+	upgradeRetryTarget                    = ""
+	upgradeRetryCount                     = 0
+	upgradeRetryTimer               *time.Timer
+	upgradeStartedMono              time.Time
+	uninstallRootDir                = "/"
+	upgradeForegroundMu             sync.Mutex
+	upgradeForegroundReexec         func(string) error
+	foregroundReexecTriggered       bool
+	pendingForegroundDestPath       string
+	pendingForegroundRollback       []swappedExecutable
+	pendingForegroundReclaimRuntime bool
+	pendingForegroundReclaimRealm   bool
+	uninstallAgentUnitFiles         = []string{"/etc/systemd/system/justforward-agent.service", "/lib/systemd/system/justforward-agent.service", "/etc/init.d/justforward-agent", "/etc/conf.d/justforward-agent"}
+	uninstallManagedFiles           = []string{agentBinaryPath, agentBinaryPath + ".bak", runtimeBinaryPath, runtimeBinaryPath + ".bak", dataplaneBinaryPath, dataplaneBinaryPath + ".bak", "/run/justforward-agent.pid"}
+	uninstallManagedDirectories     = []string{"/etc/justforward", "/etc/justforward-agent", "/etc/justforward-runtime", "/etc/justforward-tunnel-runtime", "/etc/justforward-gost", "/etc/justforward-tunnels", "/var/lib/justforward-agent", "/var/log/justforward-agent", "/run/justforward-agent"}
 )
 
 func setForegroundReexecHandler(fn func(string) error) {
@@ -163,9 +171,22 @@ func rollbackSwappedSlice(swapped []swappedExecutable) {
 func rollbackPendingForegroundUpgrade() {
 	var rb []swappedExecutable
 	withLock(&upgradeForegroundMu, func() {
-		rb, pendingForegroundRollback, pendingForegroundDestPath, foregroundReexecTriggered = pendingForegroundRollback, nil, "", false
+		rb = pendingForegroundRollback
+		pendingForegroundRollback = nil
+		pendingForegroundDestPath = ""
+		foregroundReexecTriggered = false
+		pendingForegroundReclaimRuntime = false
+		pendingForegroundReclaimRealm = false
 	})
 	rollbackSwappedSlice(rb)
+}
+func consumePendingForegroundRuntimeReclaim() (bool, bool) {
+	upgradeForegroundMu.Lock()
+	rt, rlm := pendingForegroundReclaimRuntime, pendingForegroundReclaimRealm
+	pendingForegroundReclaimRuntime = false
+	pendingForegroundReclaimRealm = false
+	upgradeForegroundMu.Unlock()
+	return rt, rlm
 }
 func checkReleaseUpgradeRedirect(req *http.Request, via []*http.Request) error {
 	if len(via) >= 10 || len(via) == 0 || via[0] == nil || via[0].URL == nil || req == nil || req.URL == nil {
@@ -326,14 +347,135 @@ func applyUpgradeGithubAccelerator(targetURL, accel string) string {
 	}
 	return target
 }
-func buildReleaseDownloadCandidates(directURL, accel string) []string {
+
+type githubDirectProbeResult struct {
+	fast      bool
+	bytesRead int64
+	totalTime time.Duration
+	bodyTime  time.Duration
+	bodyBPS   int64
+	reason    string
+}
+
+func probeDirectGithubFast(ctx context.Context, targetURL string) githubDirectProbeResult {
+	probeTimeout := upgradeDirectProbeTimeout
+	if probeTimeout <= 0 {
+		probeTimeout = 4 * time.Second
+	}
+	maxTotal := upgradeDirectProbeMaxTotal
+	if maxTotal <= 0 || maxTotal > probeTimeout {
+		maxTotal = probeTimeout
+	}
+	probeBytes := upgradeDirectProbeBytes
+	if probeBytes <= 0 {
+		probeBytes = 256 << 10
+	}
+	minBPS := upgradeDirectProbeMinBPS
+	if minBPS <= 0 {
+		minBPS = 512 << 10
+	}
+
+	pctx, cancel := context.WithTimeout(ctx, probeTimeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(pctx, http.MethodGet, targetURL, nil)
+	if err != nil {
+		return githubDirectProbeResult{reason: err.Error()}
+	}
+	req.Header.Set("User-Agent", "JustForward-Agent/"+Version)
+	req.Header.Set("Range", fmt.Sprintf("bytes=0-%d", probeBytes-1))
+
+	start := time.Now()
+	resp, err := (&http.Client{Transport: agentUpgradeHTTPTransport, CheckRedirect: checkReleaseUpgradeRedirect}).Do(req)
+	if err != nil {
+		return githubDirectProbeResult{totalTime: time.Since(start), reason: err.Error()}
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusPartialContent && resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return githubDirectProbeResult{totalTime: time.Since(start), reason: fmt.Sprintf("HTTP %d", resp.StatusCode)}
+	}
+	if ct := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Type"))); strings.HasPrefix(ct, "text/html") {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return githubDirectProbeResult{totalTime: time.Since(start), reason: "unexpected text/html response"}
+	}
+
+	bodyStart := time.Now()
+	lr := io.LimitReader(resp.Body, probeBytes)
+	buf := make([]byte, 32<<10)
+	var magic [4]byte
+	magicLen := 0
+	var n int64
+	var rerr error
+	for {
+		nr, err := lr.Read(buf)
+		if nr > 0 {
+			if magicLen < len(magic) {
+				copied := copy(magic[magicLen:], buf[:nr])
+				magicLen += copied
+			}
+			n += int64(nr)
+		}
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			rerr = err
+			break
+		}
+	}
+	now := time.Now()
+	totalTime := now.Sub(start)
+	bodyTime := now.Sub(bodyStart)
+	if rerr != nil {
+		return githubDirectProbeResult{bytesRead: n, totalTime: totalTime, bodyTime: bodyTime, reason: rerr.Error()}
+	}
+	if n <= 0 {
+		return githubDirectProbeResult{totalTime: totalTime, bodyTime: bodyTime, reason: "empty response"}
+	}
+	if magicLen < len(magic) || !bytes.Equal(magic[:], []byte{0x7f, 'E', 'L', 'F'}) {
+		return githubDirectProbeResult{bytesRead: n, totalTime: totalTime, bodyTime: bodyTime, reason: "non-ELF probe payload"}
+	}
+
+	var bodyBPS int64
+	if bodyTime > 0 {
+		bodyBPS = int64(float64(n) / bodyTime.Seconds())
+	} else {
+		bodyBPS = minBPS
+	}
+	res := githubDirectProbeResult{
+		bytesRead: n,
+		totalTime: totalTime,
+		bodyTime:  bodyTime,
+		bodyBPS:   bodyBPS,
+	}
+	if totalTime > maxTotal {
+		res.reason = fmt.Sprintf("slow total=%s > %s", totalTime.Round(time.Millisecond), maxTotal)
+		return res
+	}
+	if (n >= 64<<10 || bodyTime >= 50*time.Millisecond) && bodyBPS < minBPS {
+		res.reason = fmt.Sprintf("slow throughput=%dKiB/s < %dKiB/s", bodyBPS>>10, minBPS>>10)
+		return res
+	}
+	res.fast = true
+	return res
+}
+
+func buildReleaseDownloadCandidatesWithPreference(directURL, accel string, preferDirect bool) []string {
 	if accel != "" {
 		accelURL := applyUpgradeGithubAccelerator(directURL, accel)
 		if accelURL != "" && accelURL != directURL {
+			if preferDirect {
+				return []string{directURL, accelURL}
+			}
 			return []string{accelURL, directURL}
 		}
 	}
 	return []string{directURL}
+}
+func buildReleaseDownloadCandidates(directURL, accel string) []string {
+	return buildReleaseDownloadCandidatesWithPreference(directURL, accel, false)
 }
 func performSelfUpgrade(cfg Config, up *agentUpgrade) error {
 	_ = cfg
@@ -386,6 +528,7 @@ func performSelfUpgrade(cfg Config, up *agentUpgrade) error {
 	}
 	directSumsURL := directBase + "/SHA256SUMS"
 	var sums map[string]string
+	preferDirect := accel == ""
 	if accel == "" {
 		sctx, scancel := context.WithTimeout(context.Background(), sumsTimeout)
 		sums, err = fetchSums(sctx, directSumsURL)
@@ -414,6 +557,19 @@ func performSelfUpgrade(cfg Config, up *agentUpgrade) error {
 				return fmt.Errorf("direct SHA256SUMS failed (%v); accelerator fallback failed: %w", err, aerr)
 			}
 			sums = accelSums
+		} else {
+			directAgentURL := directBase + "/" + url.PathEscape(agentAsset)
+			if applyUpgradeGithubAccelerator(directAgentURL, accel) != directAgentURL {
+				probe := probeDirectGithubFast(context.Background(), directAgentURL)
+				if probe.fast {
+					preferDirect = true
+					logf("self-upgrade direct GitHub probe fast (bytes=%d total=%s speed=%dKiB/s); preferring direct GitHub over accelerator", probe.bytesRead, probe.totalTime.Round(time.Millisecond), probe.bodyBPS>>10)
+				} else {
+					logf("self-upgrade direct GitHub probe slow/unavailable (%s); preferring github accelerator", probe.reason)
+				}
+			} else {
+				preferDirect = true
+			}
 		}
 	}
 
@@ -427,6 +583,7 @@ func performSelfUpgrade(cfg Config, up *agentUpgrade) error {
 	}()
 
 	accelFailed := false
+	directFailed := false
 	dlVerifyToFile := func(dest, asset string) (string, string, error) {
 		h := sums[asset]
 		if h == "" {
@@ -437,12 +594,19 @@ func performSelfUpgrade(cfg Config, up *agentUpgrade) error {
 		if accelFailed {
 			activeAccel = ""
 		}
-		candidates := buildReleaseDownloadCandidates(directURL, activeAccel)
+		preferDirectNow := preferDirect && !directFailed
+		candidates := buildReleaseDownloadCandidatesWithPreference(directURL, activeAccel, preferDirectNow)
 		var lastErr error
 		for i, candidateURL := range candidates {
+			hasFallback := i+1 < len(candidates)
 			attempts := 1
-			if i == len(candidates)-1 && upgradeReadStallTimeout >= time.Second {
+			if !hasFallback && upgradeReadStallTimeout >= time.Second {
 				attempts = 2
+			}
+			var lowSpeedMin int64
+			var lowSpeedWin time.Duration
+			if hasFallback {
+				lowSpeedMin, lowSpeedWin = upgradeFallbackLowSpeed, upgradeFallbackSpeedWin
 			}
 			var tmpPath, gotHash string
 			var derr error
@@ -451,7 +615,7 @@ func performSelfUpgrade(cfg Config, up *agentUpgrade) error {
 					time.Sleep(500 * time.Millisecond)
 				}
 				actx, acancel := context.WithTimeout(context.Background(), assetTimeout)
-				tmpPath, gotHash, derr = downloadReleaseAssetToFile(actx, candidateURL, filepath.Dir(dest), ".justforward-upgrade-stage-*", 128<<20)
+				tmpPath, gotHash, derr = downloadReleaseAssetToFileWithSpeedFloor(actx, candidateURL, filepath.Dir(dest), ".justforward-upgrade-stage-*", 128<<20, lowSpeedMin, lowSpeedWin)
 				acancel()
 				if derr == nil && !strings.EqualFold(gotHash, h) {
 					derr = fmt.Errorf("SHA-256 mismatch for %s", asset)
@@ -469,15 +633,26 @@ func performSelfUpgrade(cfg Config, up *agentUpgrade) error {
 			}
 			if derr == nil {
 				if i > 0 && activeAccel != "" {
-					accelFailed = true
-					logf("self-upgrade switched subsequent downloads to direct GitHub after accelerator fallback")
+					if preferDirectNow {
+						directFailed = true
+						preferDirect = false
+						logf("self-upgrade switched subsequent downloads to github accelerator after direct fallback")
+					} else {
+						accelFailed = true
+						preferDirect = true
+						logf("self-upgrade switched subsequent downloads to direct GitHub after accelerator fallback")
+					}
 				}
 				stagedToClean = append(stagedToClean, tmpPath)
 				return tmpPath, h, nil
 			}
 			lastErr = derr
-			if i+1 < len(candidates) {
-				logf("self-upgrade download failed via accelerator asset=%s err=%v; falling back to direct GitHub", asset, derr)
+			if hasFallback {
+				if preferDirectNow {
+					logf("self-upgrade download failed via direct GitHub asset=%s err=%v; falling back to github accelerator", asset, derr)
+				} else {
+					logf("self-upgrade download failed via accelerator asset=%s err=%v; falling back to direct GitHub", asset, derr)
+				}
 			}
 		}
 		return "", "", lastErr
@@ -579,6 +754,8 @@ func performSelfUpgrade(cfg Config, up *agentUpgrade) error {
 		foregroundReexecTriggered = false
 		pendingForegroundDestPath = destPath
 		pendingForegroundRollback = swapped
+		pendingForegroundReclaimRuntime = rtStaged != ""
+		pendingForegroundReclaimRealm = realmStaged != ""
 	})
 	logf("self-upgrade verified & swapped binary=%s sha256=%s; restarting service", destPath, binHash[:16])
 	if err := upgradeServiceRestart(); err != nil {
@@ -591,6 +768,8 @@ func performSelfUpgrade(cfg Config, up *agentUpgrade) error {
 		if !reexec {
 			pendingForegroundRollback = nil
 			pendingForegroundDestPath = ""
+			pendingForegroundReclaimRuntime = false
+			pendingForegroundReclaimRealm = false
 		}
 	})
 	// Keep .bak files intact across async service restart; the newly booted agent removes them
@@ -701,6 +880,9 @@ func copyRegularFileAtomic(srcPath, destPath string, mode os.FileMode) error {
 	return nil
 }
 func downloadReleaseAssetToFile(ctx context.Context, targetURL, destDir, pattern string, maxBytes int64) (string, string, error) {
+	return downloadReleaseAssetToFileWithSpeedFloor(ctx, targetURL, destDir, pattern, maxBytes, 0, 0)
+}
+func downloadReleaseAssetToFileWithSpeedFloor(ctx context.Context, targetURL, destDir, pattern string, maxBytes int64, lowSpeedMinBPS int64, lowSpeedWindow time.Duration) (string, string, error) {
 	if maxBytes <= 0 {
 		return "", "", fmt.Errorf("invalid max asset size %d", maxBytes)
 	}
@@ -750,6 +932,7 @@ func downloadReleaseAssetToFile(ctx context.Context, targetURL, destDir, pattern
 	hasher := sha256.New()
 	buf := make([]byte, 32<<10)
 	var written int64
+	dlStart := time.Now()
 	for {
 		n, rerr := lr.Read(buf)
 		if n > 0 {
@@ -764,6 +947,15 @@ func downloadReleaseAssetToFile(ctx context.Context, targetURL, destDir, pattern
 				return "", "", werr
 			}
 			_, _ = hasher.Write(buf[:n])
+			if lowSpeedMinBPS > 0 && lowSpeedWindow > 0 {
+				if elapsed := time.Since(dlStart); elapsed >= lowSpeedWindow {
+					avgBPS := int64(float64(written) / elapsed.Seconds())
+					if avgBPS < lowSpeedMinBPS {
+						cleanupTmp()
+						return "", "", fmt.Errorf("download too slow (%d B/s over %s) from %s", avgBPS, elapsed.Round(time.Millisecond), targetURL)
+					}
+				}
+			}
 		}
 		if rerr == io.EOF {
 			break
@@ -961,37 +1153,57 @@ func startDetachedServiceCommand(bin string, args ...string) error {
 	_ = cmd.Process.Release()
 	return nil
 }
+func tryTriggerForegroundReexec() (bool, error) {
+	var fn func(string) error
+	var targetPath string
+	upgradeForegroundMu.Lock()
+	fn = upgradeForegroundReexec
+	targetPath = pendingForegroundDestPath
+	if fn != nil {
+		foregroundReexecTriggered = true
+	}
+	upgradeForegroundMu.Unlock()
+	if fn == nil {
+		return false, nil
+	}
+	if targetPath == "" {
+		targetPath = resolveAgentUpgradeDestPath()
+	}
+	if err := fn(targetPath); err != nil {
+		upgradeForegroundMu.Lock()
+		foregroundReexecTriggered = false
+		upgradeForegroundMu.Unlock()
+		return true, err
+	}
+	return true, nil
+}
 func restartAgentServiceNative() error {
 	kind, bin := detectAgentInitSystem()
+	return restartAgentServiceWith(kind, bin)
+}
+func restartAgentServiceWith(kind agentServiceManagerKind, bin string) error {
 	switch kind {
 	case serviceManagerOpenRC:
 		return startDetachedServiceCommand(bin, agentServiceName, "restart")
 	case serviceManagerSystemd:
+		// Prefer in-place syscall.Exec under Type=simple systemd units so self-upgrade
+		// replaces the running agent under the same MainPID without invoking systemctl,
+		// re-evaluating Wants=network-online.target on older units, or racing cgroup SIGTERM.
+		if handled, err := tryTriggerForegroundReexec(); handled {
+			return err
+		}
 		if out, err := commandCombinedOutputWithTimeout(30*time.Second, bin, "restart", "--no-block", agentServiceName); err != nil {
+			if !errors.Is(err, context.DeadlineExceeded) && (agentShuttingDown.Load() || isProcessTerminatedBySIGTERM(err)) {
+				return nil
+			}
 			return fmt.Errorf("systemctl restart failed: %w (%s)", err, compactLogOutput(string(out)))
 		}
 		return nil
 	case serviceManagerSysV:
 		return startDetachedServiceCommand(bin, "restart")
 	default:
-		var fn func(string) error
-		var targetPath string
-		withLock(&upgradeForegroundMu, func() {
-			fn = upgradeForegroundReexec
-			targetPath = pendingForegroundDestPath
-			if fn != nil {
-				foregroundReexecTriggered = true
-			}
-		})
-		if fn != nil {
-			if targetPath == "" {
-				targetPath = resolveAgentUpgradeDestPath()
-			}
-			if err := fn(targetPath); err != nil {
-				withLock(&upgradeForegroundMu, func() { foregroundReexecTriggered = false })
-				return err
-			}
-			return nil
+		if handled, err := tryTriggerForegroundReexec(); handled {
+			return err
 		}
 		return errors.New("no supported init system found")
 	}
@@ -1042,7 +1254,9 @@ func performAgentUninstall() {
 				_, _ = runDirectCommand(ctx, p, "del", svc, "default")
 			}
 		case serviceManagerSystemd:
-			_, _ = runDirectCommand(ctx, bin, "disable", svc)
+			if _, derr := runDirectCommand(ctx, bin, "disable", "--no-reload", svc); derr != nil {
+				_, _ = runDirectCommand(ctx, bin, "disable", svc)
+			}
 		case serviceManagerSysV:
 			for _, c := range []struct {
 				bin  string

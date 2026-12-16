@@ -96,3 +96,12 @@ func signalOrphanProcessGroup(pid int, sig syscall.Signal) error {
 func execReplaceProcess(binaryPath string, argv, envv []string) error {
 	return syscall.Exec(binaryPath, argv, envv)
 }
+
+func isProcessTerminatedBySIGTERM(err error) bool {
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) || exitErr.ProcessState == nil {
+		return false
+	}
+	ws, ok := exitErr.ProcessState.Sys().(syscall.WaitStatus)
+	return ok && ws.Signaled() && ws.Signal() == syscall.SIGTERM
+}

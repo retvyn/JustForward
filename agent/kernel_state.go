@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"encoding/json"
 	"fmt"
+	"io"
 	"maps"
 	"net"
 	"os"
@@ -16,7 +17,10 @@ import (
 	"time"
 )
 
-const countingChainStateSchema, countingChainStatePrefix, countingChainStateSuffix = 1, "counting_", ".state"
+const (
+	countingChainStateSchema, countingChainStatePrefix, countingChainStateSuffix = 1, "counting_", ".state"
+	maxRuntimeActionCacheKeys                                                    = 256
+)
 
 type persistedCountingChainState struct {
 	Schema    int    `json:"schema"`
@@ -102,21 +106,85 @@ func cloneBMap[K comparable](m map[K]bool) map[K]bool {
 	return pick(m == nil, map[K]bool{}, maps.Clone(m))
 }
 func waitUntil(timeout, iv time.Duration, sig <-chan struct{}, check func() bool) bool {
-	dl, tk := time.After(timeout), time.NewTicker(iv)
+	return waitUntilWithSignal(timeout, iv, nil, sig, check)
+}
+func waitUntilWithSignal(timeout, iv time.Duration, nextSig func() <-chan struct{}, staticSig <-chan struct{}, check func() bool) bool {
+	var sig <-chan struct{}
+	if nextSig != nil {
+		sig = nextSig()
+	} else {
+		sig = staticSig
+	}
+	if check() {
+		return true
+	}
+	if timeout <= 0 || agentShuttingDown.Load() || agentSuperseded.Load() {
+		return false
+	}
+	if iv <= 0 {
+		iv = 50 * time.Millisecond
+	}
+	dl := time.NewTimer(timeout)
+	defer stopProtocolGuardRateTimer(dl)
+	tk := time.NewTicker(iv)
 	defer tk.Stop()
-	for !check() {
+	for {
+		if agentShuttingDown.Load() || agentSuperseded.Load() {
+			return false
+		}
 		select {
-		case <-sig:
+		case _, ok := <-sig:
+			if !ok && nextSig == nil {
+				sig = nil
+			}
 		case <-tk.C:
-		case <-dl:
+		case <-dl.C:
 			return check()
 		}
+		if nextSig != nil {
+			sig = nextSig()
+		}
+		if check() {
+			return true
+		}
 	}
-	return true
+}
+
+type lazyRuntimeListenSnapshot struct {
+	mu     sync.Mutex
+	loaded bool
+	snap   *runtimeListenSnapshot
+}
+
+func (l *lazyRuntimeListenSnapshot) get() *runtimeListenSnapshot {
+	if l == nil {
+		return nil
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !l.loaded {
+		fn := captureRuntimeListenSnapshotFn
+		if fn == nil {
+			fn = newRuntimeListenSnapshot
+		}
+		l.snap = fn()
+		l.loaded = true
+	}
+	return l.snap
+}
+
+func (r *localRuntimeReadiness) getListenSnapshot() *runtimeListenSnapshot {
+	if r == nil {
+		return nil
+	}
+	if r.listenSnapshot != nil {
+		return r.listenSnapshot
+	}
+	return r.listenSnapshotLazy.get()
 }
 
 func readLocalRuntimeReadiness() localRuntimeReadiness {
-	r := localRuntimeReadiness{runtimePorts: map[int]bool{}, gostRuntimePorts: map[int]bool{}, tunnelRuntimePorts: map[int]bool{}, gostRuntimePortProtocols: map[int]map[string]bool{}, tunnelRuntimePortProtocols: map[int]map[string]bool{}, gostRuntimeReady: true, tunnelRuntimeReady: true, sharedRuntimeReady: true, serviceActiveCache: map[string]bool{}, kernelSnapshot: newKernelForwardSnapshot(), listenSnapshot: newRuntimeListenSnapshot()}
+	r := localRuntimeReadiness{runtimePorts: map[int]bool{}, gostRuntimePorts: map[int]bool{}, tunnelRuntimePorts: map[int]bool{}, gostRuntimePortProtocols: map[int]map[string]bool{}, tunnelRuntimePortProtocols: map[int]map[string]bool{}, gostRuntimeReady: true, tunnelRuntimeReady: true, sharedRuntimeReady: true, serviceActiveCache: map[string]bool{}, kernelSnapshot: newKernelForwardSnapshot(), listenSnapshotLazy: &lazyRuntimeListenSnapshot{}}
 	load := func(path, svc, kind string, ports map[int]bool, protos map[int]map[string]bool, ready *bool) {
 		ls, ok := readGostRuntimeServiceListens(path)
 		hasWork := ok && len(ls) > 0
@@ -169,6 +237,7 @@ func readLocalRuntimeReadinessCached() localRuntimeReadiness {
 func invalidateLocalRuntimeReadinessCache() {
 	withLock(&localRuntimeReadinessCacheMu, func() { localRuntimeReadinessCacheInvalid = true })
 	withLock(&desiredRuntimeReadyMu, func() { desiredGostRuntimeReadyCache = map[string]desiredRuntimeReadyCacheEntry{} })
+	withLock(&gostRuntimeListensCacheMu, func() { clear(gostRuntimeListensCache) })
 	invalidateOccupiedPortsCache()
 	broadcastManagedRuntimeListenReady()
 }
@@ -178,7 +247,7 @@ func (r *localRuntimeReadiness) gostReadyForPortInScope(port int, protocol, scop
 	}
 	tun := pick(strings.TrimSpace(scope) == desiredGostTunnelRuntimeScope, r.tunnelRuntimePorts[port], !r.gostRuntimePorts[port])
 	protos := pick(tun, r.tunnelRuntimePortProtocols, r.gostRuntimePortProtocols)
-	return pick(tun, r.tunnelRuntimeReady, r.gostRuntimeReady) && pick(tun, r.tunnelRuntimePorts, r.gostRuntimePorts)[port] && len(protos[port]) > 0 && !slices.ContainsFunc(runtimeProtocols(protocol), func(p string) bool { return !protos[port][p] && !protos[port]["both"] }) && runtimeListenPortReady(r.listenSnapshot, port, protocol, gostRuntimeNeedles)
+	return pick(tun, r.tunnelRuntimeReady, r.gostRuntimeReady) && pick(tun, r.tunnelRuntimePorts, r.gostRuntimePorts)[port] && len(protos[port]) > 0 && !slices.ContainsFunc(runtimeProtocols(protocol), func(p string) bool { return !protos[port][p] && !protos[port]["both"] }) && runtimeListenPortReady(r.getListenSnapshot(), port, protocol, gostRuntimeNeedles)
 }
 func addrPort(addr string) int {
 	t := strings.TrimSpace(addr)
@@ -208,7 +277,7 @@ func managedRuleServiceListenReady(ft string, port int, proto string, r *localRu
 		doIf(n != "" && !ok, func() { v = managedServiceActive(n); r.serviceActiveCache[n] = v })
 		return n != "" && v
 	}
-	return !slices.ContainsFunc(gs, func(a []string) bool { return !slices.ContainsFunc(a, act) }) && runtimeListenPortReady(r.listenSnapshot, port, proto, managedRuleListenProcessNeedles(ft))
+	return !slices.ContainsFunc(gs, func(a []string) bool { return !slices.ContainsFunc(a, act) }) && runtimeListenPortReady(r.getListenSnapshot(), port, proto, managedRuleListenProcessNeedles(ft))
 }
 
 func newKernelForwardSnapshot() *kernelForwardSnapshot {
@@ -252,7 +321,8 @@ func (s *kernelForwardSnapshot) iptText(bin, tbl, ch string) string {
 	if strings.TrimSpace(bin) == "" {
 		return ""
 	}
-	return s.cachedCmd("ipt:"+bin+":"+tbl+":"+ch, func() (string, bool) { return resolveIptablesExecutable(bin == "ip6tables") }, appendIf([]string{"-w", "5", "-t", tbl, "-S"}, ch != "", ch)...)
+	isV6 := strings.Contains(strings.ToLower(filepath.Base(bin)), "ip6tables")
+	return s.cachedCmd("ipt:"+bin+":"+tbl+":"+ch, func() (string, bool) { return resolveIptablesExecutable(isV6) }, appendIf([]string{"-w", "5", "-t", tbl, "-S"}, ch != "", ch)...)
 }
 func anyDnatLine(text, needle string, reqInst bool, fn func(string) bool) bool {
 	return anyLine(text, func(r string) bool {
@@ -327,7 +397,14 @@ func kernelLineDport(line string) (string, int, bool) {
 }
 func kernelLineDnatTarget(line string) (string, int, bool) {
 	_, after, ok := strings.Cut(line, "--to-destination ")
-	doIf(!ok, func() { _, after, ok = strings.Cut(line, " to ") })
+	if !ok {
+		if _, dnatRest, hasDnat := strings.Cut(line, " dnat "); hasDnat {
+			_, after, ok = strings.Cut(dnatRest, " to ")
+		}
+		if !ok {
+			_, after, ok = strings.Cut(line, " to ")
+		}
+	}
 	tok, _, _ := strings.Cut(strings.TrimSpace(after), " ")
 	tok = strings.Trim(tok, "\"'`;,")
 	if h, ps, err := net.SplitHostPort(tok); ok && err == nil {
@@ -363,10 +440,16 @@ func (s *kernelForwardSnapshot) iptablesJustForwardMarkerSeenForPort(port int) b
 }
 
 func localRuntimeStateForHeartbeat() (string, *localRuntimeStatePayload) {
-	rd, rs, ks := readLocalRuntimeReadinessCached(), readLocalRuleStates(), newKernelForwardSnapshot()
+	rd, rs := readLocalRuntimeReadinessCached(), readLocalRuleStates()
+	ks := rd.kernelSnapshot
+	if ks == nil {
+		ks = newKernelForwardSnapshot()
+	}
 	seen, byPort, resByPort := make(map[string]bool, len(rs)), map[string][]string{}, map[string]*localRuleState{}
 	for _, s := range rs {
-		doIf(strings.TrimSpace(s.Port) != "", func() { byPort[s.Port] = append(byPort[s.Port], s.Protocol) })
+		if strings.TrimSpace(s.Port) != "" {
+			byPort[s.Port] = append(byPort[s.Port], s.Protocol)
+		}
 	}
 	rec := func(ft, line string, reqM bool) bool {
 		proto, port, ok := kernelLineDport(line)
@@ -383,9 +466,11 @@ func localRuntimeStateForHeartbeat() (string, *localRuntimeStatePayload) {
 		}
 		return false
 	}
-	anyDnatLine(ks.nftText("table", "-n", "-a", "list", "table", "inet", nftForwardTableName), "dnat", false, func(l string) bool { return rec("nftables", l, false) })
-	for _, b := range iptablesAgentBinaries() {
-		anyDnatLine(ks.iptText(b, "nat", "PREROUTING"), "-j DNAT", true, func(l string) bool { return rec("iptables", l, true) })
+	if !kernelTrafficUnavailable() {
+		anyDnatLine(ks.nftText("table", "-n", "-a", "list", "table", "inet", nftForwardTableName), "dnat", false, func(l string) bool { return rec("nftables", l, false) })
+		for _, b := range iptablesAgentBinaries() {
+			anyDnatLine(ks.iptText(b, "nat", "PREROUTING"), "-j DNAT", true, func(l string) bool { return rec("iptables", l, true) })
+		}
 	}
 	for _, it := range resByPort {
 		rs, byPort[it.Port] = append(rs, *it), append(byPort[it.Port], it.Protocol)
@@ -484,7 +569,9 @@ func handleRuntimeAction(cfg Config, a action, actionMessage *actionMessage, job
 		doIf(!a.ForceRuntimeSync, func() { protectGostRuntimeRollback(tx) })
 		if ok = syncGostRuntimeNative(tx, a.ForceRuntimeSync, actionMessage); ok && strings.TrimSpace(a.Op) == "apply" && len(a.ManagedConfigs) > 0 {
 			invalidateLocalRuntimeReadinessCache()
-			doIf(!waitUntil(12*time.Second, 300*time.Millisecond, nil, func() bool { return managedRuntimeSyncReady(a) }), func() { fail("managed runtime listeners not ready after sync: %s", ft) })
+			if !waitUntilWithSignal(12*time.Second, 300*time.Millisecond, managedRuntimeListenReadySignal, nil, func() bool { return managedRuntimeSyncReady(a) }) {
+				fail("managed runtime listeners not ready after sync: %s", ft)
+			}
 		}
 	} else if ok {
 		if tx != nil {
@@ -601,7 +688,7 @@ func effectiveActionListenPort(a action) int {
 }
 func waitForManagedRuntimeActionListenReady(a action, timeout time.Duration) bool {
 	first, port, ft := true, effectiveActionListenPort(a), strings.TrimSpace(a.ForwardType)
-	return waitUntil(timeout, 200*time.Millisecond, managedRuntimeListenReadySignal(), func() bool {
+	return waitUntilWithSignal(timeout, 200*time.Millisecond, managedRuntimeListenReadySignal, nil, func() bool {
 		uc := first
 		first = false
 		if ft == "realm" || ft == "socat" {
@@ -744,7 +831,29 @@ func shouldSkipRuntimeAction(a action) bool {
 	if st.Success && st.Signature == sig && !st.CheckedAt.IsZero() && now.Sub(st.CheckedAt) < runtimeActionRefreshInterval && runtimeActionReady(a) {
 		return true
 	}
-	withLock(&runtimeActionMu, func() { runtimeActionCache[key] = runtimeActionState{Signature: sig, CheckedAt: now} })
+	withLock(&runtimeActionMu, func() {
+		if _, exists := runtimeActionCache[key]; !exists && len(runtimeActionCache) >= maxRuntimeActionCacheKeys {
+			for k, v := range runtimeActionCache {
+				if v.CheckedAt.IsZero() || now.Sub(v.CheckedAt) >= runtimeActionRefreshInterval {
+					delete(runtimeActionCache, k)
+				}
+			}
+			if len(runtimeActionCache) >= maxRuntimeActionCacheKeys {
+				target := maxRuntimeActionCacheKeys - max(maxRuntimeActionCacheKeys/4, 1)
+				drop := len(runtimeActionCache) - target
+				if drop > 0 {
+					allKeys := slices.Collect(maps.Keys(runtimeActionCache))
+					slices.SortFunc(allKeys, func(x, y string) int {
+						return cmp.Compare(runtimeActionCache[x].CheckedAt.UnixNano(), runtimeActionCache[y].CheckedAt.UnixNano())
+					})
+					for _, ek := range allKeys[:min(drop, len(allKeys))] {
+						delete(runtimeActionCache, ek)
+					}
+				}
+			}
+		}
+		runtimeActionCache[key] = runtimeActionState{Signature: sig, CheckedAt: now}
+	})
 	return false
 }
 func rememberRuntimeActionResult(a action, ok bool) {
@@ -994,7 +1103,16 @@ func readGostRuntimeServiceListens(path string) ([]runtimeListenConfig, bool) {
 		}
 		gostRuntimeListensCacheMu.Unlock()
 	}
-	b, err := os.ReadFile(cleanPath)
+	f, err := os.Open(cleanPath)
+	if err != nil {
+		gostRuntimeListensCacheMu.Lock()
+		delete(gostRuntimeListensCache, cleanPath)
+		gostRuntimeListensCacheMu.Unlock()
+		return nil, false
+	}
+	fi, fiErr := f.Stat()
+	b, err := io.ReadAll(io.LimitReader(f, 32<<20))
+	_ = f.Close()
 	var cfg struct {
 		Services []struct {
 			Addr     string
@@ -1002,20 +1120,23 @@ func readGostRuntimeServiceListens(path string) ([]runtimeListenConfig, bool) {
 		}
 	}
 	if err != nil || json.Unmarshal(b, &cfg) != nil {
+		gostRuntimeListensCacheMu.Lock()
+		delete(gostRuntimeListensCache, cleanPath)
+		gostRuntimeListensCacheMu.Unlock()
 		return nil, false
 	}
 	out := make([]runtimeListenConfig, len(cfg.Services))
 	for i, s := range cfg.Services {
 		out[i] = runtimeListenConfig{Addr: s.Addr, Protocol: cmp.Or(strings.TrimSpace(s.Listener.Type), pick(strings.HasPrefix(strings.ToLower(strings.TrimSpace(s.Addr)), "udp://"), "udp", "tcp"))}
 	}
-	if statErr == nil && info != nil {
+	if fiErr == nil && fi != nil && int64(len(b)) == fi.Size() {
 		gostRuntimeListensCacheMu.Lock()
 		if len(gostRuntimeListensCache) >= 16 {
 			clear(gostRuntimeListensCache)
 		}
 		gostRuntimeListensCache[cleanPath] = gostRuntimeListensCacheEntry{
-			modTimeNano: info.ModTime().UnixNano(),
-			size:        info.Size(),
+			modTimeNano: fi.ModTime().UnixNano(),
+			size:        fi.Size(),
 			listens:     slices.Clone(out),
 		}
 		gostRuntimeListensCacheMu.Unlock()

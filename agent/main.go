@@ -94,8 +94,8 @@ var (
 	nextTrafficCollectInterval                                    = trafficCollectInterval
 	trafficCollectRunning, previousCPUReady                       bool
 	previousCPUTimes                                              cpuTimes
-	countingChainMu, runtimeActionMu, runtimeProxyLogMu           sync.Mutex
-	countingChainSignatures, runtimeProxyLogSignatures            = map[string]string{}, map[string]string{}
+	countingChainMu, runtimeActionMu                              sync.Mutex
+	countingChainSignatures                                       = map[string]string{}
 	countingChainCheckedAt, runtimeActionCache                    = map[string]time.Time{}, map[string]runtimeActionState{}
 	countingChainRepairPending, countingChainRepairCleanup        = map[string]bool{}, map[string]bool{}
 	countingChainRepairQueue                                      = make(chan runningRule, actionQueueCapacity)
@@ -142,7 +142,26 @@ func fnv64aAddUint64(h, v uint64) uint64 {
 	return h
 }
 func fnv64aAddInt(h uint64, v int) uint64 { return fnv64aAddUint64(h, uint64(v)) }
-func beginAgentShutdown()                 { agentShuttingDown.Store(true); agentSuperseded.Store(true) }
+func stopAgentPanelSyncLoops() {
+	var cancelStream context.CancelFunc
+	withLock(&panelURLStream.Mutex, func() { cancelStream = panelURLStream.cancel })
+	if cancelStream != nil {
+		cancelStream()
+	}
+	clearSelfUpgradeRetryTimer()
+	signalChan(heartbeatWakeCh)
+	signalChan(agentMetricsWakeCh)
+	signalChan(agentDNSWatchWakeCh)
+	signalChan(actionStatusReporterWake)
+	signalChan(agentPresenceWakeCh)
+	signalChan(desiredActionFlushCh)
+}
+func beginAgentShutdown() {
+	agentShuttingDown.Store(true)
+	agentSuperseded.Store(true)
+	stopAgentPanelSyncLoops()
+	broadcastManagedRuntimeListenReady()
+}
 func managedRuntimeListenReadySignal() (ch <-chan struct{}) {
 	withLock(&managedRuntimeListenReadyMu, func() { ch = managedRuntimeListenReadyCh })
 	return ch
@@ -388,6 +407,7 @@ type localRuntimeReadiness struct {
 	serviceActiveCache                                       map[string]bool
 	kernelSnapshot                                           *kernelForwardSnapshot
 	listenSnapshot                                           *runtimeListenSnapshot
+	listenSnapshotLazy                                       *lazyRuntimeListenSnapshot
 }
 type selfTestResp struct {
 	SelfTests []selfTest `json:"selfTests"`
@@ -647,7 +667,13 @@ func applyHeartbeatState(resp heartbeatResp) (snap heartbeatStateSnapshot) {
 		syncHeartbeatSlice(&heartbeatStateCache.GuardRules, resp.GuardRules, "guardRules", resp.StateSignatures)
 		syncHeartbeatSlice(&heartbeatStateCache.DNSWatch, resp.DNSWatch, "dnsWatch", resp.StateSignatures)
 		for k, v := range resp.StateSignatures {
-			doIf(strings.TrimSpace(v) != "", func() { heartbeatStateSignatures[k] = v })
+			if strings.TrimSpace(v) == "" {
+				continue
+			}
+			if _, exists := heartbeatStateSignatures[k]; !exists && len(heartbeatStateSignatures) >= 64 {
+				continue
+			}
+			heartbeatStateSignatures[k] = v
 		}
 		snap = heartbeatStateSnapshotCopyLocked()
 	})
@@ -723,10 +749,30 @@ func stableIntervalJitterBelow(base time.Duration, key string, pct int) time.Dur
 func agentPeriodicInterval(base time.Duration, scope string) time.Duration {
 	return stableIntervalJitter(base, agentBootID+":"+scope, agentPeriodicJitterPercent)
 }
+func killProcessGroupOrProcess(p *os.Process) error {
+	if p == nil {
+		return nil
+	}
+	if err := signalSupervisedProcessGroup(p.Pid, syscall.SIGKILL); err != nil {
+		return p.Kill()
+	}
+	return nil
+}
+func configureKillableCommand(cmd *exec.Cmd) {
+	if cmd == nil {
+		return
+	}
+	configureSupervisedProcessCommand(cmd)
+	cmd.Cancel = func() error {
+		return killProcessGroupOrProcess(cmd.Process)
+	}
+	cmd.WaitDelay = 2 * time.Second
+}
 func runCommandWithTimeout(combined bool, timeout time.Duration, name string, args ...string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), mapBool(timeout > 0, timeout, 5*time.Second))
 	defer cancel()
 	cmd := exec.CommandContext(ctx, name, args...)
+	configureKillableCommand(cmd)
 	out, err := mapBool(combined, cmd.CombinedOutput, cmd.Output)()
 	if ctx.Err() == context.DeadlineExceeded {
 		return out, fmt.Errorf("%s timed out after %s: %w", name, timeout, ctx.Err())
@@ -747,20 +793,25 @@ func compactShellFailureOutput(out []byte, err error, timedOut bool) string {
 	}
 	return d
 }
-func startOptionalAgentPprofServer() {
+func startOptionalAgentPprofServer() func() {
 	addr := strings.TrimSpace(os.Getenv("JUSTFORWARD_AGENT_PPROF_ADDR"))
 	if addr == "" {
-		return
+		return nil
 	}
 	host, _, err := net.SplitHostPort(addr)
 	if err != nil {
 		logf("pprof disabled: invalid JUSTFORWARD_AGENT_PPROF_ADDR=%q: %v", addr, err)
-		return
+		return nil
 	}
 	allowRemote := strings.TrimSpace(os.Getenv("JUSTFORWARD_AGENT_PPROF_ALLOW_REMOTE")) == "1"
 	if !allowRemote && host != "127.0.0.1" && host != "::1" && !strings.EqualFold(host, "localhost") {
 		logf("pprof disabled: refusing non-loopback address %q (set JUSTFORWARD_AGENT_PPROF_ALLOW_REMOTE=1 to override)", addr)
-		return
+		return nil
+	}
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		logf("pprof server listen failed on %s: %v", addr, err)
+		return nil
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/debug/pprof/", pprof.Index)
@@ -768,13 +819,68 @@ func startOptionalAgentPprofServer() {
 	mux.HandleFunc("/debug/pprof/profile", pprof.Profile)
 	mux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
 	mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
+	srv := &http.Server{Addr: ln.Addr().String(), Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	logf("pprof diagnostic server listening on %s", ln.Addr().String())
 	go func() {
-		srv := &http.Server{Addr: addr, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
-		logf("pprof diagnostic server listening on %s", addr)
-		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			logf("pprof server exited: %v", err)
 		}
 	}()
+	var closeOnce sync.Once
+	return func() {
+		closeOnce.Do(func() {
+			_ = srv.Close()
+		})
+	}
+}
+func newForegroundReexecCoordinator(triggerShutdown func()) (func(string) error, func(), func() string) {
+	var mu sync.Mutex
+	var pendingReexec string
+	var shutdownRequested bool
+	handler := func(bin string) error {
+		bin = strings.TrimSpace(bin)
+		if bin == "" {
+			return errors.New("empty foreground re-exec binary path")
+		}
+		mu.Lock()
+		if shutdownRequested || pendingReexec != "" || agentShuttingDown.Load() {
+			mu.Unlock()
+			return errors.New("agent is shutting down")
+		}
+		pendingReexec = bin
+		shutdownRequested = true
+		mu.Unlock()
+		if triggerShutdown != nil {
+			triggerShutdown()
+		}
+		return nil
+	}
+	markExternalShutdown := func() {
+		mu.Lock()
+		shutdownRequested = true
+		mu.Unlock()
+		if triggerShutdown != nil {
+			triggerShutdown()
+		}
+	}
+	getPending := func() string {
+		mu.Lock()
+		p := pendingReexec
+		mu.Unlock()
+		return p
+	}
+	return handler, markExternalShutdown, getPending
+}
+func executeForegroundReexec(reexecPath string, args, env []string, execFn func(string, []string, []string) error) error {
+	_ = closeActiveAgentInstanceLock()
+	if execFn == nil {
+		execFn = execReplaceProcess
+	}
+	if err := execFn(reexecPath, args, env); err != nil {
+		rollbackPendingForegroundUpgrade()
+		return err
+	}
+	return nil
 }
 
 func waitSignalOrTimeoutBool(ch <-chan struct{}, timeout time.Duration) bool {
@@ -825,9 +931,7 @@ func main() {
 	setActiveAgentInstanceLock(lk)
 	defer closeActiveAgentInstanceLock()
 	if reexecPath := runAgentLoop(cfg); reexecPath != "" {
-		_ = closeActiveAgentInstanceLock()
-		if err := execReplaceProcess(reexecPath, os.Args, os.Environ()); err != nil {
-			rollbackPendingForegroundUpgrade()
+		if err := executeForegroundReexec(reexecPath, os.Args, os.Environ(), execReplaceProcess); err != nil {
 			fatal("re-exec upgraded agent %s: %v", reexecPath, err)
 		}
 	}
@@ -836,29 +940,28 @@ func runAgentLoop(cfg Config) string {
 	stateLock, err := acquireAgentStateLock(trafficStateDir)
 	doIf(err != nil, func() { fatal("acquire Agent state lock: %v", err) })
 	defer stateLock.Close()
-	sigCh, shutdownCh, pendingReexec := make(chan os.Signal, 2), make(chan struct{}), ""
+	sigCh, shutdownCh := make(chan os.Signal, 2), make(chan struct{})
 	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
 	defer signal.Stop(sigCh)
 	var shutdownOnce sync.Once
-	var reexecMu sync.Mutex
 	triggerShutdown := func() { beginAgentShutdown(); shutdownOnce.Do(func() { close(shutdownCh) }) }
-	setForegroundReexecHandler(func(bin string) error {
-		withLock(&reexecMu, func() { pendingReexec = bin })
-		triggerShutdown()
-		return nil
-	})
+	reexecHandler, triggerSignalShutdown, getReexec := newForegroundReexecCoordinator(triggerShutdown)
+	setForegroundReexecHandler(reexecHandler)
 	defer setForegroundReexecHandler(nil)
-	getReexec := func() (p string) { withLock(&reexecMu, func() { p = pendingReexec }); return p }
 	go func() {
 		select {
 		case <-sigCh:
-			triggerShutdown()
+			triggerSignalShutdown()
 		case <-shutdownCh:
 		}
 	}()
 	restoreDone := make(chan struct{})
+	var stopPprof func()
 	defer func() {
 		beginAgentShutdown()
+		if stopPprof != nil {
+			stopPprof()
+		}
 		agentDesiredStatePushes.stopAndWait(5 * time.Second)
 		waitSignalOrTimeout(restoreDone, 5*time.Second)
 		stopActionWorkersAndWait(5 * time.Second)
@@ -869,10 +972,11 @@ func runAgentLoop(cfg Config) string {
 		stopAllFailoverProxies()
 		shutdownIperf3Server("Agent 进程关闭")
 		stopAllLinkSpeedSessions()
+		closeAllPooledUnixClients()
 	}()
 	restoreCountingChainStates(agentBootID)
 	startAgentLogMaintenance()
-	startOptionalAgentPprofServer()
+	stopPprof = startOptionalAgentPprofServer()
 	enableRustDataplaneIfAvailable()
 	if err := register(cfg); err != nil {
 		logAgentCommError("register", err)
@@ -937,7 +1041,7 @@ func runAgentLoop(cfg Config) string {
 		wt := time.NewTimer(time.Duration(max(iv, 2)) * time.Second)
 		select {
 		case <-shutdownCh:
-			wt.Stop()
+			stopProtocolGuardRateTimer(wt)
 			return getReexec()
 		case <-heartbeatWakeCh:
 			stopProtocolGuardRateTimer(wt)

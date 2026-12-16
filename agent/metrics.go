@@ -40,6 +40,7 @@ const (
 	tcpingRuleBatchSize, tcpingMaxConcurrency, tcpingTCPProbeCount, tcpingPingProbeCount = 24, 16, 3, 5
 	tcpingProbeTimeout, networkTargetDNSTTL, networkTargetDNSFailureTTL                  = 2 * time.Second, 30 * time.Second, 5 * time.Second
 	networkTargetDNSCacheMaxEntries, tcpingCounterCapacity, tcpingCounterMax             = 1024, 32768, 1_000_000_000
+	maxTrafficPrevCacheEntries, maxForwardGroupHealthStates                              = 8192, 4096
 	activeTrafficReportEvery, steadyTrafficReportEvery, idleHostTrafficReportEvery       = 10 * time.Second, 30 * time.Second, 5 * time.Minute
 	pendingTrafficReportFile, trafficReportIdentityFile                                  = "traffic_report.pending", "traffic_report.identity"
 	trafficConnectionSourceConntrack, trafficConnectionSourceProcessNFT                  = "conntrack-snapshot-v1", "process-nft-v1"
@@ -109,6 +110,12 @@ type trafficPrevState struct {
 	in, out, conns                    uint64
 	connSource, byteSource, byteEpoch string
 }
+type trafficRuleStat struct {
+	RuleID      int    `json:"ruleId"`
+	BytesIn     uint64 `json:"bytesIn"`
+	BytesOut    uint64 `json:"bytesOut"`
+	Connections uint64 `json:"connections"`
+}
 type persistedTrafficBaseline struct {
 	Port       string `json:"port"`
 	RuleID     int    `json:"ruleId"`
@@ -138,7 +145,10 @@ func runCmdWithInput(timeout time.Duration, bin, input string, args ...string) (
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, bin, args...)
-	doIf(input != "", func() { cmd.Stdin = strings.NewReader(input) })
+	configureKillableCommand(cmd)
+	if input != "" {
+		cmd.Stdin = strings.NewReader(input)
+	}
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return out, errors.New(compactShellFailureOutput(out, err, ctx.Err() != nil))
@@ -159,6 +169,7 @@ func withConntrackReader(fn func(io.Reader) error) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, bin, "-L", "-o", "extended")
+	configureKillableCommand(cmd)
 	pipe, err := cmd.StdoutPipe()
 	if err != nil {
 		return errors.New("conntrack start failed")
@@ -168,8 +179,17 @@ func withConntrackReader(fn func(io.Reader) error) error {
 		return errors.New("conntrack start failed")
 	}
 	scanErr := fn(pipe)
-	doIf(scanErr != nil && cmd.Process != nil, func() { _ = cmd.Process.Kill() })
-	return mapBool(scanErr != nil, scanErr, cmd.Wait())
+	if scanErr != nil {
+		if cmd.Process != nil {
+			_ = killProcessGroupOrProcess(cmd.Process)
+		}
+		_ = pipe.Close()
+	}
+	waitErr := cmd.Wait()
+	if scanErr != nil {
+		return scanErr
+	}
+	return waitErr
 }
 
 // Traffic state durability & exclusive lock.
@@ -407,7 +427,7 @@ var (
 )
 
 func gostNativeTrafficSnapshot(states []localRuleState) map[string]nativeTrafficSample {
-	if !slices.ContainsFunc(states, func(s localRuleState) bool { return strings.ToLower(strings.TrimSpace(s.ForwardType)) == "gost" }) {
+	if !slices.ContainsFunc(states, func(s localRuleState) bool { return strings.EqualFold(strings.TrimSpace(s.ForwardType), "gost") }) {
 		return nil
 	}
 	sock := gostAPIDir + "/" + runtimeServiceName + ".sock"
@@ -451,17 +471,32 @@ func gostNativeTrafficSnapshot(states []localRuleState) map[string]nativeTraffic
 	return nil
 }
 func guardNativeTrafficSnapshot(states []localRuleState) map[string]nativeTrafficSample {
+	guardCount := 0
+	for _, s := range states {
+		if strings.EqualFold(strings.TrimSpace(s.ForwardType), "guard") {
+			guardCount++
+		}
+	}
+	if guardCount == 0 {
+		return nil
+	}
 	out := rustDataplane.trafficSnapshot(states)
-	doIf(out == nil, func() { out = map[string]nativeTrafficSample{} })
-	withLock(&protocolGuardMu, func() {
-		for _, st := range states {
-			if strings.ToLower(strings.TrimSpace(st.ForwardType)) == "guard" {
-				if srv := protocolGuards[guardID(guardRule{RuleID: st.RuleID, ListenPort: parseStatePort(st.Port)})]; srv != nil && !isChannelClosed(srv.done) && srv.trafficEpoch != "" && normalizeRuntimeProtocol(srv.rule.Protocol) == normalizeRuntimeProtocol(st.Protocol) {
-					out[st.Port] = nativeTrafficSample{trafficCounters{srv.trafficIn.Load(), srv.trafficOut.Load(), srv.trafficConns.Load()}, srv.trafficEpoch, trafficSourceGuardNative}
-				}
+	if out == nil {
+		out = make(map[string]nativeTrafficSample, guardCount)
+	}
+	var keyBuf [32]byte
+	protocolGuardMu.Lock()
+	for _, st := range states {
+		if strings.EqualFold(strings.TrimSpace(st.ForwardType), "guard") {
+			key := strconv.AppendInt(keyBuf[:0], int64(st.RuleID), 10)
+			key = append(key, ':')
+			key = strconv.AppendInt(key, int64(parseStatePort(st.Port)), 10)
+			if srv := protocolGuards[string(key)]; srv != nil && !isChannelClosed(srv.done) && srv.trafficEpoch != "" && normalizeRuntimeProtocol(srv.rule.Protocol) == normalizeRuntimeProtocol(st.Protocol) {
+				out[st.Port] = nativeTrafficSample{trafficCounters{srv.trafficIn.Load(), srv.trafficOut.Load(), srv.trafficConns.Load()}, srv.trafficEpoch, trafficSourceGuardNative}
 			}
 		}
-	})
+	}
+	protocolGuardMu.Unlock()
 	return out
 }
 
@@ -522,7 +557,7 @@ func clearTrafficBaselinesForIdentityChange() error {
 	}
 	if files, err := os.ReadDir(trafficStateDir); err == nil {
 		for _, f := range files {
-			if n := f.Name(); strings.HasPrefix(n, "traffic_") && strings.HasSuffix(n, ".prev") {
+			if n := f.Name(); (strings.HasPrefix(n, "traffic_") && strings.HasSuffix(n, ".prev")) || strings.HasPrefix(n, ".traffic-state-") {
 				if err := removeTrafficStateFile(trafficStateDir+"/"+n, trafficStateDir); err != nil {
 					return err
 				}
@@ -571,14 +606,22 @@ func loadPendingTrafficReport(expectedID string) (r pendingTrafficReport, ok boo
 	if err = ensureTrafficStateDirectoryDurable(trafficStateDir); err != nil {
 		return
 	}
-	raw, rerr := os.ReadFile(pendingTrafficReportPath())
+	path := pendingTrafficReportPath()
+	raw, rerr := os.ReadFile(path)
 	if rerr != nil {
-		return r, false, mapBool(os.IsNotExist(rerr), error(nil), rerr)
+		if os.IsNotExist(rerr) {
+			return r, false, nil
+		}
+		return r, false, rerr
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
-	if err = runErr(func() error { return dec.Decode(&r) }, func() error { return validatePendingTrafficReport(r) }); err != nil {
-		return pendingTrafficReport{}, false, err
+	if derr := runErr(func() error { return dec.Decode(&r) }, func() error { return validatePendingTrafficReport(r) }); derr != nil {
+		logRateLimited("traffic-pending-corrupt", agentReportLogInterval, "discarding corrupt pending traffic report %s: %v", path, derr)
+		if rmErr := removeTrafficStateFile(path, trafficStateDir); rmErr != nil {
+			return pendingTrafficReport{}, false, rmErr
+		}
+		return pendingTrafficReport{}, false, nil
 	}
 	if expectedID != "" && r.Identity != expectedID {
 		return pendingTrafficReport{}, false, clearTrafficBaselinesForIdentityChange()
@@ -600,7 +643,8 @@ func completePendingTrafficReport(r pendingTrafficReport) error {
 		}
 		curRID, err := strconv.Atoi(strings.TrimSpace(string(raw)))
 		if err != nil || curRID <= 0 {
-			return fmt.Errorf("invalid current rule id for port %s", b.Port)
+			logRateLimited("traffic-port-rule-corrupt:"+b.Port, agentReportLogInterval, "skipping baseline update for corrupt port_%s.rule during pending traffic commit", b.Port)
+			continue
 		}
 		if curRID == b.RuleID {
 			written, err := writePrevStateOpt(b.Port, trafficPrevState{b.RuleID, b.In, b.Out, b.Conns, normalizeTrafficConnectionSource(b.ConnSource), b.ByteSource, b.ByteEpoch}, false)
@@ -644,7 +688,12 @@ func readPrevState(port string) trafficPrevState {
 			st = trafficPrevState{in: u(0), out: u(1), connSource: trafficConnectionSourceConntrack}
 		}
 	}
-	withLock(&trafficPrevMu, func() { trafficPrevCache[port] = st })
+	withLock(&trafficPrevMu, func() {
+		if _, exists := trafficPrevCache[port]; !exists && len(trafficPrevCache) >= maxTrafficPrevCacheEntries {
+			clear(trafficPrevCache)
+		}
+		trafficPrevCache[port] = st
+	})
 	return st
 }
 func writePrevState(port string, next trafficPrevState) error {
@@ -662,7 +711,12 @@ func writePrevStateOpt(port string, next trafficPrevState, syncDir bool) (bool, 
 		if err := writeTrafficStateFileOpt(trafficStateDir+"/traffic_"+port+".prev", data, 0644, syncDir); err != nil {
 			return false, err
 		}
-		withLock(&trafficPrevMu, func() { trafficPrevCache[port] = next })
+		withLock(&trafficPrevMu, func() {
+			if _, exists := trafficPrevCache[port]; !exists && len(trafficPrevCache) >= maxTrafficPrevCacheEntries {
+				clear(trafficPrevCache)
+			}
+			trafficPrevCache[port] = next
+		})
 		wrote = true
 	}
 	doIf(isPersistentProcessConnectionSource(next.connSource), func() { clearFreshProcessConnectionCounter(port, next.ruleID) })
@@ -725,6 +779,9 @@ func trafficCollectBackoffInterval(base, elapsed time.Duration) time.Duration {
 	return min(max(next, trafficCollectInterval), trafficCollectMaxInterval)
 }
 func scheduleTrafficCollection(cfg Config) bool {
+	if agentShuttingDown.Load() || agentSuperseded.Load() {
+		return false
+	}
 	now, started := time.Now(), false
 	withLock(&trafficCollectMu, func() {
 		if !trafficCollectRunning && (lastTrafficCollectAt.IsZero() || now.Sub(lastTrafficCollectAt) >= nextTrafficCollectInterval) && atomic.LoadInt64(&actionPendingCount) == 0 {
@@ -767,105 +824,148 @@ func postAndCompleteTrafficReport(cfg Config, panelURL string, pending pendingTr
 
 func collectTraffic(cfg Config) time.Duration {
 	started, discovered := time.Now(), readLocalRuleStates()
-	states := slices.DeleteFunc(slices.Clone(discovered), func(s localRuleState) bool { return !shouldCollectRuleTraffic(s) })
+	analyticsOn := sourceAnalyticsEnabled.Load()
+	var states []localRuleState
+	if analyticsOn {
+		states = slices.DeleteFunc(slices.Clone(discovered), func(s localRuleState) bool { return !shouldCollectRuleTraffic(s) })
+	} else {
+		states = slices.DeleteFunc(discovered, func(s localRuleState) bool { return !shouldCollectRuleTraffic(s) })
+	}
 	baseIv, panelURL := trafficCollectionIntervalForRuleCount(len(states)), currentPanelURL(cfg)
 	identity := trafficReportIdentityForPanel(cfg, panelURL)
 	if err := ensureTrafficReportIdentity(identity); err != nil {
 		return trafficCollectBackoffInterval(baseIv, time.Since(started))
 	}
 	if pending, has, err := loadPendingTrafficReport(identity); err != nil || has {
-		doIf(has, func() { postAndCompleteTrafficReport(cfg, panelURL, pending) })
+		if has {
+			postAndCompleteTrafficReport(cfg, panelURL, pending)
+		}
 		return trafficCollectBackoffInterval(baseIv, time.Since(started))
 	}
-	quietWait := mapBool(len(states) > 0, waitForFlagQuiet(tcpingProbeRunning.Load, 1500*time.Millisecond, 20*time.Millisecond), time.Duration(0))
+	var quietWait time.Duration
+	if len(states) > 0 {
+		quietWait = waitForFlagQuiet(tcpingProbeRunning.Load, 1500*time.Millisecond, 20*time.Millisecond)
+	}
 	trafficLocalSnapshotRunning.Store(true)
 	defer trafficLocalSnapshotRunning.Store(false)
-	stats, baselines := []map[string]any{}, make([]persistedTrafficBaseline, 0, len(states))
+	stats, baselines := make([]trafficRuleStat, 0, len(states)), make([]persistedTrafficBaseline, 0, len(states))
 	if len(states) > 0 {
 		nativeSamples := gostNativeTrafficSnapshot(states)
-		if nativeSamples == nil {
-			nativeSamples = map[string]nativeTrafficSample{}
+		guardSamples := guardNativeTrafficSnapshot(states)
+		if len(nativeSamples) == 0 {
+			nativeSamples = guardSamples
+		} else if len(guardSamples) > 0 {
+			for port, sample := range guardSamples {
+				if _, covered := nativeSamples[port]; !covered {
+					nativeSamples[port] = sample
+				}
+			}
 		}
-		kernelUnavail, need := kernelTrafficUnavailable(), [4]bool{}
+		var need [4]bool
+		needKernel := false
 		for _, s := range states {
 			if _, covered := nativeSamples[s.Port]; !covered {
 				need[trafficCounterFamilyForForwardType(s.ForwardType)] = true
+				needKernel = true
 			}
 		}
-		iptCnt, nftCnt, nftProcCnt := map[string]trafficCounters{}, map[int]trafficCounters{}, map[string]trafficCounters{}
-		diag := trafficDiagnosticsSnapshot{map[string]bool{}, map[string]bool{}, map[string]bool{}, map[int]bool{}}
-		if !kernelUnavail {
-			if need[trafficCounterFamilyNativeNFT] {
-				nftCnt, diag.nftMarkers = nftablesCounterSnapshotWithDiagnostics()
+		var (
+			kernelUnavail bool
+			iptCnt        map[string]trafficCounters
+			nftCnt        map[int]trafficCounters
+			nftProcCnt    map[string]trafficCounters
+			diag          trafficDiagnosticsSnapshot
+			connTotals    map[uint16]uint64
+			missing       map[string]bool
+		)
+		if needKernel {
+			kernelUnavail = kernelTrafficUnavailable()
+			if !kernelUnavail {
+				if need[trafficCounterFamilyNativeNFT] {
+					nftCnt, diag.nftMarkers = nftablesCounterSnapshotWithDiagnostics()
+				}
+				if need[trafficCounterFamilyProcess] {
+					nftProcCnt, diag.nftProcessMarkers = nftProcessCounterSnapshotWithDiagnostics()
+				}
+				needIpt := need[trafficCounterFamilyIptables]
+				if !needIpt && need[trafficCounterFamilyProcess] {
+					for _, s := range states {
+						if _, covered := nativeSamples[s.Port]; !covered && trafficCounterFamilyForForwardType(s.ForwardType) == trafficCounterFamilyProcess && !hasCompleteProcessLayout(s, diag.nftProcessMarkers, "in", "out") {
+							needIpt = true
+							break
+						}
+					}
+				}
+				if needIpt {
+					var id trafficDiagnosticsSnapshot
+					iptCnt, id = iptablesCounterSnapshotWithDiagnostics()
+					diag.iptablesMarkers, diag.ip6tablesMarkers = id.iptablesMarkers, id.ip6tablesMarkers
+				}
 			}
-			if need[trafficCounterFamilyProcess] {
-				nftProcCnt, diag.nftProcessMarkers = nftProcessCounterSnapshotWithDiagnostics()
-			}
-			needIpt := need[trafficCounterFamilyIptables]
-			if !needIpt && need[trafficCounterFamilyProcess] {
-				for _, s := range states {
-					if _, covered := nativeSamples[s.Port]; !covered && trafficCounterFamilyForForwardType(s.ForwardType) == trafficCounterFamilyProcess && !hasCompleteProcessLayout(s, diag.nftProcessMarkers, "in", "out") {
-						needIpt = true
-						break
+			var kernelStates, ctStates []localRuleState
+			for _, s := range states {
+				if _, ok := nativeSamples[s.Port]; !ok {
+					kernelStates = append(kernelStates, s)
+					if !kernelUnavail && processConnectionCounterSource(s, diag) == "" {
+						ctStates = append(ctStates, s)
 					}
 				}
 			}
-			if needIpt {
-				var id trafficDiagnosticsSnapshot
-				iptCnt, id = iptablesCounterSnapshotWithDiagnostics()
-				diag.iptablesMarkers, diag.ip6tablesMarkers = id.iptablesMarkers, id.ip6tablesMarkers
+			if !kernelUnavail && len(ctStates) > 0 {
+				connTotals = conntrackConnectionsSnapshot(ctStates)
 			}
+			missing = repairMissingCountingLayouts(kernelStates, diag)
 		}
-		var fbStates, kernelStates, ctStates []localRuleState
-		for _, s := range states {
-			if _, covered := nativeSamples[s.Port]; !covered && (kernelUnavail || !countingLayoutPresentForTrafficState(s, diag)) {
-				fbStates = append(fbStates, s)
-			}
-		}
-		if len(fbStates) > 0 {
-			maps.Copy(nativeSamples, guardNativeTrafficSnapshot(fbStates))
-		}
-		for _, s := range states {
-			if _, ok := nativeSamples[s.Port]; !ok {
-				kernelStates = append(kernelStates, s)
-				if !kernelUnavail && processConnectionCounterSource(s, diag) == "" {
-					ctStates = append(ctStates, s)
-				}
-			}
-		}
-		connTotals := map[uint16]uint64{}
-		if !kernelUnavail && len(ctStates) > 0 {
-			connTotals = conntrackConnectionsSnapshot(ctStates)
-		}
-		missing := repairMissingCountingLayouts(kernelStates, diag)
 		for _, s := range states {
 			ns, native := nativeSamples[s.Port]
 			if missing[s.Port] || (kernelUnavail && !native) {
 				continue
 			}
-			f := trafficCounterFamilyForForwardType(s.ForwardType)
-			counters := mapBool(f == trafficCounterFamilyIptables, iptCnt[s.Port], mapBool(f == trafficCounterFamilyNativeNFT, nftCnt[s.RuleID],
-				mapBool(f == trafficCounterFamilyProcess, mapBool(hasCompleteProcessLayout(s, diag.nftProcessMarkers, "in", "out"), nftProcCnt[s.Port], iptCnt[s.Port]), trafficCounters{})))
-			byteSrc, byteEpoch := kernelTrafficByteSource(s, diag), ""
-			doIf(native, func() { counters, byteSrc, byteEpoch = ns.counters, ns.source, ns.epoch })
+			var (
+				counters           trafficCounters
+				byteSrc, byteEpoch string
+			)
+			if native {
+				counters, byteSrc, byteEpoch = ns.counters, ns.source, ns.epoch
+			} else {
+				f := trafficCounterFamilyForForwardType(s.ForwardType)
+				if f == trafficCounterFamilyIptables {
+					counters = iptCnt[s.Port]
+				} else if f == trafficCounterFamilyNativeNFT {
+					counters = nftCnt[s.RuleID]
+				} else if f == trafficCounterFamilyProcess {
+					if hasCompleteProcessLayout(s, diag.nftProcessMarkers, "in", "out") {
+						counters = nftProcCnt[s.Port]
+					} else {
+						counters = iptCnt[s.Port]
+					}
+				}
+				byteSrc = kernelTrafficByteSource(s, diag)
+			}
 			prev := readPrevState(s.Port)
 			prevConns, initial := prev.conns, prev.ruleID <= 0 || prev.ruleID != s.RuleID
 			din, dout, newBase := trafficByteDeltas(prev, s.RuleID, counters, byteSrc, byteEpoch)
-			connTotal, connSrc := counters.Connections, processConnectionCounterSource(s, diag)
-			doIf(connSrc == "", func() {
-				connTotal, connSrc = connTotals[uint16(parseStatePort(s.Port))], trafficConnectionSourceConntrack
-			})
+			var connTotal uint64
+			var connSrc string
 			if native {
 				connTotal, connSrc = counters.Connections, ns.source
-				doIf(newBase || prev.connSource != connSrc || connTotal < prevConns, func() { prevConns = connTotal })
+				if newBase || prev.connSource != connSrc || connTotal < prevConns {
+					prevConns = connTotal
+				}
 			} else {
+				connTotal, connSrc = counters.Connections, processConnectionCounterSource(s, diag)
+				if connSrc == "" {
+					connTotal, connSrc = connTotals[uint16(parseStatePort(s.Port))], trafficConnectionSourceConntrack
+				}
 				connTotal, connSrc, prevConns = prepareConnectionCounterBaseline(s, prev, connTotal, connSrc)
 			}
 			dconns := delta(connTotal, prevConns)
-			doIf(initial && !(isPersistentProcessConnectionSource(connSrc) && freshProcessConnectionCounter(s.Port, s.RuleID)), func() { dconns = 0 })
+			if initial && !(isPersistentProcessConnectionSource(connSrc) && freshProcessConnectionCounter(s.Port, s.RuleID)) {
+				dconns = 0
+			}
 			next := trafficPrevState{s.RuleID, counters.In, counters.Out, connTotal, connSrc, byteSrc, byteEpoch}
 			if din > 0 || dout > 0 || dconns > 0 {
-				stats = append(stats, map[string]any{"ruleId": s.RuleID, "bytesIn": din, "bytesOut": dout, "connections": dconns})
+				stats = append(stats, trafficRuleStat{RuleID: s.RuleID, BytesIn: din, BytesOut: dout, Connections: dconns})
 				baselines = append(baselines, persistedTrafficBaseline{s.Port, next.ruleID, next.in, next.out, next.conns, next.connSource, next.byteSource, next.byteEpoch})
 			} else {
 				_ = writePrevState(s.Port, next)
@@ -875,29 +975,34 @@ func collectTraffic(cfg Config) time.Duration {
 	now := time.Now()
 	repRule := len(stats) > 0 && (lastRuleTrafficReportAt.IsZero() || now.Sub(lastRuleTrafficReportAt) >= agentPeriodicInterval(configuredActiveTrafficReportInterval(), "traffic"))
 	var hostTraffic map[string]any
-	doIf(repRule || lastHostTrafficReportAt.IsZero() || now.Sub(lastHostTrafficReportAt) >= hostTrafficReportInterval(), func() {
-		hostTraffic = map[string]any{"bytesIn": netBytes(0), "bytesOut": netBytes(1)}
-	})
+	if repRule || lastHostTrafficReportAt.IsZero() || now.Sub(lastHostTrafficReportAt) >= hostTrafficReportInterval() {
+		rx, tx := netInOutBytes()
+		hostTraffic = map[string]any{"bytesIn": rx, "bytesOut": tx}
+	}
 	if repRule || hostTraffic != nil {
 		payload := map[string]any{"stats": stats}
 		if compactAgentReports.Load() {
-			cs := make([][]any, len(stats))
+			cs := make([][4]uint64, len(stats))
 			for i, st := range stats {
-				cs[i] = []any{st["ruleId"], st["bytesIn"], st["bytesOut"], st["connections"]}
+				cs[i] = [4]uint64{uint64(st.RuleID), st.BytesIn, st.BytesOut, st.Connections}
 			}
 			payload = map[string]any{"s": cs}
-			doIf(hostTraffic != nil, func() { payload["h"] = []any{hostTraffic["bytesIn"], hostTraffic["bytesOut"]} })
-		} else {
-			doIf(hostTraffic != nil, func() { payload["hostTraffic"] = hostTraffic })
+			if hostTraffic != nil {
+				payload["h"] = []any{hostTraffic["bytesIn"], hostTraffic["bytesOut"]}
+			}
+		} else if hostTraffic != nil {
+			payload["hostTraffic"] = hostTraffic
 		}
 		srcRows, srcStatus := collectSourceAnalytics(discovered)
 		trafficLocalSnapshotRunning.Store(false)
-		doIf(sourceAnalyticsEnabled.Load(), func() {
+		if sourceAnalyticsEnabled.Load() {
 			payload["sourceSamples"], payload["sourceStatus"], payload["sourceSampledAt"] = srcRows, srcStatus, time.Now().Unix()
-		})
+		}
 		payload["reportId"], payload["reportProducerId"] = newTrafficReportID(), trafficReportProducerID(identity)
 		pending := pendingTrafficReport{payload, baselines, identity, len(stats) > 0, hostTraffic != nil, len(stats)}
-		doIf(savePendingTrafficReport(pending) == nil, func() { postAndCompleteTrafficReport(cfg, panelURL, pending) })
+		if savePendingTrafficReport(pending) == nil {
+			postAndCompleteTrafficReport(cfg, panelURL, pending)
+		}
 	}
 	return trafficCollectBackoffInterval(baseIv, max(time.Since(started)-quietWait, 0))
 }
@@ -1072,31 +1177,52 @@ func conntrackConnectionsSnapshot(states []localRuleState) map[uint16]uint64 {
 		withLock(&conntrackFlowMu, func() { clear(conntrackFlowsByPort); clear(conntrackTotalsByPort) })
 		return totals
 	}
-	raw, err := os.ReadFile("/proc/net/nf_conntrack")
-	if err != nil {
-		raw, err = os.ReadFile("/proc/net/ip_conntrack")
-	}
 	baselines := make(map[uint16]uint64, len(protoMask))
 	for p := range protoMask {
 		baselines[p] = readPrevState(strconv.Itoa(int(p))).conns
 	}
-	if err != nil {
+	var ctFile *os.File
+	var err error
+	for _, p := range []string{"/proc/net/nf_conntrack", "/proc/net/ip_conntrack"} {
+		if f, oerr := os.Open(p); oerr == nil {
+			ctFile = f
+			err = nil
+			break
+		} else {
+			err = oerr
+		}
+	}
+	if ctFile == nil || err != nil {
 		withLock(&conntrackFlowMu, func() {
 			for p := range protoMask {
 				t, ok := conntrackTotalsByPort[p]
-				doIf(!ok, func() { t = baselines[p]; conntrackTotalsByPort[p] = t })
+				if !ok {
+					t = baselines[p]
+				}
 				totals[p] = t
 			}
+			conntrackTotalsByPort = maps.Clone(totals)
 		})
 		return totals
 	}
+	defer ctFile.Close()
 	cur := make(map[uint16]map[conntrackTupleKey]struct{}, len(protoMask))
-	for sc := (procLineScanner{data: raw}); ; {
-		line, ok := sc.nextLine()
-		if !ok {
+	bounded := io.LimitedReader{R: ctFile, N: 8 * 1024 * 1024}
+	sc := bufio.NewScanner(&bounded)
+	sc.Buffer(make([]byte, 4096), 65536)
+	for lines := 0; sc.Scan(); {
+		if lines++; lines > 100000 {
 			break
 		}
-		if f, ok := scanConntrackLineBytes(line); ok && protoMask[f.dport]&mapBool(f.proto == 17, uint8(2), uint8(1)) != 0 {
+		f, ok := scanConntrackLineBytes(sc.Bytes())
+		if !ok {
+			continue
+		}
+		var protoBit uint8 = 1
+		if f.proto == 17 {
+			protoBit = 2
+		}
+		if protoMask[f.dport]&protoBit != 0 {
 			if cur[f.dport] == nil {
 				cur[f.dport] = map[conntrackTupleKey]struct{}{}
 			}
@@ -1106,7 +1232,9 @@ func conntrackConnectionsSnapshot(states []localRuleState) map[uint16]uint64 {
 	withLock(&conntrackFlowMu, func() {
 		for p := range protoMask {
 			t, ok := conntrackTotalsByPort[p]
-			doIf(!ok, func() { t = baselines[p] })
+			if !ok {
+				t = baselines[p]
+			}
 			if prev := conntrackFlowsByPort[p]; prev != nil {
 				for k := range cur[p] {
 					if _, ex := prev[k]; !ex {
@@ -1116,7 +1244,7 @@ func conntrackConnectionsSnapshot(states []localRuleState) map[uint16]uint64 {
 			}
 			totals[p] = t
 		}
-		conntrackFlowsByPort, conntrackTotalsByPort = cur, totals
+		conntrackFlowsByPort, conntrackTotalsByPort = cur, maps.Clone(totals)
 	})
 	return totals
 }
@@ -1125,10 +1253,29 @@ type sourceFlowCounter struct {
 	in, out    uint64
 	accounting bool
 }
+type sourceAnalyticsKey struct {
+	ruleID int
+	ip     netip.Addr
+}
+type sourceAnalyticsRow struct {
+	RuleID     int    `json:"ruleId"`
+	IP         string `json:"ip"`
+	BytesIn    uint64 `json:"bytesIn"`
+	BytesOut   uint64 `json:"bytesOut"`
+	Accounting bool   `json:"accounting"`
+}
 type sourceAnalyticsSampler struct {
-	previous map[conntrackTupleKey]sourceFlowCounter
-	seen     map[string]bool
-	day      string
+	previous        map[conntrackTupleKey]sourceFlowCounter
+	previousPeakLen int
+	scratch         map[conntrackTupleKey]sourceFlowCounter
+	scratchPeakLen  int
+	seen            map[sourceAnalyticsKey]struct{}
+	ipStrings       map[netip.Addr]string
+	byPort          map[uint16]localRuleState
+	protoMask       map[uint16]uint8
+	rowIndex        map[sourceAnalyticsKey]int
+	scanBuf         []byte
+	day             string
 }
 
 func normalizedSourceIP(raw string) string {
@@ -1137,91 +1284,271 @@ func normalizedSourceIP(raw string) string {
 	}
 	return ""
 }
-func localAnalyticsAddrSet() map[netip.Addr]struct{} {
+
+const localAnalyticsAddrCacheTTL = 15 * time.Second
+
+var localAnalyticsAddrCache struct {
+	mu        sync.Mutex
+	addrs     map[netip.Addr]struct{}
+	expiresAt time.Time
+}
+
+func localAnalyticsAddrSetWith(now time.Time, fetch func() ([]net.Addr, error)) map[netip.Addr]struct{} {
+	localAnalyticsAddrCache.mu.Lock()
+	if localAnalyticsAddrCache.addrs != nil && now.Before(localAnalyticsAddrCache.expiresAt) && localAnalyticsAddrCache.expiresAt.Sub(now) <= localAnalyticsAddrCacheTTL {
+		cached := localAnalyticsAddrCache.addrs
+		localAnalyticsAddrCache.mu.Unlock()
+		return cached
+	}
+	localAnalyticsAddrCache.mu.Unlock()
+
 	out := map[netip.Addr]struct{}{}
-	addrs, _ := net.InterfaceAddrs()
+	addrs, err := fetch()
 	for _, a := range addrs {
-		if pfx, err := netip.ParsePrefix(a.String()); err == nil {
+		if pfx, perr := netip.ParsePrefix(a.String()); perr == nil {
 			out[pfx.Addr().Unmap()] = struct{}{}
-		} else if addr, err := netip.ParseAddr(a.String()); err == nil {
+		} else if addr, aerr := netip.ParseAddr(a.String()); aerr == nil {
 			out[addr.Unmap()] = struct{}{}
 		}
 	}
+	if err == nil && len(out) > 0 {
+		localAnalyticsAddrCache.mu.Lock()
+		localAnalyticsAddrCache.addrs = out
+		localAnalyticsAddrCache.expiresAt = now.Add(localAnalyticsAddrCacheTTL)
+		localAnalyticsAddrCache.mu.Unlock()
+	}
 	return out
 }
-func (s *sourceAnalyticsSampler) scan(r io.Reader, states []localRuleState, local map[netip.Addr]struct{}, now time.Time) ([]map[string]any, string) {
+
+func localAnalyticsAddrSet() map[netip.Addr]struct{} {
+	return localAnalyticsAddrSetWith(time.Now(), net.InterfaceAddrs)
+}
+func (s *sourceAnalyticsSampler) scan(r io.Reader, states []localRuleState, local map[netip.Addr]struct{}, now time.Time) ([]sourceAnalyticsRow, string) {
 	if day := now.UTC().Add(8 * time.Hour).Format("2006-01-02"); s.day != day {
-		s.day, s.seen = day, map[string]bool{}
+		s.day = day
+		s.seen = nil
+		s.ipStrings = nil
 	}
-	byPort, protoMask := map[uint16]localRuleState{}, map[uint16]uint8{}
+	if s.seen == nil {
+		s.seen = map[sourceAnalyticsKey]struct{}{}
+	}
+	if s.ipStrings == nil {
+		s.ipStrings = map[netip.Addr]string{}
+	}
+	if s.byPort == nil {
+		s.byPort = make(map[uint16]localRuleState, len(states))
+	} else {
+		clear(s.byPort)
+	}
+	if s.protoMask == nil {
+		s.protoMask = make(map[uint16]uint8, len(states))
+	} else {
+		clear(s.protoMask)
+	}
 	for _, st := range states {
 		if p := parseStatePort(st.Port); shouldCollectRuleTraffic(st) && p > 0 {
-			byPort[uint16(p)] = st
-			each(runtimeProtocols(st.Protocol), func(pr string) { protoMask[uint16(p)] |= mapBool(pr == "udp", uint8(2), uint8(1)) })
+			up := uint16(p)
+			s.byPort[up] = st
+			s.protoMask[up] |= protoMask(st.Protocol)
 		}
 	}
-	cur, rows, limited := map[conntrackTupleKey]sourceFlowCounter{}, map[string]map[string]any{}, false
-	bounded := &io.LimitedReader{R: r, N: 8 * 1024 * 1024}
-	sc := bufio.NewScanner(bounded)
-	sc.Buffer(make([]byte, 4096), 65536)
+	cur := s.scratch
+	curPeak := s.scratchPeakLen
+	if cur == nil || curPeak > max(len(s.previous)*4, 1024) {
+		cur = make(map[conntrackTupleKey]sourceFlowCounter, len(s.previous))
+		curPeak = 0
+	} else {
+		clear(cur)
+	}
+	if s.rowIndex == nil {
+		s.rowIndex = map[sourceAnalyticsKey]int{}
+	} else {
+		clear(s.rowIndex)
+	}
+	if len(s.scanBuf) < 4096 {
+		s.scanBuf = make([]byte, 4096)
+	}
+	var rows []sourceAnalyticsRow
+	if capHint := min(len(s.seen), 1000); capHint > 0 {
+		rows = make([]sourceAnalyticsRow, 0, capHint)
+	}
+	limited := false
+	bounded := io.LimitedReader{R: r, N: 8 * 1024 * 1024}
+	sc := bufio.NewScanner(&bounded)
+	sc.Buffer(s.scanBuf, 65536)
 	for lines := 0; sc.Scan(); {
 		if lines++; lines > 100000 || len(cur) >= 20000 {
 			limited = true
 			break
 		}
 		f, ok := scanConntrackLineBytes(sc.Bytes())
-		st, found := byPort[f.dport]
-		_, dstLocal := local[f.dst]
-		_, srcLocal := local[f.src]
-		if !ok || !found || protoMask[f.dport]&mapBool(f.proto == 17, uint8(2), uint8(1)) == 0 || f.src.IsLoopback() || f.src.IsUnspecified() || f.src.IsMulticast() || !dstLocal || srcLocal {
+		if !ok {
 			continue
 		}
-		tk := conntrackTupleKey{f.proto, f.src, f.dst, f.sport, f.dport}
+		st, found := s.byPort[f.dport]
+		if !found {
+			continue
+		}
+		var protoBit uint8 = 1
+		if f.proto == 17 {
+			protoBit = 2
+		}
+		src := canonicalLimitAddr(f.src)
+		dst := canonicalLimitAddr(f.dst)
+		if s.protoMask[f.dport]&protoBit == 0 || src.IsLoopback() || src.IsUnspecified() || src.IsMulticast() {
+			continue
+		}
+		if _, dstLocal := local[dst]; !dstLocal {
+			continue
+		}
+		if _, srcLocal := local[src]; srcLocal {
+			continue
+		}
+		tk := conntrackTupleKey{f.proto, src, dst, f.sport, f.dport}
 		if _, dup := cur[tk]; dup {
 			continue
 		}
 		cnt := sourceFlowCounter{f.inBytes, f.outBytes, f.accounting}
 		cur[tk] = cnt
-		srcStr := f.src.String()
-		key := strconv.Itoa(st.RuleID) + "|" + srcStr
-		if (!s.seen[key] && len(s.seen) >= 5000) || (rows[key] == nil && len(rows) >= 1000) {
+		key := sourceAnalyticsKey{ruleID: st.RuleID, ip: src}
+		_, seenBefore := s.seen[key]
+		rowIdx, hasRow := s.rowIndex[key]
+		if (!seenBefore && len(s.seen) >= 5000) || (!hasRow && len(rows) >= 1000) {
 			limited = true
 			continue
 		}
-		s.seen[key] = true
-		row := rows[key]
-		if row == nil {
-			row = map[string]any{"ruleId": st.RuleID, "ip": srcStr, "bytesIn": uint64(0), "bytesOut": uint64(0), "accounting": cnt.accounting}
-			rows[key] = row
+		if !seenBefore {
+			s.seen[key] = struct{}{}
 		}
-		row["accounting"] = row["accounting"].(bool) && cnt.accounting
+		if !hasRow {
+			ipStr, cached := s.ipStrings[src]
+			if !cached {
+				ipStr = src.String()
+				s.ipStrings[src] = ipStr
+			}
+			rowIdx = len(rows)
+			s.rowIndex[key] = rowIdx
+			rows = append(rows, sourceAnalyticsRow{
+				RuleID:     st.RuleID,
+				IP:         ipStr,
+				Accounting: cnt.accounting,
+			})
+		}
+		row := &rows[rowIdx]
+		row.Accounting = row.Accounting && cnt.accounting
 		if prev, ex := s.previous[tk]; ex && prev.accounting && cnt.accounting {
 			if cnt.in >= prev.in {
-				row["bytesIn"] = row["bytesIn"].(uint64) + cnt.in - prev.in
+				row.BytesIn += cnt.in - prev.in
 			}
 			if cnt.out >= prev.out {
-				row["bytesOut"] = row["bytesOut"].(uint64) + cnt.out - prev.out
+				row.BytesOut += cnt.out - prev.out
 			}
 		}
 	}
-	s.previous = cur
-	return slices.Collect(maps.Values(rows)), mapBool(limited || sc.Err() != nil || bounded.N == 0, "limited", "sampled")
+	if len(cur) > curPeak {
+		curPeak = len(cur)
+	}
+	prev, prevPeak := s.previous, s.previousPeakLen
+	s.previous, s.previousPeakLen = cur, curPeak
+	if prev != nil && prevPeak <= max(len(cur)*4, 1024) {
+		s.scratch, s.scratchPeakLen = prev, prevPeak
+	} else {
+		s.scratch, s.scratchPeakLen = nil, 0
+	}
+	if len(rows) == 0 {
+		rows = nil
+	}
+	status := "sampled"
+	if limited || sc.Err() != nil || bounded.N == 0 {
+		status = "limited"
+	}
+	return rows, status
 }
-func collectSourceAnalytics(states []localRuleState) ([]map[string]any, string) {
+func collectSourceAnalytics(states []localRuleState) ([]sourceAnalyticsRow, string) {
 	if !sourceAnalyticsEnabled.Load() || !slices.ContainsFunc(states, shouldCollectRuleTraffic) {
 		sourceSampler = sourceAnalyticsSampler{}
-		return nil, mapBool(!sourceAnalyticsEnabled.Load(), "disabled", "no_rules")
+		if !sourceAnalyticsEnabled.Load() {
+			return nil, "disabled"
+		}
+		return nil, "no_rules"
 	}
 	local, errLimited := localAnalyticsAddrSet(), errors.New("limited")
-	var rows []map[string]any
+	var rows []sourceAnalyticsRow
 	var status string
 	if err := withConntrackReader(func(r io.Reader) error {
 		rows, status = sourceSampler.scan(r, states, local, time.Now())
-		return mapBool(status == "limited", errLimited, error(nil))
+		if status == "limited" {
+			return errLimited
+		}
+		return nil
 	}); err != nil && !errors.Is(err, errLimited) {
 		return nil, "unavailable"
 	}
 	return rows, status
+}
+
+func parseTrimmedASCIIInt(b []byte) int {
+	i, j := 0, len(b)
+	for i < j && (b[i] == ' ' || b[i] == '\t' || b[i] == '\n' || b[i] == '\r' || b[i] == '\v' || b[i] == '\f') {
+		i++
+	}
+	for j > i && (b[j-1] == ' ' || b[j-1] == '\t' || b[j-1] == '\n' || b[j-1] == '\r' || b[j-1] == '\v' || b[j-1] == '\f') {
+		j--
+	}
+	if i == j {
+		return 0
+	}
+	maxFastDigits := 18
+	if strconv.IntSize == 32 {
+		maxFastDigits = 9
+	}
+	if j-i > maxFastDigits {
+		v, _ := strconv.Atoi(string(b[i:j]))
+		return v
+	}
+	neg := false
+	if b[i] == '-' {
+		neg = true
+		i++
+	} else if b[i] == '+' {
+		i++
+	}
+	if i == j {
+		return 0
+	}
+	n := 0
+	for ; i < j; i++ {
+		d := b[i] - '0'
+		if d > 9 {
+			return 0
+		}
+		n = n*10 + int(d)
+	}
+	if neg {
+		return -n
+	}
+	return n
+}
+
+func readRuleIDFile(path string, buf []byte) (int, bool) {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, false
+	}
+	n, rerr := f.Read(buf)
+	_ = f.Close()
+	if rerr != nil && rerr != io.EOF {
+		return 0, false
+	}
+	if n == len(buf) {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return 0, false
+		}
+		rid, _ := strconv.Atoi(strings.TrimSpace(string(raw)))
+		return rid, true
+	}
+	return parseTrimmedASCIIInt(buf[:n]), true
 }
 
 // Local rule states & probing (TCPing, Connect, Native ICMP, System Ping, DNS cache).
@@ -1230,11 +1557,11 @@ func readLocalRuleStates() []localRuleState {
 	if err != nil {
 		return nil
 	}
-	states := make([]localRuleState, 0, len(files))
+	states := make([]localRuleState, 0, len(files)/4+1)
+	var ridBuf [64]byte
 	for _, f := range files {
 		if port, ok := cutAffix(f.Name(), "port_", ".rule"); ok {
-			if b, err := os.ReadFile(agentStateDir + "/" + f.Name()); err == nil {
-				rid, _ := strconv.Atoi(strings.TrimSpace(string(b)))
+			if rid, ok := readRuleIDFile(agentStateDir+"/"+f.Name(), ridBuf[:]); ok {
 				if d, ok := desiredRunningRuleForStatePort(rid, parseStatePort(port)); ok {
 					states = append(states, localRuleState{port, d.ForwardType, d.TargetIP, d.Protocol, rid, d.TunnelID, d.TargetPort})
 				} else {
@@ -1302,12 +1629,21 @@ func waitForFlagQuiet(check func() bool, maxWait, step time.Duration) time.Durat
 		return 0
 	}
 	step, start := max(step, 20*time.Millisecond), time.Now()
-	for dl := start.Add(maxWait); check() && time.Until(dl) > 0; {
-		time.Sleep(min(step, time.Until(dl)))
+	for dl := start.Add(maxWait); check(); {
+		rem := time.Until(dl)
+		if rem <= 0 {
+			break
+		}
+		if !sleepInterruptibleOnShutdown(min(step, rem)) {
+			break
+		}
 	}
 	return time.Since(start)
 }
 func scheduleTCPingCollection(cfg Config, ruleProbes []ruleLatencyProbe, probes []tunnelProbe, groupProbes []forwardGroupProbe, force bool) bool {
+	if agentShuttingDown.Load() || agentSuperseded.Load() {
+		return false
+	}
 	startEpoch, pending := runtimeActionEpoch.Load(), atomic.LoadInt64(&actionPendingCount) > 0
 	if (pending && len(ruleProbes)+len(probes)+len(groupProbes) > 0) || !atomic.CompareAndSwapInt32(&tcpingCollectRunning, 0, 1) {
 		return false
@@ -1438,6 +1774,9 @@ func collectTCPing(cfg Config, ruleProbes []ruleLatencyProbe, probes []tunnelPro
 		go func() {
 			defer wg.Done()
 			for t := range jobs {
+				if agentShuttingDown.Load() || agentSuperseded.Load() {
+					continue
+				}
 				outCh <- struct {
 					kind string
 					pl   map[string]any
@@ -1445,11 +1784,20 @@ func collectTCPing(cfg Config, ruleProbes []ruleLatencyProbe, probes []tunnelPro
 			}
 		}()
 	}
-	each(selected, func(t tcpingTask) { t.shared = shared; jobs <- t })
+	for _, t := range selected {
+		if agentShuttingDown.Load() || agentSuperseded.Load() {
+			break
+		}
+		t.shared = shared
+		jobs <- t
+	}
 	close(jobs)
 	wg.Wait()
 	close(outCh)
 	tcpingProbeRunning.Store(false)
+	if agentShuttingDown.Load() || agentSuperseded.Load() {
+		return
+	}
 	buckets := map[string][]map[string]any{"rule": {}, "tunnel": {}, "forwardGroup": {}}
 	for o := range outCh {
 		doIf(o.pl != nil, func() { buckets[o.kind] = append(buckets[o.kind], o.pl) })
@@ -1730,9 +2078,21 @@ var (
 	}
 )
 
+func isSafeSystemPingTarget(t string) bool {
+	if t == "" || strings.HasPrefix(t, "-") || len(t) > 253 {
+		return false
+	}
+	if net.ParseIP(t) != nil {
+		return true
+	}
+	if strings.ContainsAny(t, " \t\r\n\x00;|$`&<>\"'\\/") {
+		return false
+	}
+	return validForwardHostPattern.MatchString(t)
+}
 func pingLatencyDetailed(host string, timeout time.Duration, count int) probeMeasurement {
 	t, count := normalizeNetworkTargetHost(host), min(max(count, 1), 1024)
-	if t == "" || strings.HasPrefix(t, "-") {
+	if !isSafeSystemPingTarget(t) {
 		return probeMeasurement{ProbeCount: count, Detail: "目标无效"}
 	}
 	timeout = mapBool(timeout > 0, timeout, tcpingProbeTimeout)
@@ -1768,13 +2128,27 @@ func pingLatencyDetailed(host string, timeout time.Duration, count int) probeMea
 	}
 	var args []string
 	if ip := net.ParseIP(t); ip != nil {
-		args = append(args, mapBool(ip.To4() != nil, "-4", "-6"))
+		if ip.To4() != nil {
+			args = append(args, "-4")
+		} else {
+			args = append(args, "-6")
+		}
 	}
-	args = append(args, mapBool(runtime.GOOS == "windows", []string{"-n", strconv.Itoa(count), "-w", strconv.Itoa(int(timeout.Milliseconds())), t}, []string{"-c", strconv.Itoa(count), "-W", strconv.Itoa(max(int(timeout.Seconds()), 1)), t})...)
+	if runtime.GOOS == "windows" {
+		args = append(args, "-n", strconv.Itoa(count), "-w", strconv.Itoa(int(timeout.Milliseconds())), t)
+	} else {
+		args = append(args, "-c", strconv.Itoa(count), "-W", strconv.Itoa(max(int(timeout.Seconds()), 1)), "--", t)
+	}
 	cmd := exec.CommandContext(ctx, "ping", args...)
-	doIf(runtime.GOOS != "windows", func() { cmd.Env = append(os.Environ(), "LC_ALL=C", "LANG=C", "LANGUAGE=C") })
-	out, err := cmd.CombinedOutput()
-	el, text := clampLatencyMs(time.Since(start)), string(out)
+	configureKillableCommand(cmd)
+	if runtime.GOOS != "windows" {
+		cmd.Env = append(os.Environ(), "LC_ALL=C", "LANG=C", "LANGUAGE=C")
+	}
+	outBuf := cappedOutputBuf{limit: 64 * 1024}
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &outBuf
+	err := cmd.Run()
+	el, text := clampLatencyMs(time.Since(start)), outBuf.string()
 	sent, recv := parsePingProbeCounts(text, count)
 	if lat := parsePingLatencyMs(text); lat > 0 {
 		return probeMeasurement{lat, sent, min(max(recv, 1), sent), true, ""}
@@ -1899,6 +2273,16 @@ func (g *forwardGroupHealthDecisionGate) observe(key string, timedOut bool, fail
 	})
 	st, ok := g.states[key]
 	if !ok {
+		if len(g.states) >= maxForwardGroupHealthStates {
+			allKeys := slices.Collect(maps.Keys(g.states))
+			slices.SortFunc(allKeys, func(x, y string) int {
+				return g.states[x].lastSeenAt.Compare(g.states[y].lastSeenAt)
+			})
+			drop := max(maxForwardGroupHealthStates/8, 1)
+			for _, ek := range allKeys[:min(drop, len(allKeys))] {
+				delete(g.states, ek)
+			}
+		}
 		st = forwardGroupHealthDecisionState{stable: mapBool(desired == "healthy", "healthy", "unknown"), lastSeenAt: now}
 		doIf(desired != "healthy", func() { st.pending, st.pendingAt = desired, now })
 		g.states[key] = st
@@ -2079,5 +2463,24 @@ func (g *tcpingReportGate) plan(results, tunnels, forwardGroups []map[string]any
 	return tcpingReportGatePlan{filter(results, "rule", true), filter(tunnels, "tunnel", false), filter(forwardGroups, "forwardGroup", false), upd}
 }
 func (g *tcpingReportGate) commit(p tcpingReportGatePlan) {
-	withLock(&g.mu, func() { maps.Copy(g.states, p.updates) })
+	withLock(&g.mu, func() {
+		maps.Copy(g.states, p.updates)
+		if len(g.states) > tcpingCounterCapacity {
+			now := time.Now()
+			maps.DeleteFunc(g.states, func(_ string, st tcpingReportGateState) bool {
+				return now.Sub(st.lastSeenAt) > tcpingReportStateTTL
+			})
+			if len(g.states) > tcpingCounterCapacity {
+				target := tcpingCounterCapacity - max(tcpingCounterCapacity/8, 1)
+				drop := len(g.states) - target
+				allKeys := slices.Collect(maps.Keys(g.states))
+				slices.SortFunc(allKeys, func(x, y string) int {
+					return g.states[x].lastSeenAt.Compare(g.states[y].lastSeenAt)
+				})
+				for _, ek := range allKeys[:min(drop, len(allKeys))] {
+					delete(g.states, ek)
+				}
+			}
+		}
+	})
 }

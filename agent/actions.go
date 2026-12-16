@@ -22,6 +22,7 @@ import (
 const (
 	desiredActionFailureRetryInterval, desiredRuntimeReadyCacheTTL, currentDesiredActionApplySchema = 30 * time.Second, 2 * time.Second, 3
 	desiredGostMainRuntimeScope, desiredGostTunnelRuntimeScope                                      = "gost-main", "gost-tunnel"
+	maxActionEpochMapKeys, maxDesiredActionRecordKeys                                               = 8192, 8192
 )
 
 type actionHandoffFinalization uint8
@@ -88,7 +89,7 @@ var (
 		if err != nil {
 			return err
 		}
-		return writeTempFileAtomic(desiredStateRecordPath, ".desired-records-*", raw, 0755, 0644, false)
+		return writeStateFileAtomic(desiredStateRecordPath, ".desired-records-*", raw, 0644)
 	}
 	desiredRuntimeReadyMu, actionSerialMu, desiredActionRecordMu, desiredRevisionMu sync.Mutex
 	desiredGostRuntimeReadyCache                                                    = map[string]desiredRuntimeReadyCacheEntry{}
@@ -490,6 +491,16 @@ func primeDesiredRuntimeReadyCacheForActions(actions []action) {
 	}
 	r, now := readLocalRuntimeReadinessCached(), time.Now()
 	withLock(&desiredRuntimeReadyMu, func() {
+		if len(desiredGostRuntimeReadyCache) >= 1024 {
+			for k, e := range desiredGostRuntimeReadyCache {
+				if now.Sub(e.checkedAt) > desiredRuntimeReadyCacheTTL {
+					delete(desiredGostRuntimeReadyCache, k)
+				}
+			}
+			if len(desiredGostRuntimeReadyCache) >= 4096 {
+				clear(desiredGostRuntimeReadyCache)
+			}
+		}
 		each(need, func(k pk) {
 			desiredGostRuntimeReadyCache[desiredGostReadyCacheKey(k.scope, k.port, k.proto)] = desiredRuntimeReadyCacheEntry{r.gostReadyForPortInScope(k.port, k.proto, k.scope), now}
 		})
@@ -529,19 +540,27 @@ func flushDesiredActionRecordsOnce() {
 	})
 	doIf(still, func() { signalChan(desiredActionFlushCh) })
 }
-func startDesiredActionRecordsFlusher() {
-	go func() {
-		tk := time.NewTicker(5 * time.Second)
-		defer tk.Stop()
-		for {
-			select {
-			case <-desiredActionFlushCh:
-				time.Sleep(250 * time.Millisecond)
-			case <-tk.C:
+func runDesiredActionRecordsFlusherLoop() {
+	tk := time.NewTicker(5 * time.Second)
+	defer tk.Stop()
+	for !agentShuttingDown.Load() && !agentSuperseded.Load() {
+		select {
+		case <-desiredActionFlushCh:
+			if agentShuttingDown.Load() || agentSuperseded.Load() {
+				return
 			}
-			flushDesiredActionRecordsOnce()
+			tm := time.NewTimer(250 * time.Millisecond)
+			<-tm.C
+		case <-tk.C:
 		}
-	}()
+		if agentShuttingDown.Load() || agentSuperseded.Load() {
+			return
+		}
+		flushDesiredActionRecordsOnce()
+	}
+}
+func startDesiredActionRecordsFlusher() {
+	go runDesiredActionRecordsFlusherLoop()
 }
 func rememberDesiredActionResult(key, sig string, ok bool) {
 	withLock(&desiredActionRecordMu, func() {
@@ -549,6 +568,19 @@ func rememberDesiredActionResult(key, sig string, ok bool) {
 		rec := desiredActionRecord{Signature: sig, Success: ok, UpdatedAt: time.Now().Unix(), ApplySchema: currentDesiredActionApplySchema}
 		if prev, exists := desiredActionRecordsMem[key]; !ok {
 			rec.Failures = mapBool(desiredActionRecordMatches(prev, exists, sig) && !prev.Success, min(prev.Failures+1, 1000000), 1)
+		}
+		if _, exists := desiredActionRecordsMem[key]; !exists && len(desiredActionRecordsMem) >= maxDesiredActionRecordKeys {
+			target := maxDesiredActionRecordKeys - max(maxDesiredActionRecordKeys/8, 1)
+			drop := len(desiredActionRecordsMem) - target
+			if drop > 0 {
+				allKeys := slices.Collect(maps.Keys(desiredActionRecordsMem))
+				slices.SortFunc(allKeys, func(x, y string) int {
+					return cmp.Compare(desiredActionRecordsMem[x].UpdatedAt, desiredActionRecordsMem[y].UpdatedAt)
+				})
+				for _, ek := range allKeys[:min(drop, len(allKeys))] {
+					delete(desiredActionRecordsMem, ek)
+				}
+			}
 		}
 		desiredActionRecordsMem[key] = rec
 		desiredActionRecordsRevision++
@@ -572,7 +604,9 @@ func resetDesiredActionRecordsAfterAgentUpgrade() {
 			}
 			doIf(desiredActionRecordsDirty.Load(), func() { signalChan(desiredActionFlushCh) })
 		}
-		doIf(err != nil || prev != Version, func() { _ = os.WriteFile(desiredStateVersionPath, []byte(Version+"\n"), 0644) })
+		if err != nil || prev != Version {
+			_ = writeStateFileAtomic(desiredStateVersionPath, ".desired-version-*", []byte(Version+"\n"), 0644)
+		}
 	})
 }
 
@@ -1084,14 +1118,51 @@ func isOlderAction(a action, remember bool) bool {
 				latest, latestSet = cand, true
 			}
 		}
-		doIf(remember, func() {
+		if remember {
+			newKeys := 0
+			for _, k := range keys {
+				if _, ok := latestActionIssuedAt[k]; !ok {
+					newKeys++
+				}
+			}
+			if newKeys > 0 && len(latestActionIssuedAt)+newKeys > maxActionEpochMapKeys {
+				now := time.Now()
+				for k, v := range latestActionIssuedAt {
+					var at time.Time
+					if v > 1_000_000_000_000 {
+						at = time.UnixMilli(v)
+					} else if v > 0 {
+						at = time.Unix(v, 0)
+					}
+					if at.IsZero() || now.Sub(at) > 24*time.Hour {
+						delete(latestActionIssuedAt, k)
+						delete(latestActionConfigRevision, k)
+					}
+				}
+				if len(latestActionIssuedAt)+newKeys > maxActionEpochMapKeys {
+					target := max(maxActionEpochMapKeys-max(maxActionEpochMapKeys/8, newKeys), 0)
+					drop := len(latestActionIssuedAt) - target
+					if drop > 0 {
+						allKeys := slices.Collect(maps.Keys(latestActionIssuedAt))
+						slices.SortFunc(allKeys, func(x, y string) int {
+							return cmp.Compare(latestActionIssuedAt[x], latestActionIssuedAt[y])
+						})
+						for _, ek := range allKeys[:min(drop, len(allKeys))] {
+							delete(latestActionIssuedAt, ek)
+							delete(latestActionConfigRevision, ek)
+						}
+					}
+				}
+			}
 			for _, k := range keys {
 				if _, ok := latestActionIssuedAt[k]; !ok || compareActionGeneration(a, action{IssuedAt: latestActionIssuedAt[k], ConfigRevision: latestActionConfigRevision[k]}) > 0 {
 					latestActionIssuedAt[k], latestActionConfigRevision[k] = a.IssuedAt, a.ConfigRevision
 				}
 			}
-			doIf(!latestSet || compareActionGeneration(a, latest) > 0, func() { latest, latestSet = a, true })
-		})
+			if !latestSet || compareActionGeneration(a, latest) > 0 {
+				latest, latestSet = a, true
+			}
+		}
 	})
 	return latestSet && compareActionGeneration(a, latest) < 0
 }
@@ -1181,7 +1252,7 @@ func managedConfigMatchesDesired(spec managedConfigSpec) bool {
 }
 func writeManagedConfigAtomic(path string, data []byte, mode os.FileMode) error {
 	mode = mapBool(mode.Perm()&^0111 == 0, os.FileMode(0600), mode.Perm()&^0111)
-	return writeTempFileAtomic(path, ".justforward-restore-*", data, 0700, mode, false)
+	return writeTempFileAtomic(path, ".justforward-restore-*", data, 0700, mode, true)
 }
 func applyManagedConfigs(specs []managedConfigSpec) (*managedConfigTransaction, error) {
 	managedConfigMutationMu.Lock()

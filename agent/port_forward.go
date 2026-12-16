@@ -64,6 +64,7 @@ type managedProcessSupervisor struct {
 	processes      map[string]*supervisedProcess
 	opMu           map[string]*supervisedOpLock
 	onRestart      map[string]func()
+	fastExitWindow time.Duration
 	nextGeneration atomic.Uint64
 }
 type nftChainRef struct{ Family, Table, Chain, Body string }
@@ -110,7 +111,9 @@ func mapHas[K comparable, V any](mu *sync.Mutex, m map[K]V, fn func(K, V) bool) 
 	return false
 }
 func runDirectCommand(ctx context.Context, b string, a ...string) ([]byte, error) {
-	return exec.CommandContext(ctx, b, a...).CombinedOutput()
+	cmd := exec.CommandContext(ctx, b, a...)
+	configureKillableCommand(cmd)
+	return cmd.CombinedOutput()
 }
 func runCmd(sec int, b string, a ...string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(sec)*time.Second)
@@ -257,6 +260,8 @@ func (s *managedProcessSupervisor) startProcess(name, bin string, args []string,
 	}
 	doIf(sup != nil && sup != proc, func() { sup.stop() })
 	go proc.superviseLoop(ctx, started)
+	startTimer := time.NewTimer(5 * time.Second)
+	defer stopProtocolGuardRateTimer(startTimer)
 	select {
 	case err := <-started:
 		if err != nil {
@@ -264,7 +269,7 @@ func (s *managedProcessSupervisor) startProcess(name, bin string, args []string,
 			proc.stop()
 		}
 		return err
-	case <-time.After(5 * time.Second):
+	case <-startTimer.C:
 		return nil
 	}
 }
@@ -283,7 +288,12 @@ func (s *managedProcessSupervisor) stopLocked(n string) {
 }
 func (s *managedProcessSupervisor) stopAll() {
 	var procs []*supervisedProcess
-	withLock(&s.mu, func() { s.shuttingDown = true; procs = slices.Collect(maps.Values(s.processes)); clear(s.processes) })
+	withLock(&s.mu, func() {
+		s.shuttingDown = true
+		procs = slices.Collect(maps.Values(s.processes))
+		clear(s.processes)
+		clear(s.onRestart)
+	})
 	var wg sync.WaitGroup
 	each(procs, func(p *supervisedProcess) {
 		doIf(p != nil, func() { wg.Add(1); go func() { defer wg.Done(); p.stop() }() })
@@ -308,9 +318,11 @@ func (s *managedProcessSupervisor) activeNames() []string {
 func (p *supervisedProcess) isRunning() bool { p.mu.Lock(); defer p.mu.Unlock(); return p.running }
 func (p *supervisedProcess) stop() {
 	p.cancel()
+	stopTimer := time.NewTimer(4 * time.Second)
+	defer stopProtocolGuardRateTimer(stopTimer)
 	select {
 	case <-p.done:
-	case <-time.After(4 * time.Second):
+	case <-stopTimer.C:
 	}
 }
 func (p *supervisedProcess) setStopped(err error) {
@@ -318,7 +330,16 @@ func (p *supervisedProcess) setStopped(err error) {
 	invalidateOSProcessCache()
 }
 func (p *supervisedProcess) superviseLoop(ctx context.Context, firstStart chan<- error) {
-	defer close(p.done)
+	defer func() {
+		if p.supervisor != nil {
+			withLock(&p.supervisor.mu, func() {
+				if p.supervisor.processes[p.name] == p {
+					delete(p.supervisor.processes, p.name)
+				}
+			})
+		}
+		close(p.done)
+	}()
 	backoff, reported := time.Second, false
 	report := func(err error) { doIf(!reported, func() { reported = true; firstStart <- err }) }
 	for ctx.Err() == nil {
@@ -338,7 +359,7 @@ func (p *supervisedProcess) superviseLoop(ctx context.Context, firstStart chan<-
 			case <-retryTimer.C:
 				backoff = min(backoff*2, 10*time.Second)
 			case <-ctx.Done():
-				retryTimer.Stop()
+				stopProtocolGuardRateTimer(retryTimer)
 				return
 			}
 			continue
@@ -348,20 +369,44 @@ func (p *supervisedProcess) superviseLoop(ctx context.Context, firstStart chan<-
 		withLock(&p.mu, func() { p.pid, p.generation, p.running, p.lastErr = cmd.Process.Pid, gen, true, "" })
 		invalidateOSProcessCache()
 		logf("supervised process started name=%s pid=%d binary=%s", p.name, cmd.Process.Pid, p.binary)
-		if isRestart {
+		if isRestart && ctx.Err() == nil && !agentShuttingDown.Load() {
 			invalidateLocalRuntimeReadinessCache()
 			var cb func()
-			doIf(p.supervisor != nil, func() { withLock(&p.supervisor.mu, func() { cb = p.supervisor.onRestart[p.name] }) })
-			doIf(cb != nil, func() { go cb() })
+			if p.supervisor != nil {
+				p.supervisor.mu.Lock()
+				if !p.supervisor.shuttingDown {
+					cb = p.supervisor.onRestart[p.name]
+				}
+				p.supervisor.mu.Unlock()
+			}
+			if cb != nil {
+				go cb()
+			}
 		}
 		waitDone := make(chan error, 1)
 		go func() { waitDone <- cmd.Wait() }()
+		var fastTimer *time.Timer
 		var fastC <-chan time.Time
-		doIf(!reported, func() { fastC = time.After(150 * time.Millisecond) })
+		if !reported {
+			win := 150 * time.Millisecond
+			if p.supervisor != nil && p.supervisor.fastExitWindow > 0 {
+				win = p.supervisor.fastExitWindow
+			}
+			fastTimer = time.NewTimer(win)
+			fastC = fastTimer.C
+		}
+		stopFastTimer := func() {
+			if fastTimer != nil {
+				stopProtocolGuardRateTimer(fastTimer)
+				fastTimer = nil
+				fastC = nil
+			}
+		}
 		var waitErr error
 		for {
 			select {
 			case waitErr = <-waitDone:
+				stopFastTimer()
 				if !reported {
 					p.setStopped(waitErr)
 					report(cmp.Or(waitErr, fmt.Errorf("process %s exited immediately", p.name)))
@@ -369,17 +414,25 @@ func (p *supervisedProcess) superviseLoop(ctx context.Context, firstStart chan<-
 				}
 				goto exited
 			case <-fastC:
+				fastTimer = nil
 				fastC = nil
 				report(nil)
 			case <-ctx.Done():
+				stopFastTimer()
 				for i, sig := range [2]syscall.Signal{syscall.SIGTERM, syscall.SIGKILL} {
 					if cmd.Process != nil && signalSupervisedProcessGroup(cmd.Process.Pid, sig) != nil {
 						_ = pick(sig == syscall.SIGKILL, cmd.Process.Kill, func() error { return cmd.Process.Signal(sig) })()
 					}
+					waitBudget := 2 * time.Second
+					if i != 0 {
+						waitBudget = time.Second
+					}
+					killTimer := time.NewTimer(waitBudget)
 					select {
 					case <-waitDone:
+						stopProtocolGuardRateTimer(killTimer)
 						goto stopped
-					case <-time.After(pick(i == 0, 2*time.Second, time.Second)):
+					case <-killTimer.C:
 					}
 				}
 			stopped:
@@ -394,12 +447,16 @@ func (p *supervisedProcess) superviseLoop(ctx context.Context, firstStart chan<-
 		if ctx.Err() != nil {
 			break
 		}
-		backoff = pick(time.Since(startedAt) >= 30*time.Second, time.Second, backoff)
+		if time.Since(startedAt) >= 30*time.Second {
+			backoff = time.Second
+		}
 		logf("supervised process exited name=%s err=%v; restarting in %s", p.name, waitErr, backoff)
+		restartTimer := time.NewTimer(backoff)
 		select {
-		case <-time.After(backoff):
+		case <-restartTimer.C:
 			backoff = min(backoff*2, 10*time.Second)
 		case <-ctx.Done():
+			stopProtocolGuardRateTimer(restartTimer)
 			return
 		}
 	}
@@ -524,10 +581,19 @@ func cleanupAllPortForwardBackends(id, p int, pr string) {
 	removeCountingRulesNative(p)
 }
 func removeOtherBackends(keep string, id, port int, proto string) {
-	doIf(keep != "iptables", func() { removeIptablesForwardForPort(id, port, proto) })
-	doIf(keep != "nftables", func() { removeNftablesForwardForPort(id, port, proto) })
-	doIf(keep != "realm", func() { removeRealmForwardForPort(port, proto) })
-	doIf(keep != "socat", func() { removeSocatForwardForPort(port, proto) })
+	preserveCompanion := keep == "iptables" || keep == "nftables"
+	if keep != "iptables" {
+		removeIptablesForwardForPortWithOptions(id, port, proto, preserveCompanion)
+	}
+	if keep != "nftables" {
+		removeNftablesForwardForPortWithOptions(id, port, proto, preserveCompanion)
+	}
+	if keep != "realm" {
+		removeRealmForwardForPort(port, proto)
+	}
+	if keep != "socat" {
+		removeSocatForwardForPort(port, proto)
+	}
 }
 
 // Kernel Forwarding: sysctl, iptables/ip6tables, nftables.
@@ -602,16 +668,43 @@ func resolveIptablesBinary(v6 bool) string {
 func iptablesExec(b string, a ...string) ([]byte, error) {
 	return runCmd(10, b, append([]string{"-w", "5"}, a...)...)
 }
-func iptablesEnsureRule(b, t, c string, a []string) error      { return iptRule(b, t, c, a, false) }
-func iptablesEnsureRuleFirst(b, t, c string, a []string) error { return iptRule(b, t, c, a, true) }
-func iptRule(bin, tbl, ch string, ruleArgs []string, first bool) error {
+
+type insertedIptablesRule struct {
+	bin, tbl, ch string
+	args         []string
+}
+
+func rollbackInsertedIptablesRules(rules []insertedIptablesRule) {
+	for i := len(rules) - 1; i >= 0; i-- {
+		r := rules[i]
+		delArgs := make([]string, 0, len(r.args)+4)
+		if r.tbl != "" {
+			delArgs = append(delArgs, "-t", r.tbl)
+		}
+		delArgs = append(delArgs, "-D", r.ch)
+		delArgs = append(delArgs, r.args...)
+		_, _ = iptablesExec(r.bin, delArgs...)
+	}
+}
+func iptRuleInserted(bin, tbl, ch string, ruleArgs []string, first bool) (bool, error) {
 	pfx := pick(tbl != "", []string{"-t", tbl}, nil)
 	if _, err := iptablesExec(bin, append(append(slices.Clone(pfx), "-C", ch), ruleArgs...)...); err == nil {
-		return nil
+		return false, nil
 	}
 	addArgs := append(append(slices.Clone(pfx), pick(first, []string{"-I", ch, "1"}, []string{"-A", ch})...), ruleArgs...)
 	out, err := iptablesExec(bin, addArgs...)
-	return errIf(err != nil, "%s %v failed: %w (%s)", bin, addArgs, err, compactLogOutput(string(out)))
+	if err != nil {
+		return false, fmt.Errorf("%s %v failed: %w (%s)", bin, addArgs, err, compactLogOutput(string(out)))
+	}
+	return true, nil
+}
+func iptablesEnsureRule(b, t, c string, a []string) error {
+	_, err := iptRuleInserted(b, t, c, a, false)
+	return err
+}
+func iptablesEnsureRuleFirst(b, t, c string, a []string) error {
+	_, err := iptRuleInserted(b, t, c, a, true)
+	return err
 }
 func iptablesFilterForwardIsRestrictive(out string) bool {
 	return anyLine(out, func(r string) bool {
@@ -620,10 +713,80 @@ func iptablesFilterForwardIsRestrictive(out string) bool {
 		return l == "-P FORWARD DROP" || l == "-P FORWARD REJECT" || (strings.HasPrefix(l, "-A FORWARD ") && !strings.HasPrefix(c, jfRuleCommentPrefix) && !otherNamedInstanceIptablesCommentPattern.MatchString(c))
 	})
 }
-func ensureIptablesForwardAcceptRules(bin string, s PortForwardSpec, proto, tp, cmt string) error {
+func iptablesIPFieldMatches(raw, want string) bool {
+	got, _, _ := strings.Cut(strings.TrimSpace(raw), "/")
+	want = canonicalForwardIP(want)
+	if want == "" {
+		return got == "" || got == "0.0.0.0" || got == "::"
+	}
+	if got == "" {
+		return false
+	}
+	gIP := net.ParseIP(cleanForwardHost(got))
+	wIP := net.ParseIP(want)
+	if gIP != nil && wIP != nil {
+		return gIP.Equal(wIP)
+	}
+	return canonicalForwardIP(got) == want
+}
+func nftForwardRuleMatchesSpec(line, targetIP string, listenPort, targetPort int, proto string) bool {
+	body := strings.TrimSpace(line)
+	if body == "" {
+		return false
+	}
+	if before, _, ok := strings.Cut(body, " comment "); ok {
+		body = before
+	}
+	if before, _, ok := strings.Cut(body, "#"); ok {
+		body = before
+	}
+	fields := strings.Fields(body)
+	if len(fields) == 0 {
+		return false
+	}
+	wantTargetIP := canonicalForwardIP(targetIP)
+	wantIP := net.ParseIP(wantTargetIP)
+	wantListen := strconv.Itoa(listenPort)
+	wantTarget := strconv.Itoa(targetPort)
+	wantProto := strings.ToLower(strings.TrimSpace(proto))
+	protoOK := wantProto == ""
+	ipOK, listenOK, targetOK := false, false, false
+	for i := 0; i < len(fields); i++ {
+		tok := strings.Trim(fields[i], ",;")
+		if !protoOK && wantProto != "" {
+			if tok == "l4proto" && i > 0 && fields[i-1] == "meta" && i+1 < len(fields) && strings.Trim(fields[i+1], ",;") == wantProto {
+				protoOK = true
+			} else if tok == wantProto && i+1 < len(fields) && (fields[i+1] == "dport" || fields[i+1] == "sport") {
+				protoOK = true
+			}
+		}
+		if (tok == "daddr" || tok == "saddr") && i+1 < len(fields) {
+			rawIP := strings.Trim(fields[i+1], "[],;")
+			if gIP := net.ParseIP(rawIP); wantIP != nil && gIP != nil {
+				if wantIP.Equal(gIP) {
+					ipOK = true
+				}
+			} else if canonicalForwardIP(rawIP) == wantTargetIP {
+				ipOK = true
+			}
+		}
+		if tok == "proto-dst" && i+1 < len(fields) && strings.Trim(fields[i+1], ",;") == wantListen {
+			listenOK = true
+		}
+		if (tok == "dport" || tok == "sport") && i+1 < len(fields) && strings.Trim(fields[i+1], ",;") == wantTarget {
+			targetOK = true
+		}
+	}
+	return protoOK && ipOK && listenOK && targetOK
+}
+func ensureIptablesForwardAcceptRulesTracked(bin string, s PortForwardSpec, proto, tp, cmt string, added *[]insertedIptablesRule) error {
 	for _, a := range [2][]string{{"-p", proto, "-d", s.TargetHost, "--dport", tp, "-j", "ACCEPT", "-m", "comment", "--comment", cmt}, {"-p", proto, "-s", s.TargetHost, "--sport", tp, "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT", "-m", "comment", "--comment", cmt}} {
-		if err := iptablesEnsureRuleFirst(bin, "filter", "FORWARD", a); err != nil {
+		ins, err := iptRuleInserted(bin, "filter", "FORWARD", a, true)
+		if err != nil {
 			return err
+		}
+		if ins && added != nil {
+			*added = append(*added, insertedIptablesRule{bin: bin, tbl: "filter", ch: "FORWARD", args: slices.Clone(a)})
 		}
 	}
 	return nil
@@ -643,35 +806,35 @@ func applyIptablesForward(s PortForwardSpec) error {
 		protoSet[pr] = true
 	}
 	// Snapshot pre-existing external nft handles for this rule before adding new rules so we can
-	// transition atomically without a FORWARD DROP blackout window on established streams.
+	// transition atomically without a FORWARD DROP blackout window on established streams, and
+	// roll back any newly inserted external companion nft rules if partial setup fails.
 	type nftHandleRef struct{ fam, tbl, ch, handle string }
 	var oldExtNft []nftHandleRef
-	if s.RuleID > 0 {
-		if out, err := nftExec("-n", "-a", "list", "ruleset"); err == nil && len(out) > 0 {
-			for _, c := range parseNftRulesetChains(string(out)) {
-				if isJustForwardOwnedNftTable(c.Table) {
+	preExistingExtNft := map[string]bool{}
+	if out, err := nftExec("-n", "-a", "list", "ruleset"); err == nil && len(out) > 0 {
+		for _, c := range parseNftRulesetChains(string(out)) {
+			if isJustForwardOwnedNftTable(c.Table) {
+				continue
+			}
+			for raw := range strings.SplitSeq(c.Body, "\n") {
+				t := strings.TrimSpace(raw)
+				if t == "" || !nftLineMatchesRuleOrZeroPort(t, s.RuleID, s.ListenPort) {
 					continue
 				}
-				for raw := range strings.SplitSeq(c.Body, "\n") {
-					t := strings.TrimSpace(raw)
-					if t == "" || !lineHasJustForwardRuleMarker(t, s.RuleID) {
-						continue
-					}
-					if strings.Contains(t, s.TargetHost) && strings.Contains(t, tpStr) && strings.Contains(t, pStr) {
-						matchedProto := false
-						for _, pr := range protos {
-							if strings.Contains(t, " "+pr+" ") || strings.HasPrefix(t, pr+" ") {
-								matchedProto = true
-								break
+				if i := strings.LastIndex(t, "# handle "); i >= 0 {
+					if h := strings.TrimSpace(t[i+9:]); atoi(h) > 0 || h == "0" {
+						preExistingExtNft[c.Family+"\x00"+c.Table+"\x00"+c.Chain+"\x00"+h] = true
+						if s.RuleID > 0 {
+							matchedProto := false
+							for _, pr := range protos {
+								if nftForwardRuleMatchesSpec(t, s.TargetHost, s.ListenPort, s.TargetPort, pr) {
+									matchedProto = true
+									break
+								}
 							}
-						}
-						if matchedProto {
-							continue
-						}
-					}
-					if i := strings.LastIndex(t, "# handle "); i >= 0 {
-						if h := strings.TrimSpace(t[i+9:]); atoi(h) > 0 || h == "0" {
-							oldExtNft = append(oldExtNft, nftHandleRef{c.Family, c.Table, c.Chain, h})
+							if !matchedProto {
+								oldExtNft = append(oldExtNft, nftHandleRef{c.Family, c.Table, c.Chain, h})
+							}
 						}
 					}
 				}
@@ -679,16 +842,62 @@ func applyIptablesForward(s PortForwardSpec) error {
 		}
 	}
 	// Add new desired iptables + companion nft rules FIRST (idempotent via -C), then prune stale rules.
+	// Track newly inserted rules so partial failures roll back cleanly without disturbing pre-existing rules.
+	var addedIpt []insertedIptablesRule
 	for _, pr := range protos {
 		pre := append(appendIf(appendIf([]string{"-p", pr, "--dport", pStr}, s.BindIP != "" && isIPv6Host(s.BindIP) == ipv6, "-d", s.BindIP), s.InterfaceName != "", "-i", s.InterfaceName), "-j", "DNAT", "--to-destination", dest, "-m", "comment", "--comment", cmt)
 		post := []string{"-p", pr, "-d", s.TargetHost, "--dport", tpStr, "-j", "MASQUERADE", "-m", "comment", "--comment", cmt}
-		if err := runErr(func() error { return iptablesEnsureRule(bin, "nat", "PREROUTING", pre) }, func() error { return iptablesEnsureRule(bin, "nat", "POSTROUTING", post) }, func() error { return ensureIptablesForwardAcceptRules(bin, s, pr, tpStr, cmt) }); err != nil {
+		ins, err := iptRuleInserted(bin, "nat", "PREROUTING", pre, false)
+		if err != nil {
+			rollbackInsertedIptablesRules(addedIpt)
 			return err
 		}
-		_ = iptablesEnsureRule(bin, "mangle", "FORWARD", []string{"-p", pr, "-m", "conntrack", "--ctorigdstport", pStr, "-d", s.TargetHost, "--dport", tpStr, "-m", "comment", "--comment", jfStatComment(pStr, "in")})
-		_ = iptablesEnsureRule(bin, "mangle", "FORWARD", []string{"-p", pr, "-m", "conntrack", "--ctorigdstport", pStr, "-s", s.TargetHost, "--sport", tpStr, "-m", "comment", "--comment", jfStatComment(pStr, "out")})
+		if ins {
+			addedIpt = append(addedIpt, insertedIptablesRule{bin: bin, tbl: "nat", ch: "PREROUTING", args: slices.Clone(pre)})
+		}
+		ins, err = iptRuleInserted(bin, "nat", "POSTROUTING", post, false)
+		if err != nil {
+			rollbackInsertedIptablesRules(addedIpt)
+			return err
+		}
+		if ins {
+			addedIpt = append(addedIpt, insertedIptablesRule{bin: bin, tbl: "nat", ch: "POSTROUTING", args: slices.Clone(post)})
+		}
+		if err := ensureIptablesForwardAcceptRulesTracked(bin, s, pr, tpStr, cmt, &addedIpt); err != nil {
+			rollbackInsertedIptablesRules(addedIpt)
+			return err
+		}
+		mangleIn := []string{"-p", pr, "-m", "conntrack", "--ctorigdstport", pStr, "-d", s.TargetHost, "--dport", tpStr, "-m", "comment", "--comment", jfStatComment(pStr, "in")}
+		if ins, merr := iptRuleInserted(bin, "mangle", "FORWARD", mangleIn, false); merr == nil && ins {
+			addedIpt = append(addedIpt, insertedIptablesRule{bin: bin, tbl: "mangle", ch: "FORWARD", args: slices.Clone(mangleIn)})
+		}
+		mangleOut := []string{"-p", pr, "-m", "conntrack", "--ctorigdstport", pStr, "-s", s.TargetHost, "--sport", tpStr, "-m", "comment", "--comment", jfStatComment(pStr, "out")}
+		if ins, merr := iptRuleInserted(bin, "mangle", "FORWARD", mangleOut, false); merr == nil && ins {
+			addedIpt = append(addedIpt, insertedIptablesRule{bin: bin, tbl: "mangle", ch: "FORWARD", args: slices.Clone(mangleOut)})
+		}
 	}
 	if err := ensureCompanionExternalNftForwardRules(s, true); err != nil {
+		rollbackInsertedIptablesRules(addedIpt)
+		nftBin := resolveNftBinary()
+		if out, lerr := runCmd(10, nftBin, "-n", "-a", "list", "ruleset"); lerr == nil && len(out) > 0 {
+			for _, c := range parseNftRulesetChains(string(out)) {
+				if isJustForwardOwnedNftTable(c.Table) {
+					continue
+				}
+				for raw := range strings.SplitSeq(c.Body, "\n") {
+					t := strings.TrimSpace(raw)
+					if t == "" || !nftLineMatchesRuleOrZeroPort(t, s.RuleID, s.ListenPort) {
+						continue
+					}
+					if i := strings.LastIndex(t, "# handle "); i >= 0 {
+						h := strings.TrimSpace(t[i+9:])
+						if (atoi(h) > 0 || h == "0") && !preExistingExtNft[c.Family+"\x00"+c.Table+"\x00"+c.Chain+"\x00"+h] {
+							_, _ = runCmd(10, nftBin, "delete", "rule", c.Family, c.Table, c.Chain, "handle", h)
+						}
+					}
+				}
+			}
+		}
 		return err
 	}
 	// Now prune rules from the inactive IP family and any obsolete rules on the active IP family.
@@ -704,26 +913,20 @@ func applyIptablesForward(s PortForwardSpec) error {
 		}
 		switch tbl + "/" + ch {
 		case "nat/PREROUTING":
-			if iptablesRuleFlagValue(l, "--dport") != pStr || iptablesRuleFlagValue(l, "--to-destination") != dest {
+			if iptablesRuleFlagValue(l, "--dport") != pStr || !kernelLineDnatTargetMatches(l, s.TargetHost, s.TargetPort) {
 				return false
 			}
 			wantBind := ""
 			if s.BindIP != "" && isIPv6Host(s.BindIP) == ipv6 {
 				wantBind = s.BindIP
 			}
-			gotD := strings.Split(iptablesRuleFlagValue(l, "-d"), "/")[0]
-			return gotD == wantBind && iptablesRuleFlagValue(l, "-i") == s.InterfaceName
+			return iptablesIPFieldMatches(iptablesRuleFlagValue(l, "-d"), wantBind) && iptablesRuleFlagValue(l, "-i") == s.InterfaceName
 		case "nat/POSTROUTING":
-			gotD := strings.Split(iptablesRuleFlagValue(l, "-d"), "/")[0]
-			return gotD == s.TargetHost && iptablesRuleFlagValue(l, "--dport") == tpStr
+			return iptablesIPFieldMatches(iptablesRuleFlagValue(l, "-d"), s.TargetHost) && iptablesRuleFlagValue(l, "--dport") == tpStr
 		case "filter/FORWARD":
-			gotD := strings.Split(iptablesRuleFlagValue(l, "-d"), "/")[0]
-			gotS := strings.Split(iptablesRuleFlagValue(l, "-s"), "/")[0]
-			return (gotD == s.TargetHost && iptablesRuleFlagValue(l, "--dport") == tpStr) || (gotS == s.TargetHost && iptablesRuleFlagValue(l, "--sport") == tpStr)
+			return (iptablesIPFieldMatches(iptablesRuleFlagValue(l, "-d"), s.TargetHost) && iptablesRuleFlagValue(l, "--dport") == tpStr) || (iptablesIPFieldMatches(iptablesRuleFlagValue(l, "-s"), s.TargetHost) && iptablesRuleFlagValue(l, "--sport") == tpStr)
 		case "mangle/FORWARD":
-			gotD := strings.Split(iptablesRuleFlagValue(l, "-d"), "/")[0]
-			gotS := strings.Split(iptablesRuleFlagValue(l, "-s"), "/")[0]
-			return (gotD == s.TargetHost && iptablesRuleFlagValue(l, "--dport") == tpStr) || (gotS == s.TargetHost && iptablesRuleFlagValue(l, "--sport") == tpStr)
+			return (iptablesIPFieldMatches(iptablesRuleFlagValue(l, "-d"), s.TargetHost) && iptablesRuleFlagValue(l, "--dport") == tpStr) || (iptablesIPFieldMatches(iptablesRuleFlagValue(l, "-s"), s.TargetHost) && iptablesRuleFlagValue(l, "--sport") == tpStr)
 		}
 		return false
 	}
@@ -797,6 +1000,21 @@ func removeIptablesRulesOnBinary(bin string, ruleID, port int, proto string) map
 	}
 	return disc
 }
+func nftLineMatchesRuleOrZeroPort(line string, ruleID, listenPort int) bool {
+	if ruleID > 0 {
+		return lineHasJustForwardRuleMarker(line, ruleID)
+	}
+	cmt := jfRuleComment(0)
+	if !strings.Contains(line, `comment "`+cmt+`"`) && !strings.Contains(line, `comment "`+cmt+`-in"`) && !strings.Contains(line, `comment "`+cmt+`-out"`) {
+		return false
+	}
+	if !validActionPort(listenPort) {
+		return true
+	}
+	pStr := strconv.Itoa(listenPort)
+	norm := kernelNormalizeLine(line)
+	return strings.Contains(norm, " proto-dst "+pStr+" ") || strings.HasSuffix(norm, " proto-dst "+pStr) || kernelLineHasProtoDport(norm, "tcp", listenPort) || kernelLineHasProtoDport(norm, "udp", listenPort)
+}
 func lineHasJustForwardRuleMarker(line string, ruleID int) bool {
 	pfx := jfRuleComment(ruleID)
 	for off := 0; ruleID > 0 && off < len(line); {
@@ -831,14 +1049,21 @@ func deleteIptMangleStat(bin string, port int, proto string) {
 	})
 }
 func removeIptablesForwardForPort(ruleID, port int, proto string) {
+	removeIptablesForwardForPortWithOptions(ruleID, port, proto, false)
+}
+func removeIptablesForwardForPortWithOptions(ruleID, port int, proto string, preserveCompanion bool) {
 	if !validActionPort(port) && ruleID <= 0 {
 		return
 	}
 	protos, allDisc := expandForwardProtocols(proto), map[int]bool{}
-	doIf(ruleID > 0, func() { allDisc[ruleID] = true })
+	if ruleID > 0 {
+		allDisc[ruleID] = true
+	}
 	for _, ipv6 := range [2]bool{false, true} {
 		bin, disc := resolveIptablesBinary(ipv6), map[int]bool{}
-		doIf(ruleID > 0, func() { disc[ruleID] = true })
+		if ruleID > 0 {
+			disc[ruleID] = true
+		}
 		if validActionPort(port) {
 			pStr := strconv.Itoa(port)
 			for _, p := range protos {
@@ -846,8 +1071,9 @@ func removeIptablesForwardForPort(ruleID, port int, proto string) {
 					if !strings.Contains(l, " -p "+p+" ") || (!strings.Contains(l, " --dport "+pStr+" ") && !strings.HasSuffix(l, " --dport "+pStr)) || !strings.Contains(l, " -j DNAT ") || !lineBelongsToCurrentInstanceIptables(l) {
 						return false
 					}
-					rid := extractJustForwardRuleIDFromLine(l)
-					doIf(rid > 0, func() { disc[rid], allDisc[rid] = true, true })
+					if rid := extractJustForwardRuleIDFromLine(l); rid > 0 {
+						disc[rid], allDisc[rid] = true, true
+					}
 					return true
 				})
 			}
@@ -855,12 +1081,16 @@ func removeIptablesForwardForPort(ruleID, port int, proto string) {
 		}
 		if len(disc) > 0 {
 			m := matchAnyJustForwardRuleID(disc)
-			for _, tc := range [3][2]string{{"nat", "PREROUTING"}, {"nat", "POSTROUTING"}, {"filter", "FORWARD"}} {
-				deleteIptablesRulesMatching(bin, tc[0], tc[1], m)
+			deleteIptablesRulesMatching(bin, "nat", "PREROUTING", m)
+			deleteIptablesRulesMatching(bin, "nat", "POSTROUTING", m)
+			if !preserveCompanion {
+				deleteIptablesRulesMatching(bin, "filter", "FORWARD", m)
 			}
 		}
 	}
-	doIf(len(allDisc) > 0, func() { deleteExternalNftRulesMatching(resolveNftBinary(), matchAnyJustForwardRuleID(allDisc)) })
+	if !preserveCompanion && len(allDisc) > 0 {
+		deleteExternalNftRulesMatching(resolveNftBinary(), matchAnyJustForwardRuleID(allDisc))
+	}
 }
 func deleteIptablesRulesMatching(bin, tbl, ch string, match func(string) bool) {
 	out, err := iptablesExec(bin, appendIf([]string{"-t", tbl, "-S"}, ch != "", ch)...)
@@ -997,23 +1227,88 @@ func applyNftablesForward(s PortForwardSpec) error {
 			return err
 		}
 	}
+	preExistingHandles := make(map[string]bool, len(oldHandles))
+	for _, h := range oldHandles {
+		preExistingHandles[h.fam+"\x00"+h.tbl+"\x00"+h.ch+"\x00"+h.handle] = true
+	}
+	if s.RuleID <= 0 && validActionPort(s.ListenPort) {
+		recordPre := func(fam, tbl, ch, body string) {
+			for raw := range strings.SplitSeq(body, "\n") {
+				t := strings.TrimSpace(raw)
+				if t == "" || !nftLineMatchesRuleOrZeroPort(t, 0, s.ListenPort) {
+					continue
+				}
+				if i := strings.LastIndex(t, "# handle "); i >= 0 {
+					if h := strings.TrimSpace(t[i+9:]); atoi(h) > 0 || h == "0" {
+						preExistingHandles[fam+"\x00"+tbl+"\x00"+ch+"\x00"+h] = true
+					}
+				}
+			}
+		}
+		if out, err := runCmd(10, nftBin, "-n", "-a", "list", "chain", "inet", nftForwardTableName, "forward"); err == nil {
+			recordPre("inet", nftForwardTableName, "forward", string(out))
+		}
+		if out, err := runCmd(10, nftBin, "-n", "-a", "list", "ruleset"); err == nil && len(out) > 0 {
+			for _, c := range parseNftRulesetChains(string(out)) {
+				if !isJustForwardOwnedNftTable(c.Table) {
+					recordPre(c.Family, c.Table, c.Chain, c.Body)
+				}
+			}
+		}
+	}
+	var addedCompanionIpt []insertedIptablesRule
+	rollbackNewNft := func() {
+		rollbackInsertedIptablesRules(addedCompanionIpt)
+		if s.RuleID <= 0 && !validActionPort(s.ListenPort) {
+			return
+		}
+		deleteNewHandles := func(fam, tbl, ch, body string) {
+			for raw := range strings.SplitSeq(body, "\n") {
+				t := strings.TrimSpace(raw)
+				if t == "" || !nftLineMatchesRuleOrZeroPort(t, s.RuleID, s.ListenPort) {
+					continue
+				}
+				if i := strings.LastIndex(t, "# handle "); i >= 0 {
+					h := strings.TrimSpace(t[i+9:])
+					if (atoi(h) > 0 || h == "0") && !preExistingHandles[fam+"\x00"+tbl+"\x00"+ch+"\x00"+h] {
+						_, _ = runCmd(10, nftBin, "delete", "rule", fam, tbl, ch, "handle", h)
+					}
+				}
+			}
+		}
+		for _, ch := range [2]string{"prerouting", "forward"} {
+			if out, err := runCmd(10, nftBin, "-n", "-a", "list", "chain", "inet", nftForwardTableName, ch); err == nil {
+				deleteNewHandles("inet", nftForwardTableName, ch, string(out))
+			}
+		}
+		if out, err := runCmd(10, nftBin, "-n", "-a", "list", "ruleset"); err == nil && len(out) > 0 {
+			for _, c := range parseNftRulesetChains(string(out)) {
+				if !isJustForwardOwnedNftTable(c.Table) {
+					deleteNewHandles(c.Family, c.Table, c.Chain, c.Body)
+				}
+			}
+		}
+	}
 	protos := expandForwardProtocols(s.Protocol)
 	for _, pr := range protos {
 		pre := append(appendIf(appendIf([]string{"add", "rule", "inet", nftForwardTableName, "prerouting"}, s.InterfaceName != "", "iifname", fmt.Sprintf("%q", s.InterfaceName)), s.BindIP != "" && isIPv6Host(s.BindIP) == ipv6, fam, "daddr", s.BindIP), "meta", "l4proto", pr, pr, "dport", pStr, "dnat", fam, "to", target, "comment", fmt.Sprintf("%q", cmt))
 		if err := runNft("rule", pre, []string{"add", "rule", "inet", nftForwardTableName, "forward", "meta", "l4proto", pr, fam, "daddr", s.TargetHost, pr, "dport", tpStr, "ct", "original", "proto-dst", pStr, "counter", "accept", "comment", fmt.Sprintf("%q", cmt+"-in")}, []string{"add", "rule", "inet", nftForwardTableName, "forward", "meta", "l4proto", pr, fam, "saddr", s.TargetHost, pr, "sport", tpStr, "ct", "original", "proto-dst", pStr, "ct", "state", "established,related", "counter", "accept", "comment", fmt.Sprintf("%q", cmt+"-out")}); err != nil {
+			rollbackNewNft()
 			return err
 		}
 	}
 	iptBin, iptHandled := resolveIptablesBinary(ipv6), false
 	if out, err := iptablesExec(iptBin, "-t", "filter", "-S", "FORWARD"); err == nil && iptablesFilterForwardIsRestrictive(string(out)) {
 		for _, pr := range protos {
-			if err := ensureIptablesForwardAcceptRules(iptBin, s, pr, tpStr, cmt); err != nil {
+			if err := ensureIptablesForwardAcceptRulesTracked(iptBin, s, pr, tpStr, cmt, &addedCompanionIpt); err != nil {
+				rollbackNewNft()
 				return fmt.Errorf("nft companion iptables forward rule failed: %w", err)
 			}
 		}
 		iptHandled = true
 	}
 	if err := ensureCompanionExternalNftForwardRules(s, iptHandled); err != nil {
+		rollbackNewNft()
 		return err
 	}
 	// Delete ONLY the pre-existing handles & obsolete companion iptables rules AFTER new rules are active.
@@ -1041,11 +1336,8 @@ func applyNftablesForward(s PortForwardSpec) error {
 			if !m(l) {
 				return false
 			}
-			if !strings.Contains(l, s.TargetHost) || !strings.Contains(l, tpStr) || !strings.Contains(l, pStr) {
-				return true
-			}
 			for _, pr := range protos {
-				if strings.Contains(l, " "+pr+" ") || strings.HasPrefix(l, pr+" ") {
+				if nftForwardRuleMatchesSpec(l, s.TargetHost, s.ListenPort, s.TargetPort, pr) {
 					return false
 				}
 			}
@@ -1064,9 +1356,7 @@ func applyNftablesForward(s PortForwardSpec) error {
 				if !protoSet[pr] {
 					return true
 				}
-				gotD := strings.Split(iptablesRuleFlagValue(l, "-d"), "/")[0]
-				gotS := strings.Split(iptablesRuleFlagValue(l, "-s"), "/")[0]
-				return !((gotD == s.TargetHost && iptablesRuleFlagValue(l, "--dport") == tpStr) || (gotS == s.TargetHost && iptablesRuleFlagValue(l, "--sport") == tpStr))
+				return !((iptablesIPFieldMatches(iptablesRuleFlagValue(l, "-d"), s.TargetHost) && iptablesRuleFlagValue(l, "--dport") == tpStr) || (iptablesIPFieldMatches(iptablesRuleFlagValue(l, "-s"), s.TargetHost) && iptablesRuleFlagValue(l, "--sport") == tpStr))
 			})
 		}
 	}
@@ -1102,7 +1392,14 @@ func parseNftRulesetChains(ruleset string) []nftChainRef {
 		} else if depth == 1 && !inCh && strings.HasPrefix(t, "chain ") && strings.Contains(t, "{") && len(fs) >= 2 {
 			ch, inCh, depth = strings.TrimSuffix(fs[1], "{"), true, depth+d
 			body.Reset()
-			doIf(depth <= 1, flush)
+			if depth <= 1 {
+				if oi, ci := strings.IndexByte(t, '{'), strings.LastIndexByte(t, '}'); oi >= 0 && ci > oi {
+					if inline := strings.TrimSpace(t[oi+1 : ci]); inline != "" {
+						body.WriteString(inline + "\n")
+					}
+				}
+				flush()
+			}
 		} else if depth += d; inCh {
 			l := pick(depth <= 1, strings.TrimSpace(strings.TrimSuffix(t, "}")), t)
 			doIf(l != "", func() { body.WriteString(l + "\n") })
@@ -1141,15 +1438,21 @@ func deleteNftRulesMatching(nftBin, tbl, ch string, match func(string) bool) {
 	}
 }
 func removeNftablesForwardForPort(ruleID, port int, proto string) {
+	removeNftablesForwardForPortWithOptions(ruleID, port, proto, false)
+}
+func removeNftablesForwardForPortWithOptions(ruleID, port int, proto string, preserveCompanion bool) {
 	nft, disc := resolveNftBinary(), map[int]bool{}
-	doIf(ruleID > 0, func() { disc[ruleID] = true })
+	if ruleID > 0 {
+		disc[ruleID] = true
+	}
 	for _, p := range pick(validActionPort(port), expandForwardProtocols(proto), nil) {
 		deleteNftRulesMatching(nft, nftForwardTableName, "prerouting", func(l string) bool {
 			if norm := kernelNormalizeLine(l); !kernelLineHasProtoDport(norm, p, port) || !strings.Contains(norm, " dnat ") {
 				return false
 			}
-			rid := extractJustForwardRuleIDFromLine(l)
-			doIf(rid > 0, func() { disc[rid] = true })
+			if rid := extractJustForwardRuleIDFromLine(l); rid > 0 {
+				disc[rid] = true
+			}
 			return true
 		})
 	}
@@ -1158,9 +1461,11 @@ func removeNftablesForwardForPort(ruleID, port int, proto string) {
 		for _, ch := range [3]string{"prerouting", "postrouting", "forward"} {
 			deleteNftRulesMatching(nft, nftForwardTableName, ch, m)
 		}
-		deleteExternalNftRulesMatching(nft, m)
-		for _, ipv6 := range [2]bool{false, true} {
-			deleteIptablesRulesMatching(resolveIptablesBinary(ipv6), "filter", "FORWARD", m)
+		if !preserveCompanion {
+			deleteExternalNftRulesMatching(nft, m)
+			for _, ipv6 := range [2]bool{false, true} {
+				deleteIptablesRulesMatching(resolveIptablesBinary(ipv6), "filter", "FORWARD", m)
+			}
 		}
 	}
 }
@@ -1271,17 +1576,32 @@ func applySocatForward(s PortForwardSpec) error {
 	}
 	reclaimOrphanedKindPortLanes("socat", s.ListenPort, orphans, "apply-socat-lanes:"+strconv.Itoa(s.ListenPort))
 	v6 := (s.BindIP != "" && isIPv6Host(s.BindIP)) || (s.BindIP == "" && hostSupportsIPv6Fn())
+	if err := startSocatLanes(processSupervisor, s, bin, wanted, v6); err != nil {
+		return err
+	}
+	markSocatPortOwned(s.ListenPort)
+	return nil
+}
+func startSocatLanes(sup *managedProcessSupervisor, s PortForwardSpec, bin string, wanted []string, v6 bool) error {
 	bind, v6opt := pick(s.BindIP == "", "", pick(v6, ",bind=["+s.BindIP+"]", ",bind="+s.BindIP)), pick(s.BindIP == "" && v6, ",ipv6only=0", "")
+	var startedNow []string
 	for _, p := range wanted {
+		name := socatProcessName(s.ListenPort, p)
+		wasActive := sup.isActive(name)
 		u := pick(p == "udp", "UDP", "TCP")
 		listen := fmt.Sprintf("%s%s-LISTEN:%d%s,fork,reuseaddr%s%s", u, pick(v6, "6", "4"), s.ListenPort, bind, pick(p == "udp", ",max-children=1024", ",backlog=1024"), v6opt)
 		dst := pick(isIPv6Host(s.TargetHost), fmt.Sprintf("%s6:[%s]:%d", u, s.TargetHost, s.TargetPort), fmt.Sprintf("%s:%s:%d", u, s.TargetHost, s.TargetPort))
 		args := pick(p == "udp", []string{"-T", "60", listen, dst}, []string{listen, dst})
-		if err := processSupervisor.startOrUpdate(socatProcessName(s.ListenPort, p), bin, args, sha256Hex([]byte(strings.Join(args, "\x00")))); err != nil {
+		if err := sup.startOrUpdate(name, bin, args, sha256Hex([]byte(strings.Join(args, "\x00")))); err != nil {
+			for i := len(startedNow) - 1; i >= 0; i-- {
+				sup.stop(startedNow[i])
+			}
 			return err
 		}
+		if !wasActive {
+			startedNow = append(startedNow, name)
+		}
 	}
-	markSocatPortOwned(s.ListenPort)
 	return nil
 }
 func removeSocatForward(port int, proto string, reclaim bool) {
@@ -1311,6 +1631,7 @@ func teardownAllManagedForwarding() {
 	stopAllFailoverProxies()
 	shutdownIperf3Server("Agent 卸载中，已停止 iperf3 服务端")
 	stopAllLinkSpeedSessions()
+	closeAllPooledUnixClients()
 	each([]string{nftForwardTableName, nftProcessTrafficTableName, connectionLimitTable}, func(tbl string) { _, _ = nftExec("delete", "table", "inet", tbl) })
 	deleteExternalNftRulesMatching(resolveNftBinary(), func(l string) bool {
 		return nftLineHasCommentPrefix(l, jfRuleCommentPrefix) || nftLineHasCommentPrefix(l, jfHostFwCommentPrefix)

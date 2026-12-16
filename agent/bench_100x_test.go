@@ -12,9 +12,12 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 // Genuine pre-optimization baselines mirroring the original Go Agent hot paths.
@@ -456,5 +459,261 @@ func TestVerify100xSpeedup(t *testing.T) {
 	t.Logf("%-20s opt=%7.1f ns/op (%4d B, %2d allocs)", "TokenBucket", float64(tbRes.NsPerOp()), tbRes.AllocedBytesPerOp(), tbRes.AllocsPerOp())
 	if tbRes.AllocsPerOp() != 0 {
 		t.Errorf("TokenBucket allocated %d allocs/op, want 0", tbRes.AllocsPerOp())
+	}
+}
+
+// --- Wave 3 Hot-Path Microbenchmarks (DPI, Native collectTraffic, Conntrack/IP-Limits, /proc) ---
+
+func BenchmarkProtocolGuardInspection_SmallFastpath(b *testing.B) {
+	pol := protocolPolicy{BlockHTTP: true, BlockTLS: true, BlockSocks: true}
+	samples := [][]byte{
+		[]byte("SSH-2.0-OpenSSH_9.6\r\n"),
+		{0x99, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f},
+		[]byte("CUSTOM-PROTO-HELLO-123456"),
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := range b.N {
+		insp := newProtocolGuardInspection(pol)
+		_, _ = insp.inspectClient(samples[i%len(samples)])
+		benchSinkBool = insp.canPromoteClientFastpath() && insp.canPromoteServerFastpath()
+	}
+}
+
+func BenchmarkProtocolGuardInspection_Fragmented1B(b *testing.B) {
+	pol := protocolPolicy{BlockHTTP: true, BlockTLS: true, BlockSocks: true}
+	tlsHello := make([]byte, 72)
+	tlsHello[0], tlsHello[1], tlsHello[2], tlsHello[5] = 0x16, 0x03, 0x03, 0x01
+	binary.BigEndian.PutUint16(tlsHello[3:5], 67)
+	tlsHello[8] = 60
+	cases := []struct {
+		client []byte
+		server []byte
+	}{
+		{[]byte("GET /health HTTP/1.1\r\n"), nil},
+		{http2Preface, nil},
+		{tlsHello[:10], nil},
+		{[]byte{0x05, 0x01, 0x00}, []byte{0x05, 0x00}},
+		{[]byte{0x04, 0x01, 0x00, 0x50, 0, 0, 0, 1, 0x00, 'a', '.', 'c', 'o', 'm', 0x00}, []byte{0x00, 0x5a, 0, 0, 0, 0, 0, 0}},
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := range b.N {
+		tc := cases[i%len(cases)]
+		insp := newProtocolGuardInspection(pol)
+		blocked := false
+		for idx := range tc.client {
+			if _, ok := insp.inspectClient(tc.client[idx : idx+1]); ok {
+				blocked = true
+				break
+			}
+		}
+		if !blocked && len(tc.server) > 0 {
+			for idx := range tc.server {
+				if _, ok := insp.inspectServer(tc.server[idx : idx+1]); ok {
+					blocked = true
+					break
+				}
+			}
+		}
+		benchSinkBool = blocked
+	}
+}
+
+func BenchmarkProtocolGuardInspection_SteadyStateCanPromote(b *testing.B) {
+	insp := newProtocolGuardInspection(protocolPolicy{BlockHTTP: true, BlockTLS: true, BlockSocks: true})
+	_, _ = insp.inspectClient([]byte("SSH-2.0-OpenSSH_9.6\r\n"))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		benchSinkBool = insp.canPromoteClientFastpath() && insp.canPromoteServerFastpath()
+	}
+}
+
+func BenchmarkCollectTrafficNativeFastpath(b *testing.B) {
+	stateDir := b.TempDir()
+	origAgentDir, origTrafficDir := agentStateDir, trafficStateDir
+	origKernelUnavail := kernelTrafficUnavailable
+	origLastRule, origLastHost := lastRuleTrafficReportAt, lastHostTrafficReportAt
+	origSourceAnalytics := sourceAnalyticsEnabled.Load()
+
+	protocolGuardMu.Lock()
+	origGuards := protocolGuards
+	protocolGuards = map[string]*protocolGuardServer{}
+	protocolGuardMu.Unlock()
+
+	trafficPrevMu.Lock()
+	origPrevCache := trafficPrevCache
+	trafficPrevCache = map[string]trafficPrevState{}
+	trafficPrevMu.Unlock()
+
+	agentStateDir, trafficStateDir = stateDir, stateDir
+	kernelTrafficUnavailable = func() bool { return false }
+	sourceAnalyticsEnabled.Store(false)
+
+	const numRules = 64
+	rules := make([]runningRule, 0, numRules)
+	servers := make([]*protocolGuardServer, 0, numRules)
+	for i := range numRules {
+		port := 22000 + i
+		rid := 1000 + i
+		pStr := strconv.Itoa(port)
+		_ = os.WriteFile(filepath.Join(stateDir, "port_"+pStr+".rule"), []byte(strconv.Itoa(rid)), 0644)
+		_ = os.WriteFile(filepath.Join(stateDir, "port_"+pStr+".fwtype"), []byte("guard"), 0644)
+		_ = os.WriteFile(filepath.Join(stateDir, "target_"+pStr+".info"), []byte("127.0.0.1\n32000\ntcp\n"), 0644)
+		rules = append(rules, runningRule{RuleID: rid, SourcePort: port, TargetIP: "127.0.0.1", TargetPort: 32000, Protocol: "tcp", ForwardType: "guard"})
+		srv := newProtocolGuardServer(guardRule{RuleID: rid, ListenPort: port, TargetIP: "127.0.0.1", TargetPort: 32000, Protocol: "tcp"})
+		srv.trafficIn.Store(1024)
+		srv.trafficOut.Store(2048)
+		srv.trafficConns.Store(2)
+		servers = append(servers, srv)
+		protocolGuardMu.Lock()
+		protocolGuards[guardID(srv.rule)] = srv
+		protocolGuardMu.Unlock()
+	}
+	rememberDesiredRunningRules(rules)
+
+	b.Cleanup(func() {
+		protocolGuardMu.Lock()
+		for _, g := range protocolGuards {
+			g.close()
+		}
+		protocolGuards = origGuards
+		protocolGuardMu.Unlock()
+		agentStateDir, trafficStateDir = origAgentDir, origTrafficDir
+		kernelTrafficUnavailable = origKernelUnavail
+		lastRuleTrafficReportAt, lastHostTrafficReportAt = origLastRule, origLastHost
+		sourceAnalyticsEnabled.Store(origSourceAnalytics)
+		trafficPrevMu.Lock()
+		trafficPrevCache = origPrevCache
+		trafficPrevMu.Unlock()
+		rememberDesiredRunningRules(nil)
+	})
+
+	cfg := Config{PanelURL: "http://127.0.0.1:1", Token: "bench-traffic-token"}
+	if err := ensureTrafficReportIdentity(trafficReportIdentityForPanel(cfg, currentPanelURL(cfg))); err != nil {
+		b.Fatal(err)
+	}
+	// Keep panel HTTP post suppressed during benchmark so we measure pure local native collectTraffic tick overhead.
+	future := time.Now().Add(time.Hour)
+	lastRuleTrafficReportAt, lastHostTrafficReportAt = future, future
+	_ = collectTraffic(cfg) // establish initial baselines
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		for _, srv := range servers {
+			srv.trafficIn.Add(4096)
+			srv.trafficOut.Add(8192)
+		}
+		d := collectTraffic(cfg)
+		benchSinkInt = int(d)
+	}
+}
+
+func makeConntrackBenchFixture(numLines int) ([]byte, []ipAccessLimitSpec, []localRuleState, map[netip.Addr]struct{}) {
+	localIP := netip.MustParseAddr("198.51.100.10")
+	local := map[netip.Addr]struct{}{localIP: {}}
+	specs := make([]ipAccessLimitSpec, 0, 20)
+	states := make([]localRuleState, 0, 40)
+	for u := range 20 {
+		p1, p2 := 15000+u*2, 15000+u*2+1
+		specs = append(specs, ipAccessLimitSpec{UserID: u + 1, MaxIPs: 50, TCPPorts: []int{p1, p2}})
+		states = append(states,
+			localRuleState{Port: strconv.Itoa(p1), RuleID: 500 + u*2, ForwardType: "guard", Protocol: "tcp"},
+			localRuleState{Port: strconv.Itoa(p2), RuleID: 500 + u*2 + 1, ForwardType: "guard", Protocol: "tcp"},
+		)
+	}
+	var sb strings.Builder
+	sb.Grow(numLines * 170)
+	for i := range numLines {
+		dport := 15000 + (i % 40)
+		o3 := (i / 250) % 250
+		o4 := (i % 250) + 1
+		fmt.Fprintf(&sb, "ipv4     2 tcp      6 431999 ESTABLISHED src=203.0.%d.%d dst=198.51.100.10 sport=%d dport=%d packets=25 bytes=%d src=198.51.100.10 dst=203.0.%d.%d sport=%d dport=%d packets=30 bytes=%d [ASSURED] mark=0 use=1\n",
+			o3, o4, 30000+(i%30000), dport, 1024+i*16, o3, o4, dport, 30000+(i%30000), 2048+i*32)
+	}
+	return []byte(sb.String()), specs, states, local
+}
+
+func BenchmarkIPLimitObserveSteadyState(b *testing.B) {
+	raw, specs, _, local := makeConntrackBenchFixture(1000)
+	flows, err := scanIPLimitFlows(bytes.NewReader(raw), specs, local)
+	if err != nil {
+		b.Fatal(err)
+	}
+	var st ipLimitState
+	st.configure(specs)
+	t0 := time.Unix(10000, 0)
+	st.observe(flows, t0)
+	st.observe(flows, t0.Add(ipLimitProbation))
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := range b.N {
+		pols := st.observe(flows, t0.Add(ipLimitProbation+time.Duration(i%4)*time.Second))
+		benchSinkInt = len(pols)
+	}
+}
+
+func BenchmarkScanIPLimitFlowsConntrack(b *testing.B) {
+	raw, specs, _, local := makeConntrackBenchFixture(2000)
+	r := bytes.NewReader(raw)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		r.Reset(raw)
+		flows, err := scanIPLimitFlows(r, specs, local)
+		if err != nil {
+			b.Fatal(err)
+		}
+		benchSinkInt = len(flows)
+	}
+}
+
+func BenchmarkScanIPLimitFlowsConntrack_SteadyScratch(b *testing.B) {
+	raw, specs, _, local := makeConntrackBenchFixture(2000)
+	r := bytes.NewReader(raw)
+	var scratch ipLimitScanScratch
+	if _, err := scanIPLimitFlowsWithScratch(bytes.NewReader(raw), specs, local, &scratch); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		r.Reset(raw)
+		flows, err := scanIPLimitFlowsWithScratch(r, specs, local, &scratch)
+		if err != nil {
+			b.Fatal(err)
+		}
+		benchSinkInt = len(flows)
+	}
+}
+
+func BenchmarkSourceAnalyticsScanConntrack(b *testing.B) {
+	raw, _, states, local := makeConntrackBenchFixture(2000)
+	r := bytes.NewReader(raw)
+	var sampler sourceAnalyticsSampler
+	now := time.Unix(1700000000, 0)
+	sampler.scan(bytes.NewReader(raw), states, local, now)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		r.Reset(raw)
+		rows, status := sampler.scan(r, states, local, now)
+		benchSinkInt = len(rows) + len(status)
+	}
+}
+
+func BenchmarkScanProcNetDevAndMeminfo(b *testing.B) {
+	_, _, _, _, rawDev, _, _ := makeBenchFixtures()
+	rawMem := []byte("MemTotal:       16384000 kB\nMemFree:         2048000 kB\nMemAvailable:    8192000 kB\nBuffers:          512000 kB\nCached:          4096000 kB\n")
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		rx, tx := scanProcNetDevInOutBytes(rawDev)
+		tot, avail := scanProcMeminfoBytes(rawMem)
+		benchSinkUint = rx ^ tx ^ tot ^ avail
 	}
 }

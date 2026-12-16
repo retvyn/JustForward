@@ -13,13 +13,12 @@ import (
 	"os/exec"
 	"sync/atomic"
 	"syscall"
-	"time"
 
 	"golang.org/x/sys/unix"
 )
 
 func configureSpeedProcess(cmd *exec.Cmd) {
-	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pdeathsig: syscall.SIGKILL}
 }
 
 type udpReplyPacketConn struct {
@@ -132,13 +131,38 @@ func (c *udpReplyPacketConn) WriteTo(buf []byte, addr net.Addr) (int, error) {
 }
 
 const (
-	agentSpliceChunkSize      = 64 * 1024
-	agentSplicePipePoolCap    = 64
-	agentSpliceMaxActivePipes = 256
+	agentSpliceChunkSize      = 256 * 1024
+	agentSplicePacedChunkSize = 64 * 1024
+	agentSpliceDefaultPipeCap = 64 * 1024
+	agentSpliceGreedyStopSize = 32 * 1024
+	agentSplicePipeShards     = 16
+	agentSplicePipeShardCap   = 16
+	agentSplicePipePoolCap    = agentSplicePipeShards * agentSplicePipeShardCap
+	agentSpliceMaxActivePipes = 2048
 )
+
+type agentSpliceOptions struct {
+	onBytes  func(int64)
+	hasPace  func() bool
+	waitPace func(int64) error
+}
 
 type agentSplicePipe struct {
 	r, w int
+	cap  int
+}
+
+type agentSplicePipeShard struct {
+	ch chan *agentSplicePipe
+	_  [56]byte
+}
+
+func newAgentSplicePipePool() [agentSplicePipeShards]agentSplicePipeShard {
+	var pool [agentSplicePipeShards]agentSplicePipeShard
+	for i := range pool {
+		pool[i].ch = make(chan *agentSplicePipe, agentSplicePipeShardCap)
+	}
+	return pool
 }
 
 func (p *agentSplicePipe) close() {
@@ -156,11 +180,12 @@ func (p *agentSplicePipe) close() {
 }
 
 var (
-	agentSplicePipePool    = make(chan *agentSplicePipe, agentSplicePipePoolCap)
+	agentSplicePipePool    = newAgentSplicePipePool()
+	agentSpliceShardCursor atomic.Uint64
 	agentSpliceActivePipes atomic.Int32
 )
 
-func acquireAgentSplicePipe() (*agentSplicePipe, error) {
+func acquireAgentSplicePipe(shard int) (*agentSplicePipe, error) {
 	for {
 		cur := agentSpliceActivePipes.Load()
 		if cur >= agentSpliceMaxActivePipes {
@@ -170,8 +195,9 @@ func acquireAgentSplicePipe() (*agentSplicePipe, error) {
 			break
 		}
 	}
+	ch := agentSplicePipePool[shard&(agentSplicePipeShards-1)].ch
 	select {
-	case p := <-agentSplicePipePool:
+	case p := <-ch:
 		if p != nil && p.r >= 0 && p.w >= 0 {
 			return p, nil
 		}
@@ -185,10 +211,19 @@ func acquireAgentSplicePipe() (*agentSplicePipe, error) {
 		agentSpliceActivePipes.Add(-1)
 		return nil, err
 	}
-	return &agentSplicePipe{r: fds[0], w: fds[1]}, nil
+	pipeCap := agentSpliceDefaultPipeCap
+	if sz, serr := unix.FcntlInt(uintptr(fds[1]), unix.F_SETPIPE_SZ, agentSpliceChunkSize); serr == nil && sz > 0 {
+		pipeCap = sz
+	} else if gsz, gerr := unix.FcntlInt(uintptr(fds[1]), unix.F_GETPIPE_SZ, 0); gerr == nil && gsz > 0 {
+		pipeCap = gsz
+	}
+	if pipeCap > agentSpliceChunkSize {
+		pipeCap = agentSpliceChunkSize
+	}
+	return &agentSplicePipe{r: fds[0], w: fds[1], cap: pipeCap}, nil
 }
 
-func releaseAgentSplicePipe(p *agentSplicePipe, clean bool) {
+func releaseAgentSplicePipe(shard int, p *agentSplicePipe, clean bool) {
 	if p == nil {
 		return
 	}
@@ -197,8 +232,9 @@ func releaseAgentSplicePipe(p *agentSplicePipe, clean bool) {
 		p.close()
 		return
 	}
+	ch := agentSplicePipePool[shard&(agentSplicePipeShards-1)].ch
 	select {
-	case agentSplicePipePool <- p:
+	case ch <- p:
 	default:
 		p.close()
 	}
@@ -209,6 +245,10 @@ func isAgentSpliceUnsupported(err error) bool {
 }
 
 func spliceTCPConnHalf(dst, src *net.TCPConn, done <-chan struct{}, lastActive *atomic.Int64) (bool, error) {
+	return spliceTCPConnHalfWithOptions(dst, src, done, lastActive, agentSpliceOptions{})
+}
+
+func spliceTCPConnHalfWithOptions(dst, src *net.TCPConn, done <-chan struct{}, lastActive *atomic.Int64, opts agentSpliceOptions) (bool, error) {
 	if dst == nil || src == nil {
 		return false, nil
 	}
@@ -221,11 +261,13 @@ func spliceTCPConnHalf(dst, src *net.TCPConn, done <-chan struct{}, lastActive *
 		return false, nil
 	}
 
+	shardIdx := int(agentSpliceShardCursor.Add(1) & (agentSplicePipeShards - 1))
 	var pipe *agentSplicePipe
 	pipeClean := true
+	var lastActiveUpdateNs int64
 	defer func() {
 		if pipe != nil {
-			releaseAgentSplicePipe(pipe, pipeClean)
+			releaseAgentSplicePipe(shardIdx, pipe, pipeClean)
 			pipe = nil
 		}
 	}()
@@ -236,12 +278,14 @@ func spliceTCPConnHalf(dst, src *net.TCPConn, done <-chan struct{}, lastActive *
 			return true, nil
 		default:
 		}
+		paced := opts.hasPace != nil && opts.hasPace()
 		var inPipe int64
 		var spliceErr error
+		sawEOF := false
 		acquireFailed := false
 		rawErr := srcRaw.Read(func(fd uintptr) bool {
 			if pipe == nil {
-				p, aerr := acquireAgentSplicePipe()
+				p, aerr := acquireAgentSplicePipe(shardIdx)
 				if aerr != nil {
 					acquireFailed = true
 					return true
@@ -249,36 +293,62 @@ func spliceTCPConnHalf(dst, src *net.TCPConn, done <-chan struct{}, lastActive *
 				pipe = p
 				pipeClean = true
 			}
-			for {
-				n, e := unix.Splice(int(fd), nil, pipe.w, nil, agentSpliceChunkSize, unix.SPLICE_F_NONBLOCK|unix.SPLICE_F_MOVE)
+			pipeLimit := int64(pipe.cap)
+			if pipeLimit <= 0 || pipeLimit > agentSpliceChunkSize {
+				pipeLimit = agentSpliceDefaultPipeCap
+			}
+			if paced && pipeLimit > agentSplicePacedChunkSize {
+				pipeLimit = agentSplicePacedChunkSize
+			}
+			for inPipe < pipeLimit {
+				n, e := unix.Splice(int(fd), nil, pipe.w, nil, int(pipeLimit-inPipe), unix.SPLICE_F_NONBLOCK|unix.SPLICE_F_MOVE)
 				if e == unix.EINTR {
 					continue
 				}
 				if e == unix.EAGAIN {
-					releaseAgentSplicePipe(pipe, true)
+					if inPipe > 0 {
+						return true
+					}
+					releaseAgentSplicePipe(shardIdx, pipe, true)
 					pipe = nil
 					return false
 				}
-				inPipe, spliceErr = n, e
-				if e != nil || n <= 0 {
-					releaseAgentSplicePipe(pipe, pipeClean)
+				if e != nil {
+					spliceErr = e
+					if inPipe > 0 {
+						return true
+					}
+					releaseAgentSplicePipe(shardIdx, pipe, pipeClean)
 					pipe = nil
-				} else {
-					pipeClean = false
+					return true
 				}
-				return true
+				if n <= 0 {
+					sawEOF = true
+					if inPipe > 0 {
+						return true
+					}
+					releaseAgentSplicePipe(shardIdx, pipe, pipeClean)
+					pipe = nil
+					return true
+				}
+				inPipe += int64(n)
+				pipeClean = false
+				if int64(n) < agentSpliceGreedyStopSize || inPipe >= pipeLimit {
+					return true
+				}
 			}
+			return true
 		})
 		if acquireFailed {
 			if pipe != nil {
-				releaseAgentSplicePipe(pipe, pipeClean)
+				releaseAgentSplicePipe(shardIdx, pipe, pipeClean)
 				pipe = nil
 			}
 			return false, nil
 		}
 		if rawErr != nil {
 			if pipe != nil {
-				releaseAgentSplicePipe(pipe, pipeClean)
+				releaseAgentSplicePipe(shardIdx, pipe, pipeClean)
 				pipe = nil
 			}
 			if errors.Is(rawErr, io.EOF) {
@@ -286,9 +356,80 @@ func spliceTCPConnHalf(dst, src *net.TCPConn, done <-chan struct{}, lastActive *
 			}
 			return true, rawErr
 		}
+		if inPipe > 0 {
+			pipeClean = false
+			rem := inPipe
+			for rem > 0 {
+				select {
+				case <-done:
+					if delivered := inPipe - rem; delivered > 0 && opts.onBytes != nil {
+						opts.onBytes(delivered)
+					}
+					return true, nil
+				default:
+				}
+				var written int64
+				var werr error
+				wRawErr := dstRaw.Write(func(fd uintptr) bool {
+					for {
+						n, e := unix.Splice(pipe.r, nil, int(fd), nil, int(rem), unix.SPLICE_F_NONBLOCK|unix.SPLICE_F_MOVE)
+						if e == unix.EINTR {
+							continue
+						}
+						if e == unix.EAGAIN {
+							return false
+						}
+						written, werr = int64(n), e
+						return true
+					}
+				})
+				if wRawErr != nil {
+					if delivered := inPipe - rem; delivered > 0 && opts.onBytes != nil {
+						opts.onBytes(delivered)
+					}
+					releaseAgentSplicePipe(shardIdx, pipe, false)
+					pipe = nil
+					return true, wRawErr
+				}
+				if written > 0 {
+					rem -= written
+				}
+				if werr != nil {
+					if delivered := inPipe - rem; delivered > 0 && opts.onBytes != nil {
+						opts.onBytes(delivered)
+					}
+					releaseAgentSplicePipe(shardIdx, pipe, false)
+					pipe = nil
+					return true, werr
+				}
+				if written == 0 {
+					if delivered := inPipe - rem; delivered > 0 && opts.onBytes != nil {
+						opts.onBytes(delivered)
+					}
+					releaseAgentSplicePipe(shardIdx, pipe, false)
+					pipe = nil
+					return true, io.ErrShortWrite
+				}
+			}
+			pipeClean = true
+			if opts.onBytes != nil {
+				opts.onBytes(inPipe)
+			}
+			touchLastActiveCoalesced(lastActive, &lastActiveUpdateNs)
+			if (paced || (opts.hasPace != nil && opts.hasPace())) && opts.waitPace != nil {
+				if pipe != nil {
+					releaseAgentSplicePipe(shardIdx, pipe, true)
+					pipe = nil
+				}
+				if perr := opts.waitPace(inPipe); perr != nil {
+					return true, perr
+				}
+				touchLastActiveCoalesced(lastActive, &lastActiveUpdateNs)
+			}
+		}
 		if spliceErr != nil {
 			if pipe != nil {
-				releaseAgentSplicePipe(pipe, pipeClean)
+				releaseAgentSplicePipe(shardIdx, pipe, pipeClean)
 				pipe = nil
 			}
 			if isAgentSpliceUnsupported(spliceErr) {
@@ -296,64 +437,12 @@ func spliceTCPConnHalf(dst, src *net.TCPConn, done <-chan struct{}, lastActive *
 			}
 			return true, spliceErr
 		}
-		if inPipe <= 0 {
+		if sawEOF || inPipe <= 0 {
 			if pipe != nil {
-				releaseAgentSplicePipe(pipe, pipeClean)
+				releaseAgentSplicePipe(shardIdx, pipe, pipeClean)
 				pipe = nil
 			}
 			return true, nil
-		}
-
-		pipeClean = false
-		if lastActive != nil {
-			lastActive.Store(time.Now().UnixNano())
-		}
-		rem := inPipe
-		for rem > 0 {
-			select {
-			case <-done:
-				return true, nil
-			default:
-			}
-			var written int64
-			var werr error
-			wRawErr := dstRaw.Write(func(fd uintptr) bool {
-				for {
-					n, e := unix.Splice(pipe.r, nil, int(fd), nil, int(rem), unix.SPLICE_F_NONBLOCK|unix.SPLICE_F_MOVE)
-					if e == unix.EINTR {
-						continue
-					}
-					if e == unix.EAGAIN {
-						return false
-					}
-					written, werr = n, e
-					return true
-				}
-			})
-			if wRawErr != nil {
-				releaseAgentSplicePipe(pipe, false)
-				pipe = nil
-				return true, wRawErr
-			}
-			if written > 0 {
-				rem -= written
-			}
-			if werr != nil {
-				releaseAgentSplicePipe(pipe, false)
-				pipe = nil
-				return true, werr
-			}
-			if written == 0 {
-				releaseAgentSplicePipe(pipe, false)
-				pipe = nil
-				return true, io.ErrShortWrite
-			}
-		}
-		pipeClean = true
-		releaseAgentSplicePipe(pipe, true)
-		pipe = nil
-		if lastActive != nil {
-			lastActive.Store(time.Now().UnixNano())
 		}
 	}
 }

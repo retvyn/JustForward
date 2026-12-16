@@ -52,6 +52,20 @@ type pooledUnixClientEntry struct {
 	lastUsed  int64
 }
 
+func closeAllPooledUnixClients() {
+	var toClose []*http.Transport
+	unixClientPoolMu.Lock()
+	for _, entry := range unixClientPool {
+		toClose = append(toClose, entry.transport)
+	}
+	clear(unixClientPool)
+	unixClientPoolMu.Unlock()
+	for _, tr := range toClose {
+		if tr != nil {
+			tr.CloseIdleConnections()
+		}
+	}
+}
 func closePooledUnixClientsForSocket(sock string) {
 	cleanSock := filepath.Clean(strings.TrimSpace(sock))
 	if cleanSock == "" || cleanSock == "." {
@@ -128,6 +142,8 @@ type rustDataplaneClient struct {
 	activeRules                     map[string]guardRule
 	lastCfg                         Config
 	lastDesired                     []guardRule
+	consecutiveStartFails           int
+	nextStartAllowedAt              time.Time
 }
 
 func when(c bool, fn func()) { doIf(c, fn) }
@@ -178,17 +194,18 @@ func normalizedGostManagedServiceName(s, p string) string {
 func newUnixTransport(sock string) *http.Transport {
 	d := &net.Dialer{Timeout: 3 * time.Second}
 	return &http.Transport{
-		DialContext:         func(c context.Context, _, _ string) (net.Conn, error) { return d.DialContext(c, "unix", sock) },
-		MaxIdleConns:        4,
-		MaxIdleConnsPerHost: 4,
-		IdleConnTimeout:     60 * time.Second,
+		DialContext:           func(c context.Context, _, _ string) (net.Conn, error) { return d.DialContext(c, "unix", sock) },
+		MaxIdleConns:          4,
+		MaxIdleConnsPerHost:   4,
+		IdleConnTimeout:       60 * time.Second,
+		ResponseHeaderTimeout: 30 * time.Second,
 	}
 }
 func unixClient(sock string, gost bool) (unixAPIClient, func()) {
 	cleanSock := filepath.Clean(strings.TrimSpace(sock))
 	if info, err := os.Stat(cleanSock); err == nil && info != nil && info.Mode()&os.ModeSocket != 0 {
 		key := unixClientPoolKey{sock: cleanSock, gost: gost, modTimeNano: info.ModTime().UnixNano()}
-		nowNano := time.Now().UnixNano()
+		nowNano := monotonicNowNs()
 		unixClientPoolMu.Lock()
 		if entry, ok := unixClientPool[key]; ok {
 			entry.lastUsed = nowNano
@@ -249,31 +266,55 @@ func unixDo(sock string, gost bool, d time.Duration, fn func(context.Context, un
 	return fn(ctx, api)
 }
 func (api unixAPIClient) request(ctx context.Context, method, path string, obj any) ([]byte, error) {
-	raw, err := json.Marshal(obj)
-	req, rerr := http.NewRequestWithContext(ctx, method, "http://localhost"+api.pfx+path, pick[io.Reader](obj != nil, bytes.NewReader(raw), nil))
-	if err = pick(obj != nil && err != nil, err, rerr); err != nil {
+	var body io.Reader
+	if obj != nil {
+		raw, err := json.Marshal(obj)
+		if err != nil {
+			return nil, err
+		}
+		body = bytes.NewReader(raw)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, "http://localhost"+api.pfx+path, body)
+	if err != nil {
 		return nil, err
 	}
-	when(api.gost || obj != nil, func() { req.Header.Set("Content-Type", "application/json") })
+	if api.gost || obj != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
 	resp, err := api.client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("%s local API unavailable: %w", api.label, err)
 	}
 	defer resp.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20+1))
-	if err != nil || len(data) > 16<<20 {
-		return nil, pick(err != nil, err, errors.New("API response too large"))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > 16<<20 {
+		return nil, errors.New("API response too large")
 	}
 	var env struct{ Code int }
 	if ok, sc := unmarshalJSON(data, &env), resp.StatusCode; sc < 200 || sc >= 300 || ((!api.gost || method != "GET") && (!ok || env.Code != 0)) {
-		return nil, pick[error](sc >= 200 && sc < 300 && !ok, errors.New("invalid API ack"), &unixAPIError{api.label, sc, env.Code})
+		if sc >= 200 && sc < 300 && !ok {
+			return nil, errors.New("invalid API ack")
+		}
+		return nil, &unixAPIError{api.label, sc, env.Code}
 	}
 	return data, nil
 }
 func (api unixAPIClient) pollGet(ctx context.Context, path string) ([]byte, error) {
-	for dl := time.Now().Add(2 * time.Second); ; time.Sleep(50 * time.Millisecond) {
-		if data, err := api.request(ctx, "GET", path, nil); err == nil || time.Now().After(dl) || ctx.Err() != nil || !(errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ECONNREFUSED) || strings.Contains(err.Error(), "no such file") || strings.Contains(err.Error(), "connection refused")) {
+	dl := time.Now().Add(2 * time.Second)
+	for {
+		data, err := api.request(ctx, "GET", path, nil)
+		if err == nil || time.Now().After(dl) || ctx.Err() != nil || !(errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ECONNREFUSED) || strings.Contains(err.Error(), "no such file") || strings.Contains(err.Error(), "connection refused")) {
 			return data, err
+		}
+		t := time.NewTimer(50 * time.Millisecond)
+		select {
+		case <-t.C:
+		case <-ctx.Done():
+			stopProtocolGuardRateTimer(t)
+			return nil, ctx.Err()
 		}
 	}
 }
@@ -290,7 +331,9 @@ func probeUnixJSON(sock, path string, d time.Duration, gost bool, dst any) bool 
 			return true
 		}
 		if i+1 < attempts {
-			time.Sleep(150 * time.Millisecond)
+			if !sleepInterruptibleOnShutdown(150 * time.Millisecond) {
+				return false
+			}
 		}
 	}
 	return false
@@ -404,7 +447,7 @@ func planGostDelta(live, desired map[string]any) ([]gostOp, string, error) {
 		for _, raw := range items {
 			obj, ok := raw.(map[string]any)
 			name, _ := obj["name"].(string)
-			if !ok || len(name) == 0 || len(name) > 128 || res[name] != nil || strings.Trim(name, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-") != "" {
+			if !ok || len(name) == 0 || len(name) > 128 || name == "." || name == ".." || res[name] != nil || strings.Trim(name, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-") != "" {
 				return nil, fmt.Errorf("invalid or duplicate GOST %s object", col)
 			}
 			res[name] = maps.Clone(obj)
@@ -470,7 +513,9 @@ func removeGostServicesForPortViaAPI(svc string, port int, proto string) bool {
 func applyGostDelta(ctx context.Context, api unixAPIClient, ops []gostOp, setRestore func(func() bool)) error {
 	var undo []gostOp
 	isCode := func(err error, c int) bool { var e *unixAPIError; return errors.As(err, &e) && e.code == c }
-	pathOf := func(o gostOp) string { return pick(o.method == "POST", "/"+o.col, "/"+o.col+"/"+o.name) }
+	pathOf := func(o gostOp) string {
+		return pick(o.method == "POST", "/"+o.col, "/"+o.col+"/"+url.PathEscape(o.name))
+	}
 	restoreFn := func() bool {
 		rctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
@@ -583,14 +628,28 @@ func realmBinarySupportsUnixAPI(binary string) bool {
 	if clean == "" || clean == "." || err != nil || info.IsDir() {
 		return false
 	}
+	mtime, size := info.ModTime().UnixNano(), info.Size()
 	realmCapCacheMu.Lock()
-	defer realmCapCacheMu.Unlock()
-	if c := realmCapCache[clean]; c[2] != 0 && c[0] == info.ModTime().UnixNano() && c[1] == info.Size() {
+	c := realmCapCache[clean]
+	realmCapCacheMu.Unlock()
+	if c[2] != 0 && c[0] == mtime && c[1] == size {
 		return c[2] == 2
 	}
-	out, _ := runCmdT(2*time.Second, clean, "-h")
-	realmCapCache[clean] = [3]int64{info.ModTime().UnixNano(), info.Size(), pick[int64](bytes.Contains(out, []byte("--api-unix")), 2, 1)}
-	return realmCapCache[clean][2] == 2
+	out, runErr := runCmdT(2*time.Second, clean, "-h")
+	supported := bytes.Contains(out, []byte("--api-unix"))
+	if supported || runErr == nil || len(out) > 0 {
+		val := int64(1)
+		if supported {
+			val = 2
+		}
+		realmCapCacheMu.Lock()
+		if len(realmCapCache) >= 32 {
+			clear(realmCapCache)
+		}
+		realmCapCache[clean] = [3]int64{mtime, size, val}
+		realmCapCacheMu.Unlock()
+	}
+	return supported
 }
 func buildRealmAPIEndpointPayload(id string, s PortForwardSpec) map[string]any {
 	lh := mapBool(s.BindIP == "", mapBool(hostSupportsIPv6Fn(), "[::0]", "0.0.0.0"), mapBool(isIPv6Host(s.BindIP), "["+s.BindIP+"]", s.BindIP))
@@ -836,7 +895,15 @@ func resolveRustDataplaneBinary() string {
 }
 func enableRustDataplaneIfAvailable() bool {
 	bin, c := resolveRustDataplaneBinary(), rustDataplane
-	when(bin != "", func() { withMu(&c.mu, func() { c.binaryPath = bin }); c.stopping.Store(false); c.enabled.Store(true) })
+	if bin != "" {
+		c.mu.Lock()
+		c.binaryPath = bin
+		c.consecutiveStartFails = 0
+		c.nextStartAllowedAt = time.Time{}
+		c.mu.Unlock()
+		c.stopping.Store(false)
+		c.enabled.Store(true)
+	}
 	return bin != ""
 }
 func (c *rustDataplaneClient) activeGuardRules() []guardRule {
@@ -864,22 +931,39 @@ func (c *rustDataplaneClient) readLoop(cmd *exec.Cmd, stdout io.Reader, exited c
 			when(ch != nil, func() { ch <- msg })
 		}
 	}
-	when(sc.Err() != nil && cmd.Process != nil, func() { _ = cmd.Process.Kill() })
+	if sc.Err() != nil && cmd.Process != nil {
+		_ = killProcessGroupOrProcess(cmd.Process)
+	}
 	_ = cmd.Wait()
 	c.mu.Lock()
 	fbCfg, fbRules := c.lastCfg, []guardRule(nil)
+	var oldStdin io.WriteCloser
 	if c.cmd == cmd {
-		if !c.stopping.Load() && !agentShuttingDown.Load() && len(c.activeRules) > 0 && c.enabled.Load() {
-			fbRules = slices.Clone(c.lastDesired)
-			c.enabled.Store(false)
+		oldStdin = c.stdin
+		if !c.stopping.Load() && !agentShuttingDown.Load() && !agentSuperseded.Load() && c.enabled.Load() {
+			if len(c.activeRules) > 0 {
+				fbRules = slices.Clone(c.lastDesired)
+				c.enabled.Store(false)
+			} else {
+				c.consecutiveStartFails++
+				backoff := min(time.Second<<min(c.consecutiveStartFails-1, 5), 30*time.Second)
+				c.nextStartAllowedAt = time.Now().Add(backoff)
+			}
 		}
 		c.cmd, c.stdin, c.exited, c.activeRules = nil, nil, nil, map[string]guardRule{}
 		c.processAlive.Store(false)
-		eachMap(c.pending, func(_ uint64, ch chan rustDataplaneMessage) { close(ch) })
+		for _, ch := range c.pending {
+			close(ch)
+		}
 		clear(c.pending)
 	}
 	c.mu.Unlock()
-	when(fbRules != nil, func() { go syncProtocolGuards(fbCfg, fbRules) })
+	if oldStdin != nil {
+		_ = oldStdin.Close()
+	}
+	if fbRules != nil {
+		go syncProtocolGuards(fbCfg, fbRules)
+	}
 }
 func drainDataplaneStderr(r io.ReadCloser) {
 	if r == nil {
@@ -900,7 +984,7 @@ func (c *rustDataplaneClient) call(op string, guards []guardRule, allowStart boo
 	payload, err := json.Marshal(pick[any](guards != nil, map[string]any{"op": op, "id": id, "guards": guards}, map[string]any{"op": op, "id": id}))
 	c.rpcMu.Lock()
 	c.mu.Lock()
-	if err == nil && (c.stopping.Load() || !c.enabled.Load() || agentShuttingDown.Load()) {
+	if err == nil && (c.stopping.Load() || !c.enabled.Load() || agentShuttingDown.Load() || agentSuperseded.Load()) {
 		err = errors.New("rust dataplane disabled or shutting down")
 	}
 	if err == nil && (c.cmd == nil || c.stdin == nil || !c.processAlive.Load()) {
@@ -909,8 +993,11 @@ func (c *rustDataplaneClient) call(op string, guards []guardRule, allowStart boo
 		}
 		if !allowStart || c.binaryPath == "" {
 			err = errors.New(mapBool(!allowStart, "rust dataplane not running", "rust dataplane binary unavailable"))
+		} else if !c.nextStartAllowedAt.IsZero() && time.Now().Before(c.nextStartAllowedAt) {
+			err = errors.New("rust dataplane crash-loop backoff active")
 		} else {
 			cmd := exec.Command(c.binaryPath, "--stdio")
+			configureSpeedProcess(cmd)
 			in, e1 := cmd.StdinPipe()
 			out, e2 := cmd.StdoutPipe()
 			errPipe, e3 := cmd.StderrPipe()
@@ -919,6 +1006,9 @@ func (c *rustDataplaneClient) call(op string, guards []guardRule, allowStart boo
 				err = cmd.Start()
 			}
 			if err != nil {
+				c.consecutiveStartFails++
+				backoff := min(time.Second<<min(c.consecutiveStartFails-1, 5), 30*time.Second)
+				c.nextStartAllowedAt = time.Now().Add(backoff)
 				if in != nil {
 					_ = in.Close()
 				}
@@ -955,12 +1045,16 @@ func (c *rustDataplaneClient) call(op string, guards []guardRule, allowStart boo
 		timeout = 15 * time.Second
 	}
 	timer := time.NewTimer(timeout)
-	defer timer.Stop()
+	defer stopProtocolGuardRateTimer(timer)
 	select {
 	case msg, ok := <-ch:
 		if !ok {
 			return rustDataplaneMessage{}, usedCmd, errors.New("rust dataplane pipe closed")
 		}
+		c.mu.Lock()
+		c.consecutiveStartFails = 0
+		c.nextStartAllowedAt = time.Time{}
+		c.mu.Unlock()
 		return msg, usedCmd, nil
 	case <-exited:
 		select {
@@ -973,7 +1067,7 @@ func (c *rustDataplaneClient) call(op string, guards []guardRule, allowStart boo
 		return rustDataplaneMessage{}, usedCmd, errors.New("rust dataplane pipe closed")
 	case <-timer.C:
 		if usedCmd != nil && usedCmd.Process != nil {
-			_ = usedCmd.Process.Kill()
+			_ = killProcessGroupOrProcess(usedCmd.Process)
 		}
 		waitSignalOrTimeout(exited, 2*time.Second)
 		return rustDataplaneMessage{}, usedCmd, fmt.Errorf("rust dataplane %s timed out", op)
@@ -982,7 +1076,7 @@ func (c *rustDataplaneClient) call(op string, guards []guardRule, allowStart boo
 func (c *rustDataplaneClient) syncGuardsLocked(cfg Config, readyRules, allDesired []guardRule) ([]guardRule, error) {
 	var closed bool
 	withMu(&protocolGuardMu, func() { closed = protocolGuardsClosed })
-	if !c.isEnabled() || closed || agentShuttingDown.Load() {
+	if !c.isEnabled() || closed || agentShuttingDown.Load() || agentSuperseded.Load() {
 		return nil, errors.New("rust dataplane disabled or closed")
 	}
 	c.mu.Lock()
@@ -1079,6 +1173,8 @@ func (c *rustDataplaneClient) stop() {
 	c.enabled.Store(false)
 	cmd, stdin, exited := c.cmd, c.stdin, c.exited
 	c.activeRules = map[string]guardRule{}
+	c.consecutiveStartFails = 0
+	c.nextStartAllowedAt = time.Time{}
 	c.mu.Unlock()
 	sd := "{\"op\":\"shutdown\",\"id\":0}\n"
 	if cmd != nil && stdin != nil {
@@ -1098,7 +1194,7 @@ func (c *rustDataplaneClient) stop() {
 	}
 	if cmd != nil && (exited == nil || !isChannelClosed(exited)) {
 		if c.processAlive.Load() && cmd.Process != nil {
-			_ = cmd.Process.Kill()
+			_ = killProcessGroupOrProcess(cmd.Process)
 		}
 		waitSignalOrTimeout(exited, 2*time.Second)
 	}

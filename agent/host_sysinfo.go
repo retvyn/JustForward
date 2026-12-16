@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -123,13 +124,11 @@ func scanProcNetListenBytes(raw []byte, isUDP bool, emit func(port uint16)) int 
 	}
 	return count
 }
-func scanProcNetDevBytes(raw []byte, idx int) uint64 {
-	var total uint64
-	target := mapBool(idx == 0, 0, 8)
+func scanProcNetDevInOutBytes(raw []byte) (rx, tx uint64) {
 	for sc := (procLineScanner{data: raw}); ; {
 		line, more := sc.nextLine()
 		if !more {
-			return total
+			return rx, tx
 		}
 		colon := bytes.IndexByte(line, ':')
 		if colon < 0 {
@@ -139,19 +138,30 @@ func scanProcNetDevBytes(raw []byte, idx int) uint64 {
 			continue
 		}
 		rest, pos := line[colon+1:], 0
-		for f := 0; f <= target; f++ {
+		for f := 0; f <= 8; f++ {
 			tok, np := nextTokenBytes(rest, pos)
 			if len(tok) == 0 {
 				break
 			}
 			pos = np
-			if f == target {
+			if f == 0 {
 				if v, ok := parseUint64Bytes(tok); ok {
-					total += v
+					rx += v
+				}
+			} else if f == 8 {
+				if v, ok := parseUint64Bytes(tok); ok {
+					tx += v
 				}
 			}
 		}
 	}
+}
+func scanProcNetDevBytes(raw []byte, idx int) uint64 {
+	rx, tx := scanProcNetDevInOutBytes(raw)
+	if idx == 0 {
+		return rx
+	}
+	return tx
 }
 
 type cpuTimes struct{ Idle, Total uint64 }
@@ -253,43 +263,66 @@ func scanConntrackLineBytes(line []byte) (parsedConntrackFlow, bool) {
 	var f parsedConntrackFlow
 	var bc uint8
 	var haveTuple bool
-	for pos := 0; ; {
-		tok, next := nextTokenBytes(line, pos)
-		if len(tok) == 0 {
+	n := len(line)
+	for pos := 0; pos < n; {
+		for pos < n && (line[pos] == ' ' || line[pos] == '\t') {
+			pos++
+		}
+		if pos >= n {
 			break
 		}
-		pos = next
-		switch {
-		case f.proto == 0 && len(tok) == 3:
-			if tok[0] == 't' && tok[1] == 'c' && tok[2] == 'p' {
+		start := pos
+		for pos < n && line[pos] != ' ' && line[pos] != '\t' {
+			pos++
+		}
+		tok := line[start:pos]
+		switch tok[0] {
+		case 't':
+			if f.proto == 0 && len(tok) == 3 && tok[1] == 'c' && tok[2] == 'p' {
 				f.proto = 6
-			} else if tok[0] == 'u' && tok[1] == 'd' && tok[2] == 'p' {
+			}
+		case 'u':
+			if f.proto == 0 && len(tok) == 3 && tok[1] == 'd' && tok[2] == 'p' {
 				f.proto = 17
 			}
-		case bytes.Equal(tok, []byte("ESTABLISHED")):
-			f.established = true
-		case bytes.Equal(tok, []byte("[UNREPLIED]")):
-			f.unreplied = true
-		case !haveTuple && !f.src.IsValid() && bytes.HasPrefix(tok, []byte("src=")):
-			f.src, _ = parseAddrBytes(tok[4:])
-		case !haveTuple && f.src.IsValid() && !f.dst.IsValid() && bytes.HasPrefix(tok, []byte("dst=")):
-			f.dst, _ = parseAddrBytes(tok[4:])
-		case !haveTuple && f.dst.IsValid() && f.sport == 0 && bytes.HasPrefix(tok, []byte("sport=")):
-			if v, ok := parseUint64Bytes(tok[6:]); ok && v <= 65535 {
-				f.sport = uint16(v)
+		case 'E':
+			if len(tok) == 11 && string(tok) == "ESTABLISHED" {
+				f.established = true
 			}
-		case !haveTuple && f.sport != 0 && f.dport == 0 && bytes.HasPrefix(tok, []byte("dport=")):
-			if v, ok := parseUint64Bytes(tok[6:]); ok && v <= 65535 {
-				f.dport, haveTuple = uint16(v), true
+		case '[':
+			if len(tok) == 11 && string(tok) == "[UNREPLIED]" {
+				f.unreplied = true
 			}
-		case bytes.HasPrefix(tok, []byte("bytes=")):
-			if v, ok := parseUint64Bytes(tok[6:]); ok {
-				if bc == 0 {
-					f.inBytes = v
-				} else if bc == 1 {
-					f.outBytes = v
+		case 's':
+			if !haveTuple {
+				if !f.src.IsValid() && len(tok) > 4 && string(tok[:4]) == "src=" {
+					f.src, _ = parseAddrBytes(tok[4:])
+				} else if f.dst.IsValid() && f.sport == 0 && len(tok) > 6 && string(tok[:6]) == "sport=" {
+					if v, ok := parseUint64Bytes(tok[6:]); ok && v <= 65535 {
+						f.sport = uint16(v)
+					}
 				}
-				bc++
+			}
+		case 'd':
+			if !haveTuple {
+				if f.src.IsValid() && !f.dst.IsValid() && len(tok) > 4 && string(tok[:4]) == "dst=" {
+					f.dst, _ = parseAddrBytes(tok[4:])
+				} else if f.sport != 0 && f.dport == 0 && len(tok) > 6 && string(tok[:6]) == "dport=" {
+					if v, ok := parseUint64Bytes(tok[6:]); ok && v <= 65535 {
+						f.dport, haveTuple = uint16(v), true
+					}
+				}
+			}
+		case 'b':
+			if len(tok) > 6 && string(tok[:6]) == "bytes=" {
+				if v, ok := parseUint64Bytes(tok[6:]); ok {
+					if bc == 0 {
+						f.inBytes = v
+					} else if bc == 1 {
+						f.outBytes = v
+					}
+					bc++
+				}
 			}
 		}
 	}
@@ -368,20 +401,51 @@ func compactLogField(value string, limit int) string {
 	}
 	return mapBool(limit > 0 && len(c) > limit, c[:min(len(c), max(limit, 0))]+"...", c)
 }
-func osInfo() string {
-	if b, err := os.ReadFile("/etc/os-release"); err == nil {
-		for _, line := range strings.Split(string(b), "\n") {
-			if name, ok := strings.CutPrefix(line, "PRETTY_NAME="); ok {
-				return strings.Trim(name, `"`)
+
+const osInfoCacheTTL = 10 * time.Minute
+
+var osInfoCache struct {
+	mu        sync.Mutex
+	value     string
+	expiresAt time.Time
+}
+
+func osInfoWith(now time.Time, readFile func(string) ([]byte, error)) string {
+	osInfoCache.mu.Lock()
+	if osInfoCache.value != "" && now.Before(osInfoCache.expiresAt) {
+		val := osInfoCache.value
+		osInfoCache.mu.Unlock()
+		return val
+	}
+	osInfoCache.mu.Unlock()
+
+	val := runtime.GOOS + "/" + runtime.GOARCH
+	if b, err := readFile("/etc/os-release"); err == nil {
+		for sc := (procLineScanner{data: b}); ; {
+			line, more := sc.nextLine()
+			if !more {
+				break
+			}
+			if bytes.HasPrefix(line, []byte("PRETTY_NAME=")) {
+				val = strings.Trim(string(line[len("PRETTY_NAME="):]), `"`)
+				break
 			}
 		}
 	}
-	return runtime.GOOS + "/" + runtime.GOARCH
+	osInfoCache.mu.Lock()
+	osInfoCache.value = val
+	osInfoCache.expiresAt = now.Add(osInfoCacheTTL)
+	osInfoCache.mu.Unlock()
+	return val
+}
+
+func osInfo() string {
+	return osInfoWith(time.Now(), os.ReadFile)
 }
 func publicIPs() (string, string) {
 	publicIPMu.Lock()
 	ipv4, ipv6 := publicIPv4Cache, publicIPv6Cache
-	if (publicIPCheckedAt.IsZero() || time.Since(publicIPCheckedAt) >= time.Minute) && !publicIPRefreshRunning {
+	if !agentShuttingDown.Load() && !agentSuperseded.Load() && (publicIPCheckedAt.IsZero() || time.Since(publicIPCheckedAt) >= time.Minute) && !publicIPRefreshRunning {
 		publicIPRefreshRunning = true
 		go func() {
 			localV4, localV6, localErr := localPublicAddresses()
@@ -452,13 +516,19 @@ func publicIPv6Literal(value string) string {
 	}
 	return ip.String()
 }
-func readMeminfo() map[string]uint64 {
+func readMemTotalAvail() (total, avail uint64) {
 	b, _ := os.ReadFile("/proc/meminfo")
-	total, avail := scanProcMeminfoBytes(b)
+	return scanProcMeminfoBytes(b)
+}
+func readMeminfo() map[string]uint64 {
+	total, avail := readMemTotalAvail()
 	return map[string]uint64{"MemTotal": total, "MemAvailable": avail}
 }
 func memTotalFrom(m map[string]uint64) uint64 { return m["MemTotal"] }
-func memTotal() uint64                        { return memTotalFrom(readMeminfo()) }
+func memTotal() uint64 {
+	total, _ := readMemTotalAvail()
+	return total
+}
 func memUsedFrom(m map[string]uint64) uint64 {
 	return mapBool(m["MemTotal"] > m["MemAvailable"], m["MemTotal"]-m["MemAvailable"], uint64(0))
 }
@@ -530,9 +600,16 @@ func cpuUsage() int {
 	totD, idleD := cur.Total-prev.Total, mapBool(cur.Idle > prev.Idle, cur.Idle-prev.Idle, uint64(0))
 	return mapBool(idleD >= totD, 0, min(max(int(((totD-idleD)*100+totD/2)/totD), 0), 100))
 }
-func netBytes(idx int) uint64 {
+func netInOutBytes() (uint64, uint64) {
 	b, _ := os.ReadFile("/proc/net/dev")
-	return scanProcNetDevBytes(b, idx)
+	return scanProcNetDevInOutBytes(b)
+}
+func netBytes(idx int) uint64 {
+	rx, tx := netInOutBytes()
+	if idx == 0 {
+		return rx
+	}
+	return tx
 }
 func shouldLogAgentReport(key string, interval time.Duration) bool {
 	now := time.Now()
@@ -554,14 +631,21 @@ func logVerbosef(format string, args ...any) {
 func agentLogDayStart(now time.Time) time.Time {
 	return time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
 }
+func runAgentLogMaintenanceLoop() {
+	tk := time.NewTicker(10 * time.Second)
+	defer tk.Stop()
+	for !agentShuttingDown.Load() && !agentSuperseded.Load() {
+		<-tk.C
+		if agentShuttingDown.Load() || agentSuperseded.Load() {
+			return
+		}
+		pruneAgentLocalLogs()
+	}
+}
 func startAgentLogMaintenance() {
 	agentLogMaintenanceOnce.Do(func() {
 		pruneAgentLocalLogs()
-		go func() {
-			for range time.Tick(10 * time.Second) {
-				pruneAgentLocalLogs()
-			}
-		}()
+		go runAgentLogMaintenanceLoop()
 	})
 }
 func pruneAgentRuntimeData()           { pruneAgentLocalLogs(); pruneAgentMemoryCaches() }
@@ -577,13 +661,23 @@ func rotateAgentLogFile(primary string, now time.Time) error {
 	if _, err := os.Stat(arc); os.IsNotExist(err) {
 		return os.Rename(primary, arc)
 	}
-	data, err := os.ReadFile(primary)
+	in, err := os.Open(primary)
 	if err != nil {
 		return err
 	}
-	if out, err := os.OpenFile(arc, os.O_WRONLY|os.O_APPEND, 0644); err == nil {
-		_, _ = out.Write(data)
-		_ = out.Close()
+	out, err := os.OpenFile(arc, os.O_WRONLY|os.O_APPEND, 0644)
+	if err != nil {
+		_ = in.Close()
+		return err
+	}
+	_, copyErr := io.CopyBuffer(out, in, make([]byte, 32<<10))
+	closeOutErr := out.Close()
+	_ = in.Close()
+	if copyErr != nil {
+		return copyErr
+	}
+	if closeOutErr != nil {
+		return closeOutErr
 	}
 	return os.Remove(primary)
 }
@@ -636,11 +730,22 @@ func pruneAgentLocalLogsLocked() {
 				continue
 			}
 		}
-		doIf(fi.Size() > 8<<20, func() { trimLogFileTail(p, 4<<20) })
-		doIf(chkRet && fi.ModTime().Before(cutoff72), func() { _ = os.Truncate(p, 0) })
-		if fi, err = os.Stat(p); err == nil && fi.Mode().IsRegular() {
-			files, total = append(files, uf{p, fi.Size()}), total+fi.Size()
+		modified := false
+		if fi.Size() > 8<<20 {
+			trimLogFileTail(p, 4<<20)
+			modified = true
 		}
+		if chkRet && fi.ModTime().Before(cutoff72) {
+			_ = os.Truncate(p, 0)
+			modified = true
+		}
+		if modified {
+			fi, err = os.Stat(p)
+			if err != nil || !fi.Mode().IsRegular() {
+				continue
+			}
+		}
+		files, total = append(files, uf{p, fi.Size()}), total+fi.Size()
 	}
 	if total <= 64<<20 {
 		return
@@ -664,20 +769,27 @@ func pruneAgentLocalLogsLocked() {
 	}
 }
 func trimLogFileTail(path string, keepBytes int64) {
-	f, err := os.Open(path)
-	if err != nil || keepBytes <= 0 {
+	if keepBytes <= 0 {
 		return
 	}
-	defer f.Close()
+	f, err := os.Open(path)
+	if err != nil {
+		return
+	}
+	var data []byte
 	if fi, err := f.Stat(); err == nil && !fi.IsDir() && fi.Size() > keepBytes {
 		buf := make([]byte, int(keepBytes))
 		if n, err := f.ReadAt(buf, fi.Size()-keepBytes); err == nil || err == io.EOF {
-			data := buf[:n]
+			data = buf[:n]
 			if idx := bytes.IndexByte(data, '\n'); idx >= 0 && idx+1 < len(data) {
 				data = data[idx+1:]
 			}
-			_ = os.WriteFile(path, data, 0644)
 		}
+	}
+	_ = f.Close()
+	if data != nil {
+		// Preserve inode in-place so redirected stderr FDs (2>>...-stderr.log) keep writing to the visible file.
+		_ = os.WriteFile(path, data, 0644)
 	}
 }
 func pruneAgentMemoryCaches() {

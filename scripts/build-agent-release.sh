@@ -95,6 +95,9 @@ export GOCACHE="$GO_CACHE_ROOT"
 export HOME="$GO_HOME_ROOT"
 export XDG_CACHE_HOME="$XDG_CACHE_ROOT"
 
+STAGE_DIR="$(mktemp -d "$OUT_DIR/.build-agent-release.XXXXXX")"
+trap 'rm -rf "$STAGE_DIR"' EXIT
+
 build_one() {
   local goarch="$1"
   local out="$2"
@@ -102,8 +105,9 @@ build_one() {
   (
     cd "$ROOT_DIR/agent"
     CGO_ENABLED=0 GOOS=linux GOARCH="$goarch" GOAMD64=v1 GOARM64=v8.0 \
-      go build -mod=readonly -trimpath -buildvcs=false -ldflags "-s -w -X main.Version=$VERSION" -o "$OUT_DIR/$out" .
+      go build -mod=readonly -trimpath -buildvcs=false -ldflags "-s -w -X main.Version=$VERSION" -o "$STAGE_DIR/$out" .
   )
+  mv -f "$STAGE_DIR/$out" "$OUT_DIR/$out"
 }
 
 build_one amd64 justforward-agent-linux-amd64
@@ -113,12 +117,36 @@ JUSTFORWARD_RUNTIME_OUT_DIR="$OUT_DIR" bash "$ROOT_DIR/scripts/build-runtime.sh"
 JUSTFORWARD_REALM_OUT_DIR="$OUT_DIR" bash "$ROOT_DIR/scripts/build-realm.sh" all
 JUSTFORWARD_DATAPLANE_OUT_DIR="$OUT_DIR" bash "$ROOT_DIR/scripts/build-dataplane.sh" all
 
+ARTIFACTS=(
+  justforward-agent-linux-amd64
+  justforward-agent-linux-arm64
+  justforward-dataplane-linux-amd64
+  justforward-dataplane-linux-arm64
+  gost-amd64
+  gost-arm64
+  realm-amd64
+  realm-arm64
+)
+for art in "${ARTIFACTS[@]}"; do
+  if [ ! -f "$OUT_DIR/$art" ] || [ ! -s "$OUT_DIR/$art" ]; then
+    echo "[agent] missing or empty release artifact: $OUT_DIR/$art" >&2
+    exit 1
+  fi
+done
+
 if command -v sha256sum >/dev/null 2>&1; then
-  (cd "$OUT_DIR"; sha256sum justforward-agent-linux-amd64 justforward-agent-linux-arm64 justforward-dataplane-linux-amd64 justforward-dataplane-linux-arm64 gost-amd64 gost-arm64 realm-amd64 realm-arm64) > "$OUT_DIR"/SHA256SUMS
+  (cd "$OUT_DIR" && sha256sum "${ARTIFACTS[@]}") > "$STAGE_DIR/SHA256SUMS"
+  (cd "$OUT_DIR" && sha256sum -c "$STAGE_DIR/SHA256SUMS" >/dev/null)
+elif command -v shasum >/dev/null 2>&1; then
+  (cd "$OUT_DIR" && shasum -a 256 "${ARTIFACTS[@]}") > "$STAGE_DIR/SHA256SUMS"
+  (cd "$OUT_DIR" && shasum -a 256 -c "$STAGE_DIR/SHA256SUMS" >/dev/null)
 else
-  (cd "$OUT_DIR"; shasum -a 256 justforward-agent-linux-amd64 justforward-agent-linux-arm64 justforward-dataplane-linux-amd64 justforward-dataplane-linux-arm64 gost-amd64 gost-arm64 realm-amd64 realm-arm64) > "$OUT_DIR"/SHA256SUMS
+  echo "[agent] sha256sum or shasum is required to generate SHA256SUMS" >&2
+  exit 1
 fi
-cp "$OUT_DIR/SHA256SUMS" "$ROOT_DIR/dist/SHA256SUMS"
+cp "$STAGE_DIR/SHA256SUMS" "$STAGE_DIR/SHA256SUMS.dist"
+mv -f "$STAGE_DIR/SHA256SUMS" "$OUT_DIR/SHA256SUMS"
+mv -f "$STAGE_DIR/SHA256SUMS.dist" "$ROOT_DIR/dist/SHA256SUMS"
 
 echo "[agent] release artifacts:"
 ls -lh "$OUT_DIR"

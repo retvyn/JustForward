@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"net"
 	"net/netip"
@@ -367,21 +368,24 @@ func hostHasOtherAgentInstances() bool {
 	return false
 }
 func setSocatPortOwned(port int, owned bool) {
-	doIf(validActionPort(port), func() {
-		ownedSocatPortsMu.Lock()
-		doIf(owned, func() { ownedSocatPortsMem[port] = true })
-		doIf(!owned, func() { delete(ownedSocatPortsMem, port) })
-		ownedSocatPortsMu.Unlock()
-		doIf(strings.TrimSpace(agentStateDir) != "", func() {
-			p := filepath.Join(agentStateDir, fmt.Sprintf("socat_%d.owned", port))
-			if owned {
-				_ = os.MkdirAll(agentStateDir, 0755)
-				_ = os.WriteFile(p, []byte("1\n"), 0644)
-			} else {
-				_ = os.Remove(p)
-			}
-		})
-	})
+	if !validActionPort(port) {
+		return
+	}
+	ownedSocatPortsMu.Lock()
+	defer ownedSocatPortsMu.Unlock()
+	if owned {
+		ownedSocatPortsMem[port] = true
+	} else {
+		delete(ownedSocatPortsMem, port)
+	}
+	if strings.TrimSpace(agentStateDir) != "" {
+		p := filepath.Join(agentStateDir, fmt.Sprintf("socat_%d.owned", port))
+		if owned {
+			_ = writeStateFileAtomic(p, ".socat-owned-*", []byte("1\n"), 0644)
+		} else {
+			_ = os.Remove(p)
+		}
+	}
 }
 func markSocatPortOwned(port int)   { setSocatPortOwned(port, true) }
 func unmarkSocatPortOwned(port int) { setSocatPortOwned(port, false) }
@@ -448,10 +452,11 @@ func markAgentSuperseded() {
 	}
 	withLock(&agentInstallationMu, func() {
 		agentInstallation.Superseded = true
-		doIf(agentInstallationPath != "", func() {
+		if agentInstallationPath != "" && agentInstallation.ID != "" {
 			_ = writeConfigFileAtomic(filepath.Join(filepath.Dir(agentInstallationPath), "retired-installations", agentInstallation.ID), []byte("retired\n"))
-		})
+		}
 	})
+	stopAgentPanelSyncLoops()
 	logf("Agent installation superseded; panel sync stopped, forwarding preserved")
 }
 func ensureAgentInstallationRegistered(cfg Config) error {
@@ -515,6 +520,14 @@ func defaultAgentInstanceLockCandidates(configPath string) []string {
 func writeAgentLockPID(file *os.File, pid int) error {
 	return runErr(func() error { return file.Truncate(0) }, func() error { _, e := file.Seek(0, 0); return e }, func() error { _, e := file.WriteString(strconv.Itoa(pid) + "\n"); return e }, file.Sync)
 }
+func readLockFilePrefix(path string) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return io.ReadAll(io.LimitReader(f, 256))
+}
 func acquireAgentInstanceLockFromCandidates(candidates []string) (*agentInstanceLock, bool, error) {
 	if len(candidates) == 0 {
 		return nil, false, errors.New("no lock candidate paths")
@@ -532,7 +545,7 @@ func acquireAgentInstanceLockFromCandidates(candidates []string) (*agentInstance
 		if err != nil {
 			if contended {
 				owner := ""
-				if raw, rerr := os.ReadFile(c); rerr == nil {
+				if raw, rerr := readLockFilePrefix(c); rerr == nil {
 					if fields := strings.Fields(string(raw)); len(fields) > 0 {
 						owner = "pid " + fields[0] + ", "
 					}

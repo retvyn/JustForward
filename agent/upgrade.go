@@ -68,10 +68,12 @@ var (
 	upgradeRetryTarget            = ""
 	upgradeRetryCount             = 0
 	upgradeRetryTimer             *time.Timer
+	upgradeStartedMono            time.Time
 	uninstallRootDir              = "/"
 	upgradeForegroundMu           sync.Mutex
 	upgradeForegroundReexec       func(string) error
 	foregroundReexecTriggered     bool
+	pendingForegroundDestPath     string
 	pendingForegroundRollback     []swappedExecutable
 	uninstallAgentUnitFiles       = []string{"/etc/systemd/system/justforward-agent.service", "/lib/systemd/system/justforward-agent.service", "/etc/init.d/justforward-agent", "/etc/conf.d/justforward-agent"}
 	uninstallManagedFiles         = []string{agentBinaryPath, agentBinaryPath + ".bak", runtimeBinaryPath, runtimeBinaryPath + ".bak", dataplaneBinaryPath, dataplaneBinaryPath + ".bak", "/run/justforward-agent.pid"}
@@ -110,9 +112,31 @@ func cleanupStaleUpgradeBackupsOnce() {
 	cleanupStaleUpgradeBackupsGate.Do(cleanupStaleUpgradeBackups)
 }
 func cleanupStaleUpgradeBackups() {
+	seenDirs := map[string]bool{}
 	for _, base := range []string{resolveAgentUpgradeDestPath(), agentBinaryPath, runtimeBinaryPath, upgradeRuntimeDestPath, dataplaneBinaryPath, upgradeDataplaneDestPath, realmBinaryPath, upgradeRealmDestPath} {
 		if base = strings.TrimSpace(base); base != "" {
 			_ = os.Remove(base + ".bak")
+			if dir := filepath.Clean(filepath.Dir(base)); dir != "" && dir != "." && dir != "/" {
+				seenDirs[dir] = true
+			}
+		}
+	}
+	if atomic.LoadInt32(&upgradeStarted) != 0 {
+		return
+	}
+	for dir := range seenDirs {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		for _, e := range entries {
+			if e.IsDir() {
+				continue
+			}
+			name := e.Name()
+			if strings.HasPrefix(name, ".justforward-upgrade-stage-") || strings.HasPrefix(name, ".justforward-agent-copy-") {
+				_ = os.Remove(filepath.Join(dir, name))
+			}
 		}
 	}
 }
@@ -123,9 +147,9 @@ func rollbackSwappedSlice(swapped []swappedExecutable) {
 		}
 		ok := false
 		if s.hadExisting {
-			if s.backup != "" && os.Rename(s.backup, s.dest) == nil {
+			if s.backup != "" && replaceTrafficStateFileNoSync(s.backup, s.dest) == nil {
 				ok = true
-			} else if data, err := os.ReadFile(s.backup); err == nil && writeTempFileAtomic(s.dest, ".justforward-agent-upgrade-*", data, 0755, 0755, true) == nil {
+			} else if s.backup != "" && copyRegularFileAtomic(s.backup, s.dest, 0755) == nil {
 				ok = true
 			}
 		} else if err := os.Remove(s.dest); err == nil || os.IsNotExist(err) {
@@ -139,7 +163,7 @@ func rollbackSwappedSlice(swapped []swappedExecutable) {
 func rollbackPendingForegroundUpgrade() {
 	var rb []swappedExecutable
 	withLock(&upgradeForegroundMu, func() {
-		rb, pendingForegroundRollback, foregroundReexecTriggered = pendingForegroundRollback, nil, false
+		rb, pendingForegroundRollback, pendingForegroundDestPath, foregroundReexecTriggered = pendingForegroundRollback, nil, "", false
 	})
 	rollbackSwappedSlice(rb)
 }
@@ -156,11 +180,17 @@ func checkReleaseUpgradeRedirect(req *http.Request, via []*http.Request) error {
 	}
 	if req.Header != nil {
 		req.Header.Del("Authorization")
+		req.Header.Del("Cookie")
+		req.Header.Del("Proxy-Authorization")
 	}
 	return nil
 }
 func releaseSelfUpgradeLock() {
-	withLock(&upgradeStateMu, func() { atomic.StoreInt32(&upgradeStarted, 0); atomic.StoreInt64(&upgradeStartedAt, 0) })
+	withLock(&upgradeStateMu, func() {
+		atomic.StoreInt32(&upgradeStarted, 0)
+		atomic.StoreInt64(&upgradeStartedAt, 0)
+		upgradeStartedMono = time.Time{}
+	})
 }
 func clearSelfUpgradeRetryTimer() {
 	withLock(&upgradeStateMu, func() {
@@ -205,19 +235,24 @@ func scheduleSelfUpgradeRetry(target string) {
 	}
 }
 func selfUpgrade(cfg Config, up *agentUpgrade) {
-	if up == nil {
+	if up == nil || agentShuttingDown.Load() || agentSuperseded.Load() || atomic.LoadInt32(&uninstallStarted) != 0 {
 		return
 	}
 	acquired := false
 	withLock(&upgradeStateMu, func() {
 		now := time.Now()
 		if atomic.LoadInt32(&upgradeStarted) != 0 {
-			if st := atomic.LoadInt64(&upgradeStartedAt); st <= 0 || now.Sub(time.Unix(st, 0)) < selfUpgradeLockTimeout {
+			if !upgradeStartedMono.IsZero() {
+				if time.Since(upgradeStartedMono) < selfUpgradeLockTimeout {
+					return
+				}
+			} else if st := atomic.LoadInt64(&upgradeStartedAt); st <= 0 || now.Sub(time.Unix(st, 0)) < selfUpgradeLockTimeout {
 				return
 			}
 		}
 		atomic.StoreInt32(&upgradeStarted, 1)
 		atomic.StoreInt64(&upgradeStartedAt, now.Unix())
+		upgradeStartedMono = now
 		acquired = true
 	})
 	if !acquired {
@@ -302,6 +337,9 @@ func buildReleaseDownloadCandidates(directURL, accel string) []string {
 }
 func performSelfUpgrade(cfg Config, up *agentUpgrade) error {
 	_ = cfg
+	if agentShuttingDown.Load() || agentSuperseded.Load() || atomic.LoadInt32(&uninstallStarted) != 0 {
+		return errors.New("agent is shutting down")
+	}
 	ver, err := resolveUpgradeAssetVersion(up)
 	if err != nil {
 		return err
@@ -495,6 +533,9 @@ func performSelfUpgrade(cfg Config, up *agentUpgrade) error {
 	); err != nil {
 		return err
 	}
+	if agentShuttingDown.Load() || agentSuperseded.Load() || atomic.LoadInt32(&uninstallStarted) != 0 {
+		return errors.New("agent is shutting down")
+	}
 	var swapped []swappedExecutable
 	for _, it := range []struct {
 		dest, label, staged string
@@ -508,16 +549,18 @@ func performSelfUpgrade(cfg Config, up *agentUpgrade) error {
 				rollbackSwappedSlice(swapped)
 				return fmt.Errorf("%s is not a regular file", it.dest)
 			}
-			if copyRegularFileAtomic(it.dest, bak, 0755) != nil {
+			if berr := copyRegularFileAtomic(it.dest, bak, 0755); berr != nil {
 				rollbackSwappedSlice(swapped)
-				return fmt.Errorf("backup %s failed", it.dest)
+				return fmt.Errorf("backup %s failed: %w", it.dest, berr)
 			}
 			had = true
-		} else if !os.IsNotExist(serr) {
+		} else if os.IsNotExist(serr) {
+			_ = os.Remove(bak)
+		} else {
 			rollbackSwappedSlice(swapped)
 			return serr
 		}
-		if err := os.Rename(it.staged, it.dest); err != nil {
+		if err := replaceTrafficStateFileNoSync(it.staged, it.dest); err != nil {
 			if cerr := copyRegularFileAtomic(it.staged, it.dest, 0755); cerr != nil {
 				_ = os.Remove(bak)
 				rollbackSwappedSlice(swapped)
@@ -532,7 +575,11 @@ func performSelfUpgrade(cfg Config, up *agentUpgrade) error {
 		}
 		swapped = append(swapped, swappedExecutable{it.dest, bak, had})
 	}
-	withLock(&upgradeForegroundMu, func() { foregroundReexecTriggered, pendingForegroundRollback = false, swapped })
+	withLock(&upgradeForegroundMu, func() {
+		foregroundReexecTriggered = false
+		pendingForegroundDestPath = destPath
+		pendingForegroundRollback = swapped
+	})
 	logf("self-upgrade verified & swapped binary=%s sha256=%s; restarting service", destPath, binHash[:16])
 	if err := upgradeServiceRestart(); err != nil {
 		rollbackPendingForegroundUpgrade()
@@ -541,7 +588,10 @@ func performSelfUpgrade(cfg Config, up *agentUpgrade) error {
 	reexec := false
 	withLock(&upgradeForegroundMu, func() {
 		reexec = foregroundReexecTriggered
-		doIf(!reexec, func() { pendingForegroundRollback = nil })
+		if !reexec {
+			pendingForegroundRollback = nil
+			pendingForegroundDestPath = ""
+		}
 	})
 	// Keep .bak files intact across async service restart; the newly booted agent removes them
 	// in cleanupStaleUpgradeBackups() only after startup succeeds.
@@ -598,7 +648,7 @@ func writeTempFileAtomic(destPath, pattern string, data []byte, dirMode, fileMod
 	if err != nil {
 		return err
 	}
-	if err := os.Rename(tp, destPath); err != nil {
+	if err := replaceTrafficStateFileNoSync(tp, destPath); err != nil {
 		_ = os.Remove(tp)
 		return err
 	}
@@ -644,13 +694,16 @@ func copyRegularFileAtomic(srcPath, destPath string, mode os.FileMode) error {
 		_ = os.Remove(tp)
 		return err
 	}
-	if err := os.Rename(tp, destPath); err != nil {
+	if err := replaceTrafficStateFileNoSync(tp, destPath); err != nil {
 		_ = os.Remove(tp)
 		return err
 	}
 	return nil
 }
 func downloadReleaseAssetToFile(ctx context.Context, targetURL, destDir, pattern string, maxBytes int64) (string, string, error) {
+	if maxBytes <= 0 {
+		return "", "", fmt.Errorf("invalid max asset size %d", maxBytes)
+	}
 	if err := os.MkdirAll(destDir, 0755); err != nil {
 		return "", "", err
 	}
@@ -667,7 +720,11 @@ func downloadReleaseAssetToFile(ctx context.Context, targetURL, destDir, pattern
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return "", "", fmt.Errorf("HTTP %d from %s", resp.StatusCode, targetURL)
+	}
+	if resp.ContentLength > maxBytes {
+		return "", "", fmt.Errorf("invalid asset size %d", resp.ContentLength)
 	}
 	tmp, err := os.CreateTemp(destDir, pattern)
 	if err != nil {
@@ -754,6 +811,9 @@ func verifyLinuxELFFile(filePath, expectedArch string) error {
 	return nil
 }
 func downloadReleaseAsset(ctx context.Context, targetURL string, maxBytes int64) ([]byte, error) {
+	if maxBytes <= 0 {
+		return nil, fmt.Errorf("invalid max asset size %d", maxBytes)
+	}
 	reqCtx, reqCancel := context.WithCancel(ctx)
 	defer reqCancel()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, targetURL, nil)
@@ -767,7 +827,11 @@ func downloadReleaseAsset(ctx context.Context, targetURL string, maxBytes int64)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return nil, fmt.Errorf("HTTP %d from %s", resp.StatusCode, targetURL)
+	}
+	if resp.ContentLength > maxBytes {
+		return nil, fmt.Errorf("invalid asset size %d", resp.ContentLength)
 	}
 	stallTimeout := mapBool(upgradeReadStallTimeout > 0, upgradeReadStallTimeout, 30*time.Second)
 	var stalled atomic.Bool
@@ -911,26 +975,51 @@ func restartAgentServiceNative() error {
 		return startDetachedServiceCommand(bin, "restart")
 	default:
 		var fn func(string) error
-		withLock(&upgradeForegroundMu, func() { fn = upgradeForegroundReexec })
+		var targetPath string
+		withLock(&upgradeForegroundMu, func() {
+			fn = upgradeForegroundReexec
+			targetPath = pendingForegroundDestPath
+			if fn != nil {
+				foregroundReexecTriggered = true
+			}
+		})
 		if fn != nil {
-			if err := fn(resolveAgentUpgradeDestPath()); err != nil {
+			if targetPath == "" {
+				targetPath = resolveAgentUpgradeDestPath()
+			}
+			if err := fn(targetPath); err != nil {
+				withLock(&upgradeForegroundMu, func() { foregroundReexecTriggered = false })
 				return err
 			}
-			withLock(&upgradeForegroundMu, func() { foregroundReexecTriggered = true })
 			return nil
 		}
 		return errors.New("no supported init system found")
 	}
 }
 func resolveUninstallPath(absPath string) string {
-	clean, root := filepath.Clean(strings.TrimSpace(absPath)), filepath.Clean(strings.TrimSpace(uninstallRootDir))
-	if clean == "" || clean == "." {
+	raw := strings.TrimSpace(absPath)
+	if raw == "" || strings.ContainsRune(raw, 0) {
 		return ""
 	}
-	if root == "" || root == "." || root == "/" || clean == root || strings.HasPrefix(clean, root+string(filepath.Separator)) {
+	clean := filepath.Clean(raw)
+	if clean == "" || clean == "." || clean == "/" || !filepath.IsAbs(clean) {
+		return ""
+	}
+	root := filepath.Clean(strings.TrimSpace(uninstallRootDir))
+	if root == "" || root == "." || root == "/" {
 		return clean
 	}
-	return filepath.Join(root, strings.TrimPrefix(clean, "/"))
+	if clean == root {
+		return ""
+	}
+	if strings.HasPrefix(clean, root+string(filepath.Separator)) {
+		return clean
+	}
+	joined := filepath.Join(root, strings.TrimPrefix(clean, string(filepath.Separator)))
+	if joined == root || !strings.HasPrefix(joined, root+string(filepath.Separator)) {
+		return ""
+	}
+	return joined
 }
 func handleAgentUninstall(directive *agentUninstallDirective) {
 	if directive != nil && directive.Requested && atomic.CompareAndSwapInt32(&uninstallStarted, 0, 1) {
@@ -1011,9 +1100,14 @@ func performAgentUninstall() {
 		_ = os.Remove(resolveUninstallPath(filepath.Join(defaultPanelRunLockRootDir, ln)))
 		_ = os.Remove(resolveUninstallPath(filepath.Join(defaultPanelTmpLockRootDir, ln)))
 	}
-	each([]string{strings.TrimSpace(upgradeBinaryDestPath), strings.TrimSpace(upgradeRuntimeDestPath), strings.TrimSpace(upgradeDataplaneDestPath)}, func(p string) {
-		doIf(p != "" && p != agentBinaryPath && p != runtimeBinaryPath && p != dataplaneBinaryPath, func() { _ = os.Remove(p); _ = os.Remove(p + ".bak") })
-	})
+	for _, p := range []string{strings.TrimSpace(upgradeBinaryDestPath), strings.TrimSpace(upgradeRuntimeDestPath), strings.TrimSpace(upgradeDataplaneDestPath), strings.TrimSpace(upgradeRealmDestPath)} {
+		if p != "" && p != agentBinaryPath && p != runtimeBinaryPath && p != dataplaneBinaryPath && p != realmBinaryPath {
+			if rp := resolveUninstallPath(p); rp != "" {
+				_ = os.Remove(rp)
+				_ = os.Remove(rp + ".bak")
+			}
+		}
+	}
 	if kind == serviceManagerNone {
 		if exe, ok := resolvedSelfExecutablePath(); ok && filepath.Base(exe) == "justforward-agent" && !(isNamedAgentInstance() && (exe == filepath.Clean(primaryAgentBinaryPath) || exe == filepath.Clean(resolveUninstallPath(primaryAgentBinaryPath)))) {
 			_, _ = os.Remove(exe), os.Remove(exe+".bak")

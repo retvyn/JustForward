@@ -18,10 +18,16 @@ func flockWithEINTR(fd, how int) error {
 }
 
 func lockAgentStateFile(file *os.File) error {
+	if file == nil {
+		return os.ErrInvalid
+	}
 	return flockWithEINTR(int(file.Fd()), unix.LOCK_EX|unix.LOCK_NB)
 }
 
 func lockBBRStateFile(file *os.File, write bool) error {
+	if file == nil {
+		return os.ErrInvalid
+	}
 	mode := unix.LOCK_SH
 	if write {
 		mode = unix.LOCK_EX
@@ -30,6 +36,9 @@ func lockBBRStateFile(file *os.File, write bool) error {
 }
 
 func unlockAgentStateFile(file *os.File) error {
+	if file == nil {
+		return os.ErrInvalid
+	}
 	return flockWithEINTR(int(file.Fd()), unix.LOCK_UN)
 }
 

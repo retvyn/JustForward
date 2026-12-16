@@ -79,6 +79,20 @@ func signalSupervisedProcessGroup(pid int, sig syscall.Signal) error {
 	return syscall.Kill(-pid, sig)
 }
 
+func signalOrphanProcessGroup(pid int, sig syscall.Signal) error {
+	if pid <= 1 {
+		return nil
+	}
+	pgid, err := syscall.Getpgid(pid)
+	if err != nil || pgid != pid {
+		return errors.New("process is not its own process group leader")
+	}
+	if ownPgid, err := syscall.Getpgid(os.Getpid()); err == nil && ownPgid == pgid {
+		return errors.New("refusing to signal agent's own process group")
+	}
+	return syscall.Kill(-pid, sig)
+}
+
 func execReplaceProcess(binaryPath string, argv, envv []string) error {
 	return syscall.Exec(binaryPath, argv, envv)
 }

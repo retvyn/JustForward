@@ -36,6 +36,7 @@ var (
 	hostFirewallGOOS                  = runtime.GOOS
 	hostFirewallStatusExec            = func(ctx context.Context, bin string, args ...string) ([]byte, error) {
 		cmd := exec.CommandContext(ctx, bin, args...)
+		configureKillableCommand(cmd)
 		cmd.Env = append(envWithoutProxyVars(os.Environ()), "LC_ALL=C", "LANG=C")
 		return cmd.CombinedOutput()
 	}
@@ -61,7 +62,27 @@ func hostFirewallDesiredDigest(desired []hostFirewallPortSpec) uint64 {
 	return h
 }
 func iptablesLineIsRestrictiveInput(line string, ufwActive bool) bool {
-	return line == "-P INPUT DROP" || line == "-P INPUT REJECT" || (strings.HasPrefix(line, "-A INPUT ") && (strings.Contains(line, " -j DROP") || strings.Contains(line, " -j REJECT") || strings.Contains(line, " -j ufw-reject-input") || strings.Contains(line, " -j IN_public") || strings.Contains(line, " -j FIREWALLD") || (ufwActive && strings.Contains(line, " -j ufw-before-input"))))
+	if line == "-P INPUT DROP" || line == "-P INPUT REJECT" {
+		return true
+	}
+	if !strings.HasPrefix(line, "-A INPUT ") {
+		return false
+	}
+	target := iptablesRuleFlagValue(line, "-j")
+	return target == "DROP" || target == "REJECT" || target == "ufw-reject-input" || target == "INPUT_ZONES" ||
+		strings.HasPrefix(target, "IN_public") || strings.HasPrefix(target, "FIREWALLD") ||
+		(ufwActive && (target == "ufw-before-input" || target == "ufw-user-input"))
+}
+func extractNftRuleComment(line string) string {
+	_, after, ok := strings.Cut(line, `comment "`)
+	if !ok {
+		return ""
+	}
+	end := strings.IndexByte(after, '"')
+	if end <= 0 {
+		return ""
+	}
+	return after[:end]
 }
 func iptablesRuleFlagValue(line, flag string) string {
 	f := splitIptablesRuleFields(line)
@@ -145,7 +166,7 @@ func detectHostFirewallState() hostFirewallState {
 		if err == nil && len(out) > 0 {
 			text := string(out)
 			st.nftRuleset = text
-			if strings.Contains(text, "table inet firewalld") || strings.Contains(text, "table ip firewalld") {
+			if strings.Contains(text, "table inet firewalld") || strings.Contains(text, "table ip firewalld") || strings.Contains(text, "table ip6 firewalld") {
 				st.FirewalldActive = true
 			}
 			skipV4, skipV6 := st.IptablesInputRestrictiveV4 || st.UfwActive, st.IptablesInputRestrictiveV6 || st.UfwActive
@@ -551,11 +572,8 @@ func reconcileNftHostFirewallInput(nftBinary string, chains []nftChainRef, desir
 				continue
 			}
 			matched := ""
-			for cmt := range desiredCmts {
-				if strings.Contains(t, fmt.Sprintf("comment %q", cmt)) {
-					matched = cmt
-					break
-				}
+			if cmt := extractNftRuleComment(t); cmt != "" && desiredCmts[cmt] {
+				matched = cmt
 			}
 			if matched != "" && !kept[matched] {
 				kept[matched] = true
@@ -588,7 +606,7 @@ func ensureCompanionExternalNftForwardRules(spec PortForwardSpec, skipIptablesFi
 		want := fmt.Sprintf("comment %q", c)
 		return anyLine(body, func(raw string) bool {
 			l := strings.TrimSpace(raw)
-			return l != "" && strings.Contains(l, want) && strings.Contains(l, spec.TargetHost) && strings.Contains(l, tps) && strings.Contains(l, ps) && (proto == "" || strings.Contains(l, " "+proto+" ") || strings.HasPrefix(l, proto+" "))
+			return l != "" && strings.Contains(l, want) && nftForwardRuleMatchesSpec(l, spec.TargetHost, spec.ListenPort, spec.TargetPort, proto)
 		})
 	}
 	for _, ext := range findRestrictiveExternalNftForwardChains(string(out), fam, skipIptablesFilterForward) {

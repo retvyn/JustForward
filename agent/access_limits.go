@@ -45,6 +45,16 @@ type ipAccessMatcher struct {
 	v6Short []ipv6PrefixEntry
 }
 
+func canonicalLimitAddr(addr netip.Addr) netip.Addr {
+	if addr.Is6() {
+		addr = addr.Unmap()
+		if addr.Zone() != "" {
+			addr = addr.WithZone("")
+		}
+	}
+	return addr
+}
+
 func newIPAccessMatcher(entries []string) *ipAccessMatcher {
 	m := &ipAccessMatcher{exact: make(map[netip.Addr]struct{}, len(entries))}
 	for _, raw := range entries {
@@ -53,7 +63,7 @@ func newIPAccessMatcher(entries []string) *ipAccessMatcher {
 		} else if pfx, err := netip.ParsePrefix(s); err == nil {
 			m.addPrefix(pfx.Masked())
 		} else if addr, err := netip.ParseAddr(s); err == nil {
-			m.exact[addr.Unmap()] = struct{}{}
+			m.exact[canonicalLimitAddr(addr)] = struct{}{}
 		}
 	}
 	return m
@@ -111,7 +121,7 @@ func (m *ipAccessMatcher) MatchAddr(addr netip.Addr) bool {
 	if m == nil || !addr.IsValid() {
 		return false
 	}
-	addr = addr.Unmap()
+	addr = canonicalLimitAddr(addr)
 	if len(m.exact) > 0 {
 		if _, ok := m.exact[addr]; ok {
 			return true
@@ -191,6 +201,9 @@ func newSingleTokenBucket(ratePerSec, burst int64) *shardedTokenBucket {
 	return newTokenBucketWithMask(ratePerSec, burst, 0)
 }
 func addrShardIndex(addr netip.Addr) uint64 {
+	if addr.Is4In6() {
+		addr = addr.Unmap()
+	}
 	if addr.Is4() {
 		b := addr.As4()
 		return (uint64(b[0]) ^ uint64(b[1])*31 ^ uint64(b[2])*131 ^ uint64(b[3])*257) & 63
@@ -289,9 +302,12 @@ type ipLimitObservation struct {
 	in, out         uint64
 }
 type ipLimitAdmission struct {
-	spec    ipAccessLimitSpec
-	ips     map[netip.Addr]time.Time
-	matcher *ipAccessMatcher
+	spec       ipAccessLimitSpec
+	ips        map[netip.Addr]time.Time
+	ipsPeakLen int
+	matcher    *ipAccessMatcher
+	sortedIPs  []string
+	dirty      bool
 }
 type ipLimitPolicy struct {
 	Spec ipAccessLimitSpec
@@ -299,13 +315,49 @@ type ipLimitPolicy struct {
 	Full bool
 }
 type ipLimitState struct {
-	flows map[ipLimitFlowKey]ipLimitObservation
-	users map[int]*ipLimitAdmission
+	flows            map[ipLimitFlowKey]ipLimitObservation
+	flowsPeakLen     int
+	nextFlows        map[ipLimitFlowKey]ipLimitObservation
+	nextFlowsPeakLen int
+	users            map[int]*ipLimitAdmission
+}
+type ipLimitScanScratch struct {
+	owners        map[uint32]int
+	ownersPeakLen int
+	seen          map[ipLimitFlowKey]struct{}
+	flows         []ipLimitFlow
+	scanBuf       []byte
+	seenPeakLen   int
+	lastFlowsLen  int
 }
 type connectionLimitSnapshot struct {
 	exists bool
 	chains map[string]bool
 	rules  map[string][]string
+}
+
+type distinctIPControllerState struct {
+	sync.Mutex
+	state             ipLimitState
+	scanScratch       ipLimitScanScratch
+	specs             []ipAccessLimitSpec
+	stop              chan struct{}
+	specDigest        uint64
+	polDigest         uint64
+	ready, verified   time.Time
+	legacyCapsCleaned bool
+}
+
+func (c *distinctIPControllerState) cleanupLegacyCapsLocked(force bool, runCleanup func() error) error {
+	if !force && c.legacyCapsCleaned {
+		return nil
+	}
+	if err := runCleanup(); err != nil {
+		c.legacyCapsCleaned = false
+		return err
+	}
+	c.legacyCapsCleaned = true
+	return nil
 }
 
 var (
@@ -320,15 +372,7 @@ var (
 		digest    uint64
 		checkedAt time.Time
 	}
-	distinctIPController struct {
-		sync.Mutex
-		state           ipLimitState
-		specs           []ipAccessLimitSpec
-		stop            chan struct{}
-		specDigest      uint64
-		polDigest       uint64
-		ready, verified time.Time
-	}
+	distinctIPController distinctIPControllerState
 )
 
 func ipAccessSpecsDigest(specs []ipAccessLimitSpec) uint64 {
@@ -428,6 +472,12 @@ func normalizedPortLimits(specs []portAccessLimitSpec) ([]portAccessLimitSpec, e
 }
 
 // Distinct source-IP state machine.
+func (u *ipLimitAdmission) ensureMatcher() []string {
+	if !u.dirty && u.matcher != nil && len(u.sortedIPs) == len(u.ips) {
+		return u.sortedIPs
+	}
+	return u.rebuildMatcher()
+}
 func (u *ipLimitAdmission) rebuildMatcher() []string {
 	ips := make([]string, 0, len(u.ips))
 	for ip := range u.ips {
@@ -435,13 +485,37 @@ func (u *ipLimitAdmission) rebuildMatcher() []string {
 	}
 	slices.Sort(ips)
 	u.matcher = newIPAccessMatcher(ips)
+	u.sortedIPs = ips
+	u.dirty = false
 	return ips
 }
 func (s *ipLimitState) configure(specs []ipAccessLimitSpec) {
 	users := make(map[int]*ipLimitAdmission, len(specs))
 	for _, sp := range specs {
 		st := s.users[sp.UserID]
-		doIf(st == nil, func() { st = &ipLimitAdmission{ips: map[netip.Addr]time.Time{}} })
+		if st == nil {
+			st = &ipLimitAdmission{ips: map[netip.Addr]time.Time{}, dirty: true}
+		} else if len(st.ips) > 0 {
+			needsCanon := false
+			for ip := range st.ips {
+				if ip.Is6() && (ip.Is4In6() || ip.Zone() != "") {
+					needsCanon = true
+					break
+				}
+			}
+			if needsCanon {
+				canon := make(map[netip.Addr]time.Time, len(st.ips))
+				for ip, at := range st.ips {
+					c := canonicalLimitAddr(ip)
+					if prev, exists := canon[c]; !exists || at.After(prev) {
+						canon[c] = at
+					}
+				}
+				st.ips = canon
+				st.ipsPeakLen = len(canon)
+				st.dirty = true
+			}
+		}
 		st.spec = sp
 		if len(st.ips) > sp.MaxIPs {
 			ips := slices.Collect(maps.Keys(st.ips))
@@ -449,15 +523,28 @@ func (s *ipLimitState) configure(specs []ipAccessLimitSpec) {
 				ta, tb := st.ips[a], st.ips[b]
 				return mapBool(ta.Equal(tb), a.Compare(b), mapBool(ta.After(tb), -1, 1))
 			})
-			each(ips[sp.MaxIPs:], func(ip netip.Addr) { delete(st.ips, ip) })
+			for _, ip := range ips[sp.MaxIPs:] {
+				delete(st.ips, ip)
+			}
+			st.dirty = true
 		}
-		st.rebuildMatcher()
+		if len(st.ips) > st.ipsPeakLen {
+			st.ipsPeakLen = len(st.ips)
+		}
+		st.ensureMatcher()
 		users[sp.UserID] = st
 	}
 	s.users = users
 }
 func (s *ipLimitState) observe(flows []ipLimitFlow, now time.Time) []ipLimitPolicy {
-	next := make(map[ipLimitFlowKey]ipLimitObservation, len(flows))
+	next := s.nextFlows
+	nextPeak := s.nextFlowsPeakLen
+	if next == nil || nextPeak > max(len(flows)*4, 1024) {
+		next = make(map[ipLimitFlowKey]ipLimitObservation, min(len(flows), ipLimitMaxFlows))
+		nextPeak = 0
+	} else {
+		clear(next)
+	}
 	type cand struct {
 		user  int
 		ip    netip.Addr
@@ -469,33 +556,87 @@ func (s *ipLimitState) observe(flows []ipLimitFlow, now time.Time) []ipLimitPoli
 		if u == nil {
 			continue
 		}
-		obs, found := s.flows[f.key]
-		doIf(!found || f.in < obs.in || f.out < obs.out, func() { obs = ipLimitObservation{first: now, activity: now} })
-		doIf(f.in != obs.in || f.out != obs.out, func() { obs.activity = now })
+		ip := canonicalLimitAddr(f.ip)
+		fk := f.key
+		if fk.src.Is6() {
+			fk.src = canonicalLimitAddr(fk.src)
+		}
+		if fk.dst.Is6() {
+			fk.dst = canonicalLimitAddr(fk.dst)
+		}
+		obs, found := s.flows[fk]
+		if !found || f.in < obs.in || f.out < obs.out {
+			obs = ipLimitObservation{first: now, activity: now}
+		}
+		if f.in != obs.in || f.out != obs.out {
+			obs.activity = now
+		}
 		obs.in, obs.out = f.in, f.out
-		next[f.key] = obs
+		if _, exists := next[fk]; exists || len(next) < ipLimitMaxFlows {
+			next[fk] = obs
+		}
 		active := f.proto == 6 || now.Sub(obs.activity) <= ipLimitUDPIdle
-		admitted := u.matcher != nil && u.matcher.MatchAddr(f.ip)
+		admitted := u.matcher != nil && u.matcher.MatchAddr(ip)
 		if !admitted {
-			_, admitted = u.ips[f.ip]
+			_, admitted = u.ips[ip]
 		}
 		if admitted && active {
-			u.ips[f.ip] = now
+			if _, ex := u.ips[ip]; ex || len(u.ips) < u.spec.MaxIPs {
+				if !ex {
+					u.dirty = true
+				}
+				u.ips[ip] = now
+				if len(u.ips) > u.ipsPeakLen {
+					u.ipsPeakLen = len(u.ips)
+				}
+			}
 		} else if active && f.business && now.Sub(obs.first) >= ipLimitProbation && (f.proto == 6 || obs.activity.Equal(now)) {
-			cands = append(cands, cand{f.user, f.ip, obs.first})
+			cands = append(cands, cand{f.user, ip, obs.first})
 		}
 	}
-	s.flows = next
-	for _, u := range s.users {
-		maps.DeleteFunc(u.ips, func(_ netip.Addr, last time.Time) bool { return now.Sub(last) >= ipLimitReleaseGrace })
+	if len(next) > nextPeak {
+		nextPeak = len(next)
 	}
-	slices.SortFunc(cands, func(a, b cand) int {
-		return mapBool(a.first.Equal(b.first), a.ip.Compare(b.ip), mapBool(a.first.Before(b.first), -1, 1))
-	})
+	prev, prevPeak := s.flows, s.flowsPeakLen
+	s.flows, s.flowsPeakLen = next, nextPeak
+	if prev != nil && prevPeak <= max(len(next)*4, 1024) {
+		s.nextFlows, s.nextFlowsPeakLen = prev, prevPeak
+	} else {
+		s.nextFlows, s.nextFlowsPeakLen = nil, 0
+	}
+	for _, u := range s.users {
+		for ip, last := range u.ips {
+			if now.Sub(last) >= ipLimitReleaseGrace {
+				delete(u.ips, ip)
+				u.dirty = true
+			}
+		}
+		if u.ipsPeakLen > 256 && len(u.ips)*4 < u.ipsPeakLen {
+			compact := make(map[netip.Addr]time.Time, len(u.ips))
+			maps.Copy(compact, u.ips)
+			u.ips = compact
+			u.ipsPeakLen = len(compact)
+		}
+	}
+	if len(cands) > 1 {
+		slices.SortFunc(cands, func(a, b cand) int {
+			if a.first.Equal(b.first) {
+				return a.ip.Compare(b.ip)
+			}
+			if a.first.Before(b.first) {
+				return -1
+			}
+			return 1
+		})
+	}
 	for _, c := range cands {
-		if u := s.users[c.user]; len(u.ips) < u.spec.MaxIPs {
+		if u := s.users[c.user]; u != nil && len(u.ips) < u.spec.MaxIPs {
 			if _, ex := u.ips[c.ip]; !ex {
 				u.ips[c.ip] = now
+				if len(u.ips) > u.ipsPeakLen {
+					u.ipsPeakLen = len(u.ips)
+				}
+				u.dirty = true
 			}
 		}
 	}
@@ -504,7 +645,7 @@ func (s *ipLimitState) observe(flows []ipLimitFlow, now time.Time) []ipLimitPoli
 func (s *ipLimitState) policies() []ipLimitPolicy {
 	out := make([]ipLimitPolicy, 0, len(s.users))
 	for _, u := range s.users {
-		out = append(out, ipLimitPolicy{u.spec, u.rebuildMatcher(), len(u.ips) >= u.spec.MaxIPs})
+		out = append(out, ipLimitPolicy{u.spec, u.ensureMatcher(), len(u.ips) >= u.spec.MaxIPs})
 	}
 	slices.SortFunc(out, func(a, b ipLimitPolicy) int { return cmp.Compare(a.Spec.UserID, b.Spec.UserID) })
 	return out
@@ -516,7 +657,49 @@ func (s *ipLimitState) isAdmitted(userID int, addr netip.Addr) bool {
 	return true
 }
 func scanIPLimitFlows(reader io.Reader, specs []ipAccessLimitSpec, local map[netip.Addr]struct{}) ([]ipLimitFlow, error) {
-	owners := make(map[uint32]int, len(specs)*4)
+	return scanIPLimitFlowsWithScratch(reader, specs, local, nil)
+}
+
+// scanIPLimitFlowsWithScratch scans conntrack entries for distinct-IP observation.
+// When scratch is non-nil, the returned slice aliases scratch.flows and is valid
+// until the next call using the same scratch.
+func scanIPLimitFlowsWithScratch(reader io.Reader, specs []ipAccessLimitSpec, local map[netip.Addr]struct{}, scratch *ipLimitScanScratch) ([]ipLimitFlow, error) {
+	var (
+		owners  map[uint32]int
+		seen    map[ipLimitFlowKey]struct{}
+		flows   []ipLimitFlow
+		scanBuf []byte
+	)
+	if scratch != nil {
+		if scratch.owners == nil {
+			scratch.owners = make(map[uint32]int, len(specs)*4)
+		} else {
+			clear(scratch.owners)
+		}
+		owners = scratch.owners
+		if scratch.seen == nil {
+			scratch.seen = make(map[ipLimitFlowKey]struct{}, 256)
+		} else {
+			clear(scratch.seen)
+		}
+		seen = scratch.seen
+		if scratch.flows != nil && cap(scratch.flows) > max(scratch.lastFlowsLen*4, 1024) {
+			scratch.flows = nil
+		}
+		if scratch.flows == nil {
+			scratch.flows = make([]ipLimitFlow, 0, max(scratch.lastFlowsLen, 256))
+		}
+		flows = scratch.flows[:0]
+		if len(scratch.scanBuf) < 4096 {
+			scratch.scanBuf = make([]byte, 4096)
+		}
+		scanBuf = scratch.scanBuf
+	} else {
+		owners = make(map[uint32]int, len(specs)*4)
+		seen = make(map[ipLimitFlowKey]struct{}, 256)
+		flows = make([]ipLimitFlow, 0, 256)
+		scanBuf = make([]byte, 4096)
+	}
 	for _, sp := range specs {
 		for _, p := range sp.TCPPorts {
 			owners[uint32(p)] = sp.UserID
@@ -525,26 +708,31 @@ func scanIPLimitFlows(reader io.Reader, specs []ipAccessLimitSpec, local map[net
 			owners[(1<<16)|uint32(p)] = sp.UserID
 		}
 	}
-	bounded := &io.LimitedReader{R: reader, N: ipLimitSnapshotBytes}
-	sc := bufio.NewScanner(bounded)
-	sc.Buffer(make([]byte, 4096), 65536)
-	flows, seen := []ipLimitFlow{}, map[ipLimitFlowKey]struct{}{}
+	bounded := io.LimitedReader{R: reader, N: ipLimitSnapshotBytes}
+	sc := bufio.NewScanner(&bounded)
+	sc.Buffer(scanBuf, 65536)
 	for sc.Scan() {
 		f, ok := scanConntrackLineBytes(sc.Bytes())
 		if !ok || f.unreplied || (f.proto == 6 && !f.established) {
 			continue
 		}
-		user := owners[uint32(f.dport)|mapBool(f.proto == 17, uint32(1<<16), uint32(0))]
-		if user == 0 || f.src.IsUnspecified() || f.src.IsMulticast() {
+		portKey := uint32(f.dport)
+		if f.proto == 17 {
+			portKey |= 1 << 16
+		}
+		user := owners[portKey]
+		src := canonicalLimitAddr(f.src)
+		dst := canonicalLimitAddr(f.dst)
+		if user == 0 || src.IsUnspecified() || src.IsMulticast() {
 			continue
 		}
-		if _, isLocal := local[f.dst]; !isLocal {
+		if _, isLocal := local[dst]; !isLocal {
 			continue
 		}
 		if !f.accounting {
 			return nil, errors.New("IP limit requires conntrack byte accounting (net.netfilter.nf_conntrack_acct=1)")
 		}
-		fk := ipLimitFlowKey{user, f.proto, f.src, f.dst, f.sport, f.dport}
+		fk := ipLimitFlowKey{user, f.proto, src, dst, f.sport, f.dport}
 		if _, dup := seen[fk]; dup {
 			continue
 		}
@@ -552,7 +740,7 @@ func scanIPLimitFlows(reader io.Reader, specs []ipAccessLimitSpec, local map[net
 			return nil, errors.New("IP-limit flow observation budget exceeded")
 		}
 		seen[fk] = struct{}{}
-		flows = append(flows, ipLimitFlow{fk, f.src, f.proto, user, f.inBytes, f.outBytes, f.inBytes > 0 && f.outBytes > 0 && f.inBytes+f.outBytes >= 512})
+		flows = append(flows, ipLimitFlow{fk, src, f.proto, user, f.inBytes, f.outBytes, f.inBytes > 0 && f.outBytes > 0 && f.inBytes+f.outBytes >= 512})
 	}
 	if err := sc.Err(); err != nil {
 		return nil, err
@@ -560,17 +748,38 @@ func scanIPLimitFlows(reader io.Reader, specs []ipAccessLimitSpec, local map[net
 	if bounded.N == 0 {
 		return nil, errors.New("IP-limit conntrack snapshot exceeds observation budget")
 	}
+	if scratch != nil {
+		scratch.flows = flows
+		scratch.lastFlowsLen = len(flows)
+		if len(owners) > scratch.ownersPeakLen {
+			scratch.ownersPeakLen = len(owners)
+		}
+		if scratch.ownersPeakLen > max(len(owners)*4, 1024) {
+			scratch.owners = nil
+			scratch.ownersPeakLen = 0
+		}
+		if len(flows) > scratch.seenPeakLen {
+			scratch.seenPeakLen = len(flows)
+		}
+		if scratch.seenPeakLen > max(len(flows)*4, 1024) {
+			scratch.seen = nil
+			scratch.seenPeakLen = 0
+		}
+	}
 	return flows, nil
 }
 func resolveConntrackExecutable() (string, bool) {
 	return resolveExecutableWithFallback(ipLimitLookPath, ipLimitIsExecutable, "conntrack", "/usr/sbin/conntrack", "/sbin/conntrack", "/usr/bin/conntrack")
 }
 func readIPLimitFlows(specs []ipAccessLimitSpec) ([]ipLimitFlow, error) {
+	return readIPLimitFlowsWithScratch(specs, nil)
+}
+func readIPLimitFlowsWithScratch(specs []ipAccessLimitSpec, scratch *ipLimitScanScratch) ([]ipLimitFlow, error) {
 	local := localAnalyticsAddrSet()
 	var flows []ipLimitFlow
 	err := withConntrackReader(func(r io.Reader) error {
 		var e error
-		flows, e = scanIPLimitFlows(r, specs, local)
+		flows, e = scanIPLimitFlowsWithScratch(r, specs, local, scratch)
 		return e
 	})
 	return flows, err
@@ -588,8 +797,11 @@ func (systemPortLimitFirewall) Available(bin string) bool {
 	return ok
 }
 func (systemPortLimitFirewall) IPv6Enabled() bool {
+	if _, err := os.Stat("/proc/net/if_inet6"); err != nil {
+		return false
+	}
 	d, err := os.ReadFile("/proc/sys/net/ipv6/conf/all/disable_ipv6")
-	return err == nil && strings.TrimSpace(string(d)) != "1"
+	return err != nil || strings.TrimSpace(string(d)) != "1"
 }
 func (systemPortLimitFirewall) Run(bin string, args ...string) (string, error) {
 	res := bin
@@ -725,6 +937,7 @@ func syncIPLimitFirewallWith(fw portLimitFirewall, policies []ipLimitPolicy, che
 	if len(policies) > 0 && (!hasIPSet || !fw.Available("iptables")) {
 		return errors.New("IP限制需要 ipset、iptables 和 CAP_NET_ADMIN")
 	}
+	var fails []string
 	for _, bin := range []string{"iptables", "ip6tables"} {
 		ipv6 := bin == "ip6tables"
 		if ipv6 && !fw.IPv6Enabled() {
@@ -732,30 +945,43 @@ func syncIPLimitFirewallWith(fw portLimitFirewall, policies []ipLimitPolicy, che
 		}
 		if !fw.Available(bin) {
 			if len(policies) > 0 {
-				return fmt.Errorf("IP限制未生效：缺少 %s", bin)
+				fails = append(fails, fmt.Sprintf("IP限制未生效：缺少 %s", bin))
 			}
 			continue
 		}
+		familyFailed := false
 		for _, p := range policies {
-			name, famIPs := ipLimitSetName(p.Spec.UserID, ipv6), []string(nil)
+			name := ipLimitSetName(p.Spec.UserID, ipv6)
+			famIPs := []string(nil)
+			seenFam := make(map[string]struct{}, len(p.IPs))
 			for _, raw := range p.IPs {
 				if a, err := netip.ParseAddr(raw); err == nil && a.Unmap().Is6() == ipv6 {
-					famIPs = append(famIPs, a.Unmap().String())
+					canon := a.Unmap().String()
+					if _, dup := seenFam[canon]; !dup {
+						seenFam[canon] = struct{}{}
+						famIPs = append(famIPs, canon)
+					}
 				}
 			}
 			if checkOnly {
 				saved, err := runIPSet("", "save", name)
 				if err != nil {
-					return err
+					fails = append(fails, err.Error())
+					familyFailed = true
+					break
 				}
 				act := map[string]bool{}
 				for _, l := range strings.Split(saved, "\n") {
 					if f := strings.Fields(l); len(f) >= 3 && f[0] == "add" && f[1] == name {
-						act[normalizedSourceIP(f[2])] = true
+						if norm := normalizedSourceIP(f[2]); norm != "" {
+							act[norm] = true
+						}
 					}
 				}
 				if len(act) != len(famIPs) || slices.ContainsFunc(famIPs, func(ip string) bool { return !act[ip] }) {
-					return fmt.Errorf("IP-limit membership drift: %s", name)
+					fails = append(fails, fmt.Sprintf("IP-limit membership drift: %s", name))
+					familyFailed = true
+					break
 				}
 				continue
 			}
@@ -767,8 +993,13 @@ func syncIPLimitFirewallWith(fw portLimitFirewall, policies []ipLimitPolicy, che
 			}
 			fmt.Fprintf(&b, "swap %s %s\ndestroy %s\n", tmp, name, tmp)
 			if _, err := runIPSet(b.String(), "restore"); err != nil {
-				return err
+				fails = append(fails, err.Error())
+				familyFailed = true
+				break
 			}
+		}
+		if familyFailed {
+			continue
 		}
 		rules, dispatch := map[string][][]string{}, ""
 		if len(policies) > 0 {
@@ -793,25 +1024,30 @@ func syncIPLimitFirewallWith(fw portLimitFirewall, policies []ipLimitPolicy, che
 			return append(mapBool(base == "PREROUTING", append(a, "!", "-i", "lo"), a), "-j", d)
 		}
 		if err := reconcileLimitPlan(fw, bin, dispatch, rules, checkOnly, []string{ipLimitDispatchPrefix, ipLimitCounterPrefix}, hook); err != nil {
-			return err
+			fails = append(fails, err.Error())
 		}
 	}
 	if !checkOnly && hasIPSet {
 		names, err := runIPSet("", "list", "-name")
 		if err != nil {
-			return err
-		}
-		keep := map[string]bool{}
-		each(policies, func(p ipLimitPolicy) {
-			keep[ipLimitSetName(p.Spec.UserID, false)], keep[ipLimitSetName(p.Spec.UserID, true)] = true, true
-		})
-		for _, n := range strings.Fields(names) {
-			if !keep[n] && managedLimitChain(strings.TrimSuffix(n, "_T"), []string{ipLimitSetV4Prefix, ipLimitSetV6Prefix}) {
-				if _, err := runIPSet("", "destroy", n); err != nil {
-					return err
+			fails = append(fails, err.Error())
+		} else {
+			keep := map[string]bool{}
+			for _, p := range policies {
+				keep[ipLimitSetName(p.Spec.UserID, false)] = true
+				keep[ipLimitSetName(p.Spec.UserID, true)] = true
+			}
+			for _, n := range strings.Fields(names) {
+				if !keep[n] && managedLimitChain(strings.TrimSuffix(n, "_T"), []string{ipLimitSetV4Prefix, ipLimitSetV6Prefix}) {
+					if _, err := runIPSet("", "destroy", n); err != nil {
+						fails = append(fails, err.Error())
+					}
 				}
 			}
 		}
+	}
+	if len(fails) > 0 {
+		return errors.New(strings.Join(fails, "; "))
 	}
 	return nil
 }
@@ -865,19 +1101,33 @@ func configureIPAccessLimits(specs []ipAccessLimitSpec, checkOnly bool) error {
 			return err
 		}
 	}
-	st := ipLimitState{flows: c.state.flows, users: map[int]*ipLimitAdmission{}}
+	st := ipLimitState{
+		flows:            c.state.flows,
+		flowsPeakLen:     c.state.flowsPeakLen,
+		nextFlows:        c.state.nextFlows,
+		nextFlowsPeakLen: c.state.nextFlowsPeakLen,
+		users:            map[int]*ipLimitAdmission{},
+	}
 	for uid, adm := range c.state.users {
-		st.users[uid] = &ipLimitAdmission{spec: adm.spec, ips: maps.Clone(adm.ips)}
+		st.users[uid] = &ipLimitAdmission{
+			spec:       adm.spec,
+			ips:        maps.Clone(adm.ips),
+			ipsPeakLen: adm.ipsPeakLen,
+			matcher:    adm.matcher,
+			sortedIPs:  slices.Clone(adm.sortedIPs),
+			dirty:      adm.dirty || adm.matcher == nil,
+		}
 	}
 	st.configure(norm)
 	policies, cleanupOnly := st.policies(), len(norm) == 0 && len(c.specs) == 0
 	_, hasIPSet := resolveIPSetExecutable()
+	forceLegacyCleanup := (len(norm) == 0 && len(c.specs) > 0) || (len(norm) > 0 && c.stop == nil)
 	err = runErr(
 		func() error {
 			return syncIPLimitFirewallWith(systemPortLimitFirewall{}, policies, false, hasIPSet, ipsetCommand)
 		},
 		func() error { return syncPortAccessLimits(systemPortLimitFirewall{}, nil, false) },
-		cleanupLegacyIPConnectionCaps,
+		func() error { return c.cleanupLegacyCapsLocked(forceLegacyCleanup, cleanupLegacyIPConnectionCaps) },
 	)
 	if err != nil {
 		if !cleanupOnly {
@@ -887,47 +1137,65 @@ func configureIPAccessLimits(specs []ipAccessLimitSpec, checkOnly bool) error {
 	}
 	c.state, c.specs, c.polDigest, c.specDigest, c.ready, c.verified = st, norm, ipPoliciesDigest(policies), digest, time.Now(), time.Now()
 	if len(norm) == 0 {
-		doIf(c.stop != nil, func() { close(c.stop); c.stop = nil })
+		if c.stop != nil {
+			close(c.stop)
+			c.stop = nil
+		}
 		c.state = ipLimitState{}
+		c.scanScratch = ipLimitScanScratch{}
 		return nil
 	}
-	doIf(c.stop == nil, func() { c.stop = make(chan struct{}); go observeIPAccessLimits(c.stop) })
+	if c.stop == nil && !agentShuttingDown.Load() && !agentSuperseded.Load() {
+		c.stop = make(chan struct{})
+		go observeIPAccessLimits(c.stop)
+	}
 	return nil
 }
 func observeIPAccessLimits(stop <-chan struct{}) {
 	tk := time.NewTicker(ipLimitSampleInterval)
 	defer tk.Stop()
 	for {
+		if agentShuttingDown.Load() || agentSuperseded.Load() {
+			return
+		}
 		select {
 		case <-stop:
 			return
 		case now := <-tk.C:
+			if agentShuttingDown.Load() || agentSuperseded.Load() {
+				return
+			}
 			c := &distinctIPController
 			c.Lock()
-			if isChannelClosed(stop) {
+			if isChannelClosed(stop) || agentShuttingDown.Load() || agentSuperseded.Load() {
 				c.Unlock()
 				return
 			}
-			flows, err := readIPLimitFlows(c.specs)
+			flows, err := readIPLimitFlowsWithScratch(c.specs, &c.scanScratch)
 			if err == nil {
 				pols := c.state.observe(flows, now)
-				pd, _, hasIPSet := ipPoliciesDigest(pols), "", false
-				_, hasIPSet = resolveIPSetExecutable()
+				pd := ipPoliciesDigest(pols)
+				_, hasIPSet := resolveIPSetExecutable()
 				if c.polDigest != pd {
 					if err = syncIPLimitFirewallWith(systemPortLimitFirewall{}, pols, false, hasIPSet, ipsetCommand); err == nil {
 						c.verified, c.polDigest = now, pd
 					}
 				} else if now.Sub(c.verified) >= 30*time.Second {
+					reapplied := false
 					if err = syncIPLimitFirewallWith(systemPortLimitFirewall{}, pols, true, hasIPSet, ipsetCommand); err != nil {
+						reapplied = true
 						err = syncIPLimitFirewallWith(systemPortLimitFirewall{}, pols, false, hasIPSet, ipsetCommand)
 					}
-					doIf(err == nil, func() { c.verified, err = now, cleanupLegacyIPConnectionCaps() })
+					if err == nil {
+						c.verified = now
+						err = c.cleanupLegacyCapsLocked(reapplied, cleanupLegacyIPConnectionCaps)
+					}
 				}
 			}
 			if err == nil {
 				c.ready = now
 			} else {
-				c.ready, c.verified = time.Time{}, time.Time{}
+				c.ready, c.verified, c.legacyCapsCleaned = time.Time{}, time.Time{}, false
 				logRateLimited("ip-access-limit-observer", time.Minute, "IP限制未完整生效: %v", err)
 			}
 			c.Unlock()

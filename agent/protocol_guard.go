@@ -156,12 +156,28 @@ func hasFoldPrefix(b []byte, pfx string) bool {
 	}
 	return true
 }
+func detectTLSMultiRecord(data []byte, recLen, hsLen int) bool {
+	if hsLen > 65536 || len(data) < 44 || data[9] != 0x03 || data[10] < 0x01 || data[10] > 0x04 || data[43] > 32 {
+		return false
+	}
+	rec2 := 5 + recLen
+	if rec2+3 <= protocolGuardSampleMaxBytes {
+		return len(data) >= rec2+3 && data[rec2] == 0x16 && data[rec2+1] == 0x03 && data[rec2+2] >= 0x01 && data[rec2+2] <= 0x04
+	}
+	return true
+}
 func detectTLSProtocol(data []byte) bool {
 	if len(data) < 9 || data[0] != 0x16 || data[1] != 0x03 || data[2] < 0x01 || data[2] > 0x04 || data[5] != 0x01 {
 		return false
 	}
 	recLen, hsLen := int(binary.BigEndian.Uint16(data[3:5])), int(data[6])<<16|int(data[7])<<8|int(data[8])
-	return recLen >= protocolGuardTLSMinRecordSize && recLen <= 18432 && hsLen > 0 && hsLen+4 <= recLen
+	if recLen < protocolGuardTLSMinRecordSize || recLen > 18432 || hsLen == 0 {
+		return false
+	}
+	if hsLen+4 <= recLen {
+		return true
+	}
+	return detectTLSMultiRecord(data, recLen, hsLen)
 }
 func detectSocks5HandshakeFast(data []byte) (socks5MethodSet, bool) {
 	var set socks5MethodSet
@@ -338,35 +354,203 @@ func (l *protocolGuardSharedRateLimiter) wait(ctx context.Context, guardChanged 
 	return nil
 }
 
+func tlsPrefixPossible(sample []byte) bool {
+	n := len(sample)
+	if n == 0 {
+		return true
+	}
+	if sample[0] != 0x16 || (n >= 2 && sample[1] != 0x03) || (n >= 3 && (sample[2] < 0x01 || sample[2] > 0x04)) {
+		return false
+	}
+	if n < 5 {
+		return true
+	}
+	recLen := int(binary.BigEndian.Uint16(sample[3:5]))
+	if recLen < protocolGuardTLSMinRecordSize || recLen > 18432 {
+		return false
+	}
+	if n < 6 {
+		return true
+	}
+	if sample[5] != 0x01 {
+		return false
+	}
+	if n < 9 {
+		return true
+	}
+	hsLen := int(sample[6])<<16 | int(sample[7])<<8 | int(sample[8])
+	if hsLen == 0 || hsLen > 65536 {
+		return false
+	}
+	if hsLen+4 <= recLen {
+		return true
+	}
+	// Multi-record TLS ClientHello prefix (RFC 5246/8446 fragmented across handshake records).
+	if (n >= 10 && sample[9] != 0x03) || (n >= 11 && (sample[10] < 0x01 || sample[10] > 0x04)) || (n >= 44 && sample[43] > 32) {
+		return false
+	}
+	rec2 := 5 + recLen
+	if rec2+3 <= protocolGuardSampleMaxBytes {
+		if n > rec2 && sample[rec2] != 0x16 {
+			return false
+		}
+		if n > rec2+1 && sample[rec2+1] != 0x03 {
+			return false
+		}
+		if n > rec2+2 && (sample[rec2+2] < 0x01 || sample[rec2+2] > 0x04) {
+			return false
+		}
+	}
+	return true
+}
+
+func httpPrefixPossible(sample []byte) bool {
+	if len(sample) == 0 {
+		return true
+	}
+	switch sample[0] {
+	case 'G', 'P', 'H', 'D', 'O', 'C', 'T':
+	default:
+		return false
+	}
+	if len(sample) < 4 {
+		prefixes := [10]string{"GET ", "POST", "PUT ", "HEAD", "DELE", "OPTI", "PATC", "CONN", "TRAC", "PRI "}
+		for _, p := range prefixes {
+			if p[:len(sample)] == string(sample) {
+				return true
+			}
+		}
+		return false
+	}
+	switch string(sample[:4]) {
+	case "PRI ":
+		return len(sample) < len(http2Preface) && bytes.HasPrefix(http2Preface, sample)
+	case "GET ", "POST", "PUT ", "HEAD", "DELE", "OPTI", "PATC", "CONN", "TRAC":
+		limit := min(len(sample), 256)
+		return len(sample) < 256 && bytes.Index(sample[:limit], []byte("\r\n")) < 0
+	default:
+		return false
+	}
+}
+
+func socks4PrefixPossible(sample []byte) bool {
+	if len(sample) < 2 {
+		return true
+	}
+	if sample[1] != 0x01 && sample[1] != 0x02 {
+		return false
+	}
+	if len(sample) < 9 {
+		return true
+	}
+	ue := bytes.IndexByte(sample[8:], 0x00)
+	if ue < 0 {
+		return len(sample) < protocolGuardSampleMaxBytes
+	}
+	end := 8 + ue + 1
+	if sample[4] == 0 && sample[5] == 0 && sample[6] == 0 && sample[7] != 0 {
+		de := bytes.IndexByte(sample[end:], 0x00)
+		if de < 0 {
+			return len(sample) < protocolGuardSampleMaxBytes
+		}
+		return de > 0 && len(sample) == end+de+1
+	}
+	return len(sample) == end
+}
+
+func socksPrefixPossible(sample []byte, socksRejected bool) bool {
+	if socksRejected {
+		return false
+	}
+	if len(sample) == 0 {
+		return true
+	}
+	if sample[0] == 0x05 {
+		if len(sample) < 2 {
+			return true
+		}
+		n := int(sample[1])
+		if n <= 0 || n > protocolGuardSOCKS5MaxMethods || len(sample) > 2+n {
+			return false
+		}
+		var set socks5MethodSet
+		for _, m := range sample[2:] {
+			if m == 0xff || set.has(m) {
+				return false
+			}
+			set.set(m)
+		}
+		return true
+	}
+	if sample[0] == 0x04 {
+		return socks4PrefixPossible(sample)
+	}
+	return false
+}
+
 type protocolGuardInspection struct {
+	clientSample                   []byte
 	mu                             sync.Mutex
-	policy                         protocolPolicy
-	clientSample, serverSample     []byte
-	socksVersion                   byte
 	socks5Methods                  socks5MethodSet
+	clientBuf                      [32]byte
+	serverBuf                      [16]byte
+	policy                         protocolPolicy
+	serverLen                      uint8
+	socksVersion                   byte
 	socksCandidate, clientDoneFast atomic.Bool
+	socksRuledOut                  atomic.Bool
 	clientInspectionDone, blocked  bool
+	socksRejected, clientOverflow  bool
 }
 
 func newProtocolGuardInspection(p protocolPolicy) *protocolGuardInspection {
 	i := &protocolGuardInspection{policy: p}
-	doIf(!p.enabled(), func() { i.clientInspectionDone = true; i.clientDoneFast.Store(true) })
+	if !p.enabled() {
+		i.clientInspectionDone = true
+		i.clientDoneFast.Store(true)
+	}
+	if !p.BlockSocks {
+		i.socksRuledOut.Store(true)
+	}
 	return i
 }
 func (i *protocolGuardInspection) canPromoteClientFastpath() bool {
 	return i == nil || !i.policy.enabled() || i.clientDoneFast.Load()
 }
 func (i *protocolGuardInspection) canPromoteServerFastpath() bool {
-	return i == nil || !i.policy.BlockSocks || (i.clientDoneFast.Load() && !i.socksCandidate.Load())
+	return i == nil || !i.policy.BlockSocks || i.socksRuledOut.Load()
 }
 func (i *protocolGuardInspection) markBlockedLocked() {
-	i.blocked, i.clientInspectionDone = true, true
+	i.blocked = true
+	i.clientInspectionDone = true
+	i.clientSample = nil
 	i.clientDoneFast.Store(true)
 	i.socksCandidate.Store(false)
 }
 func (i *protocolGuardInspection) resetSocksLocked() {
-	i.socksVersion, i.socks5Methods, i.serverSample = 0, socks5MethodSet{}, nil
+	i.socksVersion = 0
+	i.socks5Methods = socks5MethodSet{}
+	i.serverLen = 0
 	i.socksCandidate.Store(false)
+}
+func (i *protocolGuardInspection) updateFastpathLocked(sample []byte) {
+	if i.blocked || i.clientInspectionDone {
+		return
+	}
+	socksPossible := i.policy.BlockSocks && (i.socksCandidate.Load() || (!i.clientOverflow && socksPrefixPossible(sample, i.socksRejected)))
+	if !i.policy.BlockSocks || !socksPossible {
+		i.socksRuledOut.Store(true)
+	}
+	httpPossible := i.policy.BlockHTTP && httpPrefixPossible(sample)
+	tlsPossible := i.policy.BlockTLS && tlsPrefixPossible(sample)
+	if (!httpPossible && !tlsPossible && !socksPossible) || len(sample) >= protocolGuardSampleMaxBytes {
+		i.clientInspectionDone = true
+		i.clientSample = nil
+		i.clientDoneFast.Store(true)
+		if !i.socksCandidate.Load() {
+			i.socksRuledOut.Store(true)
+		}
+	}
 }
 func (i *protocolGuardInspection) inspectClient(chunk []byte) (string, bool) {
 	if i == nil || len(chunk) == 0 || !i.policy.enabled() || i.clientDoneFast.Load() {
@@ -377,22 +561,49 @@ func (i *protocolGuardInspection) inspectClient(chunk []byte) (string, bool) {
 	if i.blocked || i.clientInspectionDone {
 		return "", false
 	}
-	if rem := protocolGuardSampleMaxBytes - len(i.clientSample); rem > 0 {
-		i.clientSample = append(i.clientSample, chunk[:min(rem, len(chunk))]...)
+	firstChunk := len(i.clientSample) == 0
+	var sample []byte
+	if firstChunk {
+		if len(chunk) > protocolGuardSampleMaxBytes {
+			i.clientOverflow = true
+		}
+		sample = chunk[:min(protocolGuardSampleMaxBytes, len(chunk))]
+	} else {
+		if len(i.clientSample)+len(chunk) > protocolGuardSampleMaxBytes {
+			i.clientOverflow = true
+		}
+		if rem := protocolGuardSampleMaxBytes - len(i.clientSample); rem > 0 {
+			i.clientSample = append(i.clientSample, chunk[:min(rem, len(chunk))]...)
+		}
+		sample = i.clientSample
 	}
-	switch p := detectProtocolFast(i.clientSample); {
+	switch p := detectProtocolFast(sample); {
 	case p == protoHTTP && i.policy.BlockHTTP, p == protoTLS && i.policy.BlockTLS:
 		i.markBlockedLocked()
 		return p.String(), true
 	case (p == protoSocks4 || p == protoSocks5) && i.policy.BlockSocks:
-		var m socks5MethodSet
-		doIf(p == protoSocks5, func() { m, _ = detectSocks5HandshakeFast(i.clientSample) })
-		i.socksVersion, i.socks5Methods, i.serverSample = mapBool(p == protoSocks5, byte(0x05), byte(0x04)), m, nil
-		i.socksCandidate.Store(true)
-		return "", false
+		if !i.socksRejected && !i.clientOverflow {
+			var m socks5MethodSet
+			if p == protoSocks5 {
+				m, _ = detectSocks5HandshakeFast(sample)
+				i.socksVersion = 0x05
+			} else {
+				i.socksVersion = 0x04
+			}
+			if firstChunk {
+				i.clientSample = append(i.clientBuf[:0], sample...)
+			}
+			i.socks5Methods = m
+			i.serverLen = 0
+			i.socksCandidate.Store(true)
+			return "", false
+		}
 	}
 	i.resetSocksLocked()
-	doIf(len(i.clientSample) >= protocolGuardSampleMaxBytes, func() { i.clientInspectionDone = true; i.clientDoneFast.Store(true) })
+	i.updateFastpathLocked(sample)
+	if firstChunk && !i.clientInspectionDone {
+		i.clientSample = append(i.clientBuf[:0], sample...)
+	}
 	return "", false
 }
 func (i *protocolGuardInspection) inspectServer(chunk []byte) (string, bool) {
@@ -404,29 +615,39 @@ func (i *protocolGuardInspection) inspectServer(chunk []byte) (string, bool) {
 	if i.blocked || i.socksVersion == 0 {
 		return "", false
 	}
-	if rem := 16 - len(i.serverSample); rem > 0 {
-		i.serverSample = append(i.serverSample, chunk[:min(rem, len(chunk))]...)
+	if rem := len(i.serverBuf) - int(i.serverLen); rem > 0 {
+		n := copy(i.serverBuf[i.serverLen:], chunk[:min(rem, len(chunk))])
+		i.serverLen += uint8(n)
 	}
+	srv := i.serverBuf[:i.serverLen]
 	if i.socksVersion == 0x05 {
-		if len(i.serverSample) < 2 {
+		if len(srv) < 2 {
 			return "", false
 		}
-		if m := i.serverSample[1]; i.serverSample[0] == 0x05 && (m == 0xff || i.socks5Methods.has(m)) {
+		if m := srv[1]; srv[0] == 0x05 && (m == 0xff || i.socks5Methods.has(m)) {
 			i.markBlockedLocked()
 			return "socks", true
 		}
 	} else if i.socksVersion == 0x04 {
-		if len(i.serverSample) < 8 {
+		if len(srv) < 8 {
 			return "", false
 		}
-		if st := i.serverSample[1]; (i.serverSample[0] == 0x00 || i.serverSample[0] == 0x04) && st >= 0x5a && st <= 0x5d {
+		if st := srv[1]; (srv[0] == 0x00 || srv[0] == 0x04) && st >= 0x5a && st <= 0x5d {
 			i.markBlockedLocked()
 			return "socks", true
 		}
 	}
+	i.socksRejected = true
 	i.resetSocksLocked()
+	i.socksRuledOut.Store(true)
+	i.updateFastpathLocked(i.clientSample)
 	return "", false
 }
+
+const (
+	protocolGuardInitialWriteTimeout    = 5 * time.Second
+	protocolGuardMaxProxyV2PayloadBytes = 4096
+)
 
 // Protocol Guard Server & Lifecycle.
 type protocolGuardServer struct {
@@ -437,10 +658,13 @@ type protocolGuardServer struct {
 	doneOnce                            sync.Once
 	ctx                                 context.Context
 	cancel                              context.CancelFunc
+	tcpDialContext                      func(context.Context, string, string) (net.Conn, error)
 	udpDialContext                      func(context.Context, string, string) (net.Conn, error)
+	initialWriteTimeout                 time.Duration
 	rateMu                              sync.RWMutex
 	rateScope                           string
 	rates                               [2]*protocolGuardSharedRateLimiter
+	hasRate                             [2]atomic.Bool
 	rateChanged                         chan struct{}
 	closed                              bool
 	trafficIn, trafficOut, trafficConns atomic.Uint64
@@ -471,13 +695,22 @@ func (s *protocolGuardServer) updateRateLimits(rule guardRule) {
 		return
 	}
 	oldScope, old, oldCh := s.rateScope, s.rates, (chan struct{})(nil)
-	doIf(oldScope != scope || old != next, func() { oldCh, s.rateChanged = s.rateChanged, make(chan struct{}) })
+	if oldScope != scope || old != next {
+		oldCh, s.rateChanged = s.rateChanged, make(chan struct{})
+	}
 	s.rateScope, s.rates = scope, next
+	s.hasRate[protocolGuardRateIn].Store(next[protocolGuardRateIn] != nil)
+	s.hasRate[protocolGuardRateOut].Store(next[protocolGuardRateOut] != nil)
 	s.rateMu.Unlock()
-	doIf(oldCh != nil, func() { close(oldCh) })
+	if oldCh != nil {
+		close(oldCh)
+	}
 	for d, l := range old {
 		releaseProtocolGuardRateLimiter(oldScope, protocolGuardRateDirection(d), l)
 	}
+}
+func (s *protocolGuardServer) hasRateLimit(dir protocolGuardRateDirection) bool {
+	return s != nil && s.hasRate[dir].Load()
 }
 func (s *protocolGuardServer) rateWaitState(dir protocolGuardRateDirection) (*protocolGuardSharedRateLimiter, <-chan struct{}) {
 	if s == nil {
@@ -488,7 +721,7 @@ func (s *protocolGuardServer) rateWaitState(dir protocolGuardRateDirection) (*pr
 	return s.rates[dir], s.rateChanged
 }
 func (s *protocolGuardServer) waitRate(ctx context.Context, dir protocolGuardRateDirection, bytes int) error {
-	if s == nil || bytes <= 0 {
+	if s == nil || bytes <= 0 || !s.hasRate[dir].Load() {
 		return nil
 	}
 	ctx = mapBool(ctx != nil, ctx, mapBool(s.ctx != nil, s.ctx, context.Background()))
@@ -561,9 +794,9 @@ func protocolGuardBackendReady(rule guardRule, r *localRuntimeReadiness) bool {
 	case "gost", "gost-tunnel", "gost-tunnel-exit", "gost-tunnel-hop":
 		return r.gostReadyForPortInScope(rule.BackendPort, gostRuntimeListenProtocol(bt, rule.Protocol), desiredGostRuntimeScope(bt))
 	case "realm", "socat":
-		return runtimeListenPortReady(r.listenSnapshot, rule.BackendPort, rule.Protocol, managedRuleListenProcessNeedles(bt))
+		return runtimeListenPortReady(r.getListenSnapshot(), rule.BackendPort, rule.Protocol, managedRuleListenProcessNeedles(bt))
 	default:
-		return runtimeListenPortReady(r.listenSnapshot, rule.BackendPort, rule.Protocol, nil)
+		return runtimeListenPortReady(r.getListenSnapshot(), rule.BackendPort, rule.Protocol, nil)
 	}
 }
 func protocolGuardRuleStateReady(state localRuleState, r *localRuntimeReadiness) bool {
@@ -822,6 +1055,8 @@ func (s *protocolGuardServer) close() {
 		withLock(&s.rateMu, func() {
 			scope, rates, ch = s.rateScope, s.rates, s.rateChanged
 			s.closed, s.rateScope, s.rates, s.rateChanged = true, "", [2]*protocolGuardSharedRateLimiter{}, nil
+			s.hasRate[protocolGuardRateIn].Store(false)
+			s.hasRate[protocolGuardRateOut].Store(false)
 		})
 		doIf(ch != nil, func() { close(ch) })
 		for d, l := range rates {
@@ -860,7 +1095,8 @@ func (s *protocolGuardServer) handleConn(cfg Config, client net.Conn) {
 	defer context.AfterFunc(connCtx, func() { _ = client.Close() })()
 	proxyInfo, first := proxyProtocolInfoFromConn(client), []byte(nil)
 	if s.rule.ProxyProtocolReceive {
-		_ = client.SetReadDeadline(time.Now().Add(5 * time.Second))
+		proxyDeadline := time.Now().Add(5 * time.Second)
+		_ = client.SetReadDeadline(proxyDeadline)
 		buf := getAgentByteBuffer(4096)
 		n, err := client.Read(buf)
 		_ = client.SetReadDeadline(time.Time{})
@@ -869,30 +1105,53 @@ func (s *protocolGuardServer) handleConn(cfg Config, client net.Conn) {
 		if err != nil && (len(first) == 0 || !errors.Is(err, io.EOF)) {
 			return
 		}
-		parsed, rem, ok, perr := consumeProxyProtocolFromConn(client, first, 5*time.Second)
+		remBudget := time.Until(proxyDeadline)
+		if remBudget <= 0 {
+			remBudget = time.Nanosecond
+		}
+		parsed, rem, ok, perr := consumeProxyProtocolFromConn(client, first, remBudget)
 		if perr != nil {
 			return
 		}
-		doIf(ok, func() { doIf(parsed.SourceIP != "", func() { proxyInfo = parsed }); first = rem })
+		if ok {
+			if parsed.SourceIP != "" {
+				proxyInfo = parsed
+			}
+			first = rem
+		}
 	}
-	insp := newProtocolGuardInspection(s.rule.Policy)
-	if proto, blocked := insp.inspectClient(first); len(first) > 0 && blocked {
-		enqueueProtocolBlockReport(cfg, s.rule, proto)
-		return
+	var insp *protocolGuardInspection
+	if s.rule.Policy.enabled() {
+		insp = newProtocolGuardInspection(s.rule.Policy)
+		if proto, blocked := insp.inspectClient(first); len(first) > 0 && blocked {
+			enqueueProtocolBlockReport(cfg, s.rule, proto)
+			return
+		}
 	}
 	if tc, ok := client.(*net.TCPConn); ok {
 		_ = tc.SetKeepAlive(true)
 		_ = tc.SetKeepAlivePeriod(30 * time.Second)
 	}
-	target, err := (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext(connCtx, "tcp", net.JoinHostPort(s.rule.TargetIP, strconv.Itoa(s.rule.TargetPort)))
+	dialCtx := s.tcpDialContext
+	if dialCtx == nil {
+		dialCtx = (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext
+	}
+	target, err := dialCtx(connCtx, "tcp", net.JoinHostPort(s.rule.TargetIP, strconv.Itoa(s.rule.TargetPort)))
 	if err != nil {
 		return
 	}
 	defer target.Close()
 	defer context.AfterFunc(connCtx, func() { _ = target.Close() })()
+	writeTimeout := s.initialWriteTimeout
+	if writeTimeout <= 0 {
+		writeTimeout = protocolGuardInitialWriteTimeout
+	}
 	if s.rule.ProxyProtocolSend {
 		if hdr := buildProxyProtocol(s.rule.ProxyProtocolVersion, proxyInfo, client.RemoteAddr(), target.LocalAddr(), target.RemoteAddr()); len(hdr) > 0 {
-			if _, err := target.Write(hdr); err != nil {
+			_ = target.SetWriteDeadline(time.Now().Add(writeTimeout))
+			_, err := target.Write(hdr)
+			_ = target.SetWriteDeadline(time.Time{})
+			if err != nil {
 				return
 			}
 		}
@@ -901,8 +1160,12 @@ func (s *protocolGuardServer) handleConn(cfg Config, client net.Conn) {
 		if s.waitRate(connCtx, protocolGuardRateIn, len(first)) != nil {
 			return
 		}
+		_ = target.SetWriteDeadline(time.Now().Add(writeTimeout))
 		n, err := target.Write(first)
-		s.trafficIn.Add(uint64(n))
+		_ = target.SetWriteDeadline(time.Time{})
+		if n > 0 {
+			s.trafficIn.Add(uint64(n))
+		}
 		if err != nil {
 			return
 		}
@@ -910,8 +1173,20 @@ func (s *protocolGuardServer) handleConn(cfg Config, client net.Conn) {
 	var lastActive atomic.Int64
 	lastActive.Store(time.Now().UnixNano())
 	errCh := make(chan error, 2)
+	var (
+		canFastClient func() bool
+		inspectClient func([]byte) (string, bool)
+		canFastServer func() bool
+		inspectServer func([]byte) (string, bool)
+	)
+	if insp != nil {
+		canFastClient = insp.canPromoteClientFastpath
+		inspectClient = insp.inspectClient
+		canFastServer = insp.canPromoteServerFastpath
+		inspectServer = insp.inspectServer
+	}
 	go func() {
-		err := s.copyTCPWithGuard(connCtx, cfg, client, target, &s.trafficIn, protocolGuardRateIn, insp.canPromoteClientFastpath, insp.inspectClient, &lastActive)
+		err := s.copyTCPWithGuard(connCtx, cfg, client, target, &s.trafficIn, protocolGuardRateIn, canFastClient, inspectClient, &lastActive)
 		if err == nil || errors.Is(err, io.EOF) {
 			if cw, ok := target.(interface{ CloseWrite() error }); ok {
 				_ = cw.CloseWrite()
@@ -920,7 +1195,7 @@ func (s *protocolGuardServer) handleConn(cfg Config, client net.Conn) {
 		errCh <- err
 	}()
 	go func() {
-		err := s.copyTCPWithGuard(connCtx, cfg, target, client, &s.trafficOut, protocolGuardRateOut, insp.canPromoteServerFastpath, insp.inspectServer, &lastActive)
+		err := s.copyTCPWithGuard(connCtx, cfg, target, client, &s.trafficOut, protocolGuardRateOut, canFastServer, inspectServer, &lastActive)
 		if err == nil || errors.Is(err, io.EOF) {
 			if cw, ok := client.(interface{ CloseWrite() error }); ok {
 				_ = cw.CloseWrite()
@@ -935,7 +1210,10 @@ func (s *protocolGuardServer) handleConn(cfg Config, client net.Conn) {
 		<-errCh
 		return
 	}
-	const idleDrainTimeout = 60 * time.Second
+	idleDrainTimeout := 60 * time.Second
+	if ov := failoverHalfCloseDrainTimeoutOverride.Load(); ov > 0 {
+		idleDrainTimeout = time.Duration(ov)
+	}
 	lastActive.Store(time.Now().UnixNano())
 	drainTimer := time.NewTimer(idleDrainTimeout)
 	defer stopProtocolGuardRateTimer(drainTimer)
@@ -960,49 +1238,109 @@ func (s *protocolGuardServer) handleConn(cfg Config, client net.Conn) {
 		}
 	}
 }
+
+const agentLastActiveStepNs = int64(250 * time.Millisecond)
+
+func touchLastActiveCoalesced(lastActive *atomic.Int64, lastUpdateNs *int64) {
+	if lastActive == nil {
+		return
+	}
+	step := agentLastActiveStepNs
+	if ov := failoverHalfCloseDrainTimeoutOverride.Load(); ov > 0 && ov/4 < step {
+		step = max(ov/4, int64(time.Millisecond))
+	}
+	if nowNs := time.Now().UnixNano(); nowNs-*lastUpdateNs >= step {
+		lastActive.Store(nowNs)
+		*lastUpdateNs = nowNs
+	}
+}
+
 func (s *protocolGuardServer) copyTCPWithGuard(ctx context.Context, cfg Config, src, dst net.Conn, counter *atomic.Uint64, dir protocolGuardRateDirection, canFast func() bool, inspect func([]byte) (string, bool), lastActive *atomic.Int64) error {
 	srcTCP, sOK := src.(*net.TCPConn)
 	dstTCP, dOK := dst.(*net.TCPConn)
-	buf := getAgentByteBuffer(32 * 1024)
-	defer putAgentByteBuffer(buf)
+	var doneCh <-chan struct{}
+	if ctx != nil {
+		doneCh = ctx.Done()
+	}
+	var lastActiveUpdateNs int64
+	spliceFallback := false
+	var buf []byte
+	defer func() {
+		if buf != nil {
+			putAgentByteBuffer(buf)
+		}
+	}()
 	for {
-		if sOK && dOK && canFast() {
+		if sOK && dOK && (canFast == nil || canFast()) {
+			if ctx != nil && ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if !spliceFallback {
+				if buf != nil {
+					putAgentByteBuffer(buf)
+					buf = nil
+				}
+				handled, sErr := spliceTCPConnHalfWithOptions(dstTCP, srcTCP, doneCh, lastActive, agentSpliceOptions{
+					onBytes: func(n int64) {
+						if n > 0 {
+							counter.Add(uint64(n))
+						}
+					},
+					hasPace: func() bool {
+						return s.hasRateLimit(dir)
+					},
+					waitPace: func(n int64) error {
+						return s.waitRate(ctx, dir, int(n))
+					},
+				})
+				if handled {
+					if sErr == nil && ctx != nil && ctx.Err() != nil {
+						return ctx.Err()
+					}
+					return sErr
+				}
+				spliceFallback = true
+			}
 			for {
 				if ctx != nil && ctx.Err() != nil {
 					return ctx.Err()
 				}
-				if lim, _ := s.rateWaitState(dir); lim != nil {
+				if s.hasRateLimit(dir) {
 					break
+				}
+				if buf != nil {
+					putAgentByteBuffer(buf)
+					buf = nil
 				}
 				n, err := io.Copy(dstTCP, io.LimitReader(srcTCP, 256<<10))
 				if n > 0 {
 					counter.Add(uint64(n))
-					if lastActive != nil {
-						lastActive.Store(time.Now().UnixNano())
-					}
+					touchLastActiveCoalesced(lastActive, &lastActiveUpdateNs)
 				}
 				if err != nil || n < 256<<10 {
 					return err
 				}
 			}
 		}
+		if buf == nil {
+			buf = getAgentByteBuffer(32 * 1024)
+		}
 		n, err := src.Read(buf)
 		if n > 0 {
-			if lastActive != nil {
-				lastActive.Store(time.Now().UnixNano())
-			}
 			chunk := buf[:n]
-			if proto, blocked := inspect(chunk); blocked {
-				enqueueProtocolBlockReport(cfg, s.rule, proto)
-				return fmt.Errorf("protocol blocked: %s", proto)
+			if inspect != nil {
+				if proto, blocked := inspect(chunk); blocked {
+					enqueueProtocolBlockReport(cfg, s.rule, proto)
+					return fmt.Errorf("protocol blocked: %s", proto)
+				}
 			}
 			if wErr := s.waitRate(ctx, dir, len(chunk)); wErr != nil {
 				return wErr
 			}
 			wn, wErr := dst.Write(chunk)
-			counter.Add(uint64(wn))
-			if wn > 0 && lastActive != nil {
-				lastActive.Store(time.Now().UnixNano())
+			if wn > 0 {
+				counter.Add(uint64(wn))
+				touchLastActiveCoalesced(lastActive, &lastActiveUpdateNs)
 			}
 			if wErr != nil {
 				return wErr
@@ -1016,23 +1354,32 @@ func (s *protocolGuardServer) copyTCPWithGuard(ctx context.Context, cfg Config, 
 
 type protocolGuardUDPSession struct {
 	target net.Conn
-	last   time.Time
+	lastNs atomic.Int64
 }
 
 func (s *protocolGuardServer) serveUDP() {
 	sessions := map[string]*protocolGuardUDPSession{}
 	var mu sync.Mutex
 	closeAll := func() {
+		var toClose []net.Conn
 		withLock(&mu, func() {
-			for k, sess := range sessions {
-				_ = sess.target.Close()
-				delete(sessions, k)
+			if len(sessions) > 0 {
+				toClose = make([]net.Conn, 0, len(sessions))
+				for k, sess := range sessions {
+					toClose = append(toClose, sess.target)
+					delete(sessions, k)
+				}
+				sessions = map[string]*protocolGuardUDPSession{}
 			}
 		})
+		for _, c := range toClose {
+			_ = c.Close()
+		}
 	}
 	tk, stop := time.NewTicker(30*time.Second), make(chan struct{})
 	defer func() { close(stop); tk.Stop(); closeAll() }()
 	go func() {
+		idleNs := int64(protocolGuardUDPIdleTimeout)
 		for {
 			select {
 			case <-s.done:
@@ -1041,11 +1388,23 @@ func (s *protocolGuardServer) serveUDP() {
 			case <-stop:
 				return
 			case now := <-tk.C:
+				nowNs := now.UnixNano()
+				var expired []net.Conn
 				withLock(&mu, func() {
+					hadSessions := len(sessions) > 0
 					for k, sess := range sessions {
-						doIf(now.Sub(sess.last) > protocolGuardUDPIdleTimeout, func() { _ = sess.target.Close(); delete(sessions, k) })
+						if nowNs-sess.lastNs.Load() > idleNs {
+							expired = append(expired, sess.target)
+							delete(sessions, k)
+						}
+					}
+					if hadSessions && len(sessions) == 0 {
+						sessions = map[string]*protocolGuardUDPSession{}
 					}
 				})
+				for _, c := range expired {
+					_ = c.Close()
+				}
 			}
 		}
 	}()
@@ -1079,24 +1438,11 @@ func (s *protocolGuardServer) serveUDP() {
 			}
 			continue
 		}
-		var target, redundant net.Conn
+		var target, redundant, evicted net.Conn
 		key := udpReplySessionKey(clientAddr)
 		mu.Lock()
 		sess := sessions[key]
 		if sess == nil {
-			if len(sessions) >= protocolGuardUDPMaxSessions {
-				var oldKey string
-				var oldSess *protocolGuardUDPSession
-				for k, candidate := range sessions {
-					if oldSess == nil || candidate.last.Before(oldSess.last) {
-						oldKey, oldSess = k, candidate
-					}
-				}
-				if oldSess != nil {
-					delete(sessions, oldKey)
-					_ = oldSess.target.Close()
-				}
-			}
 			mu.Unlock()
 			dialFn := mapBool(s.udpDialContext != nil, s.udpDialContext, (&net.Dialer{Timeout: 5 * time.Second}).DialContext)
 			dialed, derr := dialFn(mapBool(s.ctx != nil, s.ctx, context.Background()), "udp", net.JoinHostPort(s.rule.TargetIP, strconv.Itoa(s.rule.TargetPort)))
@@ -1118,20 +1464,24 @@ func (s *protocolGuardServer) serveUDP() {
 				if len(sessions) >= protocolGuardUDPMaxSessions {
 					var oldKey string
 					var oldSess *protocolGuardUDPSession
+					var oldNs int64
 					for k, candidate := range sessions {
-						if oldSess == nil || candidate.last.Before(oldSess.last) {
-							oldKey, oldSess = k, candidate
+						candNs := candidate.lastNs.Load()
+						if oldSess == nil || candNs < oldNs {
+							oldKey, oldSess, oldNs = k, candidate, candNs
 						}
 					}
 					if oldSess != nil {
 						delete(sessions, oldKey)
-						_ = oldSess.target.Close()
+						evicted = oldSess.target
 					}
 				}
-				sess = &protocolGuardUDPSession{target: dialed, last: time.Now()}
+				sess = &protocolGuardUDPSession{target: dialed}
+				sess.lastNs.Store(time.Now().UnixNano())
 				s.trafficConns.Add(1)
 				sessions[key] = sess
-				go func(k string, ca net.Addr, t net.Conn) {
+				go func(k string, ca net.Addr, activeSess *protocolGuardUDPSession) {
+					t := activeSess.target
 					rb := getAgentByteBuffer(65535)
 					defer putAgentByteBuffer(rb)
 					transientErrs := 0
@@ -1141,13 +1491,7 @@ func (s *protocolGuardServer) serveUDP() {
 						if rerr != nil {
 							var ne net.Error
 							if !isChannelClosed(s.done) && errors.As(rerr, &ne) && ne.Timeout() {
-								keepAlive := false
-								withLock(&mu, func() {
-									if cur := sessions[k]; cur != nil && cur.target == t && time.Since(cur.last) <= protocolGuardUDPIdleTimeout {
-										keepAlive = true
-									}
-								})
-								if keepAlive {
+								if time.Now().UnixNano()-activeSess.lastNs.Load() <= int64(protocolGuardUDPIdleTimeout) {
 									continue
 								}
 							}
@@ -1165,31 +1509,45 @@ func (s *protocolGuardServer) serveUDP() {
 								break
 							}
 							w, werr := s.udpConn.WriteTo(rb[:rn], ca)
-							s.trafficOut.Add(uint64(w))
+							if w > 0 {
+								s.trafficOut.Add(uint64(w))
+							}
 							if werr != nil && !isTransientUDPError(werr) {
 								break
 							}
 						}
-						withLock(&mu, func() {
-							doIf(sessions[k] != nil && sessions[k].target == t, func() { sessions[k].last = time.Now() })
-						})
+						activeSess.lastNs.Store(time.Now().UnixNano())
 					}
 					withLock(&mu, func() {
-						doIf(sessions[k] != nil && sessions[k].target == t, func() { delete(sessions, k) })
+						if sessions[k] == activeSess {
+							delete(sessions, k)
+						}
 					})
 					_ = t.Close()
-				}(key, clientAddr, dialed)
+				}(key, clientAddr, sess)
 			}
 		}
-		sess.last, target = time.Now(), sess.target
+		sess.lastNs.Store(time.Now().UnixNano())
+		target = sess.target
 		mu.Unlock()
-		doIf(redundant != nil, func() { _ = redundant.Close() })
+		if redundant != nil {
+			_ = redundant.Close()
+		}
+		if evicted != nil {
+			_ = evicted.Close()
+		}
 		w, werr := target.Write(pkt)
-		s.trafficIn.Add(uint64(w))
-		doIf(werr != nil && !isTransientUDPError(werr), func() {
-			withLock(&mu, func() { doIf(sessions[key] == sess, func() { delete(sessions, key) }) })
+		if w > 0 {
+			s.trafficIn.Add(uint64(w))
+		}
+		if werr != nil && !isTransientUDPError(werr) {
+			withLock(&mu, func() {
+				if sessions[key] == sess {
+					delete(sessions, key)
+				}
+			})
 			_ = target.Close()
-		})
+		}
 	}
 }
 
@@ -1359,6 +1717,9 @@ func consumeProxyProtocolV2(data []byte) (proxyProtocolInfo, []byte, bool, error
 		return proxyProtocolInfo{}, nil, false, errors.New("invalid or incomplete proxy protocol v2 header")
 	}
 	cmd, fam, n := data[12]&0x0f, data[13], int(binary.BigEndian.Uint16(data[14:16]))
+	if n > protocolGuardMaxProxyV2PayloadBytes {
+		return proxyProtocolInfo{}, nil, false, errors.New("oversized proxy protocol v2 payload")
+	}
 	if len(data) < 16+n {
 		return proxyProtocolInfo{}, nil, false, errors.New("incomplete proxy protocol v2 payload")
 	}
@@ -1430,11 +1791,21 @@ func consumeProxyProtocolFromConn(conn net.Conn, data []byte, timeout time.Durat
 		return consumeProxyProtocolV1(buf)
 	}
 	if isPfx(buf, proxyProtocolV2Signature) {
-		readUntil := func(target int, checkPfx bool, msg string) error {
+		readUntil := func(target int, checkHeader bool, msg string) error {
 			for len(buf) < target {
+				if checkHeader && len(buf) >= 13 && bytes.HasPrefix(buf, proxyProtocolV2Signature) {
+					vc := buf[12]
+					cmd := vc & 0x0f
+					if vc>>4 != 0x2 || cmd > 0x1 {
+						return nil
+					}
+					if len(buf) >= 14 && cmd == 0x1 && buf[13] != 0x00 && buf[13] != 0x11 && buf[13] != 0x21 {
+						return nil
+					}
+				}
 				more, err := readMore(target - len(buf))
 				buf = append(buf, more...)
-				if (checkPfx && !isPfx(buf, proxyProtocolV2Signature)) || (len(buf) >= target && errors.Is(err, io.EOF)) {
+				if (checkHeader && !isPfx(buf, proxyProtocolV2Signature)) || (len(buf) >= target && errors.Is(err, io.EOF)) {
 					return nil
 				}
 				if err != nil || len(more) == 0 {
@@ -1446,9 +1817,19 @@ func consumeProxyProtocolFromConn(conn net.Conn, data []byte, timeout time.Durat
 		if err := readUntil(16, true, "incomplete proxy protocol v2 header"); err != nil {
 			return proxyProtocolInfo{}, nil, false, err
 		}
-		if len(buf) >= 16 && bytes.HasPrefix(buf, proxyProtocolV2Signature) && buf[12]>>4 == 0x2 {
-			if err := readUntil(16+int(binary.BigEndian.Uint16(buf[14:16])), false, "incomplete proxy protocol v2 payload"); err != nil {
-				return proxyProtocolInfo{}, nil, false, err
+		if len(buf) >= 16 && bytes.HasPrefix(buf, proxyProtocolV2Signature) {
+			vc := buf[12]
+			cmd, fam, plen := vc&0x0f, buf[13], int(binary.BigEndian.Uint16(buf[14:16]))
+			if vc>>4 == 0x2 && cmd <= 0x1 {
+				if plen > protocolGuardMaxProxyV2PayloadBytes {
+					return proxyProtocolInfo{}, nil, false, errors.New("oversized proxy protocol v2 payload")
+				}
+				validLen := cmd == 0x0 || fam == 0x00 || (fam == 0x11 && plen >= 12) || (fam == 0x21 && plen >= 36)
+				if validLen {
+					if err := readUntil(16+plen, false, "incomplete proxy protocol v2 payload"); err != nil {
+						return proxyProtocolInfo{}, nil, false, err
+					}
+				}
 			}
 		}
 	}
@@ -1525,17 +1906,27 @@ type failoverProxy struct {
 	failureSince, recoveredSince                    []time.Time
 	rng                                             *mathrand.Rand
 	ln                                              net.Listener
+	ctx                                             context.Context
+	cancel                                          context.CancelFunc
 	done, healthTrigger                             chan struct{}
 	closeOnce                                       sync.Once
 	mu                                              sync.RWMutex
 }
 
 func (p *failoverProxy) stop() {
-	doIf(p != nil, func() {
-		p.closeOnce.Do(func() {
-			doIf(p.done != nil, func() { close(p.done) })
-			doIf(p.ln != nil, func() { _ = p.ln.Close() })
-		})
+	if p == nil {
+		return
+	}
+	p.closeOnce.Do(func() {
+		if p.cancel != nil {
+			p.cancel()
+		}
+		if p.done != nil {
+			close(p.done)
+		}
+		if p.ln != nil {
+			_ = p.ln.Close()
+		}
 	})
 }
 func failoverID(ruleID, sourcePort int) string {
@@ -1631,12 +2022,14 @@ func startFailoverProxyLocked(ruleID, sourcePort int, spec failoverSpec, msg *ac
 		doIf(msg != nil, func() { msg.set("failover proxy listen failed rule=%d addr=%s: %v", ruleID, addr, err) })
 		return false
 	}
-	p := &failoverProxy{ruleID: ruleID, sourcePort: sourcePort, spec: spec, signature: sig, rng: mathrand.New(mathrand.NewSource(time.Now().UnixNano() + int64(ruleID*100000+sourcePort))), ln: ln, done: make(chan struct{}), healthTrigger: make(chan struct{}, 1)}
+	pCtx, pCancel := context.WithCancel(context.Background())
+	p := &failoverProxy{ruleID: ruleID, sourcePort: sourcePort, spec: spec, signature: sig, rng: mathrand.New(mathrand.NewSource(time.Now().UnixNano() + int64(ruleID*100000+sourcePort))), ln: ln, ctx: pCtx, cancel: pCancel, done: make(chan struct{}), healthTrigger: make(chan struct{}, 1)}
 	p.resetHealthLocked(len(spec.Targets))
 	var prev *failoverProxy
 	failoverMu.Lock()
 	if failoverProxiesClosed || agentShuttingDown.Load() {
 		failoverMu.Unlock()
+		pCancel()
 		_ = ln.Close()
 		return false
 	}
@@ -1762,7 +2155,13 @@ func (p *failoverProxy) checkHealth() {
 	}
 	res := make([]bool, len(targets))
 	for i, t := range targets {
+		if isChannelClosed(p.done) {
+			return
+		}
 		_, res[i], _ = tcpLatencyResolved(t.TargetIP, t.TargetPort, 2*time.Second)
+	}
+	if isChannelClosed(p.done) {
+		return
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -1794,15 +2193,21 @@ func (p *failoverProxy) handleConn(client net.Conn) {
 	defer client.Close()
 	var upstream net.Conn
 	var err error
-	dialCtx, cancelDial := context.WithCancel(context.Background())
+	var dialCtx context.Context
+	var cancelDial context.CancelFunc
+	if p.ctx != nil {
+		dialCtx, cancelDial = context.WithCancel(p.ctx)
+	} else {
+		dialCtx, cancelDial = context.WithCancel(context.Background())
+		go func() {
+			select {
+			case <-p.done:
+				cancelDial()
+			case <-dialCtx.Done():
+			}
+		}()
+	}
 	defer cancelDial()
-	go func() {
-		select {
-		case <-p.done:
-			cancelDial()
-		case <-dialCtx.Done():
-		}
-	}()
 	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
 	attempted := map[int]bool{}
 	for !isChannelClosed(p.done) {
@@ -1859,17 +2264,17 @@ func (p *failoverProxy) handleConn(client net.Conn) {
 			handled, cErr = spliceTCPConnHalf(dstTCP, srcTCP, p.done, &lastActive)
 		}
 		if !handled {
+			var lastActiveUpdateNs int64
 			buf := getAgentByteBuffer(32 * 1024)
 			defer putAgentByteBuffer(buf)
 			for {
 				nr, rErr := src.Read(buf)
 				if nr > 0 {
-					lastActive.Store(time.Now().UnixNano())
 					if _, wErr := dst.Write(buf[:nr]); wErr != nil {
 						cErr = wErr
 						break
 					}
-					lastActive.Store(time.Now().UnixNano())
+					touchLastActiveCoalesced(&lastActive, &lastActiveUpdateNs)
 				}
 				if rErr != nil {
 					if !errors.Is(rErr, io.EOF) {

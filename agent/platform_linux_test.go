@@ -32,29 +32,49 @@ func countAgentSelfPipeFDs(t *testing.T) int {
 	return count
 }
 
-func TestAgentSplicePipePoolBoundedAndNoFDLeakOnGC(t *testing.T) {
-	for {
-		select {
-		case p := <-agentSplicePipePool:
-			p.close()
-		default:
-			goto drained
+func drainAgentSplicePipePool() {
+	for i := range agentSplicePipePool {
+		for {
+			select {
+			case p := <-agentSplicePipePool[i].ch:
+				p.close()
+			default:
+				goto nextShard
+			}
 		}
+	nextShard:
 	}
-drained:
+}
+
+func countAgentPooledSplicePipes() int {
+	total := 0
+	for i := range agentSplicePipePool {
+		total += len(agentSplicePipePool[i].ch)
+	}
+	return total
+}
+
+func TestAgentSplicePipePoolBoundedAndNoFDLeakOnGC(t *testing.T) {
+	drainAgentSplicePipePool()
 	basePipes := countAgentSelfPipeFDs(t)
 
 	for round := 0; round < 6; round++ {
-		batch := make([]*agentSplicePipe, 0, agentSplicePipePoolCap+16)
-		for i := 0; i < agentSplicePipePoolCap+16; i++ {
-			p, err := acquireAgentSplicePipe()
+		batch := make([]*agentSplicePipe, 0, agentSplicePipePoolCap+32)
+		shards := make([]int, 0, agentSplicePipePoolCap+32)
+		for i := 0; i < agentSplicePipePoolCap+32; i++ {
+			shard := i & (agentSplicePipeShards - 1)
+			p, err := acquireAgentSplicePipe(shard)
 			if err != nil {
 				t.Fatalf("acquireAgentSplicePipe failed round=%d i=%d: %v", round, i, err)
 			}
+			if p.cap <= 0 || p.cap > agentSpliceChunkSize {
+				t.Fatalf("acquireAgentSplicePipe invalid cap=%d (want 1..%d)", p.cap, agentSpliceChunkSize)
+			}
 			batch = append(batch, p)
+			shards = append(shards, shard)
 		}
-		for _, p := range batch {
-			releaseAgentSplicePipe(p, true)
+		for i, p := range batch {
+			releaseAgentSplicePipe(shards[i], p, true)
 		}
 		runtime.GC()
 	}
@@ -62,8 +82,8 @@ drained:
 	if got := agentSpliceActivePipes.Load(); got != 0 {
 		t.Fatalf("agentSpliceActivePipes = %d, want 0", got)
 	}
-	if got := len(agentSplicePipePool); got > agentSplicePipePoolCap {
-		t.Fatalf("len(agentSplicePipePool) = %d, want <= %d", got, agentSplicePipePoolCap)
+	if got := countAgentPooledSplicePipes(); got > agentSplicePipePoolCap {
+		t.Fatalf("pooled agent splice pipes = %d, want <= %d", got, agentSplicePipePoolCap)
 	}
 	afterPipes := countAgentSelfPipeFDs(t)
 	if delta := afterPipes - basePipes; delta > agentSplicePipePoolCap*2 {
@@ -71,17 +91,17 @@ drained:
 	}
 
 	prev := agentSpliceActivePipes.Swap(agentSpliceMaxActivePipes)
-	p, err := acquireAgentSplicePipe()
+	p, err := acquireAgentSplicePipe(0)
 	agentSpliceActivePipes.Store(prev)
 	if err != unix.EAGAIN || p != nil {
 		if p != nil {
-			releaseAgentSplicePipe(p, false)
+			releaseAgentSplicePipe(0, p, false)
 		}
 		t.Fatalf("expected EAGAIN at agentSpliceMaxActivePipes, got p=%v err=%v", p, err)
 	}
 }
 
-func makeLoopbackTCPPair(t *testing.T) (*net.TCPConn, *net.TCPConn) {
+func makeLoopbackTCPPair(t testing.TB) (*net.TCPConn, *net.TCPConn) {
 	t.Helper()
 	ln, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
@@ -120,7 +140,7 @@ func TestAgentSpliceTCPConnHalfTransferAndMidStreamCapFallback(t *testing.T) {
 	done := make(chan struct{})
 	var lastActive atomic.Int64
 
-	payload := bytes.Repeat([]byte("justforward-splice-test-0123456789"), 4096)
+	payload := append(bytes.Repeat([]byte("justforward-splice-test-0123456789"), 20000), bytes.Repeat([]byte("Z"), 48*1024)...)
 	spliceDone := make(chan struct {
 		handled bool
 		err     error
@@ -220,4 +240,156 @@ func TestAgentSpliceTCPConnHalfTransferAndMidStreamCapFallback(t *testing.T) {
 	if isAgentSpliceUnsupported(unix.EPIPE) || isAgentSpliceUnsupported(unix.ECONNRESET) {
 		t.Fatalf("EPIPE/ECONNRESET must not trigger splice-unsupported fallback")
 	}
+}
+
+func TestAgentSpliceTCPConnHalfPacedReleasesPipeDuringWait(t *testing.T) {
+	drainAgentSplicePipePool()
+	srcWriter, srcReader := makeLoopbackTCPPair(t)
+	dstWriter, dstReader := makeLoopbackTCPPair(t)
+	done := make(chan struct{})
+	var lastActive atomic.Int64
+	var counted atomic.Int64
+	var maxChunk atomic.Int64
+
+	waitEntered := make(chan int64, 1)
+	releaseWait := make(chan struct{})
+	var blockedOnce atomic.Bool
+
+	payload := bytes.Repeat([]byte("P"), 128*1024)
+	spliceDone := make(chan struct {
+		handled bool
+		err     error
+	}, 1)
+	go func() {
+		h, err := spliceTCPConnHalfWithOptions(dstWriter, srcReader, done, &lastActive, agentSpliceOptions{
+			onBytes: func(n int64) {
+				counted.Add(n)
+				for {
+					prev := maxChunk.Load()
+					if n <= prev || maxChunk.CompareAndSwap(prev, n) {
+						break
+					}
+				}
+			},
+			hasPace: func() bool { return true },
+			waitPace: func(n int64) error {
+				if blockedOnce.CompareAndSwap(false, true) {
+					waitEntered <- n
+					<-releaseWait
+				}
+				return nil
+			},
+		})
+		if err == nil {
+			_ = dstWriter.CloseWrite()
+		}
+		spliceDone <- struct {
+			handled bool
+			err     error
+		}{h, err}
+	}()
+
+	go func() {
+		_, _ = srcWriter.Write(payload)
+		_ = srcWriter.CloseWrite()
+	}()
+
+	var firstChunk int64
+	select {
+	case firstChunk = <-waitEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for paced splice waitPace entry")
+	}
+	if firstChunk <= 0 || firstChunk > agentSplicePacedChunkSize {
+		t.Fatalf("first paced splice chunk = %d, want 1..%d", firstChunk, agentSplicePacedChunkSize)
+	}
+	if active := agentSpliceActivePipes.Load(); active != 0 {
+		t.Fatalf("agentSpliceActivePipes = %d while blocked inside waitPace, want 0", active)
+	}
+
+	// Destination must receive the drained bytes BEFORE waitPace unblocks (zero head-of-line stall).
+	head := make([]byte, int(firstChunk))
+	_ = dstReader.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := io.ReadFull(dstReader, head); err != nil {
+		close(releaseWait)
+		t.Fatalf("reading first drained paced chunk failed while waitPace blocked: %v", err)
+	}
+	close(releaseWait)
+
+	tail, err := io.ReadAll(dstReader)
+	if err != nil {
+		t.Fatalf("reading remaining paced payload failed: %v", err)
+	}
+	sr := <-spliceDone
+	if !sr.handled || sr.err != nil {
+		t.Fatalf("paced splice returned handled=%v err=%v", sr.handled, sr.err)
+	}
+	got := append(head, tail...)
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("paced spliced payload mismatch: got %d bytes, want %d bytes", len(got), len(payload))
+	}
+	if counted.Load() != int64(len(payload)) {
+		t.Fatalf("onBytes counted %d, want %d", counted.Load(), len(payload))
+	}
+	if maxChunk.Load() > agentSplicePacedChunkSize {
+		t.Fatalf("max paced chunk = %d, want <= %d", maxChunk.Load(), agentSplicePacedChunkSize)
+	}
+	if active := agentSpliceActivePipes.Load(); active != 0 {
+		t.Fatalf("agentSpliceActivePipes = %d after paced transfer, want 0", active)
+	}
+}
+
+func benchmarkAgentSpliceTCPConnHalf(b *testing.B, paced bool) {
+	const transferSize = 1 << 20
+	payload := bytes.Repeat([]byte("S"), transferSize)
+	b.SetBytes(transferSize)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		srcW, srcR := makeLoopbackTCPPair(b)
+		dstW, dstR := makeLoopbackTCPPair(b)
+		done := make(chan struct{})
+		var lastActive atomic.Int64
+		var bytesCounted atomic.Int64
+		opts := agentSpliceOptions{
+			onBytes: func(n int64) { bytesCounted.Add(n) },
+		}
+		if paced {
+			opts.hasPace = func() bool { return true }
+			opts.waitPace = func(int64) error { return nil }
+		}
+		errCh := make(chan error, 1)
+		go func() {
+			handled, err := spliceTCPConnHalfWithOptions(dstW, srcR, done, &lastActive, opts)
+			if err == nil {
+				_ = dstW.CloseWrite()
+			}
+			if !handled && err == nil {
+				err = io.ErrUnexpectedEOF
+			}
+			errCh <- err
+		}()
+		go func() {
+			_, _ = srcW.Write(payload)
+			_ = srcW.CloseWrite()
+		}()
+		if n, err := io.Copy(io.Discard, dstR); err != nil || n != transferSize {
+			b.Fatalf("spliced read failed: n=%d err=%v", n, err)
+		}
+		if err := <-errCh; err != nil {
+			b.Fatalf("spliceTCPConnHalfWithOptions failed: %v", err)
+		}
+		_ = srcW.Close()
+		_ = srcR.Close()
+		_ = dstW.Close()
+		_ = dstR.Close()
+	}
+}
+
+func BenchmarkAgentSpliceTCPConnHalf_Unthrottled(b *testing.B) {
+	benchmarkAgentSpliceTCPConnHalf(b, false)
+}
+
+func BenchmarkAgentSpliceTCPConnHalf_Paced(b *testing.B) {
+	benchmarkAgentSpliceTCPConnHalf(b, true)
 }

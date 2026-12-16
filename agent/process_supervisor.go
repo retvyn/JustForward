@@ -39,12 +39,14 @@ var (
 	osProcessCacheMu                                             sync.Mutex
 	osProcessCacheEntries                                        []osProcessEntry
 	osProcessCacheAt                                             time.Time
+	osProcessCacheGen                                            uint64
 )
 
 func invalidateOSProcessCache() {
 	osProcessCacheMu.Lock()
 	osProcessCacheEntries = nil
 	osProcessCacheAt = time.Time{}
+	osProcessCacheGen++
 	osProcessCacheMu.Unlock()
 }
 
@@ -67,11 +69,14 @@ func cachedOSProcesses() []osProcessEntry {
 		osProcessCacheMu.Unlock()
 		return out
 	}
+	gen := osProcessCacheGen
 	osProcessCacheMu.Unlock()
 	entries := listOSProcesses()
 	osProcessCacheMu.Lock()
-	osProcessCacheEntries = slices.Clone(entries)
-	osProcessCacheAt = time.Now()
+	if osProcessCacheGen == gen {
+		osProcessCacheEntries = slices.Clone(entries)
+		osProcessCacheAt = time.Now()
+	}
 	osProcessCacheMu.Unlock()
 	return entries
 }
@@ -105,12 +110,18 @@ func listOSProcesses() []osProcessEntry {
 					dir := "/proc/" + d.Name()
 					exe, _ := os.Readlink(dir + "/exe")
 					exe = strings.TrimSuffix(strings.TrimSpace(exe), " (deleted)")
-					raw, ppid := readBytes(dir+"/stat"), 0
+					raw, ppid, zombie := readBytes(dir+"/stat"), 0, false
 					if i := bytes.LastIndexByte(raw, ')'); i >= 0 {
-						_, p := nextTokenBytes(raw[i+1:], 0)
+						stateTok, p := nextTokenBytes(raw[i+1:], 0)
+						if len(stateTok) == 1 && stateTok[0] == 'Z' {
+							zombie = true
+						}
 						t, _ := nextTokenBytes(raw[i+1:], p)
 						v, _ := parseUint64Bytes(t)
 						ppid = int(v)
+					}
+					if zombie {
+						continue
 					}
 					var args []string
 					if exe == "" || ppid == self || isCandidateManagedProcessExe(filepath.Base(exe)) {
@@ -198,8 +209,13 @@ func classifyOrphanedManagedProcess(e osProcessEntry) (orphanedManagedProcess, b
 	return orphanedManagedProcess{}, false
 }
 func scanOrphanedManagedProcesses() []orphanedManagedProcess {
+	self := os.Getpid()
+	procs := cachedOSProcesses()
 	sup, out := processSupervisor.activePIDs(), make([]orphanedManagedProcess, 0, 8)
-	for _, e := range cachedOSProcesses() {
+	for _, e := range procs {
+		if e.PPID == self {
+			continue
+		}
 		if m, ok := classifyOrphanedManagedProcess(e); ok && !sup[e.PID] && (e.PPID <= 0 || !sup[e.PPID]) {
 			out = append(out, m)
 		}
@@ -210,11 +226,17 @@ func killOSPID(pid int, sig syscall.Signal) error {
 	if pid <= 1 || pid == os.Getpid() || pid == os.Getppid() {
 		return nil
 	}
+	if signalOrphanProcessGroup(pid, sig) == nil {
+		return nil
+	}
 	p, err := os.FindProcess(pid)
 	if err != nil {
 		return err
 	}
-	return pick(sig == syscall.SIGKILL, p.Kill, func() error { return p.Signal(sig) })()
+	if sig == syscall.SIGKILL {
+		return p.Kill()
+	}
+	return p.Signal(sig)
 }
 func isOSPIDAlive(pid int) bool {
 	if proc, err := os.FindProcess(pid); pid <= 1 || err != nil || proc.Signal(syscall.Signal(0)) != nil {
@@ -245,7 +267,10 @@ func terminateOrphanPIDs(pids []int, reason string) int {
 	}
 	if len(rem) > 0 {
 		send(syscall.SIGKILL, "escalating SIGKILL to orphaned managed forwarding process pid=%d reason=%s")
-		time.Sleep(50 * time.Millisecond)
+		for dl := time.Now().Add(500 * time.Millisecond); len(rem) > 0 && time.Now().Before(dl); {
+			time.Sleep(25 * time.Millisecond)
+			rem = slices.DeleteFunc(rem, func(pid int) bool { return !isOrphanPIDAliveFn(pid) })
+		}
 	}
 	if total > 0 {
 		invalidateOSProcessCache()
@@ -284,7 +309,9 @@ func reclaimOrphanedManagedServiceByName(name string) int {
 		return p.ServiceName == name || (p.Port > 0 && ((p.Kind == "realm" && name == "justforward-realm-"+strconv.Itoa(p.Port) && runtimeProtocolsOverlap(p.Protocol, "tcp")) || (p.Kind == "socat" && name == "justforward-socat-"+strconv.Itoa(p.Port) && p.Protocol == "tcp")))
 	})
 	if dir := map[string]string{runtimeServiceName: orphanGostAPIDir, tunnelRuntimeServiceName: orphanGostAPIDir, realmTunnelExitServiceName: orphanRealmAPIDir, realmRuntimeServiceName: orphanRealmAPIDir}[name]; dir != "" && !processSupervisor.isActive(name) {
-		_ = os.Remove(filepath.Join(dir, name+".sock"))
+		sock := filepath.Join(dir, name+".sock")
+		closePooledUnixClientsForSocket(sock)
+		_ = os.Remove(sock)
 	}
 	return count
 }
@@ -328,7 +355,10 @@ func prepareGostRuntimeBeforeSync(tx *managedConfigTransaction, forceRestart boo
 	if tx == nil || len(tx.backups) == 0 {
 		for _, svc := range []string{runtimeServiceName, tunnelRuntimeServiceName} {
 			if !gostRuntimeConfigHasServices(gostCfg(svc)) && !processSupervisor.isActive(svc) && terminateOrphanPIDs(bySvc[svc], "idle-gost-runtime:"+svc) > 0 {
-				_ = os.Remove(filepath.Join(orphanGostAPIDir, svc+".sock"))
+				sock := filepath.Join(orphanGostAPIDir, svc+".sock")
+				closePooledUnixClientsForSocket(sock)
+				_ = os.Remove(sock)
+				cacheManagedServiceActivity(svc, false)
 			}
 		}
 		return
@@ -391,7 +421,7 @@ func reconcileOrphanedManagedProcesses(runningRules []runningRule, guardRules []
 			rec(effectiveActionListenPort(a), a.ForwardType, pr)
 		}
 	}
-	inFlight, reclaimedSocat := atomic.LoadInt64(&actionPendingCount) > 0, map[int]bool{}
+	inFlight, reclaimedSocat, reclaimedShared := atomic.LoadInt64(&actionPendingCount) > 0, map[int]bool{}, map[string]string{}
 	isProt := func(p int, pr string) bool {
 		return validActionPort(p) && protectedActionMatchesPort(protectedPorts, strconv.Itoa(p), pr)
 	}
@@ -403,15 +433,34 @@ func reconcileOrphanedManagedProcesses(runningRules []runningRule, guardRules []
 				return true
 			}
 		case "realm-tunnel":
-			return !inFlight && !bytes.Contains(readBytes(orphanRealmTunnelExitConfigPath), []byte("[[endpoints]]"))
+			if !inFlight && !bytes.Contains(readBytes(orphanRealmTunnelExitConfigPath), []byte("[[endpoints]]")) {
+				reclaimedShared[realmTunnelExitServiceName] = orphanRealmAPIDir
+				return true
+			}
 		case "realm-shared":
-			return processSupervisor.isActive(realmRuntimeServiceName) || (!inFlight && len(des["realm"]) == 0)
+			if processSupervisor.isActive(realmRuntimeServiceName) || (!inFlight && len(des["realm"]) == 0) {
+				reclaimedShared[realmRuntimeServiceName] = orphanRealmAPIDir
+				return true
+			}
 		case "gost":
 			cfg := gostCfg(p.ServiceName)
-			return p.Legacy || p.ServiceName == "" || processSupervisor.isActive(p.ServiceName) || (!inFlight && cfg != "" && !gostRuntimeConfigHasServices(cfg))
+			if p.Legacy || p.ServiceName == "" || processSupervisor.isActive(p.ServiceName) || (!inFlight && cfg != "" && !gostRuntimeConfigHasServices(cfg)) {
+				if p.ServiceName != "" {
+					reclaimedShared[p.ServiceName] = orphanGostAPIDir
+				}
+				return true
+			}
 		}
 		return false
 	})
+	for svc, dir := range reclaimedShared {
+		if dir != "" && !processSupervisor.isActive(svc) {
+			sock := filepath.Join(dir, svc+".sock")
+			closePooledUnixClientsForSocket(sock)
+			_ = os.Remove(sock)
+			cacheManagedServiceActivity(svc, false)
+		}
+	}
 	if !inFlight {
 		pruneUndesiredDynamicRealmEndpoints(func(p int, pr string) bool { return want("realm", p, pr) }, isProt)
 		for _, svc := range processSupervisor.activeNames() {
@@ -426,10 +475,12 @@ func reconcileOrphanedManagedProcesses(runningRules []runningRule, guardRules []
 			unmarkSocatPortOwned(port)
 		}
 	}
-	for _, e := range readDir(orphanManagedRealmConfigDir) {
-		if m := realmPortConfigFilePattern.FindStringSubmatch(e.Name()); !e.IsDir() && len(m) == 3 && validActionPort(atoi(m[1])) && !want("realm", atoi(m[1]), m[2]) && (!anyP[atoi(m[1])] || des["realm"][atoi(m[1])] != 0) && !isProt(atoi(m[1]), m[2]) && !processSupervisor.isActive(realmProcessName(atoi(m[1]), m[2])) {
-			_ = os.Remove(filepath.Join(orphanManagedRealmConfigDir, e.Name()))
-			_ = os.Remove(filepath.Join(orphanManagedRealmConfigDir, e.Name()) + ".sha256")
+	if !inFlight {
+		for _, e := range readDir(orphanManagedRealmConfigDir) {
+			if m := realmPortConfigFilePattern.FindStringSubmatch(e.Name()); !e.IsDir() && len(m) == 3 && validActionPort(atoi(m[1])) && !want("realm", atoi(m[1]), m[2]) && (!anyP[atoi(m[1])] || des["realm"][atoi(m[1])] != 0) && !isProt(atoi(m[1]), m[2]) && !processSupervisor.isActive(realmProcessName(atoi(m[1]), m[2])) {
+				_ = os.Remove(filepath.Join(orphanManagedRealmConfigDir, e.Name()))
+				_ = os.Remove(filepath.Join(orphanManagedRealmConfigDir, e.Name()) + ".sha256")
+			}
 		}
 	}
 }

@@ -18,7 +18,12 @@ import (
 	"time"
 )
 
-const dnsChangeConfirmations, dnsChangeConfirmationWindow, dnsRollbackHoldDown = 3, 10 * time.Second, 5 * time.Minute
+const (
+	dnsChangeConfirmations      = 3
+	dnsChangeConfirmationWindow = 10 * time.Second
+	dnsRollbackHoldDown         = 5 * time.Minute
+	maxActionStatusReports      = 4096
+)
 
 type heartbeatRequestLane uint8
 
@@ -87,11 +92,11 @@ var (
 	panelURLVerifyHTTPClientFn = func() *http.Client {
 		return &http.Client{Timeout: 8 * time.Second, Transport: agentSyncHTTPClient.Transport}
 	}
-	dnsWatchScanMu, actionStatusReportsMu         sync.Mutex
-	agentDNSWatchWakeCh, actionStatusReporterWake = make(chan struct{}, 1), make(chan struct{}, 1)
-	actionStatusReports, actionStatusLatestIssued = map[string]actionStatusReport{}, map[string]int64{}
-	actionStatusReportOrder                       []string
-	actionStatusReporterOnce                      sync.Once
+	dnsWatchScanMu, actionStatusReportsMu                              sync.Mutex
+	agentDNSWatchWakeCh, actionStatusReporterWake, agentPresenceWakeCh = make(chan struct{}, 1), make(chan struct{}, 1), make(chan struct{}, 1)
+	actionStatusReports, actionStatusLatestIssued                      = map[string]actionStatusReport{}, map[string]int64{}
+	actionStatusReportOrder                                            []string
+	actionStatusReporterOnce                                           sync.Once
 )
 
 func successfulHeartbeatDelaySeconds(serverInterval, fallbackInterval int, presenceSupported, eventStreamConnected bool) int {
@@ -202,7 +207,7 @@ func agentPresenceLoop(cfg Config) {
 		return max(stableIntervalJitterBelow(min(max(iv, agentPresenceMinInterval), agentPresenceMaxInterval), agentBootID+":presence", agentPeriodicJitterPercent), agentPresenceMinInterval)
 	}
 	delay, retryGen, retries := schedIv(0), uint64(0), heartbeatRetryState{}
-	for {
+	for !agentShuttingDown.Load() && !agentSuperseded.Load() {
 		timer := time.NewTimer(delay)
 		if retries.pending {
 			gen, successCh := heartbeatRequests.successSnapshot()
@@ -213,13 +218,30 @@ func agentPresenceLoop(cfg Config) {
 			}
 			select {
 			case <-timer.C:
+			case <-agentPresenceWakeCh:
+				stopProtocolGuardRateTimer(timer)
+				if agentShuttingDown.Load() || agentSuperseded.Load() {
+					return
+				}
+				continue
 			case <-successCh:
 				stopProtocolGuardRateTimer(timer)
 				retries, delay = heartbeatRetryState{}, schedIv(0)
 				continue
 			}
 		} else {
-			<-timer.C
+			select {
+			case <-timer.C:
+			case <-agentPresenceWakeCh:
+				stopProtocolGuardRateTimer(timer)
+				if agentShuttingDown.Load() || agentSuperseded.Load() {
+					return
+				}
+				continue
+			}
+		}
+		if agentShuttingDown.Load() || agentSuperseded.Load() {
+			return
 		}
 		if !agentPresenceSupported.Load() {
 			retries, delay = heartbeatRetryState{}, schedIv(0)
@@ -245,14 +267,20 @@ func agentPresenceLoop(cfg Config) {
 func agentMetricsScheduler(cfg Config) {
 	tk := time.NewTicker(5 * time.Second)
 	defer tk.Stop()
-	for {
+	for !agentShuttingDown.Load() && !agentSuperseded.Load() {
 		select {
 		case <-tk.C:
+			if agentShuttingDown.Load() || agentSuperseded.Load() {
+				return
+			}
 			if force := agentMetricsForceTCPing.Swap(false); !scheduleAgentTCPing(cfg, force) && force {
 				retainForcedTCPingRequest()
 			}
 			scheduleTrafficCollection(cfg)
 		case <-agentMetricsWakeCh:
+			if agentShuttingDown.Load() || agentSuperseded.Load() {
+				return
+			}
 			if agentMetricsForceTCPing.Swap(false) && !scheduleAgentTCPing(cfg, true) {
 				retainForcedTCPingRequest()
 			}
@@ -581,8 +609,15 @@ func defaultNetworkInterface() string {
 }
 func buildHeartbeatBasePayload(includeStatic bool) (map[string]any, heartbeatStaticSnapshot, bool) {
 	ipv4, ipv6 := publicIPs()
-	primary, mi := mapBool(ipv4 != "", ipv4, ipv6), readMeminfo()
-	memTot, memUsed := memTotalFrom(mi), memUsedFrom(mi)
+	primary := ipv6
+	if ipv4 != "" {
+		primary = ipv4
+	}
+	memTot, memAvail := readMemTotalAvail()
+	var memUsed uint64
+	if memTot > memAvail {
+		memUsed = memTot - memAvail
+	}
 	cur := heartbeatStaticSnapshot{primary, ipv4, ipv6, defaultNetworkInterface(), osInfo(), Version, memTot, time.Time{}, false}
 	var prev heartbeatStaticSnapshot
 	withLock(&heartbeatStateMu, func() { prev = heartbeatStaticReport })
@@ -591,20 +626,29 @@ func buildHeartbeatBasePayload(includeStatic bool) (map[string]any, heartbeatSta
 		cur.DefaultNetworkInterface != prev.DefaultNetworkInterface || cur.OSInfo != prev.OSInfo || cur.MemoryTotal != prev.MemoryTotal || cur.Version != prev.Version
 	rr, ar, rh, ah := desiredRevisionSnapshot()
 	up := uptime()
+	netIn, netOut := netInOutBytes()
 	payload := map[string]any{
 		"agentBootId": agentBootID, "agentBootedAt": time.Now().Unix() - up, "agentProcessId": os.Getpid(), "agentProcessStartedAt": agentProcessStartedAt.Unix(),
 		"agentLastReceivedRevision": rr, "agentLastAppliedRevision": ar, "agentLastReceivedHash": rh, "agentLastAppliedHash": ah,
 		"cpuUsage": cpuUsage(), "memoryUsage": usagePercent(memUsed, memTot), "memoryUsed": memUsed, "memoryTotal": memTot,
-		"networkIn": netBytes(0), "networkOut": netBytes(1), "uptime": up,
+		"networkIn": netIn, "networkOut": netOut, "uptime": up,
 	}
 	payload["ipv4Addresses"], payload["ipv6Addresses"] = publicAddressInventory()
 	if includeStatic || shouldStatic {
 		payload["osInfo"], payload["agentVersion"] = cur.OSInfo, Version
-		for k, v := range map[string]string{"ip": primary, "ipv4": ipv4, "ipv6": ipv6} {
-			doIf(v != "", func() { payload[k] = v })
+		if primary != "" {
+			payload["ip"] = primary
+		}
+		if ipv4 != "" {
+			payload["ipv4"] = ipv4
+		}
+		if ipv6 != "" {
+			payload["ipv6"] = ipv6
 		}
 	}
-	doIf(cur.DefaultNetworkInterface != "", func() { payload["defaultNetworkInterface"] = cur.DefaultNetworkInterface })
+	if cur.DefaultNetworkInterface != "" {
+		payload["defaultNetworkInterface"] = cur.DefaultNetworkInterface
+	}
 	if occ := collectExternalOccupiedPorts(); occ != nil {
 		payload["occupiedPorts"] = occ
 	}
@@ -624,7 +668,7 @@ func applyCommonHeartbeatFlags(resp *heartbeatResp) bool {
 	return false
 }
 func heartbeat(cfg Config, forceReconcile ...bool) (heartbeatResult, error) {
-	if agentSuperseded.Load() {
+	if agentSuperseded.Load() || agentShuttingDown.Load() {
 		return heartbeatResult{NextInterval: 300}, nil
 	}
 	pruneAgentRuntimeData()
@@ -646,7 +690,7 @@ func heartbeat(cfg Config, forceReconcile ...bool) (heartbeatResult, error) {
 		queuePendingDNSChanges(dnsChanges)
 		return heartbeatResult{NextInterval: cfg.Interval}, err
 	}
-	if agentSuperseded.Load() {
+	if agentSuperseded.Load() || agentShuttingDown.Load() {
 		return heartbeatResult{NextInterval: 300}, nil
 	}
 	if resp.ReconciliationCoalesced {
@@ -658,11 +702,21 @@ func heartbeat(cfg Config, forceReconcile ...bool) (heartbeatResult, error) {
 	if applyCommonHeartbeatFlags(&resp) {
 		return heartbeatResult{NextInterval: 300}, nil
 	}
-	doIf(resp.AgentUpgrade != nil, func() { go selfUpgrade(cfg, resp.AgentUpgrade) })
-	doIf(resp.PanelURLUpdate != nil, func() { go handlePanelURLUpdateDirective(cfg, *resp.PanelURLUpdate) })
-	each(resp.LookingGlassTests, func(t lookingGlassTask) { go handleLookingGlassTask(cfg, t) })
-	each(resp.Iperf3Tasks, func(t iperf3Task) { go handleIperf3Task(cfg, t) })
-	each(resp.LinkSpeedTasks, func(t linkSpeedTask) { go handleLinkSpeedTask(cfg, t) })
+	if resp.AgentUpgrade != nil {
+		go selfUpgrade(cfg, resp.AgentUpgrade)
+	}
+	if resp.PanelURLUpdate != nil {
+		go handlePanelURLUpdateDirective(cfg, *resp.PanelURLUpdate)
+	}
+	for _, t := range resp.LookingGlassTests[:min(len(resp.LookingGlassTests), 16)] {
+		go handleLookingGlassTask(cfg, t)
+	}
+	for _, t := range resp.Iperf3Tasks[:min(len(resp.Iperf3Tasks), 16)] {
+		go handleIperf3Task(cfg, t)
+	}
+	for _, t := range resp.LinkSpeedTasks[:min(len(resp.LinkSpeedTasks), 32)] {
+		go handleLinkSpeedTask(cfg, t)
+	}
 	if resp.RequestLocalState {
 		requestLocalRuntimeStateUpload()
 		return heartbeatResult{NextInterval: mapBool(resp.NextInterval > 0 && resp.NextInterval <= 2, resp.NextInterval, 2), ReconciliationCoalesced: resp.ReconciliationCoalesced}, nil
@@ -729,7 +783,8 @@ func heartbeatPresenceRequest(cfg Config, expectedGen *uint64) (int, uint64, err
 		"agentLastReceivedRevision": rr, "agentLastAppliedRevision": ar, "agentLastReceivedHash": rh, "agentLastAppliedHash": ah,
 	}
 	if presenceNetworkMetricsRequested.Load() {
-		payload["networkSample"] = map[string]any{"networkIn": netBytes(0), "networkOut": netBytes(1), "uptime": uptime()}
+		netIn, netOut := netInOutBytes()
+		payload["networkSample"] = map[string]any{"networkIn": netIn, "networkOut": netOut, "uptime": uptime()}
 	}
 	var resp heartbeatResp
 	var reqGen uint64
@@ -755,9 +810,12 @@ func heartbeatPresenceRequest(cfg Config, expectedGen *uint64) (int, uint64, err
 	}
 	agentPresenceSupported.Store(true)
 	presenceNetworkMetricsRequested.Store(resp.RefreshMetrics)
-	if last := lastMetricsHeartbeatAt.Load(); resp.RefreshMetrics && (last <= 0 || time.Now().UnixMilli()-last >= 3000) {
-		heartbeatMetricsWake.Store(true)
-		signalChan(heartbeatWakeCh)
+	if last := lastMetricsHeartbeatAt.Load(); resp.RefreshMetrics {
+		elapsed := time.Now().UnixMilli() - last
+		if last <= 0 || elapsed < 0 || elapsed >= 3000 {
+			heartbeatMetricsWake.Store(true)
+			signalChan(heartbeatWakeCh)
+		}
 	}
 	return resp.NextPresenceInterval, reqGen, nil
 }
@@ -782,6 +840,9 @@ func agentDNSWatchScheduler() {
 			woke = true
 			stopProtocolGuardRateTimer(timer)
 		}
+		if agentShuttingDown.Load() || agentSuperseded.Load() {
+			return
+		}
 		items := heartbeatStateSnapshotCopy().DNSWatch
 		keys := make([]string, 0, len(items))
 		for _, it := range items {
@@ -795,6 +856,9 @@ func agentDNSWatchScheduler() {
 			continue
 		}
 		needsConfirm := updateDNSWatchWithLookupAt(items, func(host string) []string {
+			if agentShuttingDown.Load() || agentSuperseded.Load() {
+				return nil
+			}
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			ips, _ := net.DefaultResolver.LookupIP(ctx, "ip", host)
@@ -825,6 +889,9 @@ func updateDNSWatchWithLookupAt(items []dnsWatchItem, lookup func(string) []stri
 		}
 	}
 	for k, h := range watched {
+		if agentShuttingDown.Load() || agentSuperseded.Load() {
+			return false
+		}
 		if ips := lookup(h); len(ips) > 0 {
 			resolved[k] = ips
 		}
@@ -940,57 +1007,94 @@ func enqueueActionStatusReport(cfg Config, a action, running bool, message strin
 		if latest := actionStatusLatestIssued[key]; latest > 0 && (p.IssuedAt <= 0 || p.IssuedAt < latest) {
 			return
 		} else if p.IssuedAt > latest {
+			if len(actionStatusLatestIssued) >= maxActionStatusReports {
+				for k := range actionStatusLatestIssued {
+					if _, pending := actionStatusReports[k]; !pending {
+						delete(actionStatusLatestIssued, k)
+					}
+				}
+				if len(actionStatusLatestIssued) >= maxActionStatusReports {
+					clear(actionStatusLatestIssued)
+				}
+			}
 			actionStatusLatestIssued[key] = p.IssuedAt
 		}
 		if _, exists := actionStatusReports[key]; !exists {
+			if len(actionStatusReports) >= maxActionStatusReports {
+				dropped := false
+				for len(actionStatusReportOrder) > 0 && len(actionStatusReports) >= maxActionStatusReports {
+					oldKey := actionStatusReportOrder[0]
+					actionStatusReportOrder = actionStatusReportOrder[1:]
+					if _, ok := actionStatusReports[oldKey]; ok {
+						delete(actionStatusReports, oldKey)
+						dropped = true
+					}
+				}
+				if !dropped && len(actionStatusReports) >= maxActionStatusReports {
+					clear(actionStatusReports)
+					actionStatusReportOrder = nil
+				} else if cap(actionStatusReportOrder) > maxActionStatusReports*2 {
+					actionStatusReportOrder = slices.Clone(actionStatusReportOrder)
+				}
+			}
 			actionStatusReportOrder = append(actionStatusReportOrder, key)
 		}
 		actionStatusReports[key], queued = actionStatusReport{key, cfg, p}, true
 	})
 	doIf(queued, func() { signalChan(actionStatusReporterWake) })
 }
+func runActionStatusReporterLoop() {
+	for retryDelay := time.Second; !agentShuttingDown.Load() && !agentSuperseded.Load(); {
+		<-actionStatusReporterWake
+		if agentShuttingDown.Load() || agentSuperseded.Load() {
+			return
+		}
+		if !sleepInterruptibleOnShutdown(100 * time.Millisecond) {
+			return
+		}
+		for !agentShuttingDown.Load() && !agentSuperseded.Load() {
+			var reports []actionStatusReport
+			withLock(&actionStatusReportsMu, func() {
+				n, consumed := min(200, len(actionStatusReportOrder)), 0
+				reports = make([]actionStatusReport, 0, n)
+				for ; consumed < len(actionStatusReportOrder) && len(reports) < n; consumed++ {
+					if k := actionStatusReportOrder[consumed]; actionStatusReports[k].key != "" {
+						reports = append(reports, actionStatusReports[k])
+						delete(actionStatusReports, k)
+					}
+				}
+				actionStatusReportOrder = slices.Clone(actionStatusReportOrder[consumed:])
+			})
+			if len(reports) == 0 {
+				break
+			}
+			if err := sendActionStatusReports(reports); err != nil {
+				withLock(&actionStatusReportsMu, func() {
+					var toRestore []string
+					for _, r := range slices.Backward(reports) {
+						if latest := actionStatusLatestIssued[r.key]; (latest <= 0 || r.payload.IssuedAt >= latest) && actionStatusReports[r.key].key == "" {
+							actionStatusReports[r.key], toRestore = r, append(toRestore, r.key)
+						}
+					}
+					slices.Reverse(toRestore)
+					actionStatusReportOrder = append(toRestore, actionStatusReportOrder...)
+				})
+				if !sleepInterruptibleOnShutdown(retryDelay) {
+					return
+				}
+				retryDelay = min(retryDelay*2, 30*time.Second)
+				if !agentShuttingDown.Load() && !agentSuperseded.Load() {
+					signalChan(actionStatusReporterWake)
+				}
+				break
+			}
+			retryDelay = time.Second
+		}
+	}
+}
 func startActionStatusReporter() {
 	actionStatusReporterOnce.Do(func() {
-		go func() {
-			for retryDelay := time.Second; ; {
-				<-actionStatusReporterWake
-				time.Sleep(100 * time.Millisecond)
-				for {
-					var reports []actionStatusReport
-					withLock(&actionStatusReportsMu, func() {
-						n, consumed := min(200, len(actionStatusReportOrder)), 0
-						reports = make([]actionStatusReport, 0, n)
-						for ; consumed < len(actionStatusReportOrder) && len(reports) < n; consumed++ {
-							if k := actionStatusReportOrder[consumed]; actionStatusReports[k].key != "" {
-								reports = append(reports, actionStatusReports[k])
-								delete(actionStatusReports, k)
-							}
-						}
-						actionStatusReportOrder = slices.Clone(actionStatusReportOrder[consumed:])
-					})
-					if len(reports) == 0 {
-						break
-					}
-					if err := sendActionStatusReports(reports); err != nil {
-						withLock(&actionStatusReportsMu, func() {
-							var toRestore []string
-							for _, r := range slices.Backward(reports) {
-								if latest := actionStatusLatestIssued[r.key]; (latest <= 0 || r.payload.IssuedAt >= latest) && actionStatusReports[r.key].key == "" {
-									actionStatusReports[r.key], toRestore = r, append(toRestore, r.key)
-								}
-							}
-							slices.Reverse(toRestore)
-							actionStatusReportOrder = append(toRestore, actionStatusReportOrder...)
-						})
-						time.Sleep(retryDelay)
-						retryDelay = min(retryDelay*2, 30*time.Second)
-						signalChan(actionStatusReporterWake)
-						break
-					}
-					retryDelay = time.Second
-				}
-			}
-		}()
+		go runActionStatusReporterLoop()
 	})
 }
 func sendActionStatusReports(reports []actionStatusReport) error {

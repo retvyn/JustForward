@@ -16,14 +16,23 @@ const (
 )
 
 func lockAgentStateFile(file *os.File) error {
+	if file == nil {
+		return os.ErrInvalid
+	}
 	return windows.LockFileEx(windows.Handle(file.Fd()), windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &windows.Overlapped{Offset: agentStateLockSentinelOffset})
 }
 
 func unlockAgentStateFile(file *os.File) error {
+	if file == nil {
+		return os.ErrInvalid
+	}
 	return windows.UnlockFileEx(windows.Handle(file.Fd()), 0, 1, 0, &windows.Overlapped{Offset: agentStateLockSentinelOffset})
 }
 
 func lockBBRStateFile(file *os.File, write bool) error {
+	if file == nil {
+		return os.ErrInvalid
+	}
 	mode := uint32(windows.LOCKFILE_FAIL_IMMEDIATELY)
 	if write {
 		mode |= windows.LOCKFILE_EXCLUSIVE_LOCK
@@ -65,11 +74,9 @@ func removeTrafficStateFile(path, stateDir string) error {
 		}
 		return err
 	}
-	if err := syncTrafficStateDirectoryAfterMutation(stateDir); err != nil {
-		return err
-	}
+	err = syncTrafficStateDirectoryAfterMutation(stateDir)
 	_ = os.Remove(path + ".removed")
-	return nil
+	return err
 }
 
 func syncTrafficStateDirectory(string) error { return nil }

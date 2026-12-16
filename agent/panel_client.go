@@ -31,14 +31,17 @@ import (
 )
 
 const (
-	agentAuthKeySalt             = "justforward-agent-auth"
-	agentAuthIDSalt              = "justforward-agent-auth-id"
-	agentAuthCapabilityHeader    = "X-JustForward-Agent-Auth"
-	agentAuthChallengeCapability = "challenge-v2"
-	agentAuthResultHeader        = "X-JustForward-Agent-Auth-Result"
-	agentAuthResultAccepted      = "accepted"
-	agentAuthResultRejected      = "rejected"
-	agentAuthChallengeBatchSize  = 32
+	agentAuthKeySalt                 = "justforward-agent-auth"
+	agentAuthIDSalt                  = "justforward-agent-auth-id"
+	agentAuthCapabilityHeader        = "X-JustForward-Agent-Auth"
+	agentAuthChallengeCapability     = "challenge-v2"
+	agentAuthResultHeader            = "X-JustForward-Agent-Auth-Result"
+	agentAuthResultAccepted          = "accepted"
+	agentAuthResultRejected          = "rejected"
+	agentAuthChallengeBatchSize      = 32
+	agentAuthChallengeRequestTimeout = 8 * time.Second
+	agentAuthChallengeWaitTimeout    = 10 * time.Second
+	maxPanelErrorBodyBytes           = 4096
 )
 
 type cachedAgentCipherKey struct {
@@ -288,8 +291,14 @@ func encryptedResponseAnchorPanelNow(a encryptedResponseClockAnchor, monoNow tim
 }
 func decryptForPanel(env envelope, token, panelURL, serverTimeHeader string) ([]byte, error) {
 	var iv [aes.BlockSize]byte
-	if len(env.IV) != aes.BlockSize*2 || func() bool { _, e := hex.Decode(iv[:], []byte(env.IV)); return e != nil }() {
+	if len(env.IV) != aes.BlockSize*2 {
 		return nil, errors.New("invalid encrypted response iv length")
+	}
+	if _, err := hex.Decode(iv[:], []byte(env.IV)); err != nil {
+		return nil, errors.New("invalid encrypted response iv length")
+	}
+	if len(env.CT)%2 != 0 {
+		return nil, hex.ErrLength
 	}
 	ctBufP := getFrameBuf(hex.DecodedLen(len(env.CT)))
 	defer putFrameBuf(ctBufP)
@@ -299,10 +308,13 @@ func decryptForPanel(env envelope, token, panelURL, serverTimeHeader string) ([]
 	}
 	ct := (*ctBufP)[:nCT]
 	var gotMAC [32]byte
-	if len(env.MAC) != 64 || func() bool { _, e := hex.Decode(gotMAC[:], []byte(env.MAC)); return e != nil }() {
+	if len(env.MAC) != 64 {
 		return nil, errors.New("mac verification failed")
 	}
-	plain, wantArr, err := decryptRawFrameVerified(make([]byte, len(ct)), iv[:], ct, gotMAC[:], token, env.TS)
+	if _, err := hex.Decode(gotMAC[:], []byte(env.MAC)); err != nil {
+		return nil, errors.New("mac verification failed")
+	}
+	plain, wantArr, err := decryptRawFrameVerified(nil, iv[:], ct, gotMAC[:], token, env.TS)
 	if err != nil {
 		return nil, err
 	}
@@ -339,27 +351,46 @@ func decryptForPanel(env envelope, token, panelURL, serverTimeHeader string) ([]
 		}
 	}
 	encryptedResponseReplayMu.Lock()
-	maps.DeleteFunc(encryptedResponseReplay, func(_ [32]byte, exp time.Time) bool { return exp.Before(monoNow) })
-	if _, exists := encryptedResponseReplay[wantArr]; exists {
+	if exp, exists := encryptedResponseReplay[wantArr]; exists && !exp.Before(monoNow) {
 		encryptedResponseReplayMu.Unlock()
 		return nil, errors.New("encrypted response replay detected")
 	}
-	doIf(len(encryptedResponseReplay) >= encryptedResponseReplayCacheLimit, func() {
-		var oldK [32]byte
-		var oldE time.Time
-		for k, exp := range encryptedResponseReplay {
-			doIf(oldE.IsZero() || exp.Before(oldE), func() { oldK, oldE = k, exp })
+	if len(encryptedResponseReplay) >= encryptedResponseReplayCacheLimit/2 {
+		maps.DeleteFunc(encryptedResponseReplay, func(_ [32]byte, exp time.Time) bool { return exp.Before(monoNow) })
+	}
+	if len(encryptedResponseReplay) >= encryptedResponseReplayCacheLimit {
+		type replayEntry struct {
+			k   [32]byte
+			exp time.Time
 		}
-		delete(encryptedResponseReplay, oldK)
-	})
+		entries := make([]replayEntry, 0, len(encryptedResponseReplay))
+		for k, exp := range encryptedResponseReplay {
+			entries = append(entries, replayEntry{k, exp})
+		}
+		slices.SortFunc(entries, func(a, b replayEntry) int {
+			return a.exp.Compare(b.exp)
+		})
+		drop := max(encryptedResponseReplayCacheLimit/16, 1)
+		for _, e := range entries[:min(drop, len(entries))] {
+			delete(encryptedResponseReplay, e.k)
+		}
+	}
 	encryptedResponseReplay[wantArr] = monoNow.Add(encryptedResponseReplayWindow + time.Second)
 	encryptedResponseReplayMu.Unlock()
-	doIf(normPanel != "", func() {
+	if normPanel != "" {
 		withLock(&encryptedResponseClockMu, func() {
-			doIf(shouldUpd, func() { encryptedResponseClock[normPanel] = nextAnchor })
+			if shouldUpd {
+				if len(encryptedResponseClock) >= 64 {
+					clear(encryptedResponseClock)
+				}
+				encryptedResponseClock[normPanel] = nextAnchor
+			}
+			if len(encryptedResponseHighTS) >= 64 {
+				clear(encryptedResponseHighTS)
+			}
 			encryptedResponseHighTS[normPanel] = max(encryptedResponseHighTS[normPanel], env.TS)
 		})
-	})
+	}
 	return plain, nil
 }
 
@@ -451,7 +482,16 @@ func responseAdvertisesAgentAuthChallengeV2(hdr string) bool {
 func observeAgentAuthCapability(panelURL, hdr string) {
 	if key := normalizePanelURL(panelURL); key != "" && responseAdvertisesAgentAuthChallengeV2(hdr) {
 		withLock(&agentAuthChallengeCache.Mutex, func() {
-			doIf(agentAuthChallengeCache.panels[key] == nil, func() { agentAuthChallengeCache.panels[key] = &agentAuthChallengePanelState{} })
+			if agentAuthChallengeCache.panels[key] == nil {
+				if len(agentAuthChallengeCache.panels) >= 64 {
+					for k, st := range agentAuthChallengeCache.panels {
+						if st == nil || st.fetchDone == nil {
+							delete(agentAuthChallengeCache.panels, k)
+						}
+					}
+				}
+				agentAuthChallengeCache.panels[key] = &agentAuthChallengePanelState{}
+			}
 			agentAuthChallengeCache.panels[key].advertised = true
 		})
 	}
@@ -476,7 +516,7 @@ func invalidateAgentAuthChallenges(panelURL string, gen uint64) {
 	}
 }
 func fetchAgentAuthChallenges(ctx context.Context, client *http.Client, panelURL string) ([]string, error) {
-	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, agentAuthChallengeRequestTimeout)
 	defer cancel()
 	var nonce string
 	var req *http.Request
@@ -496,7 +536,10 @@ func fetchAgentAuthChallenges(ctx context.Context, client *http.Client, panelURL
 	if err != nil {
 		return nil, err
 	}
-	defer res.Body.Close()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 64*1024))
+		_ = res.Body.Close()
+	}()
 	capAdv := responseAdvertisesAgentAuthChallengeV2(res.Header.Get(agentAuthCapabilityHeader))
 	if res.StatusCode == http.StatusNotFound || res.StatusCode == http.StatusMethodNotAllowed || (res.StatusCode >= 200 && res.StatusCode < 300 && !capAdv) {
 		if k := normalizePanelURL(panelURL); k != "" {
@@ -534,11 +577,21 @@ func fetchAgentAuthChallenges(ctx context.Context, client *http.Client, panelURL
 	return resp.Challenges, nil
 }
 func takeAgentAuthChallenge(ctx context.Context, client *http.Client, panelURL string) (string, uint64, bool) {
+	if agentShuttingDown.Load() || agentSuperseded.Load() {
+		return "", 0, false
+	}
 	key := normalizePanelURL(panelURL)
 	if key == "" {
 		return "", 0, false
 	}
-	ctx = mapBool(ctx != nil, ctx, context.Background())
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, agentAuthChallengeWaitTimeout)
+		defer cancel()
+	}
 	for {
 		now := time.Now()
 		agentAuthChallengeCache.Lock()
@@ -550,6 +603,7 @@ func takeAgentAuthChallenge(ctx context.Context, client *http.Client, panelURL s
 		doIf(!st.expiresAt.IsZero() && !now.Before(st.expiresAt), func() { st.challenges, st.expiresAt = nil, time.Time{} })
 		if n := len(st.challenges); n > 0 {
 			c, gen := st.challenges[n-1], st.generation
+			st.challenges[n-1] = ""
 			st.challenges = st.challenges[:n-1]
 			agentAuthChallengeCache.Unlock()
 			return c, gen, true
@@ -582,8 +636,8 @@ func takeAgentAuthChallenge(ctx context.Context, client *http.Client, panelURL s
 					st.retryAfter = now.Add(5 * time.Second)
 				}
 				st.fetchDone = nil
-				close(done)
 			}
+			close(done)
 		})
 		if err != nil {
 			return "", 0, false
@@ -647,6 +701,9 @@ func postWithClientToPanelURL(client *http.Client, cfg Config, panelURL, path st
 	}
 	negRetry, rejRetry, err := false, false, error(nil)
 	for range 4 {
+		if agentShuttingDown.Load() {
+			return context.Canceled
+		}
 		if err = postOnceWithClientToPanelURL(client, cfg, panelURL, path, payload, out); err == nil {
 			return nil
 		}
@@ -667,6 +724,13 @@ func postWithClientToPanelURL(client *http.Client, cfg Config, panelURL, path st
 	}
 	return err
 }
+
+type agentSyncRequestEnvelope struct {
+	Path           string `json:"path"`
+	Payload        any    `json:"payload"`
+	InstallationID string `json:"installationId"`
+}
+
 func postOnceWithClientToPanelURL(client *http.Client, cfg Config, panelURL, path string, payload, out any) error {
 	if agentSuperseded.Load() {
 		return quietSupersededAgentResponse(out)
@@ -678,9 +742,10 @@ func postOnceWithClientToPanelURL(client *http.Client, cfg Config, panelURL, pat
 	var bodyBufP *[]byte
 	panelURL = strings.TrimRight(strings.TrimSpace(panelURL), "/")
 	if err := runErr(
+		func() error { return errIf(client == nil, "nil panel HTTP client") },
 		func() error { return errIf(panelURL == "", "panel URL is empty") },
 		func() (e error) {
-			plain, e = json.Marshal(map[string]any{"path": path, "payload": payload, "installationId": currentAgentInstallationID()})
+			plain, e = json.Marshal(agentSyncRequestEnvelope{Path: path, Payload: payload, InstallationID: currentAgentInstallationID()})
 			return e
 		},
 		func() (e error) { _, e = rand.Read(iv[:]); return e },
@@ -707,7 +772,10 @@ func postOnceWithClientToPanelURL(client *http.Client, cfg Config, panelURL, pat
 	req.Header.Set("Authorization", "Bearer "+auth.proof)
 	res, err := client.Do(req)
 	if agentSuperseded.Load() {
-		doIf(res != nil, func() { _ = res.Body.Close() })
+		if res != nil {
+			_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 4096))
+			_ = res.Body.Close()
+		}
 		return quietSupersededAgentResponse(out)
 	}
 	if err != nil {
@@ -718,9 +786,13 @@ func postOnceWithClientToPanelURL(client *http.Client, cfg Config, panelURL, pat
 	observeAgentAuthCapability(panelURL, res.Header.Get(agentAuthCapabilityHeader))
 	authResult := res.Header.Get(agentAuthResultHeader)
 	respAuth := strings.EqualFold(strings.TrimSpace(authResult), agentAuthResultAccepted)
-	resBody, readErr := io.ReadAll(io.LimitReader(res.Body, 32<<20))
+	const maxPanelResponseBytes = 32 << 20
+	resBody, readErr := io.ReadAll(io.LimitReader(res.Body, maxPanelResponseBytes+1))
 	if readErr != nil {
 		return wrapAgentRequestAttemptError(readErr, auth, authResult, respAuth)
+	}
+	if len(resBody) > maxPanelResponseBytes {
+		return wrapAgentRequestAttemptError(errors.New("panel response exceeds 32 MiB limit"), auth, authResult, respAuth)
 	}
 	decodedBody, decrypted, decryptErr := resBody, false, error(nil)
 	var respEnv envelope
@@ -745,13 +817,22 @@ func postOnceWithClientToPanelURL(client *http.Client, cfg Config, panelURL, pat
 	return nil
 }
 func formatPanelErrorBody(body []byte) string {
-	trimmed := strings.TrimSpace(string(body))
 	var pe panelErrorResp
-	if trimmed == "" || json.Unmarshal(body, &pe) != nil {
-		return trimmed
+	if len(body) > 0 && len(body) <= 64*1024 && json.Unmarshal(body, &pe) == nil {
+		parts := appendIf(appendIf(appendIf(nil, pe.Error != "", pe.Error), pe.Message != "" && pe.Message != pe.Error, pe.Message), pe.Hint != "", "提示: "+pe.Hint)
+		if len(parts) > 0 {
+			out := strings.Join(parts, "；")
+			if len(out) > maxPanelErrorBodyBytes {
+				return out[:maxPanelErrorBodyBytes]
+			}
+			return out
+		}
 	}
-	parts := appendIf(appendIf(appendIf(nil, pe.Error != "", pe.Error), pe.Message != "" && pe.Message != pe.Error, pe.Message), pe.Hint != "", "提示: "+pe.Hint)
-	return mapBool(len(parts) == 0, trimmed, strings.Join(parts, "；"))
+	trimmed := strings.TrimSpace(string(body[:min(len(body), maxPanelErrorBodyBytes*2)]))
+	if len(trimmed) > maxPanelErrorBodyBytes {
+		return trimmed[:maxPanelErrorBodyBytes]
+	}
+	return trimmed
 }
 func logAgentCommError(scope string, err error) {
 	if err == nil || agentSuperseded.Load() {
@@ -791,7 +872,7 @@ func isClockSyncCandidateError(err error) bool {
 	return !strings.Contains(msg, "mac verification failed") && containsAnyMarker(msg, []string{"timestamp", "replay protection", "400 bad request", "401 unauthorized", "event stream status: 400", "event stream status: 401", "invalid encrypted request", "decryption failed"})
 }
 func agentEventStream(cfg Config) {
-	for delay := 3 * time.Second; !agentSuperseded.Load(); {
+	for delay := 3 * time.Second; !agentSuperseded.Load() && !agentShuttingDown.Load(); {
 		startedAt := time.Now()
 		if err := runAgentEventStream(cfg); err != nil {
 			logAgentCommError("event-stream", err)
@@ -799,11 +880,19 @@ func agentEventStream(cfg Config) {
 			has := errors.As(err, &att) && att != nil
 			chRetry := has && !att.responseAuthenticated && ((att.authResult == agentAuthResultRejected && att.auth.version == "v2") ||
 				(isClockSyncCandidateError(err) && att.auth.version != "v2" && !att.auth.challengeKnownAtStart && agentAuthChallengeV2Known(currentPanelURL(cfg))))
-			doIf(chRetry, func() { delay = 3 * time.Second })
-			time.Sleep(delay)
-			doIf(!chRetry, func() {
-				delay = mapBool(time.Since(startedAt) >= 5*time.Minute, 3*time.Second, min(delay*2, 30*time.Second))
-			})
+			if chRetry {
+				delay = 3 * time.Second
+			}
+			if !sleepInterruptibleOnShutdown(delay) {
+				return
+			}
+			if !chRetry {
+				if time.Since(startedAt) >= 5*time.Minute {
+					delay = 3 * time.Second
+				} else {
+					delay = min(delay*2, 30*time.Second)
+				}
+			}
 			continue
 		}
 		delay = 3 * time.Second
@@ -821,12 +910,23 @@ func runAgentEventStream(cfg Config) error {
 	var gen uint64
 	var panelURL string
 	streamCtx, cancel := context.WithCancel(context.Background())
+	shuttingDown := false
 	withLock(&panelURLStream.Mutex, func() {
-		doIf(panelURLStream.cancel != nil, panelURLStream.cancel)
+		if agentShuttingDown.Load() || agentSuperseded.Load() {
+			shuttingDown = true
+			return
+		}
+		if panelURLStream.cancel != nil {
+			panelURLStream.cancel()
+		}
 		panelURLStream.generation++
 		gen, panelURL = panelURLStream.generation, currentPanelURL(cfg)
 		panelURLStream.url, panelURLStream.cancel = panelURL, cancel
 	})
+	if shuttingDown {
+		cancel()
+		return context.Canceled
+	}
 	defer func() {
 		withLock(&panelURLStream.Mutex, func() {
 			doIf(panelURLStream.generation == gen, func() { panelURLStream.cancel, panelURLStream.url = nil, "" })
@@ -837,7 +937,9 @@ func runAgentEventStream(cfg Config) error {
 	if err != nil {
 		return err
 	}
-	auth, err := newAgentRequestAuthWithBodies(req.Context(), agentEventHTTPClient, panelURL, cfg.Token, req.Method, req.URL.Path, nil, query)
+	authCtx, authCancel := context.WithTimeout(req.Context(), agentAuthChallengeWaitTimeout)
+	auth, err := newAgentRequestAuthWithBodies(authCtx, agentEventHTTPClient, panelURL, cfg.Token, req.Method, req.URL.Path, nil, query)
+	authCancel()
 	if err != nil {
 		return err
 	}
@@ -854,7 +956,9 @@ func runAgentEventStream(cfg Config) error {
 	sOff, hasSOff := parseEncryptedResponseClockOffsetAt(resp.Header.Get(encryptedResponseClockHeader), wallNow)
 	sAnchor := encryptedResponseClockAnchor{wallNow.Add(sOff).Round(0), monoNow}
 	if resp.StatusCode != http.StatusOK {
+		errTimer := time.AfterFunc(5*time.Second, func() { _ = resp.Body.Close() })
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
+		errTimer.Stop()
 		ar := resp.Header.Get(agentAuthResultHeader)
 		respAuth := strings.EqualFold(strings.TrimSpace(ar), agentAuthResultAccepted)
 		doIf(auth.version == "v2" && !respAuth && strings.EqualFold(strings.TrimSpace(ar), agentAuthResultRejected), func() { invalidateAgentAuthChallenges(panelURL, auth.challengeGeneration) })
@@ -868,31 +972,55 @@ func runAgentEventStream(cfg Config) error {
 	var inactive atomic.Bool
 	timer := time.AfterFunc(75*time.Second, func() { inactive.Store(true); _ = resp.Body.Close() })
 	defer timer.Stop()
-	var data strings.Builder
+	normPanelURL := normalizePanelURL(panelURL)
+	dataPrefix := []byte("data:")
+	lastReset := time.Now()
+	const maxSSEEventBytes = 8 << 20
+	var data bytes.Buffer
 	for sc.Scan() {
-		timer.Reset(75 * time.Second)
-		if line := sc.Text(); line == "" {
+		if now := time.Now(); now.Sub(lastReset) >= time.Second {
+			timer.Reset(75 * time.Second)
+			lastReset = now
+		}
+		line := sc.Bytes()
+		if len(line) == 0 {
 			if data.Len() > 0 {
 				srvHdr := ""
-				if hasSOff {
-					var hasClk bool
-					withLock(encryptedResponseClockMu.RLocker(), func() { _, hasClk = encryptedResponseClock[normalizePanelURL(panelURL)] })
-					doIf(!hasClk, func() {
+				if hasSOff && normPanelURL != "" {
+					encryptedResponseClockMu.RLock()
+					_, hasClk := encryptedResponseClock[normPanelURL]
+					encryptedResponseClockMu.RUnlock()
+					if !hasClk {
 						srvHdr = strconv.FormatInt(encryptedResponseAnchorPanelNow(sAnchor, encryptedResponseMonotonicNow()).UnixMilli(), 10)
-					})
+					}
 				}
 				var ev envelope
 				var msg agentEventMessage
-				if json.Unmarshal([]byte(data.String()), &ev) == nil {
+				if json.Unmarshal(data.Bytes(), &ev) == nil && ev.V == 1 {
 					if plain, derr := decryptForPanel(ev, cfg.Token, panelURL, srvHdr); derr == nil && json.Unmarshal(plain, &msg) == nil && dispatchAgentEvent(cfg, msg) {
 						return nil
 					}
 				}
+				if data.Cap() > 256*1024 {
+					data = bytes.Buffer{}
+				} else {
+					data.Reset()
+				}
 			}
-			data.Reset()
-		} else if rest, ok := strings.CutPrefix(line, "data:"); ok {
-			doIf(data.Len() > 0, func() { data.WriteByte('\n') })
-			data.WriteString(strings.TrimSpace(rest))
+		} else if rest, ok := bytes.CutPrefix(line, dataPrefix); ok {
+			trimmed := bytes.TrimSpace(rest)
+			extra := len(trimmed)
+			if data.Len() > 0 {
+				extra++
+			}
+			if data.Len()+extra > maxSSEEventBytes {
+				data = bytes.Buffer{}
+				return errors.New("event stream message exceeds 8 MiB limit")
+			}
+			if data.Len() > 0 {
+				data.WriteByte('\n')
+			}
+			data.Write(trimmed)
 		}
 	}
 	return mapBool[error](inactive.Load(), errors.New("event stream inactive for 75s"), mapBool[error](sc.Err() != nil, sc.Err(), io.EOF))

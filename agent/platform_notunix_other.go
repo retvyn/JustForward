@@ -41,6 +41,10 @@ func signalSupervisedProcessGroup(int, syscall.Signal) error {
 	return errors.New("process group signaling unsupported on this platform")
 }
 
+func signalOrphanProcessGroup(int, syscall.Signal) error {
+	return errors.New("process group signaling unsupported on this platform")
+}
+
 func execReplaceProcess(string, []string, []string) error {
 	return errors.New("process replacement unsupported on this platform")
 }

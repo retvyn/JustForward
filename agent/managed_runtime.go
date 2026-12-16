@@ -33,6 +33,7 @@ var (
 	occupiedPortsCacheMu                                                        sync.Mutex
 	occupiedPortsCachePayload                                                   *occupiedPortsPayload
 	occupiedPortsCacheAt                                                        time.Time
+	occupiedPortsCacheGen                                                       uint64
 	systemdManagedServiceBatcher                                                = newManagedServiceBatcher(20*time.Millisecond, 128, executeSystemdManagedServiceBatch)
 	guardBackendAssignments, failoverBackendAssignments                         = map[int]loopbackPortAssignment{}, map[int]loopbackPortAssignment{}
 	captureRuntimeListenSnapshotFn, loopbackPortProbeFn, runtimeProtoList       = newRuntimeListenSnapshot, isLoopbackPortFreeByBind, map[string][]string{"tcp": {"tcp"}, "udp": {"udp"}, "both": {"tcp", "udp"}}
@@ -117,6 +118,7 @@ func invalidateOccupiedPortsCache() {
 	occupiedPortsCacheMu.Lock()
 	occupiedPortsCachePayload = nil
 	occupiedPortsCacheAt = time.Time{}
+	occupiedPortsCacheGen++
 	occupiedPortsCacheMu.Unlock()
 }
 func newRuntimeListenSnapshot() *runtimeListenSnapshot {
@@ -197,19 +199,51 @@ func canBindAddr(proto, host string, port int) bool {
 	if !validActionPort(port) {
 		return false
 	}
-	a := host + ":" + strconv.Itoa(port)
-	c, err := pick(normalizeRuntimeProtocol(proto) == "udp", func() (io.Closer, error) { return net.ListenPacket(mapBool(host != "", "udp4", "udp"), a) }, func() (io.Closer, error) { return net.Listen(mapBool(host != "", "tcp4", "tcp"), a) })()
-	when(err == nil, func() { _ = c.Close() })
+	a := net.JoinHostPort(host, strconv.Itoa(port))
+	isUDP := normalizeRuntimeProtocol(proto) == "udp"
+	network := "tcp"
+	if isUDP {
+		network = "udp"
+	}
+	if host != "" {
+		if isIPv6Host(host) {
+			network += "6"
+		} else {
+			network += "4"
+		}
+	}
+	var c io.Closer
+	var err error
+	if isUDP {
+		c, err = net.ListenPacket(network, a)
+	} else {
+		c, err = net.Listen(network, a)
+	}
+	if err == nil {
+		_ = c.Close()
+	}
 	return err == nil
 }
 func listenPortBusy(proto string, port int) bool { return port > 0 && !canBindAddr(proto, "", port) }
 func waitForActionListenPortFree(a action, timeout time.Duration) bool {
-	for lp, dl := effectiveActionListenPort(a), time.Now().Add(timeout); lp > 0; time.Sleep(100 * time.Millisecond) {
-		if busy := slices.ContainsFunc(runtimeProtocols(a.Protocol), func(p string) bool { return listenPortBusy(p, lp) }); !busy || !time.Now().Before(dl) {
+	lp := effectiveActionListenPort(a)
+	if lp <= 0 {
+		return true
+	}
+	dl := time.Now().Add(timeout)
+	for {
+		busy := slices.ContainsFunc(runtimeProtocols(a.Protocol), func(p string) bool { return listenPortBusy(p, lp) })
+		if !busy || agentShuttingDown.Load() || agentSuperseded.Load() {
 			return !busy
 		}
+		rem := time.Until(dl)
+		if rem <= 0 {
+			return false
+		}
+		if !sleepInterruptibleOnShutdown(min(100*time.Millisecond, rem)) {
+			return false
+		}
 	}
-	return true
 }
 func newManagedServiceBatcher(w time.Duration, maxB int, fn func([]managedServiceStartRequest) []bool) *managedServiceBatcher {
 	return &managedServiceBatcher{queue: make(chan managedServiceStartRequest, actionQueueCapacity), window: max(w, time.Millisecond), maxBatch: max(maxB, 1), execute: fn}
@@ -234,7 +268,7 @@ func (b *managedServiceBatcher) loop() {
 				done = true
 			}
 		}
-		t.Stop()
+		stopProtocolGuardRateTimer(t)
 		res := b.execute(batch)
 		for i, req := range batch {
 			req.result <- i < len(res) && res[i]
@@ -285,8 +319,11 @@ func cacheManagedServiceActivity(n string, a bool) {
 	if n == "" {
 		return
 	}
-	now := time.Now().UnixNano()
-	v := pick(a, now, -now)
+	now := monotonicNowNs() + 1
+	v := now
+	if !a {
+		v = -now
+	}
 	withMu(&svcActMu, func() {
 		if len(svcActCache) >= 512 {
 			for k, ts := range svcActCache {
@@ -296,6 +333,9 @@ func cacheManagedServiceActivity(n string, a bool) {
 				if now-ts >= int64(5*time.Second) {
 					delete(svcActCache, k)
 				}
+			}
+			if len(svcActCache) >= 1024 {
+				clear(svcActCache)
 			}
 		}
 		svcActCache[n] = v
@@ -323,7 +363,16 @@ func managedServiceActive(name string) bool {
 	}
 	svcActMu.Lock()
 	v, hit := svcActCache[name]
-	when(hit && time.Now().UnixNano()-pick(v < 0, -v, v) >= int64(5*time.Second), func() { delete(svcActCache, name); hit = false })
+	if hit {
+		ts := v
+		if ts < 0 {
+			ts = -ts
+		}
+		if (monotonicNowNs()+1)-ts >= int64(5*time.Second) {
+			delete(svcActCache, name)
+			hit = false
+		}
+	}
 	svcActMu.Unlock()
 	if !hit {
 		v = pick[int64](hasHealthyAdoptedUnmanagedService(name) || runInitServiceAction(name, false), 1, -1)
@@ -353,8 +402,19 @@ func cleanupLocalManagedRuleServices(a action) {
 		cleanupManagedRuleProtocol(readForwardTypeByPort(p), a.SourcePort, mapBool(ok, pr, a.Protocol))
 	}
 }
-func rmSt(s string)      { _ = os.Remove(agentStateDir + s) }
-func wfSt(s, v string)   { _ = os.WriteFile(agentStateDir+s, []byte(v), 0644) }
+func rmSt(s string) { _ = os.Remove(agentStateDir + s) }
+func writeStateFileAtomic(path, pattern string, data []byte, mode os.FileMode) error {
+	tmp, err := writeTempFile(filepath.Dir(path), pattern, data, 0755, mode, true)
+	if err != nil {
+		return err
+	}
+	if err := replaceTrafficStateFileNoSync(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+func wfSt(s, v string)   { _ = writeStateFileAtomic(agentStateDir+s, ".state-*", []byte(v), 0644) }
 func asStr(v any) string { s, _ := v.(string); return s }
 func cleanupManagedService(n string) {
 	when(stopManagedServiceProcess(n), func() { rmSt("/service_" + sanitizeServiceName(n) + ".signature") })
@@ -393,19 +453,37 @@ func sanitizeServiceName(n string) string {
 	n = strings.TrimSpace(n)
 	return mapBool(n == "" || strings.HasPrefix(n, "-") || n == "." || n == ".." || strings.Trim(n, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.@") != "", "", n)
 }
+func wfStIfChanged(s, v string) {
+	path := agentStateDir + s
+	if cur, err := os.ReadFile(path); err == nil && string(cur) == v {
+		return
+	}
+	_ = writeStateFileAtomic(path, ".state-*", []byte(v), 0644)
+}
 func writeRunningRuleState(r runningRule) {
 	if r.RuleID <= 0 || r.SourcePort <= 0 {
 		return
 	}
-	_ = os.MkdirAll(agentStateDir, 0755)
-	port, cur := itoa(r.SourcePort), readRuleIDByPort(itoa(r.SourcePort))
-	when(cur > 0 && cur != r.RuleID, func() { rmSt("/traffic_" + port + ".prev"); invalidateTrafficPrev(port) })
-	wfSt("/port_"+port+".rule", itoa(r.RuleID))
-	wfSt("/port_"+port+".fwtype", r.ForwardType)
-	when(r.TunnelID > 0, func() { wfSt("/port_"+port+".tunnel", itoa(r.TunnelID)) })
-	when(r.TunnelID <= 0, func() { rmSt("/port_" + port + ".tunnel") })
-	tInfo := fmt.Sprintf("%s\n%d\n%s\n", r.TargetIP, r.TargetPort, normalizeRuntimeProtocol(r.Protocol))
-	when(r.TargetIP != "" && r.TargetPort > 0, func() { wfSt("/target_"+port+".info", tInfo) })
+	port := itoa(r.SourcePort)
+	cur := readRuleIDByPort(port)
+	if cur == 0 {
+		_ = os.MkdirAll(agentStateDir, 0755)
+	}
+	if cur > 0 && cur != r.RuleID {
+		rmSt("/traffic_" + port + ".prev")
+		invalidateTrafficPrev(port)
+	}
+	wfStIfChanged("/port_"+port+".rule", itoa(r.RuleID))
+	wfStIfChanged("/port_"+port+".fwtype", r.ForwardType)
+	if r.TunnelID > 0 {
+		wfStIfChanged("/port_"+port+".tunnel", itoa(r.TunnelID))
+	} else {
+		rmSt("/port_" + port + ".tunnel")
+	}
+	if r.TargetIP != "" && r.TargetPort > 0 {
+		tInfo := fmt.Sprintf("%s\n%d\n%s\n", r.TargetIP, r.TargetPort, normalizeRuntimeProtocol(r.Protocol))
+		wfStIfChanged("/target_"+port+".info", tInfo)
+	}
 }
 func writeState(a action) {
 	if p := itoa(a.SourcePort); a.StatusType == "tunnel" && a.TunnelID > 0 && a.SourcePort > 0 {
@@ -485,9 +563,52 @@ func (m *actionMessage) get() string {
 	return s
 }
 func normalizeRuntimeProtocol(p string) string {
-	v := strings.ToLower(strings.TrimSpace(p))
-	c := strings.NewReplacer(" ", "", "\t", "", "_", "", "+", "", "-", "", "/", "").Replace(v)
-	return mapBool(v == "udp" || v == "rudp" || v == "quic" || v == "kcp" || v == "dtls", "udp", mapBool(v == "both" || slices.Contains([]string{"tcpudp", "udptcp", "tcpandudp", "udpandtcp"}, c), "both", "tcp"))
+	switch p {
+	case "tcp", "TCP", "":
+		return "tcp"
+	case "udp", "UDP":
+		return "udp"
+	case "both", "BOTH":
+		return "both"
+	}
+	v := strings.TrimSpace(p)
+	var lowBuf [8]byte
+	var compactBuf [16]byte
+	lowLen, compactLen := 0, 0
+	compactOverflow := false
+	for i := 0; i < len(v); i++ {
+		c := v[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if lowLen < len(lowBuf) {
+			lowBuf[lowLen] = c
+			lowLen++
+		}
+		if c != ' ' && c != '\t' && c != '_' && c != '+' && c != '-' && c != '/' {
+			if compactLen < len(compactBuf) {
+				compactBuf[compactLen] = c
+				compactLen++
+			} else {
+				compactOverflow = true
+			}
+		}
+	}
+	if len(v) <= len(lowBuf) {
+		switch string(lowBuf[:lowLen]) {
+		case "udp", "rudp", "quic", "kcp", "dtls":
+			return "udp"
+		case "both":
+			return "both"
+		}
+	}
+	if !compactOverflow {
+		switch string(compactBuf[:compactLen]) {
+		case "tcpudp", "udptcp", "tcpandudp", "udpandtcp":
+			return "both"
+		}
+	}
+	return "tcp"
 }
 func runtimeProtocols(p string) []string { return runtimeProtoList[normalizeRuntimeProtocol(p)] }
 func actionPortProtocolKey(p int, pr string) string {
@@ -502,7 +623,14 @@ func protectedActionMatchesPort(prot map[string]bool, port, proto string) bool {
 	return len(prot) > 0 && strings.TrimSpace(port) != "" && (prot[port] || (p > 0 && (prot[actionPortProtocolKey(p, norm)] || prot[actionPortProtocolKey(p, "both")] || (norm == "both" && (prot[actionPortProtocolKey(p, "tcp")] || prot[actionPortProtocolKey(p, "udp")])))))
 }
 func countingRuleModeForForwardType(ft string) countingRuleMode {
-	return pick(strings.EqualFold(strings.TrimSpace(ft), "nftables"), countingRuleNone, pick(strings.EqualFold(strings.TrimSpace(ft), "iptables"), countingRuleKernel, countingRuleProcess))
+	switch trafficCounterFamilyForForwardType(ft) {
+	case trafficCounterFamilyNone, trafficCounterFamilyNativeNFT:
+		return countingRuleNone
+	case trafficCounterFamilyIptables:
+		return countingRuleKernel
+	default:
+		return countingRuleProcess
+	}
 }
 func countingChainRuleSignature(r runningRule) string {
 	ft := strings.ToLower(strings.TrimSpace(r.ForwardType))
@@ -535,30 +663,75 @@ func ensureCountingChainsWithCleanup(rule runningRule, cleanup bool) bool {
 			return iptablesEnsureRule(bin, "mangle", "FORWARD", []string{"-p", pr, "-m", "conntrack", "--ctorigdstport", p, "-d", target, "--dport", tp, "-m", "comment", "--comment", jfStatComment(p, "in")}) != nil || iptablesEnsureRule(bin, "mangle", "FORWARD", []string{"-p", pr, "-m", "conntrack", "--ctorigdstport", p, "-s", target, "--sport", tp, "-m", "comment", "--comment", jfStatComment(p, "out")}) != nil
 		})
 	}
-	if _, nftOK := resolveNftExecutable(); nftOK {
-		t, inOut, outOut := nftProcessTrafficTable, "", ""
-		if !cleanup {
-			o1, e1 := nftExec("-n", "list", "chain", "inet", t, "input")
-			o2, e2 := nftExec("-n", "list", "chain", "inet", t, "output")
-			inOut, outOut = mapBool(e1 == nil, string(o1), ""), mapBool(e2 == nil, string(o2), "")
-			had = inOut != "" && !slices.ContainsFunc(protos, func(pr string) bool {
-				return !nftHas(inOut, cc, pr+" dport "+p, "ct state new", "ct status != confirmed")
-			})
+	if nftBin, nftOK := resolveNftExecutable(); nftOK {
+		type nftCountingRule struct {
+			chain, proto, field, comment string
+			isConn                       bool
 		}
-		if _, err := nftExec("add", "table", "inet", t); err == nil {
-			for _, c := range [2]string{"input", "output"} {
-				_, _ = nftExec("add", "chain", "inet", t, c, "{ type filter hook "+c+" priority mangle; policy accept; }")
+		t, inOut, outOut := nftProcessTrafficTable, "", ""
+		hasTable, hasInputChain, hasOutputChain := false, false, false
+		if !cleanup {
+			if raw, err := nftExec("-n", "list", "table", "inet", t); err == nil {
+				hasTable = true
+				for _, ch := range parseNftRulesetChains(string(raw)) {
+					if ch.Table == t && ch.Chain == "input" {
+						inOut, hasInputChain = ch.Body, true
+					} else if ch.Table == t && ch.Chain == "output" {
+						outOut, hasOutputChain = ch.Body, true
+					}
+				}
+				had = inOut != "" && !slices.ContainsFunc(protos, func(pr string) bool {
+					return !nftHas(inOut, cc, pr+" dport "+p, "ct state new", "ct status != confirmed")
+				})
 			}
+		}
+		var missingRules []nftCountingRule
+		for _, pr := range protos {
+			for i, r := range [3][4]string{{"input", "dport", jfStatComment(p, "in"), inOut}, {"output", "sport", jfStatComment(p, "out"), outOut}, {"input", "dport", cc, inOut}} {
+				ns := pick(i == 2, []string{r[2], pr + " dport " + p, "ct state new", "ct status != confirmed"}, []string{r[2], pr + " " + r[1] + " " + p})
+				if cleanup || !nftHas(r[3], ns...) {
+					missingRules = append(missingRules, nftCountingRule{chain: r[0], proto: pr, field: r[1], comment: r[2], isConn: i == 2})
+				}
+			}
+		}
+		if hasTable && hasInputChain && hasOutputChain && len(missingRules) == 0 {
 			ok = true
-			for _, pr := range protos {
-				for i, r := range [3][4]string{{"input", "dport", jfStatComment(p, "in"), inOut}, {"output", "sport", jfStatComment(p, "out"), outOut}, {"input", "dport", cc, inOut}} {
-					ns := pick(i == 2, []string{r[2], pr + " dport " + p, "ct state new", "ct status != confirmed"}, []string{r[2], pr + " " + r[1] + " " + p})
-					if ok && (cleanup || !nftHas(r[3], ns...)) {
-						base := append([]string{"add", "rule", "inet", t, r[0], "meta", "l4proto", pr, pr, r[1], p}, pick(i == 2, []string{"ct", "state", "new", "ct", "status", "!=", "confirmed"}, nil)...)
-						if _, e1 := nftExec(append(slices.Clone(base), "counter", "comment", fmt.Sprintf("%q", r[2]))...); e1 != nil {
-							_, e2 := nftExec(append(base, "comment", fmt.Sprintf("%q", r[2]), "counter")...)
-							ok = i < 2 && e2 == nil
-						}
+		} else {
+			var script strings.Builder
+			if !hasTable {
+				fmt.Fprintf(&script, "add table inet %s\n", t)
+			}
+			if !hasInputChain {
+				fmt.Fprintf(&script, "add chain inet %s input { type filter hook input priority mangle; policy accept; }\n", t)
+			}
+			if !hasOutputChain {
+				fmt.Fprintf(&script, "add chain inet %s output { type filter hook output priority mangle; policy accept; }\n", t)
+			}
+			for _, mr := range missingRules {
+				if mr.isConn {
+					fmt.Fprintf(&script, "add rule inet %s %s meta l4proto %s %s %s %s ct state new ct status != confirmed counter comment %q\n", t, mr.chain, mr.proto, mr.proto, mr.field, p, mr.comment)
+				} else {
+					fmt.Fprintf(&script, "add rule inet %s %s meta l4proto %s %s %s %s counter comment %q\n", t, mr.chain, mr.proto, mr.proto, mr.field, p, mr.comment)
+				}
+			}
+			if _, err := runCmdWithInput(10*time.Second, nftBin, script.String(), "-f", "-"); err == nil {
+				ok = true
+			} else if _, err := nftExec("add", "table", "inet", t); err == nil {
+				for _, c := range [2]string{"input", "output"} {
+					_, _ = nftExec("add", "chain", "inet", t, c, "{ type filter hook "+c+" priority mangle; policy accept; }")
+				}
+				ok = true
+				for _, mr := range missingRules {
+					if !ok {
+						break
+					}
+					base := []string{"add", "rule", "inet", t, mr.chain, "meta", "l4proto", mr.proto, mr.proto, mr.field, p}
+					if mr.isConn {
+						base = append(base, "ct", "state", "new", "ct", "status", "!=", "confirmed")
+					}
+					if _, e1 := nftExec(append(slices.Clone(base), "counter", "comment", fmt.Sprintf("%q", mr.comment))...); e1 != nil {
+						_, e2 := nftExec(append(base, "comment", fmt.Sprintf("%q", mr.comment), "counter")...)
+						ok = !mr.isConn && e2 == nil
 					}
 				}
 			}
@@ -590,12 +763,22 @@ func ensureCountingChainsWithCleanup(rule runningRule, cleanup bool) bool {
 	return ok
 }
 func ensureCountingChainsIfNeeded(r runningRule) {
-	if r.SourcePort <= 0 || (countingRuleModeForForwardType(r.ForwardType) != countingRuleNone && kernelTrafficUnavailable()) {
+	if agentShuttingDown.Load() || agentSuperseded.Load() {
+		return
+	}
+	mode := countingRuleModeForForwardType(r.ForwardType)
+	if r.SourcePort <= 0 || (mode != countingRuleNone && kernelTrafficUnavailable()) {
 		return
 	}
 	sig, key := countingChainRuleSignature(r), strconv.Itoa(r.SourcePort)
 	countingChainMu.Lock()
 	lastSig, lastChecked := countingChainSignatures[key], countingChainCheckedAt[key]
+	if mode == countingRuleNone && lastSig == "" {
+		countingChainSignatures[key] = sig
+		countingChainCheckedAt[key] = time.Now()
+		countingChainMu.Unlock()
+		return
+	}
 	if (lastSig == sig && !lastChecked.IsZero()) || countingChainRepairPending[key] {
 		countingChainMu.Unlock()
 		return
@@ -607,7 +790,9 @@ func ensureCountingChainsIfNeeded(r runningRule) {
 		go func() {
 			for rule := range countingChainRepairQueue {
 				for (atomic.LoadInt64(&actionPendingCount) > 0 || time.Since(agentProcessStartedAt) < countingChainRepairInitialDelay) && !agentShuttingDown.Load() && !agentSuperseded.Load() {
-					time.Sleep(250 * time.Millisecond)
+					if !sleepInterruptibleOnShutdown(250 * time.Millisecond) {
+						return
+					}
 				}
 				if agentShuttingDown.Load() || agentSuperseded.Load() {
 					return
@@ -617,7 +802,9 @@ func ensureCountingChainsIfNeeded(r runningRule) {
 				countingChainMu.Unlock()
 				cur, exists := desiredRunningRuleForStatePort(rule.RuleID, rule.SourcePort)
 				finishCountingChainRepair(rule, exists && countingChainRuleSignature(cur) == countingChainRuleSignature(rule) && ensureCountingChainsWithCleanup(rule, !ok || v))
-				time.Sleep(countingChainRepairPace)
+				if !sleepInterruptibleOnShutdown(countingChainRepairPace) {
+					return
+				}
 			}
 		}()
 	})
@@ -664,8 +851,8 @@ func persistLoopbackRemapsLocked() {
 	path := filepath.Join(dir, "loopback_remaps.json")
 	if len(doc.Guard) == 0 && len(doc.Failover) == 0 {
 		_ = os.Remove(path)
-	} else if raw, err := json.Marshal(doc); err == nil && os.WriteFile(path+".tmp", raw, 0644) == nil {
-		_ = os.Rename(path+".tmp", path)
+	} else if raw, err := json.Marshal(doc); err == nil {
+		_ = writeStateFileAtomic(path, ".loopback-remaps-*", raw, 0644)
 	}
 }
 func parseRealmTomlProtoFlags(section string, useUDP, noTCP bool) (bool, bool, bool) {
@@ -695,6 +882,7 @@ func activeAgentGuardRules() []guardRule {
 func collectExternalOccupiedPorts() *occupiedPortsPayload {
 	isDefaultSnapshotFn := captureRuntimeListenSnapshotFn == nil ||
 		reflect.ValueOf(captureRuntimeListenSnapshotFn).Pointer() == reflect.ValueOf(newRuntimeListenSnapshot).Pointer()
+	var cacheGen uint64
 	if isDefaultSnapshotFn {
 		occupiedPortsCacheMu.Lock()
 		if occupiedPortsCachePayload != nil && time.Since(occupiedPortsCacheAt) < 5*time.Second {
@@ -705,6 +893,7 @@ func collectExternalOccupiedPorts() *occupiedPortsPayload {
 			occupiedPortsCacheMu.Unlock()
 			return cached
 		}
+		cacheGen = occupiedPortsCacheGen
 		occupiedPortsCacheMu.Unlock()
 	}
 	var snap *runtimeListenSnapshot
@@ -814,11 +1003,13 @@ func collectExternalOccupiedPorts() *occupiedPortsPayload {
 	res := &occupiedPortsPayload{build(snap.tcpPorts, 1), build(snap.udpPorts, 2)}
 	if isDefaultSnapshotFn {
 		occupiedPortsCacheMu.Lock()
-		occupiedPortsCachePayload = &occupiedPortsPayload{
-			TCP: slices.Clone(res.TCP),
-			UDP: slices.Clone(res.UDP),
+		if occupiedPortsCacheGen == cacheGen {
+			occupiedPortsCachePayload = &occupiedPortsPayload{
+				TCP: slices.Clone(res.TCP),
+				UDP: slices.Clone(res.UDP),
+			}
+			occupiedPortsCacheAt = time.Now()
 		}
-		occupiedPortsCacheAt = time.Now()
 		occupiedPortsCacheMu.Unlock()
 	}
 	return res

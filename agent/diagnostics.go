@@ -28,6 +28,7 @@ import (
 
 const (
 	speedSampleInterval  = 100 * time.Millisecond
+	speedTCPIdleTimeout  = 20 * time.Second
 	speedUDPHeader       = 49
 	speedUDPSize         = 1200
 	maxLinkSpeedSeenKeys = 1024
@@ -120,6 +121,7 @@ type linkSpeedSession struct {
 	mu              sync.Mutex
 	closed, running bool
 	ports           []int
+	fwPorts         []hostFirewallPortSpec
 	cleanup         []func()
 	evictTimer      *time.Timer
 }
@@ -152,6 +154,7 @@ type speedMeter struct {
 	start, last      time.Time
 	bytes, lastBytes uint64
 	peak             float64
+	started          bool
 	direction        string
 	emit             func(speedSample)
 }
@@ -865,7 +868,15 @@ func handleLinkSpeedTask(cfg Config, task linkSpeedTask) {
 		ctx, cancel := context.WithDeadline(context.Background(), time.UnixMilli(task.ExpiresAt))
 		var ports []int
 		each(task.Components, func(c linkSpeedComponent) { ports = appendIf(ports, validActionPort(c.Port), c.Port) })
-		sess = &linkSpeedSession{ctx: ctx, cancel: cancel, ports: ports}
+		fwPorts := linkSpeedComponentFirewallSpecs(task.Protocol, task.Components)
+		sess = &linkSpeedSession{ctx: ctx, cancel: cancel, ports: ports, fwPorts: fwPorts}
+		if len(fwPorts) > 0 {
+			sess.addCleanup(func() {
+				if !agentShuttingDown.Load() {
+					reconcileHostFirewallPortsIfChanged()
+				}
+			})
+		}
 		linkSpeedSessions[task.JobID] = sess
 		go func() { <-ctx.Done(); sess.close(); evict(task.JobID, sess) }()
 	}
@@ -884,6 +895,9 @@ func handleLinkSpeedTask(cfg Config, task linkSpeedTask) {
 				fail(err)
 				return
 			}
+		}
+		if len(sess.fwPorts) > 0 && sess.ctx.Err() == nil {
+			reconcileHostFirewallPortsIfChanged()
 		}
 		doIf(sess.ctx.Err() == nil, func() { _ = speedReport(cfg, task, map[string]any{"state": "ready"}, 3) })
 		return
@@ -948,6 +962,143 @@ func handleLinkSpeedTask(cfg Config, task linkSpeedTask) {
 		return
 	}
 	_ = speedReport(cfg, task, map[string]any{"state": "completed", "upload": results["upload"], "download": results["download"]}, 3)
+}
+func linkSpeedGostListenProtocol(raw json.RawMessage, fallback string) string {
+	if len(raw) > 0 {
+		var cfg struct {
+			Services []struct {
+				Listener struct {
+					Type string `json:"type"`
+				} `json:"listener"`
+			} `json:"services"`
+		}
+		if json.Unmarshal(raw, &cfg) == nil && len(cfg.Services) > 0 {
+			switch strings.ToLower(strings.TrimSpace(cfg.Services[0].Listener.Type)) {
+			case "udp", "quic", "kcp", "dtls":
+				return "udp"
+			case "":
+			default:
+				return "tcp"
+			}
+		}
+	}
+	if normalizeRuntimeProtocol(fallback) == "udp" {
+		return "udp"
+	}
+	return "tcp"
+}
+func linkSpeedComponentFirewallSpecs(taskProtocol string, comps []linkSpeedComponent) []hostFirewallPortSpec {
+	var specs []hostFirewallPortSpec
+	for _, c := range comps {
+		if !validActionPort(c.Port) || isLoopbackBindHost(c.ListenHost) {
+			continue
+		}
+		proto := "tcp"
+		if c.Kind == "gost" {
+			proto = linkSpeedGostListenProtocol(c.Config, taskProtocol)
+		} else if normalizeRuntimeProtocol(taskProtocol) == "udp" {
+			proto = "udp"
+		}
+		specs = append(specs, hostFirewallPortSpec{Proto: proto, Port: c.Port})
+	}
+	return specs
+}
+func activeLinkSpeedFirewallPorts() []hostFirewallPortSpec {
+	linkSpeedSessionsMu.Lock()
+	defer linkSpeedSessionsMu.Unlock()
+	if linkSpeedClosed || len(linkSpeedSessions) == 0 {
+		return nil
+	}
+	var out []hostFirewallPortSpec
+	for _, s := range linkSpeedSessions {
+		if s == nil || len(s.fwPorts) == 0 || (s.ctx != nil && s.ctx.Err() != nil) {
+			continue
+		}
+		out = append(out, s.fwPorts...)
+	}
+	return out
+}
+func linkSpeedPortReady(port int, listenHost, proto string) bool {
+	if !validActionPort(port) {
+		return false
+	}
+	normProto := "tcp"
+	if normalizeRuntimeProtocol(proto) == "udp" {
+		normProto = "udp"
+	}
+	if snap := newProcNetListenSnapshot(); snap != nil && snap.usable {
+		if normProto == "udp" {
+			return len(snap.udpPorts[port]) > 0
+		}
+		return len(snap.tcpPorts[port]) > 0
+	}
+	if !canBindAddr(normProto, listenHost, port) {
+		return true
+	}
+	if normProto == "tcp" {
+		dialHost := strings.TrimSpace(listenHost)
+		if dialHost == "" {
+			dialHost = "127.0.0.1"
+		}
+		c, err := net.DialTimeout("tcp", net.JoinHostPort(dialHost, strconv.Itoa(port)), 100*time.Millisecond)
+		if err == nil {
+			_ = c.Close()
+			return true
+		}
+	}
+	return false
+}
+func waitLinkSpeedPortReady(ctx context.Context, port int, listenHost, proto string, done <-chan error, out *cappedOutputBuf, timeout time.Duration) error {
+	if timeout <= 0 {
+		timeout = 5 * time.Second
+	}
+	deadline := time.NewTimer(timeout)
+	defer stopProtocolGuardRateTimer(deadline)
+	poll := time.NewTicker(25 * time.Millisecond)
+	defer poll.Stop()
+	for {
+		select {
+		case err := <-done:
+			msg := ""
+			if out != nil {
+				msg = out.string()
+			}
+			return fmt.Errorf("测速转发组件退出: %v %s", err, msg)
+		case <-ctx.Done():
+			return ctx.Err()
+		default:
+		}
+		if linkSpeedPortReady(port, listenHost, proto) {
+			select {
+			case err := <-done:
+				msg := ""
+				if out != nil {
+					msg = out.string()
+				}
+				return fmt.Errorf("测速转发组件退出: %v %s", err, msg)
+			default:
+				return nil
+			}
+		}
+		select {
+		case err := <-done:
+			msg := ""
+			if out != nil {
+				msg = out.string()
+			}
+			return fmt.Errorf("测速转发组件退出: %v %s", err, msg)
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-deadline.C:
+			return fmt.Errorf("测速转发组件监听端口 %d/%s 启动超时", port, proto)
+		case <-poll.C:
+		}
+	}
+}
+func closeWriteConn(c net.Conn) {
+	if hc, ok := c.(interface{ CloseWrite() error }); ok {
+		_ = hc.CloseWrite()
+	}
 }
 func listenSpeedUDP(address string, bufBytes int) (*net.UDPConn, error) {
 	la, err := net.ResolveUDPAddr("udp", address)
@@ -1029,7 +1180,7 @@ func prepareLinkSpeedComponent(s *linkSpeedSession, task linkSpeedTask, c linkSp
 		go acceptTCP(ln, func(cl net.Conn) {
 			defer cl.Close()
 			defer context.AfterFunc(s.ctx, func() { _ = cl.Close() })()
-			dl := time.Now().Add(time.Duration(min(max(task.Duration, 3)+30, 100)) * time.Second)
+			dl := time.Now().Add(time.Duration(min(max(task.Duration, 3)+60, 180)) * time.Second)
 			_ = cl.SetDeadline(dl)
 			nd := &net.Dialer{Timeout: 5 * time.Second}
 			up, err := pick(c.TLSClient, (&tls.Dialer{NetDialer: nd, Config: &tls.Config{InsecureSkipVerify: true, ServerName: c.ServerName, MinVersion: tls.VersionTLS12}}).DialContext, nd.DialContext)(s.ctx, "tcp", c.Target)
@@ -1042,14 +1193,23 @@ func prepareLinkSpeedComponent(s *linkSpeedSession, task linkSpeedTask, c linkSp
 			done := make(chan struct{})
 			go func() {
 				_, _ = io.Copy(up, cl)
-				if hc, ok := up.(interface{ CloseWrite() error }); ok {
-					_ = hc.CloseWrite()
-				}
+				closeWriteConn(up)
 				close(done)
 			}()
 			_, _ = io.Copy(cl, up)
-			_, _ = cl.Close(), up.Close()
-			<-done
+			closeWriteConn(cl)
+			drainTimer := time.NewTimer(5 * time.Second)
+			select {
+			case <-done:
+				stopProtocolGuardRateTimer(drainTimer)
+			case <-drainTimer.C:
+				_, _ = cl.Close(), up.Close()
+				<-done
+			case <-s.ctx.Done():
+				stopProtocolGuardRateTimer(drainTimer)
+				_, _ = cl.Close(), up.Close()
+				<-done
+			}
 		})
 		return nil
 	case "gost":
@@ -1083,22 +1243,13 @@ func prepareLinkSpeedComponent(s *linkSpeedSession, task linkSpeedTask, c linkSp
 			}
 			waitSignalOrTimeout(exited, 2*time.Second)
 		})
-		bootTimer := time.NewTimer(350 * time.Millisecond)
-		defer stopProtocolGuardRateTimer(bootTimer)
-		select {
-		case err := <-done:
-			return fmt.Errorf("测速转发组件退出: %v %s", err, out.string())
-		case <-s.ctx.Done():
-			return s.ctx.Err()
-		case <-bootTimer.C:
-			return nil
-		}
+		return waitLinkSpeedPortReady(s.ctx, c.Port, c.ListenHost, linkSpeedGostListenProtocol(c.Config, task.Protocol), done, &out, 5*time.Second)
 	default:
 		return errors.New("unsupported speed test component")
 	}
 }
 func startSpeedUDPProxy(s *linkSpeedSession, address, target string) error {
-	conn, err := listenSpeedUDP(address, 0)
+	conn, err := listenSpeedUDP(address, 4<<20)
 	if err != nil {
 		return err
 	}
@@ -1130,6 +1281,8 @@ func startSpeedUDPProxy(s *linkSpeedSession, address, target string) error {
 				if out, err = net.DialUDP("udp", nil, ta); err != nil {
 					continue
 				}
+				_ = out.SetReadBuffer(4 << 20)
+				_ = out.SetWriteBuffer(4 << 20)
 				ss[peer.String()] = out
 				s.addCleanup(func() { _ = out.Close() })
 				wg.Add(1)
@@ -1150,18 +1303,30 @@ func startSpeedUDPProxy(s *linkSpeedSession, address, target string) error {
 	return nil
 }
 func (m *speedMeter) add(n int) {
+	now := time.Now()
+	if n > 0 && !m.started {
+		m.start, m.last, m.started = now, now, true
+	}
 	m.bytes += uint64(n)
-	if now := time.Now(); now.Sub(m.last) >= speedSampleInterval {
+	if !m.started {
+		return
+	}
+	if now.Sub(m.last) >= speedSampleInterval {
 		if el := now.Sub(m.last).Seconds(); el > 0 {
 			mbps := float64(m.bytes-m.lastBytes) * 8 / el / 1e6
 			m.peak = max(m.peak, mbps)
-			doIf(m.emit != nil, func() { m.emit(speedSample{m.direction, now.Sub(m.start).Milliseconds(), m.bytes, mbps}) })
+			if m.emit != nil {
+				m.emit(speedSample{m.direction, now.Sub(m.start).Milliseconds(), m.bytes, mbps})
+			}
 			m.last, m.lastBytes = now, m.bytes
 		}
 	}
 }
 func (m *speedMeter) result() speedMeasurement {
 	m.add(0)
+	if m.start.IsZero() {
+		m.start = time.Now()
+	}
 	dur := max(time.Since(m.start).Milliseconds(), int64(1))
 	mbps := float64(m.bytes) * 8 / float64(dur) / 1000
 	return speedMeasurement{Bytes: m.bytes, DurationMs: dur, Mbps: mbps, PeakMbps: mapBool(m.peak == 0, mbps, m.peak)}
@@ -1170,6 +1335,7 @@ func readSpeedFrames(c net.Conn, m *speedMeter) error {
 	buf := make([]byte, 64*1024)
 	var hdr [4]byte
 	for {
+		_ = c.SetReadDeadline(time.Now().Add(speedTCPIdleTimeout))
 		if _, err := io.ReadFull(c, hdr[:]); err != nil {
 			return err
 		}
@@ -1180,17 +1346,25 @@ func readSpeedFrames(c net.Conn, m *speedMeter) error {
 		if n > uint32(len(buf)) {
 			return errors.New("invalid speed frame")
 		}
+		_ = c.SetReadDeadline(time.Now().Add(speedTCPIdleTimeout))
 		rd, err := io.ReadFull(c, buf[:n])
-		m.add(rd)
+		if rd > 0 {
+			m.add(rd)
+		}
 		if err != nil {
 			return err
 		}
 	}
 }
 func sendSpeedFrames(ctx context.Context, c net.Conn, dur time.Duration, rateMbps float64) error {
+	stopCancel := context.AfterFunc(ctx, func() {
+		_ = c.SetWriteDeadline(time.Now())
+	})
+	defer stopCancel()
 	writeF := func(d []byte) error {
 		var h [4]byte
 		binary.BigEndian.PutUint32(h[:], uint32(len(d)))
+		_ = c.SetWriteDeadline(time.Now().Add(speedTCPIdleTimeout))
 		_, err := (&net.Buffers{h[:], d}).WriteTo(c)
 		return err
 	}
@@ -1231,7 +1405,7 @@ func sendSpeedFrames(ctx context.Context, c net.Conn, dur time.Duration, rateMbp
 func serveSpeedTCP(ctx context.Context, task linkSpeedTask, conn net.Conn) {
 	defer conn.Close()
 	defer context.AfterFunc(ctx, func() { _ = conn.Close() })()
-	_ = conn.SetDeadline(time.Now().Add(time.Duration(task.Duration+12) * time.Second))
+	_ = conn.SetDeadline(time.Now().Add(speedTCPIdleTimeout))
 	var hdr [65]byte
 	if _, err := io.ReadFull(conn, hdr[:]); err != nil || subtle.ConstantTimeCompare(hdr[:64], []byte(task.Token)) != 1 {
 		return
@@ -1239,12 +1413,63 @@ func serveSpeedTCP(ctx context.Context, task linkSpeedTask, conn net.Conn) {
 	if _, err := conn.Write([]byte{1}); err != nil {
 		return
 	}
+	_ = conn.SetDeadline(time.Time{})
 	if hdr[64] == 'U' {
-		enc, now, werr := json.NewEncoder(conn), time.Now(), error(nil)
-		m := &speedMeter{start: now, last: now, direction: "upload", emit: func(s speedSample) { doIf(werr == nil, func() { werr = enc.Encode(speedTCPUpdate{Sample: &s}) }) }}
-		doIf(readSpeedFrames(conn, m) == nil, func() { r := m.result(); _ = enc.Encode(speedTCPUpdate{Result: &r}) })
+		sampleCh := make(chan speedSample, 1)
+		writerDone := make(chan struct{})
+		var writeFailed atomic.Bool
+		go func() {
+			defer close(writerDone)
+			for s := range sampleCh {
+				if writeFailed.Load() {
+					continue
+				}
+				payload, err := json.Marshal(speedTCPUpdate{Sample: &s})
+				if err != nil {
+					continue
+				}
+				payload = append(payload, '\n')
+				_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+				if _, err := conn.Write(payload); err != nil {
+					writeFailed.Store(true)
+				}
+			}
+		}()
+		now := time.Now()
+		m := &speedMeter{start: now, last: now, direction: "upload", emit: func(s speedSample) {
+			select {
+			case sampleCh <- s:
+			default:
+				select {
+				case <-sampleCh:
+				default:
+				}
+				select {
+				case sampleCh <- s:
+				default:
+				}
+			}
+		}}
+		rerr := readSpeedFrames(conn, m)
+		close(sampleCh)
+		<-writerDone
+		if rerr == nil && !writeFailed.Load() {
+			r := m.result()
+			if payload, err := json.Marshal(speedTCPUpdate{Result: &r}); err == nil {
+				payload = append(payload, '\n')
+				_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+				_, _ = conn.Write(payload)
+			}
+			closeWriteConn(conn)
+			_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+			_, _ = io.Copy(io.Discard, io.LimitReader(conn, 1024))
+		}
 	} else if hdr[64] == 'D' {
-		_ = sendSpeedFrames(ctx, conn, time.Duration(task.Duration)*time.Second, task.RateMbps)
+		if sendSpeedFrames(ctx, conn, time.Duration(task.Duration)*time.Second, task.RateMbps) == nil {
+			closeWriteConn(conn)
+			_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+			_, _ = io.Copy(io.Discard, io.LimitReader(conn, 1024))
+		}
 	}
 }
 func speedAddressValid(target string) bool {
@@ -1279,7 +1504,7 @@ func runSpeedTCP(ctx context.Context, task linkSpeedTask, dir string, emit func(
 	}
 	defer conn.Close()
 	defer context.AfterFunc(ctx, func() { _ = conn.Close() })()
-	_ = conn.SetDeadline(time.Now().Add(time.Duration(task.Duration+15) * time.Second))
+	_ = conn.SetDeadline(time.Now().Add(speedTCPIdleTimeout))
 	if _, err = io.WriteString(conn, task.Token+mapBool(dir == "download", "D", "U")); err != nil {
 		return zero, err
 	}
@@ -1287,44 +1512,72 @@ func runSpeedTCP(ctx context.Context, task linkSpeedTask, dir string, emit func(
 	if _, err = io.ReadFull(conn, ack[:]); err != nil || ack[0] != 1 {
 		return zero, fmt.Errorf("链路接收端无响应: %v", err)
 	}
+	_ = conn.SetDeadline(time.Time{})
 	if dir == "download" {
 		now := time.Now()
 		m := &speedMeter{start: now, last: now, direction: dir, emit: emit}
 		if err := readSpeedFrames(conn, m); err != nil {
 			return zero, err
 		}
+		closeWriteConn(conn)
 		return m.result(), nil
 	}
 	type res struct {
 		r   speedMeasurement
 		err error
 	}
+	sendCtx, cancelSend := context.WithCancel(ctx)
+	defer cancelSend()
 	done := make(chan res, 1)
 	waitDone := true
 	go func() {
-		dec := json.NewDecoder(io.LimitReader(conn, 4<<20))
+		br := bufio.NewReader(io.LimitReader(conn, 4<<20))
 		for {
-			var u speedTCPUpdate
-			if err := dec.Decode(&u); err != nil {
-				done <- res{zero, err}
-				return
+			_ = conn.SetReadDeadline(time.Now().Add(speedTCPIdleTimeout))
+			line, rerr := br.ReadBytes('\n')
+			if len(line) > 0 {
+				var u speedTCPUpdate
+				if uerr := json.Unmarshal(line, &u); uerr == nil {
+					if u.Sample != nil && emit != nil {
+						emit(*u.Sample)
+					}
+					if u.Result != nil {
+						done <- res{*u.Result, nil}
+						return
+					}
+				} else if rerr == nil {
+					cancelSend()
+					done <- res{zero, uerr}
+					return
+				}
 			}
-			doIf(u.Sample != nil && emit != nil, func() { emit(*u.Sample) })
-			if u.Result != nil {
-				done <- res{*u.Result, nil}
+			if rerr != nil {
+				cancelSend()
+				done <- res{zero, rerr}
 				return
 			}
 		}
 	}()
 	defer func() {
+		cancelSend()
 		_ = conn.Close()
 		if waitDone {
 			<-done
 		}
 	}()
-	if err := sendSpeedFrames(ctx, conn, time.Duration(task.Duration)*time.Second, task.RateMbps); err != nil {
-		return zero, err
+	if err := sendSpeedFrames(sendCtx, conn, time.Duration(task.Duration)*time.Second, task.RateMbps); err != nil {
+		select {
+		case r := <-done:
+			waitDone = false
+			if r.err == nil {
+				return r.r, nil
+			}
+			return zero, r.err
+		default:
+			return zero, err
+		}
 	}
+	closeWriteConn(conn)
 	select {
 	case r := <-done:
 		waitDone = false
@@ -1552,7 +1805,7 @@ func runSpeedUDP(ctx context.Context, task linkSpeedTask, dir string, emit func(
 				<-done
 			}
 		}()
-		dl, lastQ, sent, finAt, res := st.Add(time.Duration(task.Duration+8)*time.Second), time.Time{}, (*sr)(nil), time.Time{}, speedMeasurement{}
+		dl, lastQ, sent, finAt, res := st.Add(time.Duration(task.Duration+12)*time.Second), time.Time{}, (*sr)(nil), time.Time{}, speedMeasurement{}
 		for time.Now().Before(dl) {
 			select {
 			case cur := <-done:
@@ -1560,24 +1813,32 @@ func runSpeedUDP(ctx context.Context, task linkSpeedTask, dir string, emit func(
 				if cur.err != nil {
 					return zero, cur.err
 				}
-				sent, finAt = &cur, time.Now().Add(800*time.Millisecond)
+				sent, finAt = &cur, time.Now().Add(time.Second)
+				sendCtl('F', cur.p, cur.el.Milliseconds())
+				lastQ = time.Now()
 			case <-ctx.Done():
 				return zero, ctx.Err()
 			default:
 			}
-			doIf(time.Since(lastQ) >= speedSampleInterval, func() {
+			queryInterval := speedSampleInterval
+			if sent != nil {
+				queryInterval = 150 * time.Millisecond
+			}
+			if time.Since(lastQ) >= queryInterval {
 				if sent != nil {
 					sendCtl('F', sent.p, sent.el.Milliseconds())
 				} else {
 					sendCtl('S', 0, 0)
 				}
 				lastQ = time.Now()
-			})
+			}
 			_ = conn.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
 			if n, rerr := conn.Read(buf); rerr == nil && validSpeedUDP(buf[:n], tok) && buf[32] == 'R' {
 				var rep speedUDPReply
 				if json.Unmarshal(buf[speedUDPHeader:n], &rep) == nil {
-					doIf(rep.Done, func() { res = rep.Result })
+					if rep.Done {
+						res = rep.Result
+					}
 					emitDelta(rep.Result.Bytes, speedSampleInterval*9/10)
 				}
 			}

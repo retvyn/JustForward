@@ -343,6 +343,7 @@ func collectManagedHostFirewallPorts(extra ...hostFirewallPortSpec) ([]hostFirew
 			doIf(!supSocat[port], func() { add(port, "both") })
 		}
 	})
+	each(activeLinkSpeedFirewallPorts(), func(s hostFirewallPortSpec) { add(s.Port, s.Proto) })
 	each(extra, func(s hostFirewallPortSpec) { add(s.Port, s.Proto) })
 	out := slices.Collect(maps.Keys(seen))
 	slices.SortFunc(out, func(a, b hostFirewallPortSpec) int {

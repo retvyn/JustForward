@@ -7,6 +7,7 @@ import { requireTunnelProtocolEnabled } from "./forwardProtocolSettings";
 import { hostTrafficExcluded } from "../shared/hostTrafficPolicy";
 import { isReverseTunnel } from "../shared/tunnelDirection";
 import { getHostExternallyOccupiedPorts } from "./hostOccupiedPorts";
+import { gostMuxKeepaliveMetadata } from "./gostTunnelProtocol";
 
 export type SpeedComponent = { kind: "receiver" | "proxy" | "gost" | "fxp"; port: number; listenHost: string; target?: string; tlsClient?: boolean; serverName?: string; certPem?: string; keyPem?: string; config?: any };
 export type SpeedPlan = { hosts: Map<number, SpeedComponent[]>; sourceHostId: number; target: string; route: LinkSpeedStatus["route"]; reservations: HostPortReservation[]; limitMbps: number };
@@ -122,8 +123,10 @@ export async function buildLinkSpeedPlan(resource: any, type: "tunnel" | "chain"
         if (transport === "justforward" || transport === "nginx_stream") throw new Error("不支持已移除的隧道模式，仅支持 GOST 隧道");
         if (!GOST_TRANSPORTS.has(transport)) throw new Error(`暂不支持 ${transport} 链路测速`);
         const auth = { username: "link-speed", password: token };
-        for (let i = 1; i < hops.length; i++) add(Number(hops[i].hostId), { kind: "gost", port: ports[i], listenHost: "", config: { services: [{ name: `speed-hop-${i}`, addr: `:${ports[i]}`, handler: { type: "relay", auth, metadata: { nodelay: true } }, listener: { type: transport } }] } });
-        const chain = { name: "speed-chain", hops: hops.slice(1).map((_, idx) => ({ name: `hop-${idx}`, nodes: [{ name: `node-${idx}`, addr: speedEndpoint(addresses[idx + 1], ports[idx + 1]), connector: { type: "relay", auth, metadata: { nodelay: true } }, dialer: { type: transport } }] })) };
+        const muxMeta = gostMuxKeepaliveMetadata(transport);
+        const relayMeta = { nodelay: true, ...(muxMeta || {}) };
+        for (let i = 1; i < hops.length; i++) add(Number(hops[i].hostId), { kind: "gost", port: ports[i], listenHost: "", config: { services: [{ name: `speed-hop-${i}`, addr: `:${ports[i]}`, handler: { type: "relay", auth, metadata: { ...relayMeta } }, listener: { type: transport, ...(muxMeta ? { metadata: { ...muxMeta } } : {}) } }] } });
+        const chain = { name: "speed-chain", hops: hops.slice(1).map((_, idx) => ({ name: `hop-${idx}`, nodes: [{ name: `node-${idx}`, addr: speedEndpoint(addresses[idx + 1], ports[idx + 1]), connector: { type: "relay", auth, metadata: { ...relayMeta } }, dialer: { type: transport, ...(muxMeta ? { metadata: { ...muxMeta } } : {}) } }] })) };
         add(entryId, {
           kind: "gost", port: entryPort, listenHost: localOnly ? "127.0.0.1" : "",
           config: {

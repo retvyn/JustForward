@@ -21,6 +21,8 @@ import { isDashboardSummaryRefreshTimerArmed, startDashboardSummaryRefresh } fro
 import { resolveChainedPeriodicDownstreamLatency, resolveRuleChainedPlan } from "../ruleChainedTopology";
 import { claimAgentInstallation } from "../agentInstallation";
 import { GOST_MUX_KEEPALIVE_METADATA } from "../gostTunnelProtocol";
+import { planGuardAndBackendProxyProtocol } from "../gostProxyProtocol";
+import { isIpHashStrategy, needsInternalRealmExitProxy } from "../realmTunnelProtocol";
 import { generateInstallScript } from "../agentInstallScripts";
 import { installDockerPanelOverlayFromRegistry } from "../dockerSelfUpgrade";
 import { AGENT_UPGRADE_REQUEST_TTL_MS, AgentUpgradeRolloutManager, planAgentUpgradeWaves } from "../agentUpgradeRollout";
@@ -272,7 +274,6 @@ test("behavioral: end-to-end setup, auth/sessions, hosts, encrypted agent lifecy
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
-
 test("behavioral: legacy migration CLI & reset-admin-password CLI end-to-end", async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "jf-behav-cli-"));
   const dbPath = path.join(tmpDir, "cli.sqlite");
@@ -335,7 +336,6 @@ test("behavioral: legacy migration CLI & reset-admin-password CLI end-to-end", a
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
-
 test("behavioral: GitHub accelerator settings validation, persistence & install command integration", async () => {
   assert.deepEqual(githubAcceleratorSettingsFromRecord({}), { enabled: false, url: "", panelUpdateEnabled: true });
   assert.deepEqual(effectiveGithubAcceleratorFromRecord({ githubAcceleratorEnabled: "true", githubAcceleratorUrl: "https://mirror.example.com/" }), { enabled: true, url: "https://mirror.example.com" });
@@ -384,7 +384,6 @@ test("behavioral: GitHub accelerator settings validation, persistence & install 
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
-
 test("behavioral: tunnel fallback primary/backup priority, ICMP-first per-host latency, selectable speed-test pair & host monthly traffic limit", async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "jf-behav-4reqs-"));
   const prevSqlite = ENV.sqlitePath, prevDbType = ENV.databaseType, prevDbCfg = ENV.databaseConfigPath;
@@ -595,7 +594,6 @@ test("behavioral: tunnel fallback primary/backup priority, ICMP-first per-host l
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
-
 test("behavioral: generateInstallScript preserves all panel defaults and passes sh -eu --help smoke test", () => {
   const cleanEnv = { PATH: process.env.PATH || "/usr/local/bin:/usr/bin:/bin" };
   const cases = [
@@ -636,6 +634,166 @@ test("behavioral: generateInstallScript preserves all panel defaults and passes 
   }
 });
 
+test("behavioral: install-agent.sh write_agent_service avoids redundant daemon-reload/Wants=network-online.target and download_release_binary prefers fast direct GitHub", async () => {
+  const { execFile } = await import("node:child_process");
+  const { promisify } = await import("node:util");
+  const execFileAsync = promisify(execFile);
+  const cryptoMod = await import("node:crypto");
+  const scriptPath = path.resolve(process.cwd(), "scripts/install-agent.sh");
+  const scriptSrc = fs.readFileSync(scriptPath, "utf8");
+  const mainEntryMarker = "\nconfigure_options_and_proxy \"$@\"";
+  const markerIdx = scriptSrc.indexOf(mainEntryMarker);
+  assert.ok(markerIdx > 0, "install-agent.sh must have configure_options_and_proxy entry point");
+  const libSrc = scriptSrc.slice(0, markerIdx);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "jf-install-beh-"));
+  try {
+    const libPath = path.join(tmpDir, "install-lib.sh");
+    fs.writeFileSync(libPath, libSrc + "\n", "utf8");
+
+    // 1. Verify write_agent_service idempotency & unit contents (no Wants=network-online.target, 0 reloads when unchanged).
+    const binDir = path.join(tmpDir, "bin");
+    const sdRunDir = path.join(tmpDir, "run-systemd");
+    const sdUnitDir = path.join(tmpDir, "systemd-units");
+    const logDir = path.join(tmpDir, "logs");
+    const stateDir = path.join(tmpDir, "state");
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.mkdirSync(sdRunDir, { recursive: true });
+    fs.mkdirSync(sdUnitDir, { recursive: true });
+    const scCallsLog = path.join(tmpDir, "systemctl.calls");
+    const scEnabledFlag = path.join(tmpDir, "systemctl.enabled");
+    fs.writeFileSync(
+      path.join(binDir, "systemctl"),
+      [
+        "#!/bin/sh",
+        `printf '%s\\n' "$*" >> "${scCallsLog}"`,
+        'case "$1" in',
+        `  is-enabled) [ -f "${scEnabledFlag}" ] && exit 0 || exit 1 ;;`,
+        `  enable) touch "${scEnabledFlag}"; exit 0 ;;`,
+        "  *) exit 0 ;;",
+        "esac",
+      ].join("\n") + "\n",
+      { mode: 0o755 },
+    );
+
+    await execFileAsync(
+      "sh",
+      [
+        "-eu",
+        "-c",
+        `. "${libPath}"
+         SERVICE_NAME="justforward-agent"
+         GO_AGENT_BIN="/usr/local/bin/justforward-agent"
+         CONFIG_DIR="/etc/justforward/agent"
+         LOG_DIR="${logDir}"
+         STATE_DIR="${stateDir}"
+         JUSTFORWARD_SYSTEMD_RUN_DIR="${sdRunDir}"
+         JUSTFORWARD_SYSTEMD_UNIT_PREFIX="${sdUnitDir}/"
+         write_agent_service
+         write_agent_service`,
+      ],
+      { env: { PATH: `${binDir}:${process.env.PATH || "/usr/local/bin:/usr/bin:/bin"}` } },
+    );
+
+    const unitText = fs.readFileSync(path.join(sdUnitDir, "justforward-agent.service"), "utf8");
+    assert.ok(unitText.includes("After=network-online.target network.target"), "unit should order After=network-online.target network.target");
+    assert.ok(!unitText.includes("Wants=network-online.target"), "unit must not force Wants=network-online.target");
+    const calls = fs.readFileSync(scCallsLog, "utf8").trim().split("\n").filter(Boolean);
+    assert.equal(calls.filter((c) => c === "daemon-reload").length, 1, `expected exactly 1 daemon-reload across 2 runs, got: ${calls.join("; ")}`);
+    assert.equal(calls.filter((c) => c.startsWith("enable")).length, 1, `expected exactly 1 enable call across 2 runs, got: ${calls.join("; ")}`);
+    assert.ok(calls.includes("enable --no-reload justforward-agent"), `expected enable --no-reload, got: ${calls.join("; ")}`);
+
+    // 2. Verify download_release_binary probes direct GitHub first and skips accelerator when fast, and uses accelerator when direct probe fails.
+    const elfBuf = Buffer.alloc(128, 0);
+    elfBuf[0] = 0x7f; elfBuf[1] = 0x45; elfBuf[2] = 0x4c; elfBuf[3] = 0x46;
+    const unameM = execFileSync("uname", ["-m"], { encoding: "utf8" }).trim();
+    if (unameM === "aarch64" || unameM === "arm64") { elfBuf[18] = 0xb7; elfBuf[19] = 0x00; }
+    else if (unameM === "x86_64" || unameM === "amd64") { elfBuf[18] = 0x3e; elfBuf[19] = 0x00; }
+    const elfHash = cryptoMod.createHash("sha256").update(elfBuf).digest("hex");
+    const assetName = "justforward-agent-linux-test";
+    const sumsBody = `${elfHash}  ${assetName}\n`;
+
+    let directMode: "fast" | "hijack" = "fast";
+    let ghProbeHits = 0;
+    let ghFullHits = 0;
+    let accelFullHits = 0;
+    const ghSrv = http.createServer((req, res) => {
+      if ((req.url || "").endsWith("/SHA256SUMS")) {
+        res.writeHead(200, { "Content-Type": "text/plain" });
+        res.end(sumsBody);
+        return;
+      }
+      if (req.headers.range) {
+        ghProbeHits += 1;
+        if (directMode === "hijack") {
+          res.writeHead(200, { "Content-Type": "text/html" });
+          res.end("<html>blocked</html>");
+          return;
+        }
+        res.writeHead(206, { "Content-Type": "application/octet-stream" });
+        res.end(elfBuf);
+        return;
+      }
+      ghFullHits += 1;
+      res.writeHead(200, { "Content-Type": "application/octet-stream" });
+      res.end(elfBuf);
+    });
+    const accelSrv = http.createServer((req, res) => {
+      if ((req.url || "").endsWith(`/${assetName}`)) {
+        accelFullHits += 1;
+        res.writeHead(200, { "Content-Type": "application/octet-stream" });
+        res.end(elfBuf);
+        return;
+      }
+      res.writeHead(404);
+      res.end("not found");
+    });
+    await new Promise<void>((r) => ghSrv.listen(0, "127.0.0.1", r));
+    await new Promise<void>((r) => accelSrv.listen(0, "127.0.0.1", r));
+    try {
+      const ghPort = (ghSrv.address() as { port: number }).port;
+      const accelPort = (accelSrv.address() as { port: number }).port;
+      const runDl = async (dest: string) => {
+        await execFileAsync(
+          "sh",
+          [
+            "-eu",
+            "-c",
+            `. "${libPath}"
+             GITHUB_REPO="http://127.0.0.1:${ghPort}"
+             GITHUB_ACCELERATOR_ENABLED="true"
+             GITHUB_ACCELERATOR_URL="http://127.0.0.1:${accelPort}"
+             RELEASE_VERSION="0.1.0"
+             FALLBACK_RELEASE_VERSION=""
+             download_release_binary "${assetName}" "${dest}" "Test Agent" ""`,
+          ],
+          { env: { PATH: process.env.PATH || "/usr/local/bin:/usr/bin:/bin" } },
+        );
+      };
+
+      const destFast = path.join(tmpDir, "agent-fast");
+      await runDl(destFast);
+      assert.equal(ghProbeHits, 1, "fast direct run should probe direct GitHub once");
+      assert.equal(ghFullHits, 1, "fast direct run should download binary directly from GitHub");
+      assert.equal(accelFullHits, 0, "fast direct run must not download binary from accelerator");
+      assert.ok(fs.readFileSync(destFast).equals(elfBuf));
+
+      directMode = "hijack";
+      ghProbeHits = 0; ghFullHits = 0; accelFullHits = 0;
+      const destHijack = path.join(tmpDir, "agent-hijack");
+      await runDl(destHijack);
+      assert.equal(ghProbeHits, 1, "hijacked direct run should probe direct GitHub once");
+      assert.equal(ghFullHits, 0, "hijacked direct run must not attempt full direct download");
+      assert.equal(accelFullHits, 1, "hijacked direct run should download binary via accelerator");
+      assert.ok(fs.readFileSync(destHijack).equals(elfBuf));
+    } finally {
+      await new Promise<void>((r) => ghSrv.close(() => r()));
+      await new Promise<void>((r) => accelSrv.close(() => r()));
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
 test("behavioral: canary rollout waits for verified target version, halts & clears failures, deduplicates timers, and heartbeat enforces upgrade TTL", async () => {
   // Part A: deterministic fake-timer tests of AgentUpgradeRolloutManager
   type FakeTimer = { id: number; at: number; cb: () => void; cleared: boolean };
@@ -884,7 +1042,6 @@ test("behavioral: canary rollout waits for verified target version, halts & clea
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
-
 function buildOverlayTarGz(entries: Array<{ name: string; content: string }>): Buffer {
   const blocks: Buffer[] = [];
   for (const e of entries) {
@@ -1282,7 +1439,6 @@ test("behavioral: rate-limited GOST forward & tunnel services emit limiter.scope
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
-
 test("backgroundSummaryCache & dashboardSummaryRefresh schedule demand-driven wakeups with zero idle timers", async () => {
   let clock = 1_000_000;
   let loads = 0;
@@ -1446,7 +1602,6 @@ test("exit-host heartbeat batches GOST+Realm exit rules, runtime status sync, an
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
-
 test("steady-state heartbeat fast path persists metricsDue without cold recompilation and invalidates on installation supersede & forwardTest creation", async () => {
   const prevSqlite = ENV.sqlitePath, prevDbType = ENV.databaseType, prevDbCfg = ENV.databaseConfigPath;
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "jf-steady-metrics-"));
@@ -1621,6 +1776,272 @@ test("steady-state heartbeat fast path persists metricsDue without cold recompil
       assert.equal(streamRes.status, 401, "malformed stream MAC format must return 401, not 500");
     } finally {
       Date.now = origDateNow;
+    }
+  } finally {
+    if (agentSrv) await new Promise<void>((r) => agentSrv!.server.close(() => r()));
+    await closeDatabase();
+    ENV.sqlitePath = prevSqlite;
+    ENV.databaseType = prevDbType;
+    ENV.databaseConfigPath = prevDbCfg;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("behavioral: load-balancing ip_hash preserves real client IP across Guard/Realm tunnels and rules.update preserves multi-target LB", async () => {
+  // 1. Unit checks for internal PROXY protocol planning.
+  assert.deepEqual(
+    planGuardAndBackendProxyProtocol({ useGuard: true, hasLocalBackend: true, receive: false, send: false, version: 1, preserveClientIp: true }),
+    { backendReceive: true, backendSend: false, guardReceive: false, guardSend: true, version: 1 },
+  );
+  assert.deepEqual(
+    planGuardAndBackendProxyProtocol({ useGuard: true, hasLocalBackend: true, receive: false, send: false, version: 1, preserveClientIp: false }),
+    { backendReceive: false, backendSend: false, guardReceive: false, guardSend: false, version: 1 },
+  );
+  assert.equal(isIpHashStrategy("ip_hash"), true);
+  assert.equal(isIpHashStrategy("round_robin"), false);
+  assert.equal(needsInternalRealmExitProxy({ tunnelMode: "realm_tls", protocol: "tcp", targetCount: 2, strategy: "ip_hash" }), true);
+  assert.equal(needsInternalRealmExitProxy({ tunnelMode: "realm_tcp", protocol: "udp", targetCount: 2, strategy: "ip_hash" }), false);
+  assert.equal(needsInternalRealmExitProxy({ tunnelMode: "realm_tcp", protocol: "both", targetCount: 2, strategy: "ip_hash" }), true);
+  assert.equal(needsInternalRealmExitProxy({ tunnelMode: "realm_tls", protocol: "tcp", targetCount: 2, strategy: "round_robin" }), false);
+  assert.equal(needsInternalRealmExitProxy({ tunnelMode: "realm_tls", protocol: "tcp", targetCount: 1, strategy: "ip_hash" }), false);
+
+  // 2. End-to-end DB + Heartbeat + tRPC verification.
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "jf-lb-fix-"));
+  const prevSqlite = ENV.sqlitePath, prevDbType = ENV.databaseType, prevDbCfg = ENV.databaseConfigPath;
+  ENV.sqlitePath = path.join(tmpDir, "test.db");
+  ENV.databaseType = "sqlite";
+  ENV.databaseConfigPath = path.join(tmpDir, "db.json");
+  await closeDatabase();
+  resetAgentCryptoCaches();
+  resetAgentAuthChallengesForTests();
+  let agentSrv: { server: http.Server; port: number } | null = null;
+  try {
+    await db.initDatabase();
+    resetTopologyEpoch();
+    let admin = await db.getUserByUsername(db.DEFAULT_ADMIN_USERNAME);
+    assert.ok(admin);
+    await appRouter.createCaller(mkCtx(admin).ctx).auth.completeInitialPassword({ newPassword: "NewStrongPassword!2026" });
+    admin = await db.getUserByUsername(db.DEFAULT_ADMIN_USERNAME);
+    const adminCaller = appRouter.createCaller(mkCtx(admin!).ctx as any);
+    agentSrv = await listenAgentApp();
+
+    const entryHost = await adminCaller.hosts.create({ name: "LB-Entry", ip: "198.51.100.10", entryIp: "198.51.100.10" });
+    const exitHostA = await adminCaller.hosts.create({ name: "LB-Exit-A", ip: "198.51.100.20", entryIp: "198.51.100.20" });
+    const exitHostB = await adminCaller.hosts.create({ name: "LB-Exit-B", ip: "198.51.100.21", entryIp: "198.51.100.21" });
+    const instEntry = "a".repeat(64), instExitA = "b".repeat(64), instExitB = "c".repeat(64);
+    for (const [h, inst] of [[entryHost, instEntry], [exitHostA, instExitA], [exitHostB, instExitB]] as const) {
+      const reg = await agentSignedPost(agentSrv.port, "/api/agent/register", h.agentToken, {
+        token: h.agentToken, installationId: inst, osInfo: "Linux 6.6", cpuInfo: "x86_64", memoryTotal: 4096, agentVersion: "0.0.10",
+      });
+      assert.equal(reg.status, 200);
+    }
+    await db.updateHost(entryHost.id, { blockHttp: true, isOnline: true, lastHeartbeat: nowDate() } as any);
+    await db.updateHost(exitHostA.id, { isOnline: true, lastHeartbeat: nowDate() } as any);
+    await db.updateHost(exitHostB.id, { isOnline: true, lastHeartbeat: nowDate() } as any);
+
+    // 2a. GOST multi-exit ip_hash tunnel behind Protocol Guard (proxyProtocolSend=false).
+    const gostTunnel = await adminCaller.tunnels.create({
+      name: "GOST-LB-Hash",
+      mode: "tls",
+      entryHostIds: [entryHost.id],
+      exitHostIds: [exitHostA.id, exitHostB.id],
+      loadBalanceStrategy: "ip_hash",
+    });
+    const gostTunnelRule = await adminCaller.rules.create({
+      name: "GOST-LB-Rule",
+      hostId: entryHost.id,
+      forwardType: "gost",
+      tunnelId: gostTunnel.id,
+      protocol: "tcp",
+      sourcePort: 23101,
+      targetIp: "203.0.113.10",
+      targetPort: 443,
+    });
+
+    // 2b. Realm TLS tunnel with multi-target ip_hash rule (proxyProtocolSend=false).
+    const realmTunnel = await adminCaller.tunnels.create({
+      name: "Realm-LB-Hash",
+      mode: "realm_tls",
+      entryHostIds: [entryHost.id],
+      exitHostIds: [exitHostA.id, exitHostB.id],
+      loadBalanceStrategy: "round_robin",
+    });
+    const realmTunnelRule = await adminCaller.rules.create({
+      name: "Realm-MultiTarget-Hash",
+      hostId: entryHost.id,
+      forwardType: "gost",
+      tunnelId: realmTunnel.id,
+      protocol: "tcp",
+      sourcePort: 23102,
+      targetIp: "203.0.113.30",
+      targetPort: 443,
+      failoverEnabled: true,
+      failoverStrategy: "ip_hash",
+      failoverTargets: [{ targetIp: "203.0.113.31", targetPort: 443 }],
+    });
+
+    // Inspect emitted configs for Entry and Exit A.
+    const entryHb = await agentSignedPost(agentSrv.port, "/api/agent/heartbeat", entryHost.agentToken, {
+      agentVersion: "0.0.10", agentBootId: "lb-entry-boot", installationId: instEntry, forceReconcile: true,
+    });
+    assert.equal(entryHb.status, 200);
+    const guardRules: any[] = entryHb.data.guardRules || [];
+    const gostGuard = guardRules.find((g) => Number(g.ruleId) === gostTunnelRule.id);
+    assert.ok(gostGuard, "expected guard rule for GOST ip_hash tunnel on blockHttp host");
+    assert.equal(gostGuard.proxyProtocolSend, true, "Guard must send internal PROXY header to local GOST so ip_hash sees real client IP");
+
+    const entryActions: any[] = entryHb.data.desiredState?.actions || [];
+    const gostSyncAction = entryActions.find((a: any) => a.forwardType === "gost-runtime-sync");
+    assert.ok(gostSyncAction);
+    const gostCfgRaw = Buffer.from(gostSyncAction.managedConfigs[0].contentBase64, "base64").toString("utf8");
+    const gostCfg = JSON.parse(gostCfgRaw);
+    const gostSvc = gostCfg.services.find((s: any) => s.name === `jf-${gostTunnelRule.id}-tcp`);
+    assert.ok(gostSvc);
+    assert.equal(gostSvc.metadata?.proxyProtocol, "1", "local GOST service must accept internal PROXY header from Guard");
+    assert.equal(gostSvc.handler?.metadata?.proxyProtocol, undefined, "downstream GOST handler must NOT emit PROXY header when proxyProtocolSend is false");
+
+    const realmEntryAction = entryActions.find((a: any) => Number(a.ruleId) === realmTunnelRule.id && a.op === "apply");
+    assert.ok(realmEntryAction?.portForward);
+    assert.equal(realmEntryAction.portForward.proxyProtocolReceive, true, "Entry Realm behind Guard must accept internal PROXY header");
+    assert.equal(realmEntryAction.portForward.proxyProtocolSend, true, "Entry Realm must forward internal PROXY header to Exit Realm for multi-target ip_hash");
+
+    const exitHb = await agentSignedPost(agentSrv.port, "/api/agent/heartbeat", exitHostA.agentToken, {
+      agentVersion: "0.0.10", agentBootId: "lb-exit-boot", installationId: instExitA, forceReconcile: true,
+    });
+    assert.equal(exitHb.status, 200);
+    const realmExitSync = (exitHb.data.desiredState?.actions || []).find((a: any) => a.forwardType === "realm-tunnel-sync");
+    assert.ok(realmExitSync?.managedConfigs?.[0]?.contentBase64);
+    const exitToml = Buffer.from(realmExitSync.managedConfigs[0].contentBase64, "base64").toString("utf8");
+    assert.match(exitToml, /balance = "iphash: 1, 1"/, "Exit Realm endpoint must configure iphash balance");
+    assert.match(exitToml, /accept_proxy = true/, "Exit Realm must accept internal PROXY header for multi-target ip_hash");
+    assert.doesNotMatch(exitToml, /send_proxy = true/, "Exit Realm must NOT send PROXY header to target when proxyProtocolSend is false");
+
+    // 2c. rules.update must preserve multi-target LB on UDP edits, iptables->gost upgrade, and tunnel-to-tunnel switch.
+    const udpRule = await adminCaller.rules.create({
+      name: "UDP-MultiTarget",
+      hostId: exitHostA.id,
+      forwardType: "gost",
+      protocol: "udp",
+      sourcePort: 23201,
+      targetIp: "203.0.113.40",
+      targetPort: 5353,
+      failoverEnabled: true,
+      failoverStrategy: "round_robin",
+      failoverTargets: [{ targetIp: "203.0.113.41", targetPort: 5353 }],
+    });
+    await adminCaller.rules.update({ id: udpRule.id, name: "UDP-MultiTarget-Renamed" });
+    const udpAfter = await db.getForwardRuleById(udpRule.id) as any;
+    assert.equal(Boolean(udpAfter.failoverEnabled), true, "editing a UDP multi-target rule must preserve failoverEnabled");
+    assert.equal(udpAfter.failoverStrategy, "round_robin");
+    assert.ok(String(udpAfter.failoverTargets || "").includes("203.0.113.41"), "editing a UDP multi-target rule must preserve failoverTargets");
+
+    const iptRule = await adminCaller.rules.create({
+      name: "IPT-To-GOST-LB",
+      hostId: exitHostA.id,
+      forwardType: "iptables",
+      protocol: "tcp",
+      sourcePort: 23202,
+      targetIp: "203.0.113.50",
+      targetPort: 80,
+    });
+    await adminCaller.rules.update({
+      id: iptRule.id,
+      forwardType: "gost",
+      failoverEnabled: true,
+      failoverStrategy: "round_robin",
+      failoverTargets: [{ targetIp: "203.0.113.51", targetPort: 80 }],
+    });
+    const iptUpgraded = await db.getForwardRuleById(iptRule.id) as any;
+    assert.equal(Boolean(iptUpgraded.failoverEnabled), true, "upgrading iptables rule to gost with multiple targets must keep failoverEnabled");
+    assert.ok(String(iptUpgraded.failoverTargets || "").includes("203.0.113.51"));
+
+    // Tunnel A -> Tunnel B switch preserves multi-target LB.
+    const gostTunnel2 = await adminCaller.tunnels.create({
+      name: "GOST-LB-Target-2",
+      mode: "tls",
+      entryHostIds: [entryHost.id],
+      exitHostIds: [exitHostB.id],
+      loadBalanceStrategy: "round_robin",
+    });
+    await adminCaller.rules.update({ id: realmTunnelRule.id, tunnelId: gostTunnel2.id, forwardType: "gost" });
+    const switchedRule = await db.getForwardRuleById(realmTunnelRule.id) as any;
+    assert.equal(Boolean(switchedRule.failoverEnabled), true, "switching rule between tunnels must preserve failoverEnabled");
+    assert.equal(switchedRule.failoverStrategy, "ip_hash");
+    assert.ok(String(switchedRule.failoverTargets || "").includes("203.0.113.31"));
+
+    // Switching to iptables cleanly disables multi-target LB.
+    await adminCaller.rules.update({ id: iptRule.id, forwardType: "iptables" });
+    const iptDowngraded = await db.getForwardRuleById(iptRule.id) as any;
+    assert.equal(Boolean(iptDowngraded.failoverEnabled), false, "switching back to iptables must clear failoverEnabled");
+    assert.equal(iptDowngraded.failoverTargets, null);
+
+    // 2d. Port Forward Group (gost) must sync UDP multi-target LB onto child rules.
+    const fg = await adminCaller.forwardGroups.create({
+      name: "UDP-PortGroup-LB",
+      groupMode: "port",
+      groupType: "host",
+      forwardType: "gost",
+      protocol: "udp",
+      members: [{ memberType: "host", hostId: exitHostA.id }],
+    });
+    const tpl = await adminCaller.rules.create({
+      name: "UDP-FG-Rule",
+      forwardGroupId: fg.id,
+      forwardType: "gost",
+      protocol: "udp",
+      sourcePort: 23205,
+      targetIp: "203.0.113.60",
+      targetPort: 443,
+      failoverEnabled: true,
+      failoverStrategy: "round_robin",
+      failoverTargets: [{ targetIp: "203.0.113.61", targetPort: 443 }],
+    });
+    const children = await db.getForwardGroupChildRulesForTemplate(tpl.id) as any[];
+    assert.equal(children.length, 1);
+    assert.equal(Boolean(children[0].failoverEnabled), true, "UDP forward group child rule must inherit failoverEnabled");
+    assert.ok(String(children[0].failoverTargets || "").includes("203.0.113.61"), "UDP forward group child rule must inherit failoverTargets");
+
+    // 3. buildLinkSpeedPlan must propagate GOST_MUX_KEEPALIVE_METADATA on mux transports (mtls/mtcp/mwss)
+    // and omit mux metadata on plain tls so mux speedtests match production smux v2 large-buffer settings.
+    const mtlsTunnel = await adminCaller.tunnels.create({
+      name: "GOST-Speed-MTLS",
+      mode: "mtls",
+      entryHostIds: [entryHost.id],
+      exitHostIds: [exitHostA.id],
+    });
+    const rawMtls = await db.getTunnelById(mtlsTunnel.id);
+    const mtlsPlan = await buildLinkSpeedPlan(rawMtls, "tunnel", "tcp", "tok-speed-mtls");
+    try {
+      const exitComps = mtlsPlan.hosts.get(exitHostA.id) || [];
+      const entryComps = mtlsPlan.hosts.get(entryHost.id) || [];
+      const hopGost = exitComps.find((c) => c.kind === "gost");
+      const entryGost = entryComps.find((c) => c.kind === "gost");
+      assert.ok(hopGost && entryGost, "expected gost components on both entry and exit for mtls speedtest");
+      assert.deepEqual(hopGost.config.services[0].listener.metadata, GOST_MUX_KEEPALIVE_METADATA);
+      assert.equal(hopGost.config.services[0].handler.metadata["mux.version"], 2);
+      assert.equal(hopGost.config.services[0].handler.metadata["mux.maxReceiveBuffer"], 16_777_216);
+      assert.equal(hopGost.config.services[0].handler.metadata.nodelay, true);
+      const chainNode = entryGost.config.chains[0].hops[0].nodes[0];
+      assert.deepEqual(chainNode.dialer.metadata, GOST_MUX_KEEPALIVE_METADATA);
+      assert.equal(chainNode.connector.metadata["mux.version"], 2);
+      assert.equal(chainNode.connector.metadata["mux.maxStreamBuffer"], 1_048_576);
+      assert.equal(chainNode.connector.metadata.nodelay, true);
+    } finally {
+      for (const r of mtlsPlan.reservations) r.release();
+    }
+
+    const rawPlainTls = await db.getTunnelById(gostTunnel2.id);
+    const tlsPlan = await buildLinkSpeedPlan(rawPlainTls, "tunnel", "tcp", "tok-speed-tls");
+    try {
+      const exitComps = tlsPlan.hosts.get(exitHostB.id) || [];
+      const entryComps = tlsPlan.hosts.get(entryHost.id) || [];
+      const hopGost = exitComps.find((c) => c.kind === "gost");
+      const entryGost = entryComps.find((c) => c.kind === "gost");
+      assert.ok(hopGost && entryGost);
+      assert.equal(hopGost.config.services[0].listener.metadata, undefined, "plain tls listener must not include mux metadata");
+      assert.equal(entryGost.config.chains[0].hops[0].nodes[0].dialer.metadata, undefined, "plain tls dialer must not include mux metadata");
+    } finally {
+      for (const r of tlsPlan.reservations) r.release();
     }
   } finally {
     if (agentSrv) await new Promise<void>((r) => agentSrv!.server.close(() => r()));

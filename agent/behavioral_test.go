@@ -943,14 +943,18 @@ func TestBehavioralAgentUpgradeGithubAcceleratorFallbackAndRetry(t *testing.T) {
 	rtAsset := "gost-" + arch
 
 	prevRepo := upgradeReleaseRepoURL
-	prevDest, prevRt, prevRlm := upgradeBinaryDestPath, upgradeRuntimeDestPath, upgradeRealmDestPath
+	prevDest, prevRt, prevRlm, prevDP := upgradeBinaryDestPath, upgradeRuntimeDestPath, upgradeRealmDestPath, upgradeDataplaneDestPath
 	prevRestart := upgradeServiceRestart
 	prevSumsTO, prevDirectTO, prevStallTO, prevRetryDelay := upgradeFetchSumsTimeout, upgradeDirectSumsTimeout, upgradeReadStallTimeout, upgradeRetryBaseDelay
+	prevProbeTO, prevProbeMax, prevProbeBytes, prevProbeMinBPS := upgradeDirectProbeTimeout, upgradeDirectProbeMaxTotal, upgradeDirectProbeBytes, upgradeDirectProbeMinBPS
+	prevFallLow, prevFallWin := upgradeFallbackLowSpeed, upgradeFallbackSpeedWin
 	t.Cleanup(func() {
 		upgradeReleaseRepoURL = prevRepo
-		upgradeBinaryDestPath, upgradeRuntimeDestPath, upgradeRealmDestPath = prevDest, prevRt, prevRlm
+		upgradeBinaryDestPath, upgradeRuntimeDestPath, upgradeRealmDestPath, upgradeDataplaneDestPath = prevDest, prevRt, prevRlm, prevDP
 		upgradeServiceRestart = prevRestart
 		upgradeFetchSumsTimeout, upgradeDirectSumsTimeout, upgradeReadStallTimeout, upgradeRetryBaseDelay = prevSumsTO, prevDirectTO, prevStallTO, prevRetryDelay
+		upgradeDirectProbeTimeout, upgradeDirectProbeMaxTotal, upgradeDirectProbeBytes, upgradeDirectProbeMinBPS = prevProbeTO, prevProbeMax, prevProbeBytes, prevProbeMinBPS
+		upgradeFallbackLowSpeed, upgradeFallbackSpeedWin = prevFallLow, prevFallWin
 		clearSelfUpgradeRetryTimer()
 		releaseSelfUpgradeLock()
 		agentUpgradeHTTPTransport.CloseIdleConnections()
@@ -959,10 +963,12 @@ func TestBehavioralAgentUpgradeGithubAcceleratorFallbackAndRetry(t *testing.T) {
 	upgradeServiceRestart = func() error { return nil }
 	upgradeFetchSumsTimeout = 250 * time.Millisecond
 	upgradeDirectSumsTimeout = 100 * time.Millisecond
+	upgradeDirectProbeTimeout = 150 * time.Millisecond
+	upgradeDirectProbeMaxTotal = 60 * time.Millisecond
 	upgradeReadStallTimeout = 100 * time.Millisecond
 
-	// Subcase 1: Direct GitHub provides SHA256SUMS, accelerator serves agent ELF without hitting direct binary URL.
-	t.Run("AcceleratorServesBinaryWithDirectChecksums", func(t *testing.T) {
+	// Subcase 1: Direct GitHub is healthy and fast -> downloads binary directly without using accelerator.
+	t.Run("FastDirectGithubSkipsAccelerator", func(t *testing.T) {
 		tmp := t.TempDir()
 		dest := filepath.Join(tmp, "justforward-agent")
 		_ = os.WriteFile(dest, []byte("old-agent"), 0755)
@@ -970,7 +976,7 @@ func TestBehavioralAgentUpgradeGithubAcceleratorFallbackAndRetry(t *testing.T) {
 		sum := sha256.Sum256(elfBin)
 		sumsText := hex.EncodeToString(sum[:]) + "  " + agentAsset + "\n"
 
-		var sawScriptReq, ghBinReqs, accelBinReqs, sawAuthHeader atomic.Int32
+		var sawScriptReq, ghProbeReqs, ghBinReqs, accelBinReqs, sawAuthHeader atomic.Int32
 		ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.Header.Get("Authorization") != "" {
 				sawAuthHeader.Add(1)
@@ -980,6 +986,12 @@ func TestBehavioralAgentUpgradeGithubAcceleratorFallbackAndRetry(t *testing.T) {
 			}
 			if strings.HasSuffix(r.URL.Path, "/SHA256SUMS") {
 				_, _ = w.Write([]byte(sumsText))
+				return
+			}
+			if r.Header.Get("Range") != "" {
+				ghProbeReqs.Add(1)
+				w.WriteHeader(http.StatusPartialContent)
+				_, _ = w.Write(elfBin)
 				return
 			}
 			ghBinReqs.Add(1)
@@ -1000,22 +1012,115 @@ func TestBehavioralAgentUpgradeGithubAcceleratorFallbackAndRetry(t *testing.T) {
 		defer accelSrv.Close()
 
 		upgradeReleaseRepoURL = ghSrv.URL
-		upgradeBinaryDestPath, upgradeRuntimeDestPath, upgradeRealmDestPath = dest, "", ""
+		upgradeBinaryDestPath, upgradeRuntimeDestPath, upgradeRealmDestPath, upgradeDataplaneDestPath = dest, "", "", ""
 		if err := performSelfUpgrade(Config{Token: "secret-agent-token"}, &agentUpgrade{ReleaseVersion: "0.1.0", GithubAccelerator: accelSrv.URL + "/"}); err != nil {
-			t.Fatalf("expected accelerated upgrade to succeed, got err=%v", err)
+			t.Fatalf("expected direct-preferred upgrade to succeed, got err=%v", err)
 		}
 		if sawScriptReq.Load() != 0 || sawAuthHeader.Load() != 0 {
 			t.Fatalf("must not download shell script or leak Authorization header: script=%d auth=%d", sawScriptReq.Load(), sawAuthHeader.Load())
 		}
-		if accelBinReqs.Load() != 1 || ghBinReqs.Load() != 0 {
-			t.Fatalf("expected binary download via accelerator only, got accel=%d direct=%d", accelBinReqs.Load(), ghBinReqs.Load())
+		if ghProbeReqs.Load() != 1 || ghBinReqs.Load() != 1 || accelBinReqs.Load() != 0 {
+			t.Fatalf("expected fast direct GitHub to skip accelerator, got probe=%d direct=%d accel=%d", ghProbeReqs.Load(), ghBinReqs.Load(), accelBinReqs.Load())
 		}
 		if got, _ := os.ReadFile(dest); !bytes.Equal(got, elfBin) {
 			t.Fatalf("swapped binary does not match expected ELF")
 		}
 	})
 
-	// Subcase 2: Direct GitHub returns HTML sinkhole -> SHA256SUMS and binary both succeed via accelerator fallback.
+	// Subcase 1b: Direct GitHub provides SHA256SUMS, but Range probe is slow -> accelerator serves agent ELF without full direct download.
+	t.Run("SlowDirectGithubUsesAccelerator", func(t *testing.T) {
+		tmp := t.TempDir()
+		dest := filepath.Join(tmp, "justforward-agent")
+		_ = os.WriteFile(dest, []byte("old-agent"), 0755)
+		elfBin := makeTestLinuxELF(arch, 0xC2)
+		sum := sha256.Sum256(elfBin)
+		sumsText := hex.EncodeToString(sum[:]) + "  " + agentAsset + "\n"
+
+		var ghProbeReqs, ghBinReqs, accelBinReqs atomic.Int32
+		ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, "/SHA256SUMS") {
+				_, _ = w.Write([]byte(sumsText))
+				return
+			}
+			if r.Header.Get("Range") != "" {
+				ghProbeReqs.Add(1)
+				time.Sleep(85 * time.Millisecond)
+				w.WriteHeader(http.StatusPartialContent)
+				_, _ = w.Write(elfBin)
+				return
+			}
+			ghBinReqs.Add(1)
+			_, _ = w.Write(elfBin)
+		}))
+		defer ghSrv.Close()
+		accelSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, "/"+agentAsset) {
+				accelBinReqs.Add(1)
+				_, _ = w.Write(elfBin)
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		defer accelSrv.Close()
+
+		upgradeReleaseRepoURL = ghSrv.URL
+		upgradeBinaryDestPath, upgradeRuntimeDestPath, upgradeRealmDestPath, upgradeDataplaneDestPath = dest, "", "", ""
+		if err := performSelfUpgrade(Config{Token: "secret-agent-token"}, &agentUpgrade{ReleaseVersion: "0.1.0", GithubAccelerator: accelSrv.URL + "/"}); err != nil {
+			t.Fatalf("expected accelerated upgrade to succeed when direct is slow, got err=%v", err)
+		}
+		if ghProbeReqs.Load() != 1 || accelBinReqs.Load() != 1 || ghBinReqs.Load() != 0 {
+			t.Fatalf("expected binary download via accelerator only after slow probe, got probe=%d accel=%d direct=%d", ghProbeReqs.Load(), accelBinReqs.Load(), ghBinReqs.Load())
+		}
+		if got, _ := os.ReadFile(dest); !bytes.Equal(got, elfBin) {
+			t.Fatalf("swapped binary does not match expected ELF")
+		}
+	})
+
+	// Subcase 1c: Direct GitHub Range probe returns hijacked HTML -> rejects direct and uses accelerator.
+	t.Run("HijackedDirectProbeUsesAccelerator", func(t *testing.T) {
+		tmp := t.TempDir()
+		dest := filepath.Join(tmp, "justforward-agent")
+		_ = os.WriteFile(dest, []byte("old-agent"), 0755)
+		elfBin := makeTestLinuxELF(arch, 0xC3)
+		sum := sha256.Sum256(elfBin)
+		sumsText := hex.EncodeToString(sum[:]) + "  " + agentAsset + "\n"
+
+		var ghBinReqs, accelBinReqs atomic.Int32
+		ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, "/SHA256SUMS") {
+				_, _ = w.Write([]byte(sumsText))
+				return
+			}
+			if r.Header.Get("Range") != "" {
+				w.Header().Set("Content-Type", "text/html")
+				_, _ = w.Write([]byte("<html>portal</html>"))
+				return
+			}
+			ghBinReqs.Add(1)
+			_, _ = w.Write(elfBin)
+		}))
+		defer ghSrv.Close()
+		accelSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, "/"+agentAsset) {
+				accelBinReqs.Add(1)
+				_, _ = w.Write(elfBin)
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		defer accelSrv.Close()
+
+		upgradeReleaseRepoURL = ghSrv.URL
+		upgradeBinaryDestPath, upgradeRuntimeDestPath, upgradeRealmDestPath, upgradeDataplaneDestPath = dest, "", "", ""
+		if err := performSelfUpgrade(Config{}, &agentUpgrade{ReleaseVersion: "0.1.0", GithubAccelerator: accelSrv.URL}); err != nil {
+			t.Fatalf("expected accelerator upgrade after HTML direct probe, got err=%v", err)
+		}
+		if accelBinReqs.Load() != 1 || ghBinReqs.Load() != 0 {
+			t.Fatalf("expected accel=1 direct=0 after HTML probe, got accel=%d direct=%d", accelBinReqs.Load(), ghBinReqs.Load())
+		}
+	})
+
+	// Subcase 2: Direct GitHub returns HTML sinkhole -> SHA256SUMS and binary both succeed via accelerator fallback without wasting a Range probe.
 	t.Run("AcceleratorFallbackWhenDirectGithubBlocked", func(t *testing.T) {
 		tmp := t.TempDir()
 		dest := filepath.Join(tmp, "justforward-agent")
@@ -1024,8 +1129,11 @@ func TestBehavioralAgentUpgradeGithubAcceleratorFallbackAndRetry(t *testing.T) {
 		sum := sha256.Sum256(elfBin)
 		sumsText := hex.EncodeToString(sum[:]) + "  " + agentAsset + "\n"
 
-		var accelSumsReqs, accelBinReqs atomic.Int32
+		var ghProbeReqs, accelSumsReqs, accelBinReqs atomic.Int32
 		ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("Range") != "" {
+				ghProbeReqs.Add(1)
+			}
 			w.Header().Set("Content-Type", "text/html")
 			_, _ = w.Write([]byte("<html>blocked</html>"))
 		}))
@@ -1046,9 +1154,12 @@ func TestBehavioralAgentUpgradeGithubAcceleratorFallbackAndRetry(t *testing.T) {
 		defer accelSrv.Close()
 
 		upgradeReleaseRepoURL = ghSrv.URL
-		upgradeBinaryDestPath, upgradeRuntimeDestPath, upgradeRealmDestPath = dest, "", ""
+		upgradeBinaryDestPath, upgradeRuntimeDestPath, upgradeRealmDestPath, upgradeDataplaneDestPath = dest, "", "", ""
 		if err := performSelfUpgrade(Config{}, &agentUpgrade{ReleaseVersion: "0.1.0", GithubAccelerator: accelSrv.URL}); err != nil {
 			t.Fatalf("expected accelerator fallback upgrade to succeed, got err=%v", err)
+		}
+		if ghProbeReqs.Load() != 0 {
+			t.Fatalf("expected 0 direct Range probes when direct SHA256SUMS failed, got %d", ghProbeReqs.Load())
 		}
 		if accelSumsReqs.Load() != 1 || accelBinReqs.Load() != 1 {
 			t.Fatalf("expected SHA256SUMS and binary from accelerator, got sums=%d bin=%d", accelSumsReqs.Load(), accelBinReqs.Load())
@@ -1058,7 +1169,85 @@ func TestBehavioralAgentUpgradeGithubAcceleratorFallbackAndRetry(t *testing.T) {
 		}
 	})
 
-	// Subcase 3: Accelerator stalls mid-stream -> stall timeout falls back to direct GitHub and skips broken accelerator for runtime.
+	// Subcase 2b: Direct GitHub probe is fast, then full direct download trickles below low-speed floor -> falls back to accelerator and sticks to accelerator for runtime.
+	t.Run("FastDirectSlowBodyFallsBackToAcceleratorAndSticksForRuntime", func(t *testing.T) {
+		tmp := t.TempDir()
+		dest := filepath.Join(tmp, "justforward-agent")
+		rtDest := filepath.Join(tmp, "justforward-runtime")
+		_ = os.WriteFile(dest, []byte("old-agent"), 0755)
+		agentELF := makeTestLinuxELF(arch, 0xA2)
+		rtELF := makeTestLinuxELF(arch, 0xA3)
+		agentSum := sha256.Sum256(agentELF)
+		rtSum := sha256.Sum256(rtELF)
+		sumsText := hex.EncodeToString(agentSum[:]) + "  " + agentAsset + "\n" + hex.EncodeToString(rtSum[:]) + "  " + rtAsset + "\n"
+
+		var ghAgentReqs, ghRtReqs, accelAgentReqs, accelRtReqs atomic.Int32
+		ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, "/SHA256SUMS") {
+				_, _ = w.Write([]byte(sumsText))
+				return
+			}
+			if r.Header.Get("Range") != "" {
+				w.WriteHeader(http.StatusPartialContent)
+				_, _ = w.Write(agentELF)
+				return
+			}
+			if strings.HasSuffix(r.URL.Path, "/"+rtAsset) {
+				ghRtReqs.Add(1)
+				_, _ = w.Write(rtELF)
+				return
+			}
+			ghAgentReqs.Add(1)
+			w.WriteHeader(http.StatusOK)
+			flusher, _ := w.(http.Flusher)
+			for i := 0; i < len(agentELF); i += 8 {
+				if r.Context().Err() != nil {
+					return
+				}
+				end := min(len(agentELF), i+8)
+				_, _ = w.Write(agentELF[i:end])
+				if flusher != nil {
+					flusher.Flush()
+				}
+				time.Sleep(25 * time.Millisecond)
+			}
+		}))
+		defer ghSrv.Close()
+		accelSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, "/"+rtAsset) {
+				accelRtReqs.Add(1)
+				_, _ = w.Write(rtELF)
+				return
+			}
+			accelAgentReqs.Add(1)
+			_, _ = w.Write(agentELF)
+		}))
+		defer accelSrv.Close()
+
+		prevLow, prevWin := upgradeFallbackLowSpeed, upgradeFallbackSpeedWin
+		upgradeFallbackLowSpeed = 64 << 10
+		upgradeFallbackSpeedWin = 40 * time.Millisecond
+		defer func() { upgradeFallbackLowSpeed, upgradeFallbackSpeedWin = prevLow, prevWin }()
+
+		upgradeReleaseRepoURL = ghSrv.URL
+		upgradeBinaryDestPath, upgradeRuntimeDestPath, upgradeRealmDestPath, upgradeDataplaneDestPath = dest, rtDest, "", ""
+		err := performSelfUpgrade(Config{}, &agentUpgrade{ReleaseVersion: "0.1.0", GithubAccelerator: accelSrv.URL})
+		if runtime.GOOS != "linux" {
+			if err != nil {
+				t.Fatalf("expected low-speed direct fallback to accelerator to succeed, got err=%v", err)
+			}
+		} else if err != nil && !strings.Contains(err.Error(), "self-check failed for "+rtAsset) {
+			t.Fatalf("unexpected upgrade error on linux: %v", err)
+		}
+		if ghAgentReqs.Load() != 1 || accelAgentReqs.Load() != 1 {
+			t.Fatalf("expected ghAgent=1 accelAgent=1, got gh=%d accel=%d", ghAgentReqs.Load(), accelAgentReqs.Load())
+		}
+		if ghRtReqs.Load() != 0 || accelRtReqs.Load() != 1 {
+			t.Fatalf("expected subsequent runtime download to stick to accelerator, got ghRt=%d accelRt=%d", ghRtReqs.Load(), accelRtReqs.Load())
+		}
+	})
+
+	// Subcase 3: Direct probe is slow -> accelerator chosen, stalls mid-stream -> stall timeout falls back to direct GitHub and skips broken accelerator for runtime.
 	t.Run("AcceleratorStallFallsBackToDirectAndSkipsForRuntime", func(t *testing.T) {
 		tmp := t.TempDir()
 		dest := filepath.Join(tmp, "justforward-agent")
@@ -1074,6 +1263,12 @@ func TestBehavioralAgentUpgradeGithubAcceleratorFallbackAndRetry(t *testing.T) {
 		ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if strings.HasSuffix(r.URL.Path, "/SHA256SUMS") {
 				_, _ = w.Write([]byte(sumsText))
+				return
+			}
+			if r.Header.Get("Range") != "" {
+				time.Sleep(85 * time.Millisecond)
+				w.WriteHeader(http.StatusPartialContent)
+				_, _ = w.Write(agentELF)
 				return
 			}
 			if strings.HasSuffix(r.URL.Path, "/"+rtAsset) {
@@ -1102,7 +1297,7 @@ func TestBehavioralAgentUpgradeGithubAcceleratorFallbackAndRetry(t *testing.T) {
 		defer accelSrv.Close()
 
 		upgradeReleaseRepoURL = ghSrv.URL
-		upgradeBinaryDestPath, upgradeRuntimeDestPath, upgradeRealmDestPath = dest, rtDest, ""
+		upgradeBinaryDestPath, upgradeRuntimeDestPath, upgradeRealmDestPath, upgradeDataplaneDestPath = dest, rtDest, "", ""
 		err := performSelfUpgrade(Config{}, &agentUpgrade{ReleaseVersion: "0.1.0", GithubAccelerator: accelSrv.URL})
 		if runtime.GOOS != "linux" {
 			if err != nil {
@@ -1119,7 +1314,7 @@ func TestBehavioralAgentUpgradeGithubAcceleratorFallbackAndRetry(t *testing.T) {
 		}
 	})
 
-	// Subcase 4: Tampered/HTML accelerator binary fails SHA-256 verification and falls back to direct GitHub.
+	// Subcase 4: Direct probe is slow -> tampered/HTML accelerator binary fails SHA-256 verification and falls back to direct GitHub.
 	t.Run("AcceleratorBadMirrorFallsBackToDirect", func(t *testing.T) {
 		tmp := t.TempDir()
 		dest := filepath.Join(tmp, "justforward-agent")
@@ -1134,6 +1329,12 @@ func TestBehavioralAgentUpgradeGithubAcceleratorFallbackAndRetry(t *testing.T) {
 				_, _ = w.Write([]byte(sumsText))
 				return
 			}
+			if r.Header.Get("Range") != "" {
+				time.Sleep(85 * time.Millisecond)
+				w.WriteHeader(http.StatusPartialContent)
+				_, _ = w.Write(elfBin)
+				return
+			}
 			ghBinReqs.Add(1)
 			_, _ = w.Write(elfBin)
 		}))
@@ -1146,7 +1347,7 @@ func TestBehavioralAgentUpgradeGithubAcceleratorFallbackAndRetry(t *testing.T) {
 		defer accelSrv.Close()
 
 		upgradeReleaseRepoURL = ghSrv.URL
-		upgradeBinaryDestPath, upgradeRuntimeDestPath, upgradeRealmDestPath = dest, "", ""
+		upgradeBinaryDestPath, upgradeRuntimeDestPath, upgradeRealmDestPath, upgradeDataplaneDestPath = dest, "", "", ""
 		if err := performSelfUpgrade(Config{}, &agentUpgrade{ReleaseVersion: "0.1.0", GithubAccelerator: accelSrv.URL}); err != nil {
 			t.Fatalf("expected direct fallback after bad mirror to succeed, got err=%v", err)
 		}
@@ -1227,6 +1428,25 @@ func TestBehavioralAgentUpgradeGithubAcceleratorFallbackAndRetry(t *testing.T) {
 		}
 		if atomic.LoadInt32(&upgradeStarted) != 0 {
 			t.Fatal("expected self-upgrade lock to be released after failure")
+		}
+	})
+
+	// Subcase 7: isProcessTerminatedBySIGTERM detects SIGTERM exits (systemd self-restart race) without matching other failures.
+	t.Run("IsProcessTerminatedBySIGTERM", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("unix signal semantics")
+		}
+		if isProcessTerminatedBySIGTERM(nil) || isProcessTerminatedBySIGTERM(context.DeadlineExceeded) {
+			t.Fatal("non-signal error must not match SIGTERM")
+		}
+		if err := exec.Command("sh", "-c", "exit 1").Run(); isProcessTerminatedBySIGTERM(err) {
+			t.Fatalf("exit status 1 must not match SIGTERM: %v", err)
+		}
+		if err := exec.Command("sh", "-c", "kill -TERM $$").Run(); !isProcessTerminatedBySIGTERM(err) {
+			t.Fatalf("expected SIGTERM child exit to match isProcessTerminatedBySIGTERM, got err=%v", err)
+		}
+		if err := exec.Command("sh", "-c", "kill -KILL $$").Run(); isProcessTerminatedBySIGTERM(err) {
+			t.Fatalf("SIGKILL child exit must not match SIGTERM: %v", err)
 		}
 	})
 }
@@ -7428,5 +7648,281 @@ func TestAdversarialWave16MainLifecycleInstanceAndPortForwardHardening(t *testin
 	fp.checkHealth()
 	if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
 		t.Fatalf("expected closed failoverProxy.checkHealth to return immediately, took %v", elapsed)
+	}
+}
+
+func TestSystemdSelfUpgradePrefersInPlaceForegroundReexec(t *testing.T) {
+	prevHandler := upgradeForegroundReexec
+	prevDest := pendingForegroundDestPath
+	prevTriggered := foregroundReexecTriggered
+	prevReclaimRt := pendingForegroundReclaimRuntime
+	prevReclaimRealm := pendingForegroundReclaimRealm
+	defer func() {
+		upgradeForegroundMu.Lock()
+		upgradeForegroundReexec = prevHandler
+		pendingForegroundDestPath = prevDest
+		foregroundReexecTriggered = prevTriggered
+		pendingForegroundReclaimRuntime = prevReclaimRt
+		pendingForegroundReclaimRealm = prevReclaimRealm
+		upgradeForegroundMu.Unlock()
+	}()
+
+	// 1. On systemd, registered foreground re-exec handler runs in-place without calling systemctl.
+	calledPath := ""
+	upgradeForegroundMu.Lock()
+	upgradeForegroundReexec = func(p string) error {
+		calledPath = p
+		return nil
+	}
+	pendingForegroundDestPath = "/usr/local/bin/justforward-agent-upgraded"
+	foregroundReexecTriggered = false
+	pendingForegroundReclaimRuntime = true
+	pendingForegroundReclaimRealm = true
+	upgradeForegroundMu.Unlock()
+
+	if err := restartAgentServiceWith(serviceManagerSystemd, "/nonexistent/systemctl"); err != nil {
+		t.Fatalf("expected systemd self-upgrade to prefer in-place foreground re-exec, got err=%v", err)
+	}
+	if calledPath != "/usr/local/bin/justforward-agent-upgraded" {
+		t.Fatalf("expected foreground re-exec with upgraded binary path, got %q", calledPath)
+	}
+	upgradeForegroundMu.Lock()
+	gotTriggered := foregroundReexecTriggered
+	upgradeForegroundMu.Unlock()
+	if !gotTriggered {
+		t.Fatal("expected foregroundReexecTriggered to be true after in-place systemd self-upgrade")
+	}
+
+	// consumePendingForegroundRuntimeReclaim returns recorded upgrade flags once and clears them.
+	rtFlag, realmFlag := consumePendingForegroundRuntimeReclaim()
+	if !rtFlag || !realmFlag {
+		t.Fatalf("expected pending runtime reclaim flags (true,true), got (%v,%v)", rtFlag, realmFlag)
+	}
+	rtFlag2, realmFlag2 := consumePendingForegroundRuntimeReclaim()
+	if rtFlag2 || realmFlag2 {
+		t.Fatalf("expected cleared runtime reclaim flags (false,false), got (%v,%v)", rtFlag2, realmFlag2)
+	}
+
+	// 2. When no foreground re-exec handler is registered, systemd falls back to `systemctl restart --no-block`.
+	if runtime.GOOS != "windows" {
+		tmpDir := t.TempDir()
+		argsFile := filepath.Join(tmpDir, "args.txt")
+		fakeSystemctl := filepath.Join(tmpDir, "systemctl")
+		script := fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$@\" > %q\nexit 0\n", argsFile)
+		if err := os.WriteFile(fakeSystemctl, []byte(script), 0755); err != nil {
+			t.Fatalf("write fake systemctl: %v", err)
+		}
+		upgradeForegroundMu.Lock()
+		upgradeForegroundReexec = nil
+		foregroundReexecTriggered = false
+		upgradeForegroundMu.Unlock()
+
+		if err := restartAgentServiceWith(serviceManagerSystemd, fakeSystemctl); err != nil {
+			t.Fatalf("expected systemctl fallback to succeed, got %v", err)
+		}
+		rawArgs, err := os.ReadFile(argsFile)
+		if err != nil {
+			t.Fatalf("read fake systemctl args: %v", err)
+		}
+		got := strings.Fields(string(rawArgs))
+		want := []string{"restart", "--no-block", agentServiceName}
+		if !slices.Equal(got, want) {
+			t.Fatalf("unexpected fallback systemctl args: got %v want %v", got, want)
+		}
+	}
+}
+
+func TestLinkSpeedUploadHalfClosePortReadyAndFirewall(t *testing.T) {
+	// 1. speedMeter starts timing on first received data bytes (no pre-data RTT inflation).
+	staleStart := time.Now().Add(-600 * time.Millisecond)
+	m := &speedMeter{start: staleStart, last: staleStart, direction: "upload"}
+	m.add(64 * 1024)
+	res0 := m.result()
+	if !m.started {
+		t.Fatal("expected speedMeter.started to become true after first data bytes")
+	}
+	if res0.DurationMs >= 300 {
+		t.Fatalf("expected pre-first-byte RTT dead time excluded from DurationMs, got %dms", res0.DurationMs)
+	}
+
+	// 2. waitLinkSpeedPortReady waits for actual listen socket and fails fast on early exit.
+	probeLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("allocate probe tcp port: %v", err)
+	}
+	probePort := probeLn.Addr().(*net.TCPAddr).Port
+	_ = probeLn.Close()
+
+	lateDone := make(chan error, 1)
+	var lateLn net.Listener
+	lateReady := make(chan struct{})
+	go func() {
+		defer close(lateReady)
+		time.Sleep(80 * time.Millisecond)
+		if l, lerr := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", probePort)); lerr == nil {
+			lateLn = l
+		}
+	}()
+	startWait := time.Now()
+	if err := waitLinkSpeedPortReady(context.Background(), probePort, "127.0.0.1", "tcp", lateDone, nil, 3*time.Second); err != nil {
+		t.Fatalf("waitLinkSpeedPortReady failed: %v", err)
+	}
+	<-lateReady
+	if lateLn != nil {
+		_ = lateLn.Close()
+	}
+	if elapsed := time.Since(startWait); elapsed > 2*time.Second {
+		t.Fatalf("waitLinkSpeedPortReady took too long: %v", elapsed)
+	}
+
+	earlyDone := make(chan error, 1)
+	earlyDone <- errors.New("exit status 2")
+	earlyStart := time.Now()
+	if err := waitLinkSpeedPortReady(context.Background(), probePort, "127.0.0.1", "tcp", earlyDone, &cappedOutputBuf{text: "bind failed"}, 3*time.Second); err == nil || !strings.Contains(err.Error(), "bind failed") {
+		t.Fatalf("expected immediate exit error from waitLinkSpeedPortReady, got %v", err)
+	}
+	if elapsed := time.Since(earlyStart); elapsed > 500*time.Millisecond {
+		t.Fatalf("waitLinkSpeedPortReady did not fail fast on process exit: %v", elapsed)
+	}
+
+	// 3. End-to-end TCP upload & download through `proxy` -> `receiver` (verifies symmetric half-close & Result JSON).
+	allocFreeTCP := func() int {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("alloc free tcp port: %v", err)
+		}
+		p := l.Addr().(*net.TCPAddr).Port
+		_ = l.Close()
+		return p
+	}
+	recvPort := allocFreeTCP()
+	proxyPort := allocFreeTCP()
+	token := strings.Repeat("ab", 32)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	sess := &linkSpeedSession{ctx: ctx, cancel: cancel}
+	defer sess.close()
+	tcpTask := linkSpeedTask{
+		Token:    token,
+		Protocol: "tcp",
+		Duration: 1,
+		RateMbps: 20,
+		Target:   fmt.Sprintf("127.0.0.1:%d", proxyPort),
+	}
+	if err := prepareLinkSpeedComponent(sess, tcpTask, linkSpeedComponent{Kind: "receiver", Port: recvPort, ListenHost: "127.0.0.1"}); err != nil {
+		t.Fatalf("prepare tcp receiver: %v", err)
+	}
+	if err := prepareLinkSpeedComponent(sess, tcpTask, linkSpeedComponent{Kind: "proxy", Port: proxyPort, ListenHost: "127.0.0.1", Target: fmt.Sprintf("127.0.0.1:%d", recvPort)}); err != nil {
+		t.Fatalf("prepare tcp proxy: %v", err)
+	}
+	var upSamples, downSamples atomic.Int32
+	upRes, err := runSpeedTCP(ctx, tcpTask, "upload", func(s speedSample) {
+		if s.Direction == "upload" {
+			upSamples.Add(1)
+		}
+	})
+	if err != nil {
+		t.Fatalf("TCP upload through proxy failed: %v", err)
+	}
+	if upRes.Bytes == 0 || upRes.DurationMs <= 0 || upRes.Mbps <= 0 {
+		t.Fatalf("unexpected TCP upload result: %+v", upRes)
+	}
+	if upSamples.Load() == 0 {
+		t.Fatal("expected at least one live upload sample from receiver")
+	}
+	downRes, err := runSpeedTCP(ctx, tcpTask, "download", func(s speedSample) {
+		if s.Direction == "download" {
+			downSamples.Add(1)
+		}
+	})
+	if err != nil {
+		t.Fatalf("TCP download through proxy failed: %v", err)
+	}
+	if downRes.Bytes == 0 || downRes.DurationMs <= 0 || downRes.Mbps <= 0 {
+		t.Fatalf("unexpected TCP download result: %+v", downRes)
+	}
+
+	// 4. End-to-end UDP upload through `startSpeedUDPProxy` -> `startSpeedUDPReceiver`.
+	allocFreeUDP := func() int {
+		pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("alloc free udp port: %v", err)
+		}
+		p := pc.LocalAddr().(*net.UDPAddr).Port
+		_ = pc.Close()
+		return p
+	}
+	udpRecvPort := allocFreeUDP()
+	udpProxyPort := allocFreeUDP()
+	udpCtx, udpCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer udpCancel()
+	udpSess := &linkSpeedSession{ctx: udpCtx, cancel: udpCancel}
+	defer udpSess.close()
+	udpTask := linkSpeedTask{
+		Token:    token,
+		Protocol: "udp",
+		Duration: 1,
+		RateMbps: 5,
+		Target:   fmt.Sprintf("127.0.0.1:%d", udpProxyPort),
+	}
+	if err := prepareLinkSpeedComponent(udpSess, udpTask, linkSpeedComponent{Kind: "receiver", Port: udpRecvPort, ListenHost: "127.0.0.1"}); err != nil {
+		t.Fatalf("prepare udp receiver: %v", err)
+	}
+	if err := prepareLinkSpeedComponent(udpSess, udpTask, linkSpeedComponent{Kind: "proxy", Port: udpProxyPort, ListenHost: "127.0.0.1", Target: fmt.Sprintf("127.0.0.1:%d", udpRecvPort)}); err != nil {
+		t.Fatalf("prepare udp proxy: %v", err)
+	}
+	udpUpRes, err := runSpeedUDP(udpCtx, udpTask, "upload", nil)
+	if err != nil {
+		t.Fatalf("UDP upload through proxy failed: %v", err)
+	}
+	if udpUpRes.Bytes == 0 || udpUpRes.Packets == 0 || udpUpRes.DurationMs <= 0 {
+		t.Fatalf("unexpected UDP upload result: %+v", udpUpRes)
+	}
+
+	// 5. Temporary public LinkSpeed ports are tracked for host firewall reconciliation and cleared on close.
+	fwSpecs := linkSpeedComponentFirewallSpecs("udp", []linkSpeedComponent{
+		{Kind: "gost", Port: 41201, ListenHost: "", Config: json.RawMessage(`{"services":[{"listener":{"type":"mtls"}}]}`)},
+		{Kind: "gost", Port: 41202, ListenHost: "", Config: json.RawMessage(`{"services":[{"listener":{"type":"udp"}}]}`)},
+		{Kind: "receiver", Port: 41203, ListenHost: "127.0.0.1"},
+		{Kind: "proxy", Port: 41204, ListenHost: ""},
+	})
+	wantFW := []hostFirewallPortSpec{
+		{Proto: "tcp", Port: 41201},
+		{Proto: "udp", Port: 41202},
+		{Proto: "udp", Port: 41204},
+	}
+	if !slices.Equal(fwSpecs, wantFW) {
+		t.Fatalf("unexpected linkSpeedComponentFirewallSpecs: got %+v want %+v", fwSpecs, wantFW)
+	}
+	fwCtx, fwCancel := context.WithCancel(context.Background())
+	fwSess := &linkSpeedSession{ctx: fwCtx, cancel: fwCancel, fwPorts: fwSpecs}
+	jobKey := "test-linkspeed-fw-job"
+	linkSpeedSessionsMu.Lock()
+	prevClosed := linkSpeedClosed
+	linkSpeedClosed = false
+	linkSpeedSessions[jobKey] = fwSess
+	linkSpeedSessionsMu.Unlock()
+	defer func() {
+		linkSpeedSessionsMu.Lock()
+		delete(linkSpeedSessions, jobKey)
+		linkSpeedClosed = prevClosed
+		linkSpeedSessionsMu.Unlock()
+		fwSess.close()
+	}()
+	portsBefore, _ := collectManagedHostFirewallPorts()
+	for _, want := range wantFW {
+		if !slices.Contains(portsBefore, want) {
+			t.Fatalf("expected active LinkSpeed firewall port %+v in %+v", want, portsBefore)
+		}
+	}
+	if slices.Contains(portsBefore, hostFirewallPortSpec{Proto: "udp", Port: 41203}) {
+		t.Fatalf("loopback LinkSpeed port 41203 must not be added to host firewall: %+v", portsBefore)
+	}
+	fwSess.close()
+	portsAfter, _ := collectManagedHostFirewallPorts()
+	for _, want := range wantFW {
+		if slices.Contains(portsAfter, want) {
+			t.Fatalf("closed LinkSpeed firewall port %+v should be removed from %+v", want, portsAfter)
+		}
 	}
 }

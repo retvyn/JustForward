@@ -308,9 +308,15 @@ func executeSystemdManagedServiceBatch(reqs []managedServiceStartRequest) []bool
 		when(!(it.canSkip && active[it.unit]) && (!it.changed || reloadOK), func() { restart, units = append(restart, it), append(units, it.unit) })
 	}
 	if len(units) > 0 {
+		enableUnits := func(targets ...string) bool {
+			if run(append([]string{"enable", "--no-reload"}, targets...)...) {
+				return true
+			}
+			return run(append([]string{"enable"}, targets...)...)
+		}
 		_ = run(append([]string{"reset-failed"}, units...)...)
-		bOK := run(append([]string{"enable"}, units...)...) && run(append([]string{"restart"}, units...)...)
-		each(restart, func(it *item) { set(it.ids, bOK || (run("enable", it.unit) && run("restart", it.unit))) })
+		bOK := enableUnits(units...) && run(append([]string{"restart"}, units...)...)
+		each(restart, func(it *item) { set(it.ids, bOK || (enableUnits(it.unit) && run("restart", it.unit))) })
 	}
 	return results
 }

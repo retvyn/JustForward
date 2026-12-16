@@ -2,8 +2,10 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"maps"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"regexp"
@@ -244,11 +246,22 @@ func isOSPIDAlive(pid int) bool {
 	}
 	if raw, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat"); err == nil {
 		return !bytes.Contains(raw, []byte(") Z "))
+	} else if runtime.GOOS == "linux" && errors.Is(err, os.ErrNotExist) {
+		return false
 	}
-	out, err := pick(runtime.GOOS == "windows", func() ([]byte, error) { return nil, os.ErrNotExist }, func() ([]byte, error) {
-		return commandOutputWithTimeout(time.Second, "ps", "-o", "stat=", "-p", strconv.Itoa(pid))
-	})()
-	return err != nil || !strings.HasPrefix(strings.ToUpper(strings.TrimSpace(string(out))), "Z")
+	if runtime.GOOS == "windows" {
+		return true
+	}
+	out, err := commandOutputWithTimeout(time.Second, "ps", "-o", "stat=", "-p", strconv.Itoa(pid))
+	if err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			return false
+		}
+		return true
+	}
+	st := strings.ToUpper(strings.TrimSpace(string(out)))
+	return st != "" && !strings.HasPrefix(st, "Z")
 }
 func terminateOrphanPIDs(pids []int, reason string) int {
 	self, parent, sup := os.Getpid(), os.Getppid(), processSupervisor.activePIDs()

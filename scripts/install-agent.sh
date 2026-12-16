@@ -22,7 +22,7 @@ RELEASE_VERSION="${JUSTFORWARD_AGENT_RELEASE_VERSION:-}"
 FALLBACK_RELEASE_VERSION="${FALLBACK_RELEASE_VERSION:-}"
 GITHUB_ACCELERATOR_DEFAULT_ENABLED="${GITHUB_ACCELERATOR_DEFAULT_ENABLED:-false}"
 GITHUB_ACCELERATOR_DEFAULT_URL="${GITHUB_ACCELERATOR_DEFAULT_URL:-}"
-RUNTIME_VERSION="${JUSTFORWARD_RUNTIME_VERSION:-3.3.3-justforward.6}"
+RUNTIME_VERSION="${JUSTFORWARD_RUNTIME_VERSION:-3.3.3-justforward.7}"
 REALM_VERSION="${JUSTFORWARD_REALM_VERSION:-2.9.6-justforward.3}"
 # --- END JUSTFORWARD PANEL DEFAULTS ---
 
@@ -38,6 +38,14 @@ JUSTFORWARD_AGENT_PROXY="${JUSTFORWARD_AGENT_PROXY:-}"; JUSTFORWARD_CURL_CONNECT
 JUSTFORWARD_CURL_LOW_SPEED_LIMIT="${JUSTFORWARD_CURL_LOW_SPEED_LIMIT:-1024}"
 JUSTFORWARD_CURL_LOW_SPEED_TIME="${JUSTFORWARD_CURL_LOW_SPEED_TIME:-${JUSTFORWARD_CURL_ASSET_LOW_SPEED_TIME:-20}}"
 JUSTFORWARD_CURL_ASSET_LOW_SPEED_TIME="${JUSTFORWARD_CURL_ASSET_LOW_SPEED_TIME:-$JUSTFORWARD_CURL_LOW_SPEED_TIME}"
+JUSTFORWARD_CURL_DIRECT_META_MAX_TIME="${JUSTFORWARD_CURL_DIRECT_META_MAX_TIME:-5}"
+JUSTFORWARD_DIRECT_PROBE_TIMEOUT="${JUSTFORWARD_DIRECT_PROBE_TIMEOUT:-4}"
+JUSTFORWARD_DIRECT_PROBE_MAX_TIME_MS="${JUSTFORWARD_DIRECT_PROBE_MAX_TIME_MS:-3000}"
+JUSTFORWARD_DIRECT_PROBE_BYTES="${JUSTFORWARD_DIRECT_PROBE_BYTES:-262144}"
+JUSTFORWARD_DIRECT_PROBE_MIN_BPS="${JUSTFORWARD_DIRECT_PROBE_MIN_BPS:-524288}"
+JUSTFORWARD_FALLBACK_LOW_SPEED_LIMIT="${JUSTFORWARD_FALLBACK_LOW_SPEED_LIMIT:-65536}"
+JUSTFORWARD_FALLBACK_LOW_SPEED_TIME="${JUSTFORWARD_FALLBACK_LOW_SPEED_TIME:-10}"
+JUSTFORWARD_FORCE_GITHUB_ACCELERATOR="${JUSTFORWARD_FORCE_GITHUB_ACCELERATOR:-false}"
 
 SERVICE_NAME="${SERVICE_NAME:-justforward-agent}"; GO_AGENT_BIN="${GO_AGENT_BIN:-/usr/local/bin/justforward-agent}"
 RUNTIME_BIN="${RUNTIME_BIN:-/usr/local/bin/justforward-runtime}"; DATAPLANE_BIN="${DATAPLANE_BIN:-/usr/local/bin/justforward-dataplane}"
@@ -61,7 +69,7 @@ INSTALLER_LOCK_DIR="${JUSTFORWARD_INSTALLER_LOCK_DIR:-}"; INSTALLER_LOCK_HELD="f
 INITIAL_ARGC="$#"; TTY_IN="${JUSTFORWARD_TTY_IN:-/dev/tty}"; TTY_OUT="${JUSTFORWARD_TTY_OUT:-/dev/tty}"
 TTY_FDS_OPEN="false"; MENU_EOF="false"; ACTION=""; TOOL_TARGET=""
 PANEL_URL_EXPLICIT="${PANEL_URL_ENV_EXPLICIT:-false}"; TOKEN_EXPLICIT="false"
-PROXY_EXPLICIT="${PROXY_ENV_EXPLICIT:-false}"; NO_SERVICE="false"; SHA256_CACHE_DIR=""
+PROXY_EXPLICIT="${PROXY_ENV_EXPLICIT:-false}"; NO_SERVICE="false"; SHA256_CACHE_DIR=""; GITHUB_DIRECT_PREFERENCE=""
 
 cleanup_tmp() {
   [ -n "${SHA256_CACHE_DIR:-}" ] && rm -rf "$SHA256_CACHE_DIR" 2>/dev/null || true
@@ -130,30 +138,39 @@ run_wget() {
 }
 
 http_get_stdout() {
-  _hgs_url="$1"; _hgs_accept="${2:-}"; _hgs_max="${JUSTFORWARD_CURL_META_MAX_TIME:-20}"
+  _hgs_url="$1"; _hgs_accept="${2:-}"; _hgs_max="${3:-${JUSTFORWARD_CURL_META_MAX_TIME:-20}}"
+  _hgs_ct="$JUSTFORWARD_CURL_CONNECT_TIMEOUT"
+  case "$_hgs_max" in ''|*[!0-9]*) _hgs_max=20 ;; esac
+  case "$_hgs_ct" in ''|*[!0-9]*) _hgs_ct=15 ;; esac
+  [ "$_hgs_ct" -gt "$_hgs_max" ] && _hgs_ct="$_hgs_max"
   if command -v curl >/dev/null 2>&1; then
-    if [ -n "$_hgs_accept" ]; then curl -fsSL --retry 2 --connect-timeout "$JUSTFORWARD_CURL_CONNECT_TIMEOUT" --max-time "$_hgs_max" -H "Accept: $_hgs_accept" "$_hgs_url" 2>/dev/null
-    else curl -fsSL --retry 2 --connect-timeout "$JUSTFORWARD_CURL_CONNECT_TIMEOUT" --max-time "$_hgs_max" "$_hgs_url" 2>/dev/null; fi
+    _hgs_retry=2; [ "$_hgs_max" -le 6 ] && _hgs_retry=0
+    if [ -n "$_hgs_accept" ]; then curl -fsSL --retry "$_hgs_retry" --connect-timeout "$_hgs_ct" --max-time "$_hgs_max" -H "Accept: $_hgs_accept" "$_hgs_url" 2>/dev/null
+    else curl -fsSL --retry "$_hgs_retry" --connect-timeout "$_hgs_ct" --max-time "$_hgs_max" "$_hgs_url" 2>/dev/null; fi
     return $?
   fi
   if command -v wget >/dev/null 2>&1; then
-    if [ -n "$_hgs_accept" ]; then run_wget -q -T "$JUSTFORWARD_CURL_CONNECT_TIMEOUT" --header="Accept: $_hgs_accept" -O - "$_hgs_url" 2>/dev/null || run_wget -q -T "$JUSTFORWARD_CURL_CONNECT_TIMEOUT" -O - "$_hgs_url" 2>/dev/null
-    else run_wget -q -T "$JUSTFORWARD_CURL_CONNECT_TIMEOUT" -O - "$_hgs_url" 2>/dev/null; fi
+    if [ -n "$_hgs_accept" ]; then run_wget -q -T "$_hgs_ct" --header="Accept: $_hgs_accept" -O - "$_hgs_url" 2>/dev/null || run_wget -q -T "$_hgs_ct" -O - "$_hgs_url" 2>/dev/null
+    else run_wget -q -T "$_hgs_ct" -O - "$_hgs_url" 2>/dev/null; fi
     return $?
   fi
   return 1
 }
 
 http_get_effective_url() {
-  _hge_url="$1"; _hge_max="${JUSTFORWARD_CURL_META_MAX_TIME:-20}"
+  _hge_url="$1"; _hge_max="${2:-${JUSTFORWARD_CURL_META_MAX_TIME:-20}}"
+  _hge_ct="$JUSTFORWARD_CURL_CONNECT_TIMEOUT"
+  case "$_hge_max" in ''|*[!0-9]*) _hge_max=20 ;; esac
+  case "$_hge_ct" in ''|*[!0-9]*) _hge_ct=15 ;; esac
+  [ "$_hge_ct" -gt "$_hge_max" ] && _hge_ct="$_hge_max"
   if command -v curl >/dev/null 2>&1; then
-    curl -fsSLI --connect-timeout "$JUSTFORWARD_CURL_CONNECT_TIMEOUT" --max-time "$_hge_max" -o /dev/null -w '%{url_effective}' "$_hge_url" 2>/dev/null || true
+    curl -fsSLI --connect-timeout "$_hge_ct" --max-time "$_hge_max" -o /dev/null -w '%{url_effective}' "$_hge_url" 2>/dev/null || true
     return 0
   fi
   if command -v wget >/dev/null 2>&1; then
     _hge_headers=""
-    if ! _hge_headers="$(run_wget -S --spider -T "$JUSTFORWARD_CURL_CONNECT_TIMEOUT" "$_hge_url" 2>&1)"; then
-      case "$_hge_headers" in *[Ll]ocation:*) ;; *) _hge_headers="$(run_wget -q -S -T "$JUSTFORWARD_CURL_CONNECT_TIMEOUT" -O /dev/null "$_hge_url" 2>&1 || true)" ;; esac
+    if ! _hge_headers="$(run_wget -S --spider -T "$_hge_ct" "$_hge_url" 2>&1)"; then
+      case "$_hge_headers" in *[Ll]ocation:*) ;; *) _hge_headers="$(run_wget -q -S -T "$_hge_ct" -O /dev/null "$_hge_url" 2>&1 || true)" ;; esac
     fi
     printf '%s\n' "$_hge_headers" | sed -nE 's/^[[:space:]]*[Ll]ocation:[[:space:]]*([^[:space:]]+).*/\1/p' | tail -n 1 || true
     return 0
@@ -163,13 +180,26 @@ http_get_effective_url() {
 
 http_download_file() {
   _hdf_url="$1"; _hdf_dest="$2"
+  _hdf_speed_limit="${3:-$JUSTFORWARD_CURL_LOW_SPEED_LIMIT}"
+  _hdf_speed_time="${4:-$JUSTFORWARD_CURL_LOW_SPEED_TIME}"
+  _hdf_max_time="${5:-}"
+  _hdf_ct="$JUSTFORWARD_CURL_CONNECT_TIMEOUT"
+  case "$_hdf_ct" in ''|*[!0-9]*) _hdf_ct=15 ;; esac
+  if [ -n "$_hdf_max_time" ]; then
+    case "$_hdf_max_time" in ''|*[!0-9]*) _hdf_max_time="" ;; esac
+    if [ -n "$_hdf_max_time" ] && [ "$_hdf_ct" -gt "$_hdf_max_time" ]; then _hdf_ct="$_hdf_max_time"; fi
+  fi
   if command -v curl >/dev/null 2>&1; then
-    curl -fsSL --connect-timeout "$JUSTFORWARD_CURL_CONNECT_TIMEOUT" --speed-limit "$JUSTFORWARD_CURL_LOW_SPEED_LIMIT" --speed-time "$JUSTFORWARD_CURL_LOW_SPEED_TIME" "$_hdf_url" -o "$_hdf_dest" 2>/dev/null
+    if [ -n "$_hdf_max_time" ]; then
+      curl -fsSL --connect-timeout "$_hdf_ct" --max-time "$_hdf_max_time" --speed-limit "$_hdf_speed_limit" --speed-time "$_hdf_speed_time" "$_hdf_url" -o "$_hdf_dest" 2>/dev/null
+    else
+      curl -fsSL --connect-timeout "$_hdf_ct" --speed-limit "$_hdf_speed_limit" --speed-time "$_hdf_speed_time" "$_hdf_url" -o "$_hdf_dest" 2>/dev/null
+    fi
     return $?
   fi
   if command -v wget >/dev/null 2>&1; then
     case "${JUSTFORWARD_AGENT_PROXY:-}" in socks*) echo "[警告] wget 不支持 SOCKS 代理，正在尝试直连或请先安装 curl" >&2 ;; esac
-    run_wget -q -T "$JUSTFORWARD_CURL_CONNECT_TIMEOUT" -O "$_hdf_dest" "$_hdf_url" 2>/dev/null
+    run_wget -q -T "$_hdf_ct" -O "$_hdf_dest" "$_hdf_url" 2>/dev/null
     return $?
   fi
   return 1
@@ -217,20 +247,21 @@ extract_release_tags_from_json() {
 }
 
 release_tag_from_api_url() {
-  http_get_stdout "$1" "application/vnd.github+json" | extract_release_tags_from_json | while IFS= read -r _rtfa_cand; do
+  http_get_stdout "$1" "application/vnd.github+json" "${2:-}" | extract_release_tags_from_json | while IFS= read -r _rtfa_cand; do
     if is_valid_release_version "$_rtfa_cand"; then printf '%s' "${_rtfa_cand#[vV]}"; break; fi
   done || true
 }
 
 release_tag_from_redirect_url() {
-  _rtfr_eff="$(http_get_effective_url "$1" || true)"
+  _rtfr_max="${2:-}"
+  _rtfr_eff="$(http_get_effective_url "$1" "$_rtfr_max" || true)"
   case "$_rtfr_eff" in
     */releases/tag/*)
       _rtfr_tag="$(printf '%s' "${_rtfr_eff##*/releases/tag/}" | sed -E 's/[?#\/].*$//')"
       if is_valid_release_version "$_rtfr_tag"; then printf '%s' "${_rtfr_tag#[vV]}"; return 0; fi ;;
   esac
   # Fallback for proxy mirrors that reject HEAD or follow 302 redirects server-side without exposing /releases/tag/ in url_effective.
-  _rtfr_html="$(http_get_stdout "$1" "text/html,application/xhtml+xml" || true)"
+  _rtfr_html="$(http_get_stdout "$1" "text/html,application/xhtml+xml" "$_rtfr_max" || true)"
   if [ -n "$_rtfr_html" ]; then
     _rtfr_tag="$(printf '%s\n' "$_rtfr_html" | sed -nE 's/.*\/releases\/tag\/(v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?).*/\1/p' | head -n 1 || true)"
     if is_valid_release_version "$_rtfr_tag"; then printf '%s' "${_rtfr_tag#[vV]}"; return 0; fi
@@ -242,9 +273,18 @@ resolve_latest_release_version() {
   _rlrv_slug="$(github_repo_slug)"; _rlrv_repo="$(trim_trailing_slashes "$GITHUB_REPO")"
   _rlrv_api="${JUSTFORWARD_GITHUB_API_URL:-https://api.github.com/repos/${_rlrv_slug}/releases/latest}"
   _rlrv_latest="${JUSTFORWARD_GITHUB_LATEST_URL:-${_rlrv_repo}/releases/latest}"
-  _rlrv_warned="false"; _rlrv_tag=""
+  _rlrv_warned="false"; _rlrv_tag=""; _rlrv_direct_max="${JUSTFORWARD_CURL_DIRECT_META_MAX_TIME:-5}"
+  _rlrv_prefer_accel="false"
+  if is_enabled_value "${JUSTFORWARD_FORCE_GITHUB_ACCELERATOR:-false}" || [ "${GITHUB_DIRECT_PREFERENCE:-}" = "accel" ]; then
+    _rlrv_prefer_accel="true"
+  fi
   if [ -z "${JUSTFORWARD_GITHUB_API_URL:-}" ] || [ -n "${JUSTFORWARD_GITHUB_LATEST_URL:-}" ]; then
     _rlrv_accel_latest="$(github_url "$_rlrv_latest")"
+    if [ "$_rlrv_accel_latest" != "$_rlrv_latest" ] && [ "$_rlrv_prefer_accel" != "true" ]; then
+      _rlrv_tag="$(release_tag_from_redirect_url "$_rlrv_latest" "$_rlrv_direct_max")"
+      if is_valid_release_version "$_rlrv_tag"; then printf '%s' "${_rlrv_tag#[vV]}"; return 0; fi
+      _rlrv_prefer_accel="true"
+    fi
     if [ "$_rlrv_accel_latest" != "$_rlrv_latest" ]; then
       _rlrv_tag="$(release_tag_from_redirect_url "$_rlrv_accel_latest")"
       if is_valid_release_version "$_rlrv_tag"; then printf '%s' "${_rlrv_tag#[vV]}"; return 0; fi
@@ -255,6 +295,11 @@ resolve_latest_release_version() {
     if is_valid_release_version "$_rlrv_tag"; then printf '%s' "${_rlrv_tag#[vV]}"; return 0; fi
   fi
   _rlrv_accel_api="$(github_url "$_rlrv_api")"
+  if [ "$_rlrv_accel_api" != "$_rlrv_api" ] && [ "$_rlrv_prefer_accel" != "true" ]; then
+    _rlrv_tag="$(release_tag_from_api_url "$_rlrv_api" "$_rlrv_direct_max")"
+    if is_valid_release_version "$_rlrv_tag"; then printf '%s' "${_rlrv_tag#[vV]}"; return 0; fi
+    _rlrv_prefer_accel="true"
+  fi
   if [ "$_rlrv_accel_api" != "$_rlrv_api" ]; then
     _rlrv_tag="$(release_tag_from_api_url "$_rlrv_accel_api")"
     if is_valid_release_version "$_rlrv_tag"; then printf '%s' "${_rlrv_tag#[vV]}"; return 0; fi
@@ -272,6 +317,10 @@ resolve_latest_release_version() {
   esac
   if [ -n "$_rlrv_releases" ]; then
     _rlrv_accel_releases="$(github_url "$_rlrv_releases")"
+    if [ "$_rlrv_accel_releases" != "$_rlrv_releases" ] && [ "$_rlrv_prefer_accel" != "true" ]; then
+      _rlrv_tag="$(release_tag_from_api_url "$_rlrv_releases" "$_rlrv_direct_max")"
+      if is_valid_release_version "$_rlrv_tag"; then printf '%s' "${_rlrv_tag#[vV]}"; return 0; fi
+    fi
     if [ "$_rlrv_accel_releases" != "$_rlrv_releases" ]; then
       _rlrv_tag="$(release_tag_from_api_url "$_rlrv_accel_releases")"
       if is_valid_release_version "$_rlrv_tag"; then printf '%s' "${_rlrv_tag#[vV]}"; return 0; fi
@@ -487,7 +536,7 @@ show_help() {
   --panel URL               面板地址（同机多面板按规范化地址自动隔离实例）
   --token TOKEN             节点 Agent Token
   --version VERSION         指定 Release 版本（默认自动解析最新 GitHub Release）
-  --github-accelerator URL  GitHub 下载加速地址（下载失败时自动回退直连 GitHub）
+  --github-accelerator URL  GitHub 下载加速地址（直连正常且较快时优先直连，否则走加速并双向回退）
   --no-github-accelerator   禁用 GitHub 加速地址，强制直连 GitHub
   --proxy URL / --no-proxy  配置代理或强制直连（升级默认保留现有 proxyUrl）
   --no-service              仅写入配置并注册，不创建或启动系统服务
@@ -603,13 +652,24 @@ fetch_expected_sha256() {
   _fes_direct_single="$(release_asset_url "$_fes_tag" "${_fes_asset}.sha256")"
   _fes_accel_single="$(github_url "$_fes_direct_single")"
   _fes_modes="direct"
-  [ "$_fes_accel_sums" != "$_fes_direct_sums" ] && _fes_modes="accel direct"
+  if [ "$_fes_accel_sums" != "$_fes_direct_sums" ]; then
+    if is_enabled_value "${JUSTFORWARD_FORCE_GITHUB_ACCELERATOR:-false}" || [ "${GITHUB_DIRECT_PREFERENCE:-}" = "accel" ]; then
+      _fes_modes="accel direct"
+    else
+      _fes_modes="direct accel"
+    fi
+  fi
+  _fes_direct_max="${JUSTFORWARD_CURL_DIRECT_META_MAX_TIME:-5}"
   for _fes_mode in $_fes_modes; do
     _fes_sums_file="$SHA256_CACHE_DIR/SHA256SUMS-${_fes_mode}-${_fes_safe_tag}"
-    _fes_sums_url="$_fes_direct_sums"; _fes_single_url="$_fes_direct_single"
-    [ "$_fes_mode" = "accel" ] && { _fes_sums_url="$_fes_accel_sums"; _fes_single_url="$_fes_accel_single"; }
+    _fes_sums_url="$_fes_direct_sums"; _fes_single_url="$_fes_direct_single"; _fes_req_max=""
+    if [ "$_fes_mode" = "accel" ]; then
+      _fes_sums_url="$_fes_accel_sums"; _fes_single_url="$_fes_accel_single"
+    elif [ "$_fes_accel_sums" != "$_fes_direct_sums" ] && [ "$_fes_modes" = "direct accel" ]; then
+      _fes_req_max="$_fes_direct_max"
+    fi
     if [ ! -s "$_fes_sums_file" ]; then
-      http_download_file "$_fes_sums_url" "$_fes_sums_file" && [ -s "$_fes_sums_file" ] || rm -f "$_fes_sums_file"
+      http_download_file "$_fes_sums_url" "$_fes_sums_file" "$JUSTFORWARD_CURL_LOW_SPEED_LIMIT" "$JUSTFORWARD_CURL_LOW_SPEED_TIME" "$_fes_req_max" && [ -s "$_fes_sums_file" ] || rm -f "$_fes_sums_file"
     fi
     if [ -s "$_fes_sums_file" ]; then
       _fes_expected="$(parse_sha256sums_file "$_fes_sums_file" "$_fes_asset")" || {
@@ -618,9 +678,15 @@ fetch_expected_sha256() {
       }
       if is_valid_sha256_hex "$_fes_expected"; then printf '%s' "$_fes_expected"; [ "$_fes_own_cache" = "true" ] && rm -rf "$SHA256_CACHE_DIR" 2>/dev/null || true; return 0; fi
     fi
-    _fes_expected="$(http_get_stdout "$_fes_single_url" | tr -d '\r' | awk '{print tolower($1); exit}' || true)"
+    _fes_expected="$(http_get_stdout "$_fes_single_url" "" "$_fes_req_max" | tr -d '\r' | awk '{print tolower($1); exit}' || true)"
     if is_valid_sha256_hex "$_fes_expected"; then printf '%s' "$_fes_expected"; [ "$_fes_own_cache" = "true" ] && rm -rf "$SHA256_CACHE_DIR" 2>/dev/null || true; return 0; fi
-    [ "$_fes_mode" = "accel" ] && echo "[警告] GitHub 加速通道获取 ${_fes_tag}/${_fes_asset} 校验值失败，回退到直连 GitHub" >&2
+    if [ "$_fes_accel_sums" != "$_fes_direct_sums" ]; then
+      if [ "$_fes_mode" = "accel" ] && [ "$_fes_modes" = "accel direct" ]; then
+        echo "[警告] GitHub 加速通道获取 ${_fes_tag}/${_fes_asset} 校验值失败，回退到直连 GitHub" >&2
+      elif [ "$_fes_mode" = "direct" ] && [ "$_fes_modes" = "direct accel" ]; then
+        echo "[警告] 直连 GitHub 获取 ${_fes_tag}/${_fes_asset} 校验值失败，回退到 GitHub 加速通道" >&2
+      fi
+    fi
   done
   [ "$_fes_own_cache" = "true" ] && rm -rf "$SHA256_CACHE_DIR" 2>/dev/null || true
   return 1
@@ -634,12 +700,87 @@ restore_selinux_context() {
   fi
 }
 
+probe_direct_github_asset_fast() {
+  _pdg_url="$1"
+  [ -n "${GITHUB_DIRECT_PREFERENCE:-}" ] && return 0
+  if is_enabled_value "${JUSTFORWARD_FORCE_GITHUB_ACCELERATOR:-false}"; then
+    GITHUB_DIRECT_PREFERENCE="accel"
+    return 0
+  fi
+  if ! command -v curl >/dev/null 2>&1; then
+    GITHUB_DIRECT_PREFERENCE="accel"
+    return 0
+  fi
+  _pdg_bytes="${JUSTFORWARD_DIRECT_PROBE_BYTES:-262144}"
+  _pdg_timeout="${JUSTFORWARD_DIRECT_PROBE_TIMEOUT:-4}"
+  _pdg_max_ms="${JUSTFORWARD_DIRECT_PROBE_MAX_TIME_MS:-3000}"
+  _pdg_min_bps="${JUSTFORWARD_DIRECT_PROBE_MIN_BPS:-524288}"
+  case "$_pdg_bytes" in ''|*[!0-9]*) _pdg_bytes=262144 ;; esac
+  [ "$_pdg_bytes" -ge 4 ] || _pdg_bytes=262144
+  case "$_pdg_timeout" in ''|*[!0-9]*) _pdg_timeout=4 ;; esac
+  [ "$_pdg_timeout" -ge 1 ] || _pdg_timeout=4
+  _pdg_end=$((_pdg_bytes - 1))
+  _pdg_ct="$JUSTFORWARD_CURL_CONNECT_TIMEOUT"
+  case "$_pdg_ct" in ''|*[!0-9]*) _pdg_ct=15 ;; esac
+  [ "$_pdg_ct" -gt "$_pdg_timeout" ] && _pdg_ct="$_pdg_timeout"
+  _pdg_tmp="$(mktemp /tmp/justforward-probe.XXXXXX 2>/dev/null || mktemp)" || { GITHUB_DIRECT_PREFERENCE="accel"; return 0; }
+  _pdg_meta="$(LC_ALL=C curl -fsSL --connect-timeout "$_pdg_ct" --max-time "$_pdg_timeout" -r "0-${_pdg_end}" -o "$_pdg_tmp" -w '%{http_code} %{size_download} %{time_total} %{time_starttransfer} %{content_type}' "$_pdg_url" 2>/dev/null || true)"
+  _pdg_code=""; _pdg_size="0"; _pdg_total="0"; _pdg_start="0"; _pdg_ctype=""
+  if [ -n "$_pdg_meta" ]; then
+    set -- $_pdg_meta
+    _pdg_code="${1:-}"; _pdg_size="${2:-0}"; _pdg_total="${3:-0}"; _pdg_start="${4:-0}"; _pdg_ctype="${5:-}"
+  fi
+  _pdg_fast="false"; _pdg_reason="probe failed"
+  if [ "$_pdg_code" = "200" ] || [ "$_pdg_code" = "206" ]; then
+    case "$(printf '%s' "$_pdg_ctype" | tr '[:upper:]' '[:lower:]')" in
+      text/html*) _pdg_reason="unexpected text/html" ;;
+      *)
+        _pdg_magic=""
+        if command -v hexdump >/dev/null 2>&1 || command -v od >/dev/null 2>&1; then
+          _pdg_magic="$(read_elf_hex_bytes "$_pdg_tmp" 0 4)"
+        fi
+        if [ -n "$_pdg_magic" ] && [ "$_pdg_magic" != "7f454c46" ]; then
+          _pdg_reason="non-ELF probe payload"
+        else
+          _pdg_eval="$(LC_ALL=C awk -v sz="$_pdg_size" -v tot="$_pdg_total" -v st="$_pdg_start" -v max_ms="$_pdg_max_ms" -v min_bps="$_pdg_min_bps" '
+            BEGIN {
+              s = sz + 0; t = tot + 0; t0 = st + 0;
+              if (s <= 0) { print "slow empty response"; exit 0 }
+              tot_ms = int(t * 1000 + 0.5);
+              if (tot_ms > max_ms + 0) { printf "slow total=%dms > %dms\n", tot_ms, max_ms + 0; exit 0 }
+              bt = t - t0; if (bt < 0) bt = 0;
+              bps = (bt > 0.0005) ? int(s / bt) : (min_bps + 0);
+              if ((s >= 65536 || bt >= 0.05) && bps < min_bps + 0) {
+                printf "slow speed=%dKiB/s < %dKiB/s\n", int(bps / 1024), int((min_bps + 0) / 1024); exit 0
+              }
+              printf "fast %dB %dms %dKiB/s\n", s, tot_ms, int(bps / 1024)
+            }' 2>/dev/null || true)"
+          case "$_pdg_eval" in
+            fast\ *) _pdg_fast="true"; _pdg_reason="${_pdg_eval#fast }" ;;
+            slow\ *) _pdg_reason="${_pdg_eval#slow }" ;;
+          esac
+        fi ;;
+    esac
+  elif [ -n "$_pdg_code" ] && [ "$_pdg_code" != "000" ]; then
+    _pdg_reason="HTTP ${_pdg_code}"
+  fi
+  rm -f "$_pdg_tmp" 2>/dev/null || true
+  if [ "$_pdg_fast" = "true" ]; then
+    GITHUB_DIRECT_PREFERENCE="direct"
+    echo "[信息] 检测到直连 GitHub 畅通且速度较快 (${_pdg_reason})，将优先使用 GitHub 直连下载" >&2
+  else
+    GITHUB_DIRECT_PREFERENCE="accel"
+    echo "[信息] 检测到直连 GitHub 不可达或较慢 (${_pdg_reason})，将优先使用 GitHub 加速通道" >&2
+  fi
+}
+
 download_url_binary() {
   _dub_url="$1"; _dub_dest="$2"; _dub_label="$3"; _dub_expected="$4"
+  _dub_speed_limit="${5:-$JUSTFORWARD_CURL_LOW_SPEED_LIMIT}"; _dub_speed_time="${6:-$JUSTFORWARD_CURL_LOW_SPEED_TIME}"
   mkdir -p "$(dirname "$_dub_dest")"
   _dub_tmp_file="$(mktemp "${_dub_dest}.tmp.XXXXXX")" || return 1
   echo "[信息] 正在下载 ${_dub_label}: ${_dub_url}"
-  _dub_rc=0; http_download_file "$_dub_url" "$_dub_tmp_file" || _dub_rc=$?
+  _dub_rc=0; http_download_file "$_dub_url" "$_dub_tmp_file" "$_dub_speed_limit" "$_dub_speed_time" || _dub_rc=$?
   if [ "$_dub_rc" != "0" ] || [ ! -s "$_dub_tmp_file" ]; then rm -f "$_dub_tmp_file"; echo "[警告] ${_dub_label} 下载失败 (rc=${_dub_rc})" >&2; return 1; fi
   verify_binary_sha256 "$_dub_tmp_file" "$_dub_expected" "$_dub_label" || { rm -f "$_dub_tmp_file"; return 1; }
   elf_binary_healthy "$_dub_tmp_file" || { rm -f "$_dub_tmp_file"; echo "[警告] ${_dub_label} 下载内容不是当前主机可执行的 ELF 二进制" >&2; return 1; }
@@ -662,10 +803,28 @@ download_release_binary() {
     _drb_direct_url="$(release_asset_url "$_drb_tag" "$_drb_asset")"
     _drb_accel_url="$(github_url "$_drb_direct_url")"
     if [ "$_drb_accel_url" != "$_drb_direct_url" ]; then
-      if download_url_binary "$_drb_accel_url" "$_drb_dest" "$_drb_label" "$_drb_expected"; then return 0; fi
-      echo "[警告] GitHub 加速通道下载 ${_drb_label} 失败，回退到直连 GitHub" >&2
+      if [ -z "${GITHUB_DIRECT_PREFERENCE:-}" ]; then
+        _drb_safe_tag="$(printf '%s' "$_drb_tag" | tr -c 'A-Za-z0-9._-' '_')"
+        if [ -n "${SHA256_CACHE_DIR:-}" ] && [ ! -s "$SHA256_CACHE_DIR/SHA256SUMS-direct-${_drb_safe_tag}" ] && [ -s "$SHA256_CACHE_DIR/SHA256SUMS-accel-${_drb_safe_tag}" ]; then
+          GITHUB_DIRECT_PREFERENCE="accel"
+        else
+          probe_direct_github_asset_fast "$_drb_direct_url"
+        fi
+      fi
+      if [ "${GITHUB_DIRECT_PREFERENCE:-}" = "direct" ]; then
+        if download_url_binary "$_drb_direct_url" "$_drb_dest" "$_drb_label" "$_drb_expected" "$JUSTFORWARD_FALLBACK_LOW_SPEED_LIMIT" "$JUSTFORWARD_FALLBACK_LOW_SPEED_TIME"; then return 0; fi
+        echo "[警告] 直连 GitHub 下载 ${_drb_label} 失败或过慢，回退到 GitHub 加速通道" >&2
+        GITHUB_DIRECT_PREFERENCE="accel"
+        if download_url_binary "$_drb_accel_url" "$_drb_dest" "$_drb_label" "$_drb_expected"; then return 0; fi
+      else
+        if download_url_binary "$_drb_accel_url" "$_drb_dest" "$_drb_label" "$_drb_expected" "$JUSTFORWARD_FALLBACK_LOW_SPEED_LIMIT" "$JUSTFORWARD_FALLBACK_LOW_SPEED_TIME"; then return 0; fi
+        echo "[警告] GitHub 加速通道下载 ${_drb_label} 失败或过慢，回退到直连 GitHub" >&2
+        GITHUB_DIRECT_PREFERENCE="direct"
+        if download_url_binary "$_drb_direct_url" "$_drb_dest" "$_drb_label" "$_drb_expected"; then return 0; fi
+      fi
+    else
+      if download_url_binary "$_drb_direct_url" "$_drb_dest" "$_drb_label" "$_drb_expected"; then return 0; fi
     fi
-    if download_url_binary "$_drb_direct_url" "$_drb_dest" "$_drb_label" "$_drb_expected"; then return 0; fi
   done
   return 1
 }
@@ -675,7 +834,7 @@ runtime_self_check() {
   _rsc_out="$("$_rsc_bin" -V 2>&1 || "$_rsc_bin" --version 2>&1 || true)"
   _rsc_help="$("$_rsc_bin" -h 2>&1 || true)"
   printf '%s\n' "$_rsc_help" | grep -qi -- "-l" && printf '%s\n' "$_rsc_help" | grep -qi -- "-f" || return 1
-  printf '%s\n' "$_rsc_out" | grep -Fq "justforward-runtime ${RUNTIME_VERSION:-3.3.3-justforward.6} ("
+  printf '%s\n' "$_rsc_out" | grep -Fq "justforward-runtime ${RUNTIME_VERSION:-3.3.3-justforward.7} ("
 }
 
 realm_self_check() {
@@ -872,11 +1031,12 @@ write_agent_service() {
   case "$_was_mgr" in
     systemd)
       mkdir -p "$_was_systemd"
-      cat > "${_was_systemd}${SERVICE_NAME}.service" <<EOF
+      _was_unit="${_was_systemd}${SERVICE_NAME}.service"
+      _was_tmp="$(mktemp "${_was_unit}.tmp.XXXXXX")" || return 1
+      cat > "$_was_tmp" <<EOF
 [Unit]
 Description=${_was_desc}
-After=network-online.target
-Wants=network-online.target
+After=network-online.target network.target
 
 [Service]
 Type=simple
@@ -892,7 +1052,18 @@ LogRateLimitBurst=200
 [Install]
 WantedBy=multi-user.target
 EOF
-      systemctl daemon-reload; systemctl enable "$SERVICE_NAME" >/dev/null 2>&1 || true ;;
+      _was_changed="false"
+      if [ ! -f "$_was_unit" ] || ! cmp -s "$_was_tmp" "$_was_unit"; then
+        chmod 644 "$_was_tmp" 2>/dev/null || true
+        mv -f "$_was_tmp" "$_was_unit" || { rm -f "$_was_tmp"; return 1; }
+        _was_changed="true"
+      else
+        rm -f "$_was_tmp"
+      fi
+      if [ "$_was_changed" = "true" ]; then systemctl daemon-reload; fi
+      if ! systemctl is-enabled --quiet "$SERVICE_NAME" 2>/dev/null; then
+        systemctl enable --no-reload "$SERVICE_NAME" >/dev/null 2>&1 || systemctl enable "$SERVICE_NAME" >/dev/null 2>&1 || true
+      fi ;;
     openrc) write_agent_openrc_service; rc-update add "$SERVICE_NAME" default >/dev/null 2>&1 || true ;;
     sysv) write_agent_sysv_service ;;
     none)
@@ -935,7 +1106,8 @@ remove_service_by_name() {
   command -v rc-service >/dev/null 2>&1 && rc-service "$_rsbn_name" stop 2>/dev/null || true
   command -v rc-update >/dev/null 2>&1 && rc-update del "$_rsbn_name" default 2>/dev/null || true
   if command -v systemctl >/dev/null 2>&1 && [ -d "${JUSTFORWARD_SYSTEMD_RUN_DIR:-/run/systemd/system}" ]; then
-    systemctl stop "$_rsbn_name" 2>/dev/null || true; systemctl disable "$_rsbn_name" 2>/dev/null || true
+    systemctl stop "$_rsbn_name" 2>/dev/null || true
+    systemctl disable --no-reload "$_rsbn_name" 2>/dev/null || systemctl disable "$_rsbn_name" 2>/dev/null || true
   fi
   rm -f "${_rsbn_sd}${_rsbn_name}.service"
   if [ -z "${JUSTFORWARD_SYSTEMD_UNIT_PREFIX:-}" ] || [ -n "${JUSTFORWARD_LIB_SYSTEMD_UNIT_PREFIX:-}" ]; then rm -f "${_rsbn_lsd}${_rsbn_name}.service"; fi
@@ -1801,7 +1973,7 @@ am_prompt_github_accelerator() {
 am_exec_menu_install() {
   PANEL_URL="$_am_mi_panel"; PANEL_URL_EXPLICIT="true"; AGENT_TOKEN="$_am_mi_token"; TOKEN_EXPLICIT="true"; ALL_INSTANCES="false"
   JUSTFORWARD_AGENT_PROXY="$_am_mi_proxy"; PROXY_EXPLICIT="true"; export_proxy_env "$JUSTFORWARD_AGENT_PROXY"
-  GITHUB_ACCELERATOR_URL="$_am_mi_accel_url"; GITHUB_ACCELERATOR_ENABLED="$_am_mi_accel_enabled"
+  GITHUB_ACCELERATOR_URL="$_am_mi_accel_url"; GITHUB_ACCELERATOR_ENABLED="$_am_mi_accel_enabled"; GITHUB_DIRECT_PREFERENCE=""
   RELEASE_VERSION="$_am_mi_rel_ver"; FALLBACK_RELEASE_VERSION="$_am_mi_fb_ver"; ACTION="install"; do_install "$AGENT_TOKEN"
 }
 
@@ -1837,7 +2009,7 @@ am_menu_install() {
 
 am_exec_menu_upgrade() {
   ALL_INSTANCES="$_am_mu_all"; TARGET_SLOT_ID="$_am_mu_slot"; PANEL_URL="$_am_mu_panel"; PANEL_URL_EXPLICIT="$_am_mu_panel_explicit"
-  GITHUB_ACCELERATOR_URL="$_am_mu_accel_url"; GITHUB_ACCELERATOR_ENABLED="$_am_mu_accel_enabled"
+  GITHUB_ACCELERATOR_URL="$_am_mu_accel_url"; GITHUB_ACCELERATOR_ENABLED="$_am_mu_accel_enabled"; GITHUB_DIRECT_PREFERENCE=""
   RELEASE_VERSION="$_am_mu_rel_ver"; FALLBACK_RELEASE_VERSION="$_am_mu_fb_ver"; AGENT_TOKEN=""; TOKEN_EXPLICIT="false"
   am_apply_init_proxy; ACTION="upgrade"; do_upgrade ""
 }
@@ -1858,7 +2030,7 @@ am_menu_upgrade() {
 
 am_exec_menu_install_tool() {
   TARGET_SLOT_ID="$_am_mit_slot"; PANEL_URL="$_am_mit_panel"; PANEL_URL_EXPLICIT="$_am_mit_panel_explicit"; ALL_INSTANCES="false"
-  GITHUB_ACCELERATOR_URL="${_AM_DEFAULT_ACCEL_URL:-}"; GITHUB_ACCELERATOR_ENABLED="${_AM_DEFAULT_ACCEL_ENABLED:-false}"
+  GITHUB_ACCELERATOR_URL="${_AM_DEFAULT_ACCEL_URL:-}"; GITHUB_ACCELERATOR_ENABLED="${_AM_DEFAULT_ACCEL_ENABLED:-false}"; GITHUB_DIRECT_PREFERENCE=""
   RELEASE_VERSION="${_AM_DEFAULT_RELEASE_VERSION:-}"; FALLBACK_RELEASE_VERSION="${_AM_DEFAULT_FALLBACK_VERSION:-}"
   am_apply_init_proxy; ACTION="install-tool"; do_install_tool "$_am_mit_tool"
 }

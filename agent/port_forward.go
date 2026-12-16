@@ -469,7 +469,9 @@ func stopLegacyManagedSystemdService(name string) {
 	if sc, err := exec.LookPath("systemctl"); err == nil {
 		if out, err := commandCombinedOutputWithTimeout(10*time.Second, sc, "is-active", name+".service"); err == nil && strings.TrimSpace(string(out)) == "active" {
 			_, _ = commandCombinedOutputWithTimeout(10*time.Second, sc, "stop", name+".service")
-			_, _ = commandCombinedOutputWithTimeout(10*time.Second, sc, "disable", name+".service")
+			if _, derr := commandCombinedOutputWithTimeout(10*time.Second, sc, "disable", "--no-reload", name+".service"); derr != nil {
+				_, _ = commandCombinedOutputWithTimeout(10*time.Second, sc, "disable", name+".service")
+			}
 		}
 	}
 }

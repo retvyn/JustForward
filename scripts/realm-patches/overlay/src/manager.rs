@@ -36,15 +36,26 @@ struct ManagedEndpoint {
 }
 
 impl ManagedEndpoint {
-    async fn stop(self) {
+    async fn stop(mut self) {
         let _ = self.shutdown_tx.send(true);
-        for mut handle in self.handles {
-            if tokio::time::timeout(Duration::from_secs(2), &mut handle)
-                .await
-                .is_err()
-            {
+        let handles = std::mem::take(&mut self.handles);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        futures::future::join_all(handles.into_iter().map(|mut handle| async move {
+            if tokio::time::timeout_at(deadline, &mut handle).await.is_err() {
                 handle.abort();
                 let _ = handle.await;
+            }
+        }))
+        .await;
+    }
+}
+
+impl Drop for ManagedEndpoint {
+    fn drop(&mut self) {
+        if !self.handles.is_empty() {
+            let _ = self.shutdown_tx.send(true);
+            for handle in self.handles.drain(..) {
+                handle.abort();
             }
         }
     }
@@ -94,6 +105,7 @@ struct ManagerState {
 
 pub struct EndpointManager {
     state: Mutex<ManagerState>,
+    reload_lock: Mutex<()>,
     active_count: AtomicUsize,
 }
 
@@ -106,6 +118,7 @@ impl EndpointManager {
                 config_path,
                 entries: BTreeMap::new(),
             }),
+            reload_lock: Mutex::new(()),
             active_count: AtomicUsize::new(0),
         }
     }
@@ -355,7 +368,31 @@ impl EndpointManager {
                 });
             }
 
-            // Bind parameters changed: cleanly stop old listener, then bind new one.
+            // Bind parameters changed. When migrating to a different port, bind the new listener
+            // BEFORE stopping the live old listener so a bind failure (e.g. EADDRINUSE) leaves
+            // live traffic completely uninterrupted with zero rollback window.
+            let old_port = existing.bind_key.laddr.port();
+            let new_port = new_bind_key.laddr.port();
+            if old_port != new_port {
+                let managed = Self::spawn_endpoint(id.clone(), effective_conf, info)?;
+                let snapshot = EndpointSnapshot {
+                    id: managed.id.clone(),
+                    listen: managed.bind_key.laddr.to_string(),
+                    remote: managed.effective_conf.remote.clone(),
+                    tcp_listening: !managed.bind_key.no_tcp,
+                    udp_listening: managed.bind_key.use_udp,
+                    config: managed.effective_conf.clone(),
+                };
+                if let Some(old) = state.entries.insert(id, managed) {
+                    old.stop().await;
+                }
+                return Ok(UpsertResult {
+                    action: UpsertAction::Rebound,
+                    endpoint: snapshot,
+                });
+            }
+
+            // Same port with changed bind flags/protocols: cleanly stop old listener, then bind new one.
             // If rebind fails, restore the previous endpoint so live traffic is not lost.
             let old_conf = if let Some(old) = state.entries.remove(&id) {
                 let conf = old.effective_conf.clone();
@@ -368,14 +405,25 @@ impl EndpointManager {
                 Ok(m) => m,
                 Err(err) => {
                     if let Some(prev_conf) = old_conf {
-                        if let Ok((prev_id, prev_eff, prev_info)) = Self::normalize_endpoint(
+                        match Self::normalize_endpoint(
                             Some(id.clone()),
                             prev_conf,
                             &state.global_net,
                             &state.cmd_override,
-                        ) {
-                            if let Ok(restored) = Self::spawn_endpoint(prev_id.clone(), prev_eff, prev_info) {
+                        )
+                        .and_then(|(prev_id, prev_eff, prev_info)| {
+                            Self::spawn_endpoint(prev_id.clone(), prev_eff, prev_info)
+                                .map(|restored| (prev_id, restored))
+                        }) {
+                            Ok((prev_id, restored)) => {
                                 state.entries.insert(prev_id, restored);
+                            }
+                            Err(restore_err) => {
+                                log::error!(
+                                    "[manager] failed to restore previous endpoint {} after rebind failure: {}",
+                                    id,
+                                    restore_err
+                                );
                             }
                         }
                     }
@@ -432,15 +480,18 @@ impl EndpointManager {
     pub async fn reconcile_full_conf(&self, mut full: FullConf) -> ReconcileSummary {
         let mut state = self.state.lock().await;
         full.apply_global_opts();
-        state.global_net = full.network;
+        let next_global_net = full.network;
 
+        let total_requested = full.endpoints.len();
         let mut summary = ReconcileSummary::default();
-        let mut desired: Vec<(String, EndpointConf, EndpointInfo)> = Vec::with_capacity(full.endpoints.len());
-        let mut desired_ids = HashSet::with_capacity(full.endpoints.len());
+        let mut desired: Vec<(String, EndpointConf, EndpointInfo)> = Vec::with_capacity(total_requested);
+        let mut desired_ids = HashSet::with_capacity(total_requested);
+        let mut duplicate_ids = HashSet::new();
+        let mut failed_listen_addrs = HashSet::new();
         let mut unresolvable_id_present = false;
 
         for mut ep in full.endpoints {
-            ep.network.take_field(&state.global_net);
+            ep.network.take_field(&next_global_net);
             ep.network.rst_field(&state.cmd_override.network);
 
             // Derive candidate ID before try_build() so a live endpoint whose new config
@@ -448,7 +499,11 @@ impl EndpointManager {
             // in `desired_ids` and is NOT torn down as stale.
             let id = match Self::derive_candidate_id(None, &ep) {
                 Ok(id) => {
-                    desired_ids.insert(id.clone());
+                    if !desired_ids.insert(id.clone()) {
+                        duplicate_ids.insert(id.clone());
+                        summary.errors.push(format!("duplicate endpoint id: {}", id));
+                        continue;
+                    }
                     id
                 }
                 Err(e) => {
@@ -464,20 +519,36 @@ impl EndpointManager {
                     desired.push((id, ep, info));
                 }
                 Err(e) => {
+                    if let Ok(laddr) = ep.try_build_local() {
+                        failed_listen_addrs.insert(laddr);
+                    }
                     summary.errors.push(format!("{}: {}", id, e));
                 }
             }
         }
 
+        if !duplicate_ids.is_empty() {
+            desired.retain(|(id, _, _)| !duplicate_ids.contains(id));
+        }
+
         // Remove stale endpoints first so ports handed over are released before binding,
-        // unless an entry failed listen-address resolution during reload. Stop all stale
-        // endpoints concurrently so total stop latency is bounded by one 2s timeout, not 2s * N.
-        if !unresolvable_id_present {
+        // unless:
+        //  - an entry failed listen-address resolution during reload, OR
+        //  - every requested endpoint failed validation (fail-safe reload), OR
+        //  - an existing live endpoint shares a listen address with a failed entry
+        //    (e.g. a broken reload that flipped tcp/udp flags and changed the auto-ID).
+        // Stop all stale endpoints concurrently so total stop latency is bounded by
+        // one 2s timeout, not 2s * N.
+        let all_requested_failed = total_requested > 0 && desired.is_empty() && !summary.errors.is_empty();
+        if !unresolvable_id_present && !all_requested_failed {
+            state.global_net = next_global_net;
             let stale_ids: Vec<String> = state
                 .entries
-                .keys()
-                .filter(|k| !desired_ids.contains(*k))
-                .cloned()
+                .iter()
+                .filter(|(k, entry)| {
+                    !desired_ids.contains(*k) && !failed_listen_addrs.contains(&entry.bind_key.laddr)
+                })
+                .map(|(k, _)| k.clone())
                 .collect();
             let mut to_stop = Vec::with_capacity(stale_ids.len());
             for id in stale_ids {
@@ -509,6 +580,9 @@ impl EndpointManager {
     }
 
     pub async fn reload_from_disk(&self) -> Result<ReconcileSummary, String> {
+        // Serialize disk reloads end-to-end so concurrent SIGHUP + POST /reload
+        // calls cannot read stale config out-of-order and overwrite newer state.
+        let _reload_guard = self.reload_lock.lock().await;
         let path = {
             let state = self.state.lock().await;
             state.config_path.clone()
@@ -516,7 +590,9 @@ impl EndpointManager {
         let Some(path) = path else {
             return Err("no config file configured for reload".to_string());
         };
-        let full = FullConf::try_from_conf_file(&path)?;
+        let full = tokio::task::spawn_blocking(move || FullConf::try_from_conf_file(&path))
+            .await
+            .map_err(|e| format!("config reload task failed: {}", e))??;
         Ok(self.reconcile_full_conf(full).await)
     }
 
@@ -842,5 +918,196 @@ rdNKRDThcWISv8YhFn3wUt2I2vn0KNGswg==\n\
             EndpointManager::derive_candidate_id(Some("jf-port-443-tcp"), &ep_v6_a).unwrap(),
             "jf-port-443-tcp"
         );
+    }
+
+    #[tokio::test]
+    async fn rebind_to_busy_port_preserves_running_listener_without_interruption() {
+        let backend = spawn_tcp_tag_server(b"STILL_UP").await;
+        let port1 = free_tcp_port();
+        let addr1 = format!("127.0.0.1:{}", port1);
+
+        // Hold port2 occupied with an external listener to force EADDRINUSE on rebind.
+        let blocker = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let busy_addr = blocker.local_addr().unwrap().to_string();
+
+        let mgr = EndpointManager::new(NetConf::default(), CmdOverride::default(), None);
+        let added = mgr
+            .upsert_endpoint(
+                Some("ep-rebind".to_string()),
+                make_ep(addr1.clone(), backend.to_string(), false, false),
+            )
+            .await
+            .unwrap();
+        assert_eq!(added.action, UpsertAction::Added);
+
+        // Attempt to rebind ep-rebind to the occupied port: must fail without dropping addr1!
+        let err = mgr
+            .upsert_endpoint(
+                Some("ep-rebind".to_string()),
+                make_ep(busy_addr, backend.to_string(), false, false),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.contains("failed to bind"), "unexpected error: {}", err);
+        assert_eq!(mgr.len().await, 1);
+
+        // Original endpoint on addr1 must continue serving cleanly with zero downtime.
+        let mut c = TcpStream::connect(&addr1).await.unwrap();
+        c.write_all(b"ping").await.unwrap();
+        let mut buf = [0u8; 16];
+        let n = c.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"STILL_UP");
+
+        drop(blocker);
+        mgr.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn failed_reload_with_protocol_flag_change_and_duplicates_preserves_live_listeners() {
+        let backend = spawn_tcp_tag_server(b"WAVE9_OK").await;
+        let port = free_tcp_port();
+        let listen_addr = format!("127.0.0.1:{}", port);
+
+        let mgr = EndpointManager::new(NetConf::default(), CmdOverride::default(), None);
+        let initial = FullConf {
+            endpoints: vec![make_ep(listen_addr.clone(), backend.to_string(), false, false)],
+            ..Default::default()
+        };
+        let s1 = mgr.reconcile_full_conf(initial).await;
+        assert_eq!(s1.added, 1);
+        assert!(s1.errors.is_empty());
+
+        // 1. Broken reload flips use_udp=true (changing auto-derived ID) AND sets an invalid remote.
+        // Live TCP listener on the same listen_addr must NOT be torn down as stale.
+        let broken_flip = FullConf {
+            endpoints: vec![make_ep(
+                listen_addr.clone(),
+                "not-a-valid-remote-without-port".to_string(),
+                true,
+                false,
+            )],
+            ..Default::default()
+        };
+        let s2 = mgr.reconcile_full_conf(broken_flip).await;
+        assert!(!s2.errors.is_empty(), "broken reload must report errors");
+        assert_eq!(s2.removed, 0, "live listener must not be removed when reload fails");
+        assert_eq!(mgr.len().await, 1);
+
+        // 2. Duplicate endpoint IDs in a reload config must report an error without dropping live listener.
+        let dup_conf = FullConf {
+            endpoints: vec![
+                make_ep(listen_addr.clone(), backend.to_string(), false, false),
+                make_ep(listen_addr.clone(), backend.to_string(), false, false),
+            ],
+            ..Default::default()
+        };
+        let s3 = mgr.reconcile_full_conf(dup_conf).await;
+        assert!(
+            s3.errors.iter().any(|e| e.contains("duplicate endpoint id")),
+            "expected duplicate endpoint id error, got {:?}",
+            s3.errors
+        );
+        assert_eq!(s3.removed, 0);
+        assert_eq!(mgr.len().await, 1);
+
+        // Listener must remain healthy throughout both rejected reloads.
+        let mut c = TcpStream::connect(&listen_addr).await.unwrap();
+        c.write_all(b"ping").await.unwrap();
+        let mut buf = [0u8; 16];
+        let n = c.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"WAVE9_OK");
+
+        mgr.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn concurrent_reload_from_disk_is_serialized_cleanly() {
+        let dir = std::env::temp_dir().join(format!("jf-realm-w9-reload-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("realm.toml");
+
+        let backend = spawn_tcp_tag_server(b"CONC_OK").await;
+        let port = free_tcp_port();
+        let listen_addr = format!("127.0.0.1:{}", port);
+        let toml_cfg = format!(
+            "[network]\nno_tcp = false\nuse_udp = false\n\n[[endpoints]]\nlisten = \"{}\"\nremote = \"{}\"\n",
+            listen_addr, backend
+        );
+        std::fs::write(&cfg_path, &toml_cfg).unwrap();
+
+        let mgr = Arc::new(EndpointManager::new(
+            NetConf::default(),
+            CmdOverride::default(),
+            Some(cfg_path.to_string_lossy().into_owned()),
+        ));
+
+        let mut tasks = Vec::new();
+        for _ in 0..6 {
+            let m = Arc::clone(&mgr);
+            tasks.push(tokio::spawn(async move { m.reload_from_disk().await }));
+        }
+        let mut total_added = 0usize;
+        for t in tasks {
+            let summary = t.await.unwrap().unwrap();
+            assert!(summary.errors.is_empty(), "unexpected reload errors: {:?}", summary.errors);
+            total_added += summary.added;
+        }
+        assert_eq!(total_added, 1, "exactly one serialized reload should add the endpoint");
+        assert_eq!(mgr.len().await, 1);
+
+        mgr.shutdown_all().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn failed_reconcile_preserves_global_net_and_drop_aborts_tasks() {
+        let initial_net = NetConf {
+            tcp_timeout: Some(11),
+            ..Default::default()
+        };
+        let mgr = EndpointManager::new(initial_net, CmdOverride::default(), None);
+
+        let backend = spawn_tcp_tag_server(b"DROP_OK").await;
+        let port = free_tcp_port();
+        let listen_addr = format!("127.0.0.1:{}", port);
+        mgr.upsert_endpoint(
+            Some("ep-drop".to_string()),
+            make_ep(listen_addr.clone(), backend.to_string(), false, false),
+        )
+        .await
+        .unwrap();
+
+        // A fully failing reconcile must NOT overwrite state.global_net.
+        let mut bad_ep = make_ep("not-a-valid-listen".to_string(), backend.to_string(), false, false);
+        bad_ep.id = Some("bad".to_string());
+        let bad_full = FullConf {
+            log: Default::default(),
+            dns: Default::default(),
+            network: NetConf {
+                tcp_timeout: Some(999),
+                ..Default::default()
+            },
+            endpoints: vec![bad_ep],
+        };
+        let summary = mgr.reconcile_full_conf(bad_full).await;
+        assert!(!summary.errors.is_empty());
+        {
+            let state = mgr.state.lock().await;
+            assert_eq!(state.global_net.tcp_timeout, Some(11));
+        }
+
+        // Dropping EndpointManager without shutdown_all() must abort background handles
+        // cleanly so the listen port is released promptly.
+        drop(mgr);
+        let mut rebound = false;
+        for _ in 0..50 {
+            if TcpListener::bind(&listen_addr).await.is_ok() {
+                rebound = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(rebound, "dropping EndpointManager must abort listener tasks and free port");
     }
 }

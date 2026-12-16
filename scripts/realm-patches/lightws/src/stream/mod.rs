@@ -33,6 +33,7 @@ pub struct Stream<IO, Role, Guard = Direct> {
     write_state: WriteState,
     heartbeat: HeartBeat,
     pending_in: Option<(Vec<u8>, usize)>,
+    write_shutdown: bool,
     __marker: PhantomData<Guard>,
 }
 
@@ -71,6 +72,7 @@ impl<IO, Role> Stream<IO, Role> {
             write_state: WriteState::new(),
             heartbeat: HeartBeat::new(),
             pending_in: None,
+            write_shutdown: false,
             __marker: PhantomData,
         }
     }
@@ -89,6 +91,7 @@ impl<IO, Role> Stream<IO, Role> {
             write_state: WriteState::new(),
             heartbeat: HeartBeat::new(),
             pending_in,
+            write_shutdown: false,
             __marker: PhantomData,
         }
     }
@@ -103,6 +106,7 @@ impl<IO, Role> Stream<IO, Role> {
             write_state: self.write_state,
             heartbeat: self.heartbeat,
             pending_in: self.pending_in,
+            write_shutdown: self.write_shutdown,
             __marker: PhantomData,
         }
     }
@@ -570,5 +574,75 @@ mod test {
             verify_role::<StandardClient>(len, vectored).await;
             verify_role::<FixedMaskClient>(len, vectored).await;
         }
+    }
+
+    #[cfg(feature = "async")]
+    #[tokio::test]
+    async fn async_handshake_rejects_oversize_slow_loris_and_small_read_buf_returns_err() {
+        use crate::endpoint::Endpoint;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 1. Oversize WS upgrade (> 16 KiB) MUST fail with NotEnoughCapacity even with a 32 KiB caller buffer.
+        let (srv_io, mut cli_io) = tokio::io::duplex(64 * 1024);
+        let writer = tokio::spawn(async move {
+            let mut req = b"GET /jf HTTP/1.1\r\nHost: example.com\r\nX-Pad: ".to_vec();
+            req.extend(std::iter::repeat(b'A').take(20 * 1024));
+            req.extend_from_slice(b"\r\n\r\n");
+            let _ = cli_io.write_all(&req).await;
+        });
+        let mut big_buf = vec![0u8; 32 * 1024];
+        let err = Endpoint::<_, Server>::accept_async(srv_io, &mut big_buf, "example.com", "/jf")
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("capacity") || err.kind() == std::io::ErrorKind::InvalidData || err.kind() == std::io::ErrorKind::Other,
+            "unexpected error for oversize upgrade: {err}"
+        );
+        writer.abort();
+
+        // 2. Small read buffer (< 14 bytes) returns InvalidInput instead of panicking.
+        let (srv_io2, _cli_io2) = tokio::io::duplex(64);
+        let mut ws = Stream::new(srv_io2, Server::new()).guard();
+        let mut tiny = [0u8; 8];
+        let err = ws.read(&mut tiny).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[cfg(feature = "async")]
+    #[tokio::test]
+    async fn half_closed_ws_stream_drains_final_binary_and_ping_without_broken_pipe() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (srv_io, mut cli_io) = tokio::io::duplex(4096);
+        let mut ws = Stream::new(srv_io, Server::new()).guard();
+
+        // Simulate graceful half-close: server write half shuts down first while client still sends data.
+        ws.shutdown().await.unwrap();
+
+        // Client sends coalesced [Binary("FINAL_PAYLOAD"), Ping("hb"), Close].
+        let key = [0x11, 0x22, 0x33, 0x44];
+        let mut payload = b"FINAL_PAYLOAD".to_vec();
+        apply_mask4(key, &mut payload);
+        let mut ping = b"hb".to_vec();
+        apply_mask4(key, &mut ping);
+
+        let mut wire = make_head(OpCode::Binary, Mask::Key(key), payload.len());
+        wire.extend_from_slice(&payload);
+        wire.extend_from_slice(&make_head(OpCode::Ping, Mask::Key(key), ping.len()));
+        wire.extend_from_slice(&ping);
+        wire.extend_from_slice(&make_head(OpCode::Close, Mask::Key(key), 0));
+        cli_io.write_all(&wire).await.unwrap();
+
+        let mut out = Vec::new();
+        let mut buf = [0u8; 64];
+        loop {
+            let n = ws.read(&mut buf).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            out.extend_from_slice(&buf[..n]);
+        }
+        assert_eq!(out, b"FINAL_PAYLOAD");
+        assert!(ws.is_read_close());
     }
 }

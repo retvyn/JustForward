@@ -100,7 +100,11 @@ impl EndpointConf {
     }
 
     fn try_build_remote_x(remote: &str) -> Result<RemoteAddr, String> {
+        let remote = remote.trim();
         if let Ok(sockaddr) = remote.parse::<SocketAddr>() {
+            if sockaddr.port() == 0 {
+                return Err(format!("invalid remote port 0 in {}", remote));
+            }
             return Ok(RemoteAddr::SocketAddr(sockaddr));
         }
         let Some((addr, port_str)) = remote.rsplit_once(':') else {
@@ -109,9 +113,16 @@ impl EndpointConf {
         let port = port_str
             .parse::<u16>()
             .map_err(|e| format!("invalid remote port in {}: {}", remote, e))?;
+        if port == 0 {
+            return Err(format!("invalid remote port 0 in {}", remote));
+        }
         let clean_host = addr.trim_matches(|c| c == '[' || c == ']');
-        if clean_host.is_empty() {
-            return Err(format!("empty remote host in {}", remote));
+        if clean_host.is_empty()
+            || clean_host
+                .bytes()
+                .any(|b| b <= 0x20 || b == 0x7f)
+        {
+            return Err(format!("invalid remote host in {}", remote));
         }
         Ok(RemoteAddr::DomainName(clean_host.to_string(), port))
     }
@@ -134,7 +145,11 @@ impl EndpointConf {
     }
 
     #[cfg(feature = "balance")]
-    fn try_build_balancer(&self, health: Option<HealthCheckConfig>) -> Result<Balancer, String> {
+    fn try_build_balancer(
+        &self,
+        health: Option<HealthCheckConfig>,
+        ha_health: HealthCheckConfig,
+    ) -> Result<Balancer, String> {
         let total_peers = 1 + self.extra_remotes.len();
         if total_peers > u8::MAX as usize {
             return Err(format!(
@@ -144,7 +159,13 @@ impl EndpointConf {
             ));
         }
         if let Some(s) = &self.balance {
-            Balancer::try_parse_from_str(s, total_peers, health)
+            let strategy_name = s.split_once(':').map(|(st, _)| st).unwrap_or(s);
+            let effective_health = match health {
+                Some(cfg) => Some(cfg),
+                None if matches!(Strategy::try_parse(strategy_name), Ok(Strategy::Ha)) => Some(ha_health),
+                None => None,
+            };
+            Balancer::try_parse_from_str(s, total_peers, effective_health)
         } else if health.is_some() && total_peers > 1 {
             let weights = vec![1u8; total_peers];
             Ok(Balancer::new(Strategy::Ha, &weights, health))
@@ -212,6 +233,14 @@ impl EndpointConf {
 
         let mut routes = Vec::with_capacity(self.route.len());
         for rule in &self.route {
+            if rule.sni.is_empty()
+                || rule
+                    .sni
+                    .iter()
+                    .any(|s| s.is_empty() || s.bytes().any(|b| b <= 0x20 || b == 0x7f))
+            {
+                return Err("route rule contains empty or invalid SNI pattern".to_string());
+            }
             routes.push(RouteRule {
                 sni: rule.sni.clone(),
                 remote: Self::try_build_remote_x(&rule.remote)?,
@@ -228,20 +257,29 @@ impl EndpointConf {
             fail_timeout_ms,
         } = self.network.build();
 
+        if no_tcp && !use_udp {
+            return Err("endpoint must enable at least one of TCP or UDP (no_tcp=true with use_udp=false)".to_string());
+        }
+
+        #[cfg(feature = "proxy")]
+        if conn_opts.proxy_opts.send_proxy && !matches!(conn_opts.proxy_opts.send_proxy_version, 1 | 2) {
+            return Err(format!(
+                "invalid send_proxy_version {}: expected 1 or 2",
+                conn_opts.proxy_opts.send_proxy_version
+            ));
+        }
+
         conn_opts.routes = routes;
 
         #[cfg(feature = "balance")]
         {
-            let failover_enabled = self.failover.unwrap_or(net_failover) && !self.extra_remotes.is_empty();
-            let health_cfg = if failover_enabled {
-                Some(HealthCheckConfig {
-                    max_fails,
-                    fail_timeout_ms,
-                })
-            } else {
-                None
+            let net_health = HealthCheckConfig {
+                max_fails,
+                fail_timeout_ms,
             };
-            conn_opts.balancer = self.try_build_balancer(health_cfg)?;
+            let failover_enabled = self.failover.unwrap_or(net_failover) && !self.extra_remotes.is_empty();
+            let health_cfg = if failover_enabled { Some(net_health) } else { None };
+            conn_opts.balancer = self.try_build_balancer(health_cfg, net_health)?;
         }
 
         #[cfg(feature = "transport")]
@@ -275,27 +313,27 @@ pub struct EndpointInfo {
 }
 
 impl Config for EndpointConf {
-    type Output = EndpointInfo;
+    type Output = Result<EndpointInfo, String>;
 
     fn is_empty(&self) -> bool {
         false
     }
 
     fn build(self) -> Self::Output {
-        self.try_build().unwrap_or_else(|e| panic!("{e}"))
+        self.try_build()
     }
 
     fn rst_field(&mut self, _: &Self) -> &mut Self {
-        unreachable!()
+        self
     }
 
     fn take_field(&mut self, _: &Self) -> &mut Self {
-        unreachable!()
+        self
     }
 
     fn from_cmd_args(matches: &clap::ArgMatches) -> Self {
-        let listen = matches.get_one("local").cloned().unwrap();
-        let remote = matches.get_one("remote").cloned().unwrap();
+        let listen = matches.get_one("local").cloned().unwrap_or_default();
+        let remote = matches.get_one("remote").cloned().unwrap_or_default();
         let through = matches.get_one("through").cloned();
         let interface = matches.get_one("interface").cloned();
         let listen_interface = matches.get_one("listen_interface").cloned();
@@ -388,5 +426,113 @@ remote = "127.0.0.1:9444"
             ep.remote_transport = Some("tls;sni=bad host name with spaces".to_string());
             assert!(ep.try_build().is_err(), "invalid TLS SNI must return Err without panicking");
         }
+    }
+
+    #[cfg(feature = "balance")]
+    #[test]
+    fn explicit_ha_balance_honors_network_max_fails_without_redundant_failover_flag() {
+        let conf_str = r#"
+[network]
+max_fails = 1
+fail_timeout = 5000
+
+[[endpoints]]
+listen = "127.0.0.1:4444"
+remote = "127.0.0.1:8443"
+extra_remotes = ["127.0.0.1:8444"]
+balance = "ha"
+"#;
+        let mut full = FullConf::from_conf_str(conf_str).unwrap();
+        full.apply_global_opts();
+        let built = full.endpoints[0].try_build().unwrap();
+        let balancer = &built.endpoint.conn_opts.balancer;
+        let ip = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+        assert!(balancer.has_failover());
+        assert_eq!(
+            balancer.next(realm_core::balance::BalanceCtx { src_ip: &ip }),
+            Some(realm_core::balance::Token(0))
+        );
+        // With max_fails = 1 (from [network]), a single failure MUST fail over to backend 1
+        // instead of falling back to hardcoded default max_fails = 2.
+        balancer.on_failure(realm_core::balance::Token(0));
+        assert_eq!(
+            balancer.next(realm_core::balance::BalanceCtx { src_ip: &ip }),
+            Some(realm_core::balance::Token(1))
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_remote_port_zero_disabled_protocols_bad_proxy_version_and_bad_sni_route() {
+        let base = EndpointConf {
+            id: None,
+            listen: "127.0.0.1:4445".to_string(),
+            remote: "127.0.0.1:8443".to_string(),
+            extra_remotes: Vec::new(),
+            route: Vec::new(),
+            balance: None,
+            failover: None,
+            through: None,
+            interface: None,
+            listen_interface: None,
+            listen_transport: None,
+            remote_transport: None,
+            network: NetConf::default(),
+        };
+
+        // 1. Port 0 remote (IP and domain) rejected.
+        let mut ep = base.clone();
+        ep.remote = "127.0.0.1:0".to_string();
+        assert!(ep.try_build().is_err());
+
+        let mut ep = base.clone();
+        ep.remote = "example.com:0".to_string();
+        assert!(ep.try_build().is_err());
+
+        // 2. Whitespace/control-char remote host rejected.
+        let mut ep = base.clone();
+        ep.remote = "bad host:443".to_string();
+        assert!(ep.try_build().is_err());
+
+        // 3. Both TCP and UDP disabled rejected.
+        let mut ep = base.clone();
+        ep.network.no_tcp = Some(true);
+        ep.network.use_udp = Some(false);
+        assert!(ep.try_build().is_err());
+
+        // 4. Invalid send_proxy_version when send_proxy=true rejected.
+        #[cfg(feature = "proxy")]
+        {
+            let mut ep = base.clone();
+            ep.network.send_proxy = Some(true);
+            ep.network.send_proxy_version = Some(3);
+            assert!(ep.try_build().is_err());
+
+            ep.network.send_proxy_version = Some(1);
+            assert!(ep.try_build().is_ok());
+        }
+
+        // 5. Empty or control-char SNI route pattern rejected.
+        let mut ep = base;
+        ep.route = vec![RouteConf {
+            sni: vec!["bad\rsni.example.com".to_string()],
+            remote: "127.0.0.1:9443".to_string(),
+        }];
+        assert!(ep.try_build().is_err());
+
+        // 6. Config::build() is fallible (returns Err instead of panicking), and
+        // from_cmd_args() tolerates missing args without panicking.
+        assert!(ep.build().is_err());
+        let empty_matches = clap::Command::new("test")
+            .arg(clap::Arg::new("local"))
+            .arg(clap::Arg::new("remote"))
+            .arg(clap::Arg::new("through"))
+            .arg(clap::Arg::new("interface"))
+            .arg(clap::Arg::new("listen_interface"))
+            .arg(clap::Arg::new("listen_transport"))
+            .arg(clap::Arg::new("remote_transport"))
+            .try_get_matches_from(["test"])
+            .unwrap();
+        let cli_ep = EndpointConf::from_cmd_args(&empty_matches);
+        assert!(cli_ep.try_build().is_err());
     }
 }

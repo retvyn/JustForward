@@ -140,9 +140,10 @@ impl<T> TlsConnect<T> {
         let sni = ServerName::try_from(sni)
             .map_err(|e| format!("invalid TLS client SNI / DNS name: {}", e))?;
 
+        let verifier = utils::try_new_verifier(insecure)?;
         let mut conf = ClientConfig::builder()
             .dangerous()
-            .with_custom_certificate_verifier(utils::new_verifier(insecure))
+            .with_custom_certificate_verifier(verifier)
             .with_no_client_auth();
 
         conf.enable_early_data = early_data;
@@ -426,23 +427,28 @@ mod utils {
             ARC.clone()
         }
 
-        fn new_firefox_verifier() -> Arc<WebPkiServerVerifier> {
-            lazy_static! {
-                static ref ARC: Arc<WebPkiServerVerifier> = {
-                    WebPkiServerVerifier::builder(Arc::new(firefox_roots()))
-                        .build()
-                        .unwrap()
-                };
+        fn try_new_firefox_verifier() -> Result<Arc<WebPkiServerVerifier>, String> {
+            use std::sync::OnceLock;
+            static CELL: OnceLock<Arc<WebPkiServerVerifier>> = OnceLock::new();
+            if let Some(v) = CELL.get() {
+                return Ok(v.clone());
             }
-            ARC.clone()
+            let built = WebPkiServerVerifier::builder(Arc::new(firefox_roots()))
+                .build()
+                .map_err(|e| format!("failed to build WebPkiServerVerifier: {}", e))?;
+            Ok(CELL.get_or_init(|| built).clone())
+        }
+
+        pub fn try_new_verifier(insecure: bool) -> Result<Arc<dyn ServerCertVerifier>, String> {
+            if insecure {
+                Ok(new_insecure_verifier())
+            } else {
+                Ok(try_new_firefox_verifier()?)
+            }
         }
 
         pub fn new_verifier(insecure: bool) -> Arc<dyn ServerCertVerifier> {
-            if insecure {
-                new_insecure_verifier()
-            } else {
-                new_firefox_verifier()
-            }
+            try_new_verifier(insecure).unwrap_or_else(|e| panic!("{e}"))
         }
     }
 
@@ -660,15 +666,33 @@ mod utils {
             Ok(fingerprint_from_metadata(&meta))
         }
 
+        const MAX_TLS_FILE_BYTES: usize = 1024 * 1024;
+        const MAX_SELF_SIGNED_CACHE: usize = 256;
+
         fn read_file_with_fingerprint(path: &str) -> std::result::Result<(Vec<u8>, FileFingerprint), String> {
-            let mut file = File::open(path).map_err(|e| format!("failed to open {}: {}", path, e))?;
+            let file = File::open(path).map_err(|e| format!("failed to open {}: {}", path, e))?;
             let meta_before = file
                 .metadata()
                 .map_err(|e| format!("failed to stat {}: {}", path, e))?;
+            if meta_before.len() > MAX_TLS_FILE_BYTES as u64 {
+                return Err(format!(
+                    "TLS file {} exceeds {} byte limit",
+                    path, MAX_TLS_FILE_BYTES
+                ));
+            }
             let fp_before = fingerprint_from_metadata(&meta_before);
-            let mut bytes = Vec::with_capacity(meta_before.len() as usize);
-            file.read_to_end(&mut bytes)
+            let mut bytes = Vec::with_capacity((meta_before.len() as usize).min(MAX_TLS_FILE_BYTES));
+            let mut limited = file.take((MAX_TLS_FILE_BYTES as u64) + 1);
+            limited
+                .read_to_end(&mut bytes)
                 .map_err(|e| format!("failed to read {}: {}", path, e))?;
+            if bytes.len() > MAX_TLS_FILE_BYTES {
+                return Err(format!(
+                    "TLS file {} exceeds {} byte limit",
+                    path, MAX_TLS_FILE_BYTES
+                ));
+            }
+            let file = limited.into_inner();
             let meta_after = file
                 .metadata()
                 .map_err(|e| format!("failed to stat {}: {}", path, e))?;
@@ -711,6 +735,9 @@ mod utils {
             let mut store = STORE.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(x) = store.iter().find(|(x, _)| *x == server_name) {
                 return Ok(x.1.clone());
+            }
+            if store.len() >= MAX_SELF_SIGNED_CACHE {
+                store.remove(0);
             }
             store.push((server_name, resolver.clone()));
             store.shrink_to_fit();
@@ -782,6 +809,9 @@ mod utils {
             }
             // Evict any superseded entry for the same (crt, key, ocsp) paths on renewal.
             store.retain(|(k, _)| !(k.crt == actual_key.crt && k.key == actual_key.key && k.ocsp == actual_key.ocsp));
+            if store.len() >= MAX_SELF_SIGNED_CACHE {
+                store.remove(0);
+            }
             store.push((actual_key, resolver.clone()));
             store.shrink_to_fit();
 
@@ -857,5 +887,69 @@ mod tests {
         assert_ne!(ac1.cert_generation(), ac2.cert_generation());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_oversized_tls_file_and_builds_fallible_client_verifier() {
+        install_provider();
+        let dir = std::env::temp_dir().join(format!(
+            "kaminari-tls-oversize-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let big_crt = dir.join("big.crt");
+        let tiny_key = dir.join("tiny.key");
+        std::fs::write(&big_crt, vec![b'A'; 1024 * 1024 + 64]).unwrap();
+        std::fs::write(&tiny_key, b"dummy").unwrap();
+
+        let err = match TlsAccept::try_new_shared(
+            NopAccept {},
+            TlsServerConf {
+                crt: big_crt.to_string_lossy().into_owned(),
+                key: tiny_key.to_string_lossy().into_owned(),
+                ocsp: String::new(),
+                server_name: String::new(),
+                ktls: false,
+            },
+        ) {
+            Ok(_) => panic!("oversized TLS file must be rejected"),
+            Err(e) => e,
+        };
+        assert!(
+            err.contains("exceeds"),
+            "unexpected error for oversized TLS file: {err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Verify fallible client verifier path for both verified and insecure modes (ktls=false).
+        use crate::nop::NopConnect;
+        let verified = TlsConnect::try_new_shared(
+            NopConnect {},
+            TlsClientConf {
+                sni: "example.com".to_string(),
+                alpn: vec![],
+                insecure: false,
+                early_data: false,
+                ktls: false,
+            },
+        )
+        .expect("verified client config should build without panic");
+        assert!(!verified.ktls_enabled());
+
+        let insecure = TlsConnect::try_new_shared(
+            NopConnect {},
+            TlsClientConf {
+                sni: "example.com".to_string(),
+                alpn: vec![],
+                insecure: true,
+                early_data: false,
+                ktls: false,
+            },
+        )
+        .expect("insecure client config should build without panic");
+        assert!(!insecure.ktls_enabled());
     }
 }

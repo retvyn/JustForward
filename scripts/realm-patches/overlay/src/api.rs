@@ -7,6 +7,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
+use tokio::sync::{Semaphore, watch};
 use tokio::time::{Instant, timeout, timeout_at};
 
 use crate::VERSION;
@@ -15,7 +16,9 @@ use crate::manager::EndpointManager;
 
 pub const ENV_API_KEY: &str = "REALM_API_KEY";
 const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
+const MAX_HTTP_HEADERS: usize = 128;
 const MAX_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_CONCURRENT_API_CONNS: usize = 64;
 const CONNECTION_IO_TIMEOUT: Duration = Duration::from_secs(15);
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 
@@ -34,10 +37,10 @@ fn is_immediate_retry_accept_error(e: &Error) -> bool {
     }
     #[cfg(target_os = "linux")]
     if let Some(code) = e.raw_os_error() {
-        // Linux accept(2) queued-socket network errors:
-        // ENETDOWN(100), ENETUNREACH(101), ETIMEDOUT(110), EHOSTDOWN(112), EHOSTUNREACH(113),
-        // EPROTO(71), ENOPROTOOPT(92), EOPNOTSUPP(95), ENONET(64)
-        if matches!(code, 64 | 71 | 92 | 95 | 100 | 101 | 110 | 112 | 113) {
+        // Linux accept(2) queued-socket network/firewall errors:
+        // EPERM(1), ENONET(64), EPROTO(71), ENOPROTOOPT(92), EOPNOTSUPP(95),
+        // ENETDOWN(100), ENETUNREACH(101), ETIMEDOUT(110), EHOSTDOWN(112), EHOSTUNREACH(113)
+        if matches!(code, 1 | 64 | 71 | 92 | 95 | 100 | 101 | 110 | 112 | 113) {
             return true;
         }
     }
@@ -158,10 +161,35 @@ pub async fn serve_unix_listener(
     socket_path: &str,
     manager: Arc<EndpointManager>,
 ) -> Result<()> {
+    let (_tx, rx) = watch::channel(false);
+    serve_unix_listener_with_shutdown(listener, socket_path, manager, rx).await
+}
+
+#[cfg(unix)]
+pub async fn serve_unix_listener_with_shutdown(
+    listener: tokio::net::UnixListener,
+    socket_path: &str,
+    manager: Arc<EndpointManager>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> Result<()> {
     log::info!("[api] control API listening on unix://{}", socket_path);
+    let conn_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_API_CONNS));
 
     loop {
-        let (stream, _) = match listener.accept().await {
+        if *shutdown_rx.borrow() {
+            return Ok(());
+        }
+        let accept_res = tokio::select! {
+            biased;
+            res = shutdown_rx.changed() => {
+                if res.is_err() || *shutdown_rx.borrow() {
+                    return Ok(());
+                }
+                continue;
+            }
+            res = listener.accept() => res,
+        };
+        let (stream, _) = match accept_res {
             Ok(v) => v,
             Err(e) if is_immediate_retry_accept_error(&e) => {
                 log::warn!("[api] unix accept transient error: {}", e);
@@ -169,13 +197,29 @@ pub async fn serve_unix_listener(
             }
             Err(e) if is_transient_resource_accept_error(&e) => {
                 log::warn!("[api] unix accept resource pressure: {}; backing off", e);
-                tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(ACCEPT_ERROR_BACKOFF) => {}
+                    res = shutdown_rx.changed() => {
+                        if res.is_err() || *shutdown_rx.borrow() {
+                            return Ok(());
+                        }
+                    }
+                }
                 continue;
             }
             Err(e) => return Err(e),
         };
+        let Ok(permit) = conn_sem.clone().try_acquire_owned() else {
+            log::warn!(
+                "[api] unix concurrent connection limit ({}) reached; dropping connection",
+                MAX_CONCURRENT_API_CONNS
+            );
+            drop(stream);
+            continue;
+        };
         let mgr = manager.clone();
         tokio::spawn(async move {
+            let _permit = permit;
             let _ = handle_http_connection(stream, mgr, None).await;
         });
     }
@@ -197,15 +241,40 @@ pub async fn serve_tcp_listener(
     manager: Arc<EndpointManager>,
     api_key: Option<String>,
 ) -> Result<()> {
+    let (_tx, rx) = watch::channel(false);
+    serve_tcp_listener_with_shutdown(listener, addr, manager, api_key, rx).await
+}
+
+pub async fn serve_tcp_listener_with_shutdown(
+    listener: TcpListener,
+    addr: &str,
+    manager: Arc<EndpointManager>,
+    api_key: Option<String>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> Result<()> {
     log::info!(
         "[api] control API listening on http://{} (auth={})",
         addr,
         api_key.is_some()
     );
     let key_arc = api_key.map(Arc::new);
+    let conn_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_API_CONNS));
 
     loop {
-        let (stream, _) = match listener.accept().await {
+        if *shutdown_rx.borrow() {
+            return Ok(());
+        }
+        let accept_res = tokio::select! {
+            biased;
+            res = shutdown_rx.changed() => {
+                if res.is_err() || *shutdown_rx.borrow() {
+                    return Ok(());
+                }
+                continue;
+            }
+            res = listener.accept() => res,
+        };
+        let (stream, _) = match accept_res {
             Ok(v) => v,
             Err(e) if is_immediate_retry_accept_error(&e) => {
                 log::warn!("[api] tcp accept transient error: {}", e);
@@ -213,15 +282,31 @@ pub async fn serve_tcp_listener(
             }
             Err(e) if is_transient_resource_accept_error(&e) => {
                 log::warn!("[api] tcp accept resource pressure: {}; backing off", e);
-                tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(ACCEPT_ERROR_BACKOFF) => {}
+                    res = shutdown_rx.changed() => {
+                        if res.is_err() || *shutdown_rx.borrow() {
+                            return Ok(());
+                        }
+                    }
+                }
                 continue;
             }
             Err(e) => return Err(e),
+        };
+        let Ok(permit) = conn_sem.clone().try_acquire_owned() else {
+            log::warn!(
+                "[api] tcp concurrent connection limit ({}) reached; dropping connection",
+                MAX_CONCURRENT_API_CONNS
+            );
+            drop(stream);
+            continue;
         };
         let _ = stream.set_nodelay(true);
         let mgr = manager.clone();
         let key = key_arc.clone();
         tokio::spawn(async move {
+            let _permit = permit;
             let _ = handle_http_connection(stream, mgr, key.as_deref().map(String::as_str)).await;
         });
     }
@@ -232,15 +317,19 @@ pub async fn serve_tcp(addr: &str, manager: Arc<EndpointManager>, api_key: Optio
     serve_tcp_listener(listener, addr, manager, api_key).await
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
+/// Constant-time comparison against `expected` without returning early on
+/// mismatched lengths (avoids leaking `REALM_API_KEY` length via timing) and
+/// using `std::hint::black_box` to prevent compiler short-circuiting.
+fn constant_time_eq(got: &[u8], expected: &[u8]) -> bool {
+    let mut diff: usize = got.len() ^ expected.len();
+    if expected.is_empty() {
+        return std::hint::black_box(diff) == 0;
     }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
+    for (i, &eb) in expected.iter().enumerate() {
+        let gb = got.get(i).copied().unwrap_or(0);
+        diff |= (gb ^ eb) as usize;
     }
-    diff == 0
+    std::hint::black_box(diff) == 0
 }
 
 fn decode_percent(input: &str) -> String {
@@ -334,8 +423,21 @@ async fn handle_http_connection_with_timeout<S: AsyncRead + AsyncWrite + Unpin>(
         if n == 0 {
             return Ok(());
         }
+        let prev_len = buf.len();
         buf.extend_from_slice(&chunk[..n]);
-        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+        let search_from = prev_len.saturating_sub(3);
+        if let Some(rel) = buf[search_from..].windows(4).position(|w| w == b"\r\n\r\n") {
+            let pos = search_from + rel;
+            if pos + 4 > MAX_HTTP_HEADER_BYTES {
+                return write_json_response(
+                    &mut stream,
+                    431,
+                    "Request Header Fields Too Large",
+                    &json!({"code": 1, "error": "headers too large"}),
+                    io_timeout,
+                )
+                .await;
+            }
             break pos + 4;
         }
         if buf.len() > MAX_HTTP_HEADER_BYTES {
@@ -365,12 +467,40 @@ async fn handle_http_connection_with_timeout<S: AsyncRead + AsyncWrite + Unpin>(
     let mut parts = req_line.split_whitespace();
     let method = parts.next().unwrap_or("");
     let raw_target = parts.next().unwrap_or("");
+    let version = parts.next().unwrap_or("");
+    if method.is_empty()
+        || raw_target.is_empty()
+        || !matches!(version, "HTTP/1.1" | "HTTP/1.0")
+        || parts.next().is_some()
+    {
+        return write_json_response(
+            &mut stream,
+            400,
+            "Bad Request",
+            &json!({"code": 1, "error": "malformed HTTP request line"}),
+            io_timeout,
+        )
+        .await;
+    }
     let path = raw_target.split('?').next().unwrap_or(raw_target);
 
     let mut content_length: Option<usize> = None;
     let mut has_transfer_encoding = false;
     let mut provided_key: Option<String> = None;
+    let mut duplicate_api_key = false;
+    let mut header_count = 0usize;
     for line in lines {
+        header_count += 1;
+        if header_count > MAX_HTTP_HEADERS {
+            return write_json_response(
+                &mut stream,
+                431,
+                "Request Header Fields Too Large",
+                &json!({"code": 1, "error": "too many headers"}),
+                io_timeout,
+            )
+            .await;
+        }
         if let Some((k, v)) = line.split_once(':') {
             let k_lower = k.trim().to_ascii_lowercase();
             let v_trim = v.trim();
@@ -415,7 +545,11 @@ async fn handle_http_connection_with_timeout<S: AsyncRead + AsyncWrite + Unpin>(
                     content_length = Some(parsed);
                 }
             } else if k_lower == "x-api-key" {
-                provided_key = Some(v_trim.to_string());
+                if provided_key.is_some() {
+                    duplicate_api_key = true;
+                } else {
+                    provided_key = Some(v_trim.to_string());
+                }
             }
         }
     }
@@ -445,9 +579,10 @@ async fn handle_http_connection_with_timeout<S: AsyncRead + AsyncWrite + Unpin>(
     }
 
     if let Some(expected) = expected_api_key {
-        let ok = provided_key
-            .as_deref()
-            .is_some_and(|got| constant_time_eq(got.as_bytes(), expected.as_bytes()));
+        let ok = !duplicate_api_key
+            && provided_key
+                .as_deref()
+                .is_some_and(|got| constant_time_eq(got.as_bytes(), expected.as_bytes()));
         if !ok {
             return write_json_response(
                 &mut stream,
@@ -836,5 +971,307 @@ mod tests {
         let ep2 = parse_single_endpoint(full).unwrap();
         assert_eq!(ep2.listen, "127.0.0.1:12345");
         assert_eq!(ep2.network.use_udp, Some(true));
+    }
+
+    #[tokio::test]
+    async fn enforces_strict_header_limit_and_concurrent_connection_cap() {
+        let mgr = Arc::new(EndpointManager::new(
+            NetConf::default(),
+            CmdOverride::default(),
+            None,
+        ));
+
+        // 1. Header ending slightly past MAX_HTTP_HEADER_BYTES returns 431 even if \r\n\r\n lands in the same chunk.
+        let (server, mut client) = tokio::io::duplex(MAX_HTTP_HEADER_BYTES + 8192);
+        let h = tokio::spawn(handle_http_connection_with_timeout(
+            server,
+            mgr.clone(),
+            None,
+            Duration::from_secs(2),
+        ));
+        let mut req = b"GET /health HTTP/1.1\r\nX-Pad: ".to_vec();
+        req.resize(MAX_HTTP_HEADER_BYTES + 16, b'A');
+        req.extend_from_slice(b"\r\n\r\n");
+        let w = tokio::spawn(async move {
+            let _ = client.write_all(&req).await;
+            let _ = client.shutdown().await;
+            let mut resp = String::new();
+            let _ = client.read_to_string(&mut resp).await;
+            resp
+        });
+        h.await.unwrap().unwrap();
+        let resp = w.await.unwrap();
+        assert!(resp.starts_with("HTTP/1.1 431 "), "expected 431, got: {}", resp);
+
+        // 2. TCP Control API bounds concurrent connections to MAX_CONCURRENT_API_CONNS and recovers once freed.
+        let lis = bind_tcp("127.0.0.1:0").await.unwrap();
+        let addr = lis.local_addr().unwrap();
+        let mgr_srv = mgr.clone();
+        let srv = tokio::spawn(async move {
+            let _ = serve_tcp_listener(lis, &addr.to_string(), mgr_srv, None).await;
+        });
+
+        let mut held = Vec::with_capacity(MAX_CONCURRENT_API_CONNS);
+        for _ in 0..MAX_CONCURRENT_API_CONNS {
+            let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+            s.write_all(b"GET /health").await.unwrap();
+            held.push(s);
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // 65th connection must be rejected immediately (EOF/reset) without hanging.
+        let mut overflow = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let _ = overflow.write_all(b"GET /health HTTP/1.1\r\n\r\n").await;
+        let mut buf = [0u8; 64];
+        let overflow_res = tokio::time::timeout(Duration::from_secs(1), overflow.read(&mut buf))
+            .await
+            .expect("overflow API connection stalled instead of being rejected");
+        assert!(
+            matches!(overflow_res, Ok(0) | Err(_)),
+            "expected immediate close/reset on saturated API, got {:?}",
+            overflow_res
+        );
+
+        // Drop all held connections and verify the API serves /health cleanly again.
+        drop(held);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let mut ok_cli = tokio::net::TcpStream::connect(addr).await.unwrap();
+        ok_cli
+            .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut ok_resp = String::new();
+        tokio::time::timeout(Duration::from_secs(2), ok_cli.read_to_string(&mut ok_resp))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(ok_resp.starts_with("HTTP/1.1 200 "), "got: {}", ok_resp);
+
+        srv.abort();
+        mgr.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn api_key_constant_time_auth_rejects_mismatch_and_duplicates() {
+        assert!(constant_time_eq(b"secret-token", b"secret-token"));
+        assert!(constant_time_eq(b"", b""));
+        assert!(!constant_time_eq(b"secret-tokeN", b"secret-token"));
+        assert!(!constant_time_eq(b"secret", b"secret-token"));
+        assert!(!constant_time_eq(b"secret-token-extra", b"secret-token"));
+        assert!(!constant_time_eq(b"", b"secret-token"));
+        assert!(!constant_time_eq(b"a", b""));
+
+        let mgr = Arc::new(EndpointManager::new(
+            NetConf::default(),
+            CmdOverride::default(),
+            None,
+        ));
+        let expected = Some("jf-secret-key-2026");
+
+        let cases: &[(&str, &str)] = &[
+            ("GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n", "HTTP/1.1 401 "),
+            (
+                "GET /health HTTP/1.1\r\nX-Api-Key: jf-secret-key\r\n\r\n",
+                "HTTP/1.1 401 ",
+            ),
+            (
+                "GET /health HTTP/1.1\r\nX-Api-Key: jf-secret-key-2026-extra\r\n\r\n",
+                "HTTP/1.1 401 ",
+            ),
+            (
+                "GET /health HTTP/1.1\r\nX-Api-Key: jf-secret-key-2026\r\nX-Api-Key: bogus\r\n\r\n",
+                "HTTP/1.1 401 ",
+            ),
+            (
+                "GET /health HTTP/1.1\r\nX-Api-Key: bogus\r\nX-Api-Key: jf-secret-key-2026\r\n\r\n",
+                "HTTP/1.1 401 ",
+            ),
+            (
+                "GET /health HTTP/1.1\r\nX-Api-Key: jf-secret-key-2026\r\nX-Api-Key: jf-secret-key-2026\r\n\r\n",
+                "HTTP/1.1 401 ",
+            ),
+            (
+                "GET /health HTTP/1.1\r\nX-Api-Key: jf-secret-key-2026\r\n\r\n",
+                "HTTP/1.1 200 ",
+            ),
+        ];
+
+        for &(req, want_prefix) in cases {
+            let (server, mut client) = tokio::io::duplex(4096);
+            let h = tokio::spawn(handle_http_connection_with_timeout(
+                server,
+                mgr.clone(),
+                expected,
+                Duration::from_secs(2),
+            ));
+            client.write_all(req.as_bytes()).await.unwrap();
+            client.shutdown().await.unwrap();
+            let mut resp = String::new();
+            client.read_to_string(&mut resp).await.unwrap();
+            h.await.unwrap().unwrap();
+            assert!(
+                resp.starts_with(want_prefix),
+                "req={:?} want prefix {:?} got {:?}",
+                req,
+                want_prefix,
+                resp
+            );
+        }
+
+        mgr.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn rejects_content_length_overflow_oversized_body_and_slow_loris_body_trickle() {
+        let mgr = Arc::new(EndpointManager::new(
+            NetConf::default(),
+            CmdOverride::default(),
+            None,
+        ));
+
+        // 1. Content-Length overflowing usize returns 400.
+        let (server, mut client) = tokio::io::duplex(4096);
+        let h = tokio::spawn(handle_http_connection_with_timeout(
+            server,
+            mgr.clone(),
+            None,
+            Duration::from_secs(2),
+        ));
+        client
+            .write_all(b"PUT /endpoints HTTP/1.1\r\nContent-Length: 99999999999999999999999999999999\r\n\r\n")
+            .await
+            .unwrap();
+        client.shutdown().await.unwrap();
+        let mut resp = String::new();
+        client.read_to_string(&mut resp).await.unwrap();
+        h.await.unwrap().unwrap();
+        assert!(resp.starts_with("HTTP/1.1 400 "), "got: {}", resp);
+
+        // 2. Content-Length exceeding MAX_HTTP_BODY_BYTES returns 413.
+        let (server, mut client) = tokio::io::duplex(4096);
+        let h = tokio::spawn(handle_http_connection_with_timeout(
+            server,
+            mgr.clone(),
+            None,
+            Duration::from_secs(2),
+        ));
+        let over_req = format!(
+            "PUT /endpoints HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
+            MAX_HTTP_BODY_BYTES + 1
+        );
+        client.write_all(over_req.as_bytes()).await.unwrap();
+        client.shutdown().await.unwrap();
+        let mut resp = String::new();
+        client.read_to_string(&mut resp).await.unwrap();
+        h.await.unwrap().unwrap();
+        assert!(resp.starts_with("HTTP/1.1 413 "), "got: {}", resp);
+
+        // 3. Slow-loris client sends complete headers then stalls mid-body -> TimedOut promptly.
+        let (server, mut client) = tokio::io::duplex(4096);
+        client
+            .write_all(b"PUT /endpoints HTTP/1.1\r\nContent-Length: 100\r\n\r\n[netw")
+            .await
+            .unwrap();
+        let start = Instant::now();
+        let res = handle_http_connection_with_timeout(
+            server,
+            mgr.clone(),
+            None,
+            Duration::from_millis(60),
+        )
+        .await;
+        assert_eq!(res.unwrap_err().kind(), ErrorKind::TimedOut);
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "slow-loris body read took {:?}",
+            start.elapsed()
+        );
+        drop(client);
+
+        mgr.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn tcp_and_unix_api_listeners_exit_promptly_on_shutdown_signal() {
+        let mgr = Arc::new(EndpointManager::new(NetConf::default(), CmdOverride::default(), None));
+        let (sd_tx, sd_rx) = watch::channel(false);
+
+        let tcp_lis = bind_tcp("127.0.0.1:0").await.unwrap();
+        let tcp_addr = tcp_lis.local_addr().unwrap().to_string();
+        let mgr_tcp = mgr.clone();
+        let sd_tcp = sd_rx.clone();
+        let tcp_task = tokio::spawn(async move {
+            serve_tcp_listener_with_shutdown(tcp_lis, &tcp_addr, mgr_tcp, None, sd_tcp).await
+        });
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "justforward-realm-api-sd-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let sock_path = tmp_dir.join("ctrl.sock");
+        let sock_str = sock_path.to_string_lossy().into_owned();
+        let (unix_lis, sock_id) = bind_unix(&sock_str).unwrap();
+        let sock_str_bg = sock_str.clone();
+        let mgr_unix = mgr.clone();
+        let unix_task = tokio::spawn(async move {
+            serve_unix_listener_with_shutdown(unix_lis, &sock_str_bg, mgr_unix, sd_rx).await
+        });
+
+        // Signal graceful shutdown -> both API listener tasks must exit promptly.
+        let _ = sd_tx.send(true);
+        let tcp_res = timeout(Duration::from_secs(1), tcp_task)
+            .await
+            .expect("tcp api listener did not exit on shutdown")
+            .unwrap();
+        assert!(tcp_res.is_ok());
+
+        let unix_res = timeout(Duration::from_secs(1), unix_task)
+            .await
+            .expect("unix api listener did not exit on shutdown")
+            .unwrap();
+        assert!(unix_res.is_ok());
+
+        remove_unix_socket_if_same(&sock_str, sock_id);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn api_rejects_excessive_header_count_and_malformed_request_line() {
+        let mgr = Arc::new(EndpointManager::new(NetConf::default(), CmdOverride::default(), None));
+
+        // 1. >128 headers within 64 KiB must return 431.
+        let (mut cli, srv) = tokio::io::duplex(16 * 1024);
+        let srv_mgr = mgr.clone();
+        let h = tokio::spawn(async move {
+            handle_http_connection_with_timeout(srv, srv_mgr, None, Duration::from_secs(2)).await
+        });
+        let mut req = String::from("GET /health HTTP/1.1\r\n");
+        for i in 0..=MAX_HTTP_HEADERS {
+            req.push_str(&format!("X-H-{}: 1\r\n", i));
+        }
+        req.push_str("\r\n");
+        cli.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        cli.read_to_end(&mut resp).await.unwrap();
+        h.await.unwrap().unwrap();
+        let resp_str = String::from_utf8_lossy(&resp);
+        assert!(resp_str.starts_with("HTTP/1.1 431 "), "got: {}", resp_str);
+
+        // 2. Malformed HTTP request line (missing HTTP/1.x version) must return 400.
+        let (mut cli2, srv2) = tokio::io::duplex(4096);
+        let srv_mgr2 = mgr.clone();
+        let h2 = tokio::spawn(async move {
+            handle_http_connection_with_timeout(srv2, srv_mgr2, None, Duration::from_secs(2)).await
+        });
+        cli2.write_all(b"GET /health HTTP/9.9\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp2 = Vec::new();
+        cli2.read_to_end(&mut resp2).await.unwrap();
+        h2.await.unwrap().unwrap();
+        let resp2_str = String::from_utf8_lossy(&resp2);
+        assert!(resp2_str.starts_with("HTTP/1.1 400 "), "got: {}", resp2_str);
     }
 }

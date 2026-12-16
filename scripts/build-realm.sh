@@ -48,8 +48,14 @@ KAMINARI_URL="https://static.crates.io/crates/kaminari/kaminari-$KAMINARI_VERSIO
 LIGHTWS_URL="https://static.crates.io/crates/lightws/lightws-$LIGHTWS_VERSION.crate"
 
 SOURCE_TMP="$(mktemp -d)"
+CACHE_CANDIDATE=""
 CURRENT_CANDIDATE=""
-trap 'rm -rf -- "$SOURCE_TMP" "${CURRENT_CANDIDATE:-}"' EXIT
+cleanup() {
+  rm -rf -- "$SOURCE_TMP" "${CACHE_CANDIDATE:-}" "${CURRENT_CANDIDATE:-}"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 verify_sha256() {
   local expected="$1"
@@ -68,12 +74,15 @@ fetch_cached_archive() {
     return 0
   fi
   tmp_file="$(mktemp "$CACHE_DIR/.download.XXXXXX")"
+  CACHE_CANDIDATE="$tmp_file"
   if ! curl -fsSL --retry 3 --connect-timeout 15 --max-time 120 --max-filesize 20971520 "$url" -o "$tmp_file" \
     || ! verify_sha256 "$expected" "$tmp_file"; then
     rm -f -- "$tmp_file"
+    CACHE_CANDIDATE=""
     return 1
   fi
   mv -f -- "$tmp_file" "$cached"
+  CACHE_CANDIDATE=""
 }
 
 fetch_cached_archive "$CACHED_REALM" "$SOURCE_SHA256" "$REALM_URL" "realm source tarball"
@@ -139,8 +148,10 @@ build_linux_musl_via_docker() {
         apt-get update -qq && apt-get install -y -qq --no-install-recommends xz-utils curl ca-certificates >/dev/null
         curl -fsSL "https://ziglang.org/download/${ZIG_VER}/zig-x86_64-linux-${ZIG_VER}.tar.xz" -o /tmp/zig.tar.xz
         printf "%s  %s\n" "$ZIG_SHA" /tmp/zig.tar.xz | sha256sum -c -
-        rm -rf "${ZIG_DIR}" && mkdir -p "${ZIG_DIR}"
-        tar -xJf /tmp/zig.tar.xz -C "${ZIG_DIR}" --strip-components=1
+        ZIG_STAGE="$(mktemp -d "/tools-cache/.zig-${ZIG_VER}.XXXXXX")"
+        tar -xJf /tmp/zig.tar.xz -C "${ZIG_STAGE}" --strip-components=1
+        rm -rf "${ZIG_DIR}"
+        mv -f -- "${ZIG_STAGE}" "${ZIG_DIR}"
         rm -f /tmp/zig.tar.xz
       fi
       if [ ! -x "/tools-cache/cargo-zigbuild" ]; then
@@ -148,9 +159,16 @@ build_linux_musl_via_docker() {
         curl -fsSL "https://github.com/rust-cross/cargo-zigbuild/releases/download/${ZIGBUILD_VER}/cargo-zigbuild-x86_64-unknown-linux-musl.tar.xz" -o /tmp/cz.tar.xz
         printf "%s  %s\n" "$ZIGBUILD_SHA" /tmp/cz.tar.xz | sha256sum -c -
         tar -xJf /tmp/cz.tar.xz -C /tmp
-        CZ_BIN="$(find /tmp -maxdepth 3 -name cargo-zigbuild -type f | head -n 1)"
-        [ -n "$CZ_BIN" ] && cp "$CZ_BIN" /tools-cache/cargo-zigbuild
-        chmod 0755 /tools-cache/cargo-zigbuild
+        CZ_BIN=""
+        while IFS= read -r candidate_bin; do
+          CZ_BIN="$candidate_bin"
+          break
+        done < <(find /tmp -maxdepth 3 -name cargo-zigbuild -type f)
+        [ -n "$CZ_BIN" ]
+        CZ_STAGE="$(mktemp /tools-cache/.cargo-zigbuild.XXXXXX)"
+        cp "$CZ_BIN" "$CZ_STAGE"
+        chmod 0755 "$CZ_STAGE"
+        mv -f -- "$CZ_STAGE" /tools-cache/cargo-zigbuild
         rm -f /tmp/cz.tar.xz
       fi
       export PATH="${ZIG_DIR}:/tools-cache:$PATH"
@@ -168,7 +186,7 @@ TARGET_DIR="${CARGO_TARGET_DIR:-$SOURCE_DIR/target}"
 for arch in "${ARCHS[@]}"; do
   if [ "$arch" = "native" ]; then
     artifact="$OUT_DIR/realm-native"
-    candidate="$artifact.building"
+    candidate="$(mktemp "$OUT_DIR/.realm-native.building.XXXXXX")"
     CURRENT_CANDIDATE="$candidate"
     echo "[realm] building justforward-realm $REALM_VERSION from zhboner/realm $SOURCE_COMMIT for native host"
     (
@@ -191,7 +209,7 @@ for arch in "${ARCHS[@]}"; do
   esac
 
   artifact="$OUT_DIR/realm-$arch"
-  candidate="$artifact.building"
+  candidate="$(mktemp "$OUT_DIR/.realm-$arch.building.XXXXXX")"
   CURRENT_CANDIDATE="$candidate"
   echo "[realm] building justforward-realm $REALM_VERSION from zhboner/realm $SOURCE_COMMIT for linux/$arch ($triple)"
 

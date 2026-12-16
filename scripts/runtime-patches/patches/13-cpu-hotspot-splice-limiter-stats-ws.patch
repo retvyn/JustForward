@@ -1,0 +1,2063 @@
+diff --git a/dialer/mtcp/dialer.go b/dialer/mtcp/dialer.go
+index 6cd8f1e..8dff21d 100644
+--- a/dialer/mtcp/dialer.go
++++ b/dialer/mtcp/dialer.go
+@@ -93,6 +93,8 @@ func (d *mtcpDialer) Dial(ctx context.Context, addr string, opts ...dialer.DialO
+ 		return
+ 	}
+ 
++	xnet.ApplyNoDelay(conn)
++
+ 	if d.md.keepalive {
+ 		xnet.ApplyKeepalive(conn, net.KeepAliveConfig{
+ 			Enable:   true,
+diff --git a/dialer/mtls/dialer.go b/dialer/mtls/dialer.go
+index f1bed5c..951f684 100644
+--- a/dialer/mtls/dialer.go
++++ b/dialer/mtls/dialer.go
+@@ -94,6 +94,8 @@ func (d *mtlsDialer) Dial(ctx context.Context, addr string, opts ...dialer.DialO
+ 		return
+ 	}
+ 
++	xnet.ApplyNoDelay(conn)
++
+ 	if d.md.keepalive {
+ 		xnet.ApplyKeepalive(conn, net.KeepAliveConfig{
+ 			Enable:   true,
+diff --git a/dialer/mws/dialer.go b/dialer/mws/dialer.go
+index 570b694..5a55e1b 100644
+--- a/dialer/mws/dialer.go
++++ b/dialer/mws/dialer.go
+@@ -113,6 +113,8 @@ func (d *mwsDialer) Dial(ctx context.Context, addr string, opts ...dialer.DialOp
+ 		return
+ 	}
+ 
++	xnet.ApplyNoDelay(conn)
++
+ 	if d.md.tcpKeepalive {
+ 		xnet.ApplyKeepalive(conn, net.KeepAliveConfig{
+ 			Enable:   true,
+@@ -422,10 +424,13 @@ func (d *mwsDialer) dropSession(addr string, session *muxSession, graceful bool)
+ }
+ 
+ func (d *mwsDialer) initSession(ctx context.Context, host string, conn net.Conn, log logger.Logger, optAddr string) (*muxSession, error) {
++	readBufSize := ws_util.BufferSize(d.md.readBufferSize, ws_util.DefaultReadBufferSize)
++	writeBufSize := ws_util.BufferSize(d.md.writeBufferSize, ws_util.DefaultWriteBufferSize)
+ 	dialer := websocket.Dialer{
+ 		HandshakeTimeout:  d.md.handshakeTimeout,
+-		ReadBufferSize:    d.md.readBufferSize,
+-		WriteBufferSize:   d.md.writeBufferSize,
++		ReadBufferSize:    readBufSize,
++		WriteBufferSize:   writeBufSize,
++		WriteBufferPool:   ws_util.WriteBufferPool(writeBufSize),
+ 		EnableCompression: d.md.enableCompression,
+ 		NetDial: func(net, addr string) (net.Conn, error) {
+ 			return conn, nil
+diff --git a/dialer/tcp/dialer.go b/dialer/tcp/dialer.go
+index fad6e67..38653cf 100644
+--- a/dialer/tcp/dialer.go
++++ b/dialer/tcp/dialer.go
+@@ -9,6 +9,7 @@ import (
+ 	md "github.com/go-gost/core/metadata"
+ 	xctx "github.com/go-gost/x/ctx"
+ 	ictx "github.com/go-gost/x/internal/ctx"
++	xnet "github.com/go-gost/x/internal/net"
+ 	"github.com/go-gost/x/internal/net/proxyproto"
+ 	"github.com/go-gost/x/registry"
+ )
+@@ -52,6 +53,8 @@ func (d *tcpDialer) Dial(ctx context.Context, addr string, opts ...dialer.DialOp
+ 		return conn, err
+ 	}
+ 
++	xnet.ApplyNoDelay(conn)
++
+ 	if d.md.keepalive {
+ 		if tc, ok := conn.(*net.TCPConn); ok {
+ 			tc.SetKeepAliveConfig(net.KeepAliveConfig{
+diff --git a/dialer/ws/dialer.go b/dialer/ws/dialer.go
+index bdd96b5..8ba7f62 100644
+--- a/dialer/ws/dialer.go
++++ b/dialer/ws/dialer.go
+@@ -111,10 +111,13 @@ func (d *wsDialer) Handshake(ctx context.Context, conn net.Conn, options ...dial
+ 		host = opts.Addr
+ 	}
+ 
++	readBufSize := ws_util.BufferSize(d.md.readBufferSize, ws_util.DefaultReadBufferSize)
++	writeBufSize := ws_util.BufferSize(d.md.writeBufferSize, ws_util.DefaultWriteBufferSize)
+ 	dialer := websocket.Dialer{
+ 		HandshakeTimeout:  d.md.handshakeTimeout,
+-		ReadBufferSize:    d.md.readBufferSize,
+-		WriteBufferSize:   d.md.writeBufferSize,
++		ReadBufferSize:    readBufSize,
++		WriteBufferSize:   writeBufSize,
++		WriteBufferPool:   ws_util.WriteBufferPool(writeBufSize),
+ 		EnableCompression: d.md.enableCompression,
+ 		NetDial: func(net, addr string) (net.Conn, error) {
+ 			return conn, nil
+diff --git a/internal/io/io.go b/internal/io/io.go
+index e7fe826..dcee858 100644
+--- a/internal/io/io.go
++++ b/internal/io/io.go
+@@ -4,6 +4,7 @@
+ package io
+ 
+ import (
++	"context"
+ 	"errors"
+ 	"io"
+ 	"net"
+@@ -15,7 +16,26 @@ import (
+ // Linux Pipe can splice directly between underlying TCP sockets while keeping
+ // per-chunk byte accounting intact.
+ type SpliceUnwrapper interface {
+-	UnwrapSpliceConn() (inner net.Conn, onRead func(int64), onWrite func(int64), ok bool)
++	UnwrapSpliceConn(ctx context.Context) (inner net.Conn, onRead func(int64), onWrite func(int64), ok bool)
++}
++
++// SplicePaceHook decouples non-blocking rate-limit detection from blocking
++// token-bucket sleeps so Linux Pipe can cap chunk sizes, drain bytes cleanly
++// to the destination, and release the kernel pipe FD BEFORE sleeping.
++type SplicePaceHook struct {
++	// Active reports whether a rate limit is currently enforced on this direction.
++	Active func() bool
++	// Prepare checks whether n transferred bytes require pacing and returns a
++	// blocking wait callback to invoke after draining and releasing the pipe.
++	// Returning nil means no sleep is needed and the pipe may stay held.
++	Prepare func(n int64) (wait func())
++}
++
++// SplicePacer is an optional interface implemented by transparent rate-limiting
++// connection wrappers so Linux Pipe stays on zero-copy splice(2) without
++// pinning pipe FDs or causing head-of-line stalls while sleeping.
++type SplicePacer interface {
++	UnwrapSplicePacer(ctx context.Context) (inner net.Conn, onRead *SplicePaceHook, onWrite *SplicePaceHook, ok bool)
+ }
+ 
+ var (
+diff --git a/internal/net/keepalive.go b/internal/net/keepalive.go
+index abbfe01..b96de1b 100644
+--- a/internal/net/keepalive.go
++++ b/internal/net/keepalive.go
+@@ -23,8 +23,16 @@ func ApplyKeepalive(conn net.Conn, cfg net.KeepAliveConfig) {
+ // latency regression reported in go-gost/gost#858. Match wstunnel, which sets
+ // TCP_NODELAY on its tunnel socket by default.
+ func ApplyNoDelay(conn net.Conn) {
+-	if tc, ok := conn.(*net.TCPConn); ok {
+-		tc.SetNoDelay(true)
++	for depth := 0; depth < 8 && conn != nil; depth++ {
++		if tc, ok := conn.(*net.TCPConn); ok {
++			_ = tc.SetNoDelay(true)
++			return
++		}
++		u, ok := conn.(interface{ UnwrapConn() net.Conn })
++		if !ok {
++			return
++		}
++		conn = u.UnwrapConn()
+ 	}
+ }
+ 
+diff --git a/internal/net/pipe.go b/internal/net/pipe.go
+index 5a6c34b..a1c9401 100644
+--- a/internal/net/pipe.go
++++ b/internal/net/pipe.go
+@@ -124,19 +124,33 @@ func pipeHalfWithState(ctx context.Context, src, dst io.ReadWriteCloser, readTim
+ 		ctx:    ctx,
+ 	}
+ 
+-	// 循环读取并写入，每次读取都有超时
++	var (
++		lastDeadline time.Time
++		lastTimeout  time.Duration
++	)
++
++	// 循环读取并写入，按节流间隔刷新读取超时
+ 	for {
+ 		select {
+ 		case <-ctx.Done():
+ 			return ctx.Err()
+ 		default:
+-			// 设置读取超时 (配置了读超时，或对端已半关闭进入空闲排空阶段时按 chunk 刷新)
++			// 设置读取超时 (配置了读超时，或对端已半关闭进入空闲排空阶段时按节流间隔刷新)
+ 			effectiveTimeout := readTimeout
+ 			if effectiveTimeout <= 0 && srcHalfClosed != nil && srcHalfClosed.Load() {
+ 				effectiveTimeout = tcpWaitTimeout
+ 			}
+ 			if effectiveTimeout > 0 {
+-				xio.SetReadDeadline(src, time.Now().Add(effectiveTimeout))
++				now := time.Now()
++				if effectiveTimeout != lastTimeout || lastDeadline.IsZero() || now.Sub(lastDeadline) >= deadlineRefreshInterval(effectiveTimeout) {
++					xio.SetReadDeadline(src, now.Add(effectiveTimeout))
++					lastDeadline = now
++					lastTimeout = effectiveTimeout
++				}
++			} else if lastTimeout > 0 {
++				xio.SetReadDeadline(src, time.Time{})
++				lastDeadline = time.Time{}
++				lastTimeout = 0
+ 			}
+ 
+ 			// 读取数据
+diff --git a/internal/util/cache/cache.go b/internal/util/cache/cache.go
+index 7506c3d..0877c45 100644
+--- a/internal/util/cache/cache.go
++++ b/internal/util/cache/cache.go
+@@ -36,15 +36,24 @@ func (p *Item) Value() interface{} {
+ 	return p.v
+ }
+ 
++const defaultMaxItems = 8192
++
+ type Cache struct {
+ 	items           map[string]*Item
+ 	cleanupInterval time.Duration
++	lastCleanup     int64
++	maxItems        int
+ 	mu              sync.RWMutex
+ }
+ 
+ func NewCache(cleanupInterval time.Duration) *Cache {
++	if cleanupInterval <= 0 {
++		cleanupInterval = time.Minute
++	}
+ 	return &Cache{
+ 		cleanupInterval: cleanupInterval,
++		lastCleanup:     time.Now().UnixNano(),
++		maxItems:        defaultMaxItems,
+ 		items:           make(map[string]*Item),
+ 	}
+ }
+@@ -53,12 +62,47 @@ func (c *Cache) Set(key string, item *Item) {
+ 	c.mu.Lock()
+ 	defer c.mu.Unlock()
+ 
++	now := time.Now().UnixNano()
++	if now-c.lastCleanup >= int64(c.cleanupInterval) || len(c.items) >= c.maxItems {
++		c.sweepLocked(now)
++	}
++	if len(c.items) >= c.maxItems {
++		if _, exists := c.items[key]; !exists {
++			target := c.maxItems - c.maxItems/8
++			if target < 1 {
++				target = 1
++			}
++			for k := range c.items {
++				delete(c.items, k)
++				if len(c.items) < target {
++					break
++				}
++			}
++		}
++	}
++
+ 	c.items[key] = item
+ }
+ 
++func (c *Cache) sweepLocked(now int64) {
++	for k, v := range c.items {
++		if v == nil || (v.expiration > 0 && now > v.expiration) {
++			delete(c.items, k)
++		}
++	}
++	c.lastCleanup = now
++}
++
+ func (c *Cache) Get(key string) *Item {
+ 	c.mu.RLock()
+ 	defer c.mu.RUnlock()
+ 
+ 	return c.items[key]
+ }
++
++func (c *Cache) Len() int {
++	c.mu.RLock()
++	defer c.mu.RUnlock()
++
++	return len(c.items)
++}
+diff --git a/internal/util/ws/ws.go b/internal/util/ws/ws.go
+index b8b9181..143ff40 100644
+--- a/internal/util/ws/ws.go
++++ b/internal/util/ws/ws.go
+@@ -12,6 +12,41 @@ import (
+ 	"github.com/gorilla/websocket"
+ )
+ 
++const (
++	// DefaultReadBufferSize and DefaultWriteBufferSize raise gorilla/websocket's
++	// 4 KiB default framing buffer to 64 KiB, cutting WS/TLS framing overhead.
++	DefaultReadBufferSize  = 64 * 1024
++	DefaultWriteBufferSize = 64 * 1024
++)
++
++var (
++	defaultWriteBufferPool = &sync.Pool{}
++	sizedWriteBufferPools  sync.Map // map[int]*sync.Pool
++)
++
++// BufferSize returns size when positive, or def otherwise.
++func BufferSize(size, def int) int {
++	if size > 0 {
++		return size
++	}
++	return def
++}
++
++// WriteBufferPool returns a shared gorilla/websocket.BufferPool for the given
++// effective write buffer size so idle connections hold zero write-buffer RAM.
++func WriteBufferPool(writeBufferSize int) websocket.BufferPool {
++	writeBufferSize = BufferSize(writeBufferSize, DefaultWriteBufferSize)
++	if writeBufferSize == DefaultWriteBufferSize {
++		return defaultWriteBufferPool
++	}
++	if v, ok := sizedWriteBufferPools.Load(writeBufferSize); ok {
++		return v.(*sync.Pool)
++	}
++	p := &sync.Pool{}
++	actual, _ := sizedWriteBufferPools.LoadOrStore(writeBufferSize, p)
++	return actual.(*sync.Pool)
++}
++
+ type WebsocketConn interface {
+ 	net.Conn
+ 	WriteMessage(int, []byte) error
+diff --git a/limiter/conn/wrapper/conn.go b/limiter/conn/wrapper/conn.go
+index d997483..7a40b91 100644
+--- a/limiter/conn/wrapper/conn.go
++++ b/limiter/conn/wrapper/conn.go
+@@ -44,7 +44,7 @@ func (c *serverConn) UnwrapConn() net.Conn {
+ 	return c.Conn
+ }
+ 
+-func (c *serverConn) UnwrapSpliceConn() (net.Conn, func(int64), func(int64), bool) {
++func (c *serverConn) UnwrapSpliceConn(_ context.Context) (net.Conn, func(int64), func(int64), bool) {
+ 	if c == nil {
+ 		return nil, nil, nil, false
+ 	}
+diff --git a/limiter/traffic/cache/limiter.go b/limiter/traffic/cache/limiter.go
+index e6c1e3c..298da3e 100644
+--- a/limiter/traffic/cache/limiter.go
++++ b/limiter/traffic/cache/limiter.go
+@@ -5,6 +5,7 @@ package limiter
+ 
+ import (
+ 	"context"
++	"sync"
+ 	"time"
+ 
+ 	"github.com/go-gost/core/limiter"
+@@ -93,29 +94,66 @@ func NewCachedTrafficLimiter(limiter traffic.TrafficLimiter, opts ...Option) tra
+ 	return lim
+ }
+ 
++var (
++	nilLimiterSentinel = new(byte)
++	limiterOptionsPool = sync.Pool{
++		New: func() any {
++			return new(limiter.Options)
++		},
++	}
++)
++
++func resolveScope(opts []limiter.Option) string {
++	if len(opts) == 0 {
++		return ""
++	}
++	o := limiterOptionsPool.Get().(*limiter.Options)
++	*o = limiter.Options{}
++	for _, opt := range opts {
++		opt(o)
++	}
++	scope := o.Scope
++	*o = limiter.Options{}
++	limiterOptionsPool.Put(o)
++	return scope
++}
++
++type scopeChecker interface {
++	HasScope(scope string) bool
++}
++
+ func (p *cachedTrafficLimiter) In(ctx context.Context, key string, opts ...limiter.Option) traffic.Limiter {
+ 	if p.limiter == nil {
+ 		return nil
+ 	}
+ 
+-	var options limiter.Options
+-	for _, opt := range opts {
+-		opt(&options)
++	scope := resolveScope(opts)
++	if p.options.scope != "" && p.options.scope != scope {
++		return nil
+ 	}
+ 
+-	if p.options.scope != "" && p.options.scope != options.Scope {
++	if sc, ok := p.limiter.(scopeChecker); ok && !sc.HasScope(scope) {
+ 		return nil
+ 	}
+ 
+ 	item := p.inLimits.Get(key)
+-	lim, _ := item.Value().(traffic.Limiter)
+-	if !item.Expired() {
++	if item != nil && !item.Expired() {
++		if item.Value() == nilLimiterSentinel {
++			return nil
++		}
++		lim, _ := item.Value().(traffic.Limiter)
+ 		return lim
+ 	}
+ 
++	var lim traffic.Limiter
++	if item != nil && item.Value() != nilLimiterSentinel {
++		lim, _ = item.Value().(traffic.Limiter)
++	}
++
+ 	limNew := p.limiter.In(ctx, key, opts...)
+ 	if limNew == nil {
+ 		if lim == nil {
++			p.inLimits.Set(key, cache.NewItem(nilLimiterSentinel, p.options.refreshInterval))
+ 			return nil
+ 		}
+ 		limNew = lim
+@@ -135,24 +173,33 @@ func (p *cachedTrafficLimiter) Out(ctx context.Context, key string, opts ...limi
+ 		return nil
+ 	}
+ 
+-	var options limiter.Options
+-	for _, opt := range opts {
+-		opt(&options)
++	scope := resolveScope(opts)
++	if p.options.scope != "" && p.options.scope != scope {
++		return nil
+ 	}
+ 
+-	if p.options.scope != "" && p.options.scope != options.Scope {
++	if sc, ok := p.limiter.(scopeChecker); ok && !sc.HasScope(scope) {
+ 		return nil
+ 	}
+ 
+ 	item := p.outLimits.Get(key)
+-	lim, _ := item.Value().(traffic.Limiter)
+-	if !item.Expired() {
++	if item != nil && !item.Expired() {
++		if item.Value() == nilLimiterSentinel {
++			return nil
++		}
++		lim, _ := item.Value().(traffic.Limiter)
+ 		return lim
+ 	}
+ 
++	var lim traffic.Limiter
++	if item != nil && item.Value() != nilLimiterSentinel {
++		lim, _ = item.Value().(traffic.Limiter)
++	}
++
+ 	limNew := p.limiter.Out(ctx, key, opts...)
+ 	if limNew == nil {
+ 		if lim == nil {
++			p.outLimits.Set(key, cache.NewItem(nilLimiterSentinel, p.options.refreshInterval))
+ 			return nil
+ 		}
+ 		limNew = lim
+diff --git a/limiter/traffic/cache/limiter_test.go b/limiter/traffic/cache/limiter_test.go
+index 0dcbe3e..9550c09 100644
+--- a/limiter/traffic/cache/limiter_test.go
++++ b/limiter/traffic/cache/limiter_test.go
+@@ -2,11 +2,13 @@ package limiter
+ 
+ import (
+ 	"context"
++	"fmt"
+ 	"testing"
+ 	"time"
+ 
+ 	"github.com/go-gost/core/limiter"
+ 	"github.com/go-gost/core/limiter/traffic"
++	"github.com/go-gost/x/internal/util/cache"
+ )
+ 
+ // --- mock types ---
+@@ -173,3 +175,111 @@ func TestCachedTrafficLimiter_NilNew(t *testing.T) {
+ 		t.Fatalf("expected fallback limit 100, got %d", v2.Limit())
+ 	}
+ }
++
++type scopedMockTrafficLimiter struct {
++	mockTrafficLimiter
++	hasScope map[string]bool
++}
++
++func (m *scopedMockTrafficLimiter) HasScope(scope string) bool {
++	return m.hasScope[scope]
++}
++
++func TestCachedTrafficLimiter_EmptyScopeFastReturn(t *testing.T) {
++	inner := &scopedMockTrafficLimiter{
++		hasScope: map[string]bool{limiter.ScopeService: true},
++	}
++	cached := NewCachedTrafficLimiter(inner, RefreshIntervalOption(time.Second))
++	ctx := context.Background()
++
++	for i := 0; i < 10; i++ {
++		if got := cached.In(ctx, "10.0.0.1:1234", limiter.ScopeOption(limiter.ScopeConn)); got != nil {
++			t.Fatalf("expected nil for empty scope, got %v", got)
++		}
++		if got := cached.Out(ctx, "10.0.0.1:1234", limiter.ScopeOption(limiter.ScopeConn)); got != nil {
++			t.Fatalf("expected nil for empty scope, got %v", got)
++		}
++	}
++	if inner.inCalls != 0 || inner.outCalls != 0 {
++		t.Fatalf("empty scope should bypass underlying limiter, got inCalls=%d outCalls=%d", inner.inCalls, inner.outCalls)
++	}
++}
++
++func TestCachedTrafficLimiter_NegativeSentinelCaching(t *testing.T) {
++	inner := &mockTrafficLimiter{inLim: nil, outLim: nil}
++	cached := NewCachedTrafficLimiter(inner, RefreshIntervalOption(time.Second))
++	ct := cached.(*cachedTrafficLimiter)
++	ct.options.refreshInterval = 20 * time.Millisecond
++
++	ctx := context.Background()
++	if got := ct.In(ctx, "key-miss"); got != nil {
++		t.Fatalf("expected nil, got %v", got)
++	}
++	if got := ct.In(ctx, "key-miss"); got != nil {
++		t.Fatalf("expected nil, got %v", got)
++	}
++	if inner.inCalls != 1 {
++		t.Fatalf("expected negative miss to be cached (1 call), got %d", inner.inCalls)
++	}
++
++	// After TTL expires, inner is re-checked and newly configured limiter is picked up.
++	time.Sleep(35 * time.Millisecond)
++	inner.inLim = &mockLimiter{limit: 256}
++	got := ct.In(ctx, "key-miss")
++	if got == nil || got.Limit() != 256 {
++		t.Fatalf("expected refreshed limiter with limit 256, got %v", got)
++	}
++	if inner.inCalls != 2 {
++		t.Fatalf("expected 2 inner calls after TTL expiry, got %d", inner.inCalls)
++	}
++}
++
++func TestCachedTrafficLimiter_BoundedGrowthAcrossExpiredAndActiveMissKeys(t *testing.T) {
++	inner := &mockTrafficLimiter{inLim: nil, outLim: nil}
++	ctx := context.Background()
++
++	// 1. Hard cap (8192) bounds active miss burst flood even before TTL expires.
++	cachedBurst := NewCachedTrafficLimiter(inner, RefreshIntervalOption(time.Minute), CleanupIntervalOption(time.Minute))
++	ctBurst := cachedBurst.(*cachedTrafficLimiter)
++	for i := 0; i < 15000; i++ {
++		key := fmt.Sprintf("10.0.%d.%d:%d", (i>>8)&0xff, i&0xff, 10000+i)
++		if got := ctBurst.In(ctx, key); got != nil {
++			t.Fatalf("expected nil on miss, got %v", got)
++		}
++		if got := ctBurst.Out(ctx, key); got != nil {
++			t.Fatalf("expected nil on miss, got %v", got)
++		}
++	}
++	if got := ctBurst.inLimits.Len(); got > 8192 {
++		t.Fatalf("inLimits cache grew unbounded: len=%d, want <= 8192", got)
++	}
++	if got := ctBurst.outLimits.Len(); got > 8192 {
++		t.Fatalf("outLimits cache grew unbounded: len=%d, want <= 8192", got)
++	}
++
++	// 2. Time-based lazy sweep evicts expired negative sentinels on Set so map shrinks back to active keys.
++	cachedExp := NewCachedTrafficLimiter(inner, RefreshIntervalOption(time.Second), CleanupIntervalOption(time.Second))
++	ctExp := cachedExp.(*cachedTrafficLimiter)
++	ctExp.options.refreshInterval = 10 * time.Millisecond
++	ctExp.inLimits = cache.NewCache(15 * time.Millisecond)
++	ctExp.outLimits = cache.NewCache(15 * time.Millisecond)
++
++	for i := 0; i < 3000; i++ {
++		key := fmt.Sprintf("10.1.%d.%d:%d", (i>>8)&0xff, i&0xff, 20000+i)
++		_ = ctExp.In(ctx, key)
++		_ = ctExp.Out(ctx, key)
++	}
++	if got := ctExp.inLimits.Len(); got != 3000 {
++		t.Fatalf("expected 3000 cached misses before expiry, got %d", got)
++	}
++	time.Sleep(25 * time.Millisecond)
++	// Single fresh Set after cleanupInterval + refreshInterval triggers lazy sweep of all 3000 expired keys.
++	_ = ctExp.In(ctx, "10.2.0.1:443")
++	_ = ctExp.Out(ctx, "10.2.0.1:443")
++	if got := ctExp.inLimits.Len(); got != 1 {
++		t.Fatalf("expired miss keys were not swept from inLimits: len=%d, want 1", got)
++	}
++	if got := ctExp.outLimits.Len(); got != 1 {
++		t.Fatalf("expired miss keys were not swept from outLimits: len=%d, want 1", got)
++	}
++}
+diff --git a/limiter/traffic/generator.go b/limiter/traffic/generator.go
+index 298046f..1e3c352 100644
+--- a/limiter/traffic/generator.go
++++ b/limiter/traffic/generator.go
+@@ -22,18 +22,12 @@ func (p *limitGenerator) In() limiter.Limiter {
+ 	if p == nil || p.in <= 0 {
+ 		return nil
+ 	}
+-	if p.burst > 0 {
+-		return NewLimiterWithBurst(p.in, p.burst)
+-	}
+-	return NewLimiter(p.in)
++	return NewLimiterWithBurst(p.in, p.burst)
+ }
+ 
+ func (p *limitGenerator) Out() limiter.Limiter {
+ 	if p == nil || p.out <= 0 {
+ 		return nil
+ 	}
+-	if p.burst > 0 {
+-		return NewLimiterWithBurst(p.out, p.burst)
+-	}
+-	return NewLimiter(p.out)
++	return NewLimiterWithBurst(p.out, p.burst)
+ }
+diff --git a/limiter/traffic/limiter.go b/limiter/traffic/limiter.go
+index e608058..d34e466 100644
+--- a/limiter/traffic/limiter.go
++++ b/limiter/traffic/limiter.go
+@@ -23,9 +23,9 @@ func NewLimiter(r int) limiter.Limiter {
+ }
+ 
+ // NewLimiterWithBurst creates a rate-based traffic Limiter with the given rate
+-// (bytes per second) and burst size. If burst <= 0, it defaults to r.
++// (bytes per second) and burst size. Burst is floored to at least r.
+ func NewLimiterWithBurst(r, burst int) limiter.Limiter {
+-	if burst <= 0 {
++	if burst < r {
+ 		burst = r
+ 	}
+ 	return &llimiter{
+@@ -49,7 +49,18 @@ func (l *llimiter) Limit() int {
+ 
+ func (l *llimiter) Set(n int) {
+ 	l.limiter.SetLimit(rate.Limit(n))
+-	l.limiter.SetBurst(n)
++	if l.limiter.Burst() < n {
++		l.limiter.SetBurst(n)
++	}
++}
++
++// SetWithBurst updates rate and burst while preserving burst >= n.
++func (l *llimiter) SetWithBurst(n, burst int) {
++	if burst < n {
++		burst = n
++	}
++	l.limiter.SetLimit(rate.Limit(n))
++	l.limiter.SetBurst(burst)
+ }
+ 
+ func (l *llimiter) String() string {
+diff --git a/limiter/traffic/traffic.go b/limiter/traffic/traffic.go
+index b70c2ed..ad022c5 100644
+--- a/limiter/traffic/traffic.go
++++ b/limiter/traffic/traffic.go
+@@ -10,6 +10,7 @@ import (
+ 	"net"
+ 	"strings"
+ 	"sync"
++	"sync/atomic"
+ 	"time"
+ 
+ 	"github.com/alecthomas/units"
+@@ -106,10 +107,37 @@ type trafficLimiter struct {
+ 	// service level in/out limits
+ 	inLimits   *cache.Cache
+ 	outLimits  *cache.Cache
++	serviceIn  atomic.Pointer[traffic.Limiter]
++	serviceOut atomic.Pointer[traffic.Limiter]
+ 	options    options
+ 	logger     logger.Logger
+ 	mu         sync.RWMutex
+ 	cancelFunc context.CancelFunc
++
++	hasConnLimits atomic.Bool
++	hasIPLimits   atomic.Bool
++}
++
++// HasScope reports whether this limiter currently has any configured rules for scope.
++func (l *trafficLimiter) HasScope(scope string) bool {
++	switch scope {
++	case limiter.ScopeService:
++		return l.serviceIn.Load() != nil || l.serviceOut.Load() != nil
++	case limiter.ScopeClient:
++		return false
++	case limiter.ScopeConn:
++		fallthrough
++	default:
++		return l.hasConnLimits.Load() || l.hasIPLimits.Load()
++	}
++}
++
++func setLimiterRateBurst(lim traffic.Limiter, rate, burst int) {
++	if b, ok := lim.(interface{ SetWithBurst(int, int) }); ok {
++		b.SetWithBurst(rate, burst)
++		return
++	}
++	lim.Set(rate)
+ }
+ 
+ // NewTrafficLimiter creates a new TrafficLimiter with the given options.
+@@ -141,18 +169,34 @@ func NewTrafficLimiter(opts ...Option) traffic.TrafficLimiter {
+ 	return lim
+ }
+ 
+-// In obtains a traffic input limiter based on key.
+-// For connection scope, the key should be client connection address.
+-func (l *trafficLimiter) In(ctx context.Context, key string, opts ...limiter.Option) traffic.Limiter {
+-	var options limiter.Options
++var limiterOptionsPool = sync.Pool{
++	New: func() any {
++		return new(limiter.Options)
++	},
++}
++
++func resolveScope(opts []limiter.Option) string {
++	if len(opts) == 0 {
++		return ""
++	}
++	o := limiterOptionsPool.Get().(*limiter.Options)
++	*o = limiter.Options{}
+ 	for _, opt := range opts {
+-		opt(&options)
++		opt(o)
+ 	}
++	scope := o.Scope
++	*o = limiter.Options{}
++	limiterOptionsPool.Put(o)
++	return scope
++}
+ 
+-	switch options.Scope {
++// In obtains a traffic input limiter based on key.
++// For connection scope, the key should be client connection address.
++func (l *trafficLimiter) In(ctx context.Context, key string, opts ...limiter.Option) traffic.Limiter {
++	switch resolveScope(opts) {
+ 	case limiter.ScopeService:
+-		if lim, ok := l.inLimits.Get(ServiceLimitKey); ok && lim != nil {
+-			return lim.(traffic.Limiter)
++		if p := l.serviceIn.Load(); p != nil {
++			return *p
+ 		}
+ 		return nil
+ 
+@@ -164,50 +208,60 @@ func (l *trafficLimiter) In(ctx context.Context, key string, opts ...limiter.Opt
+ 	default:
+ 	}
+ 
++	hasConn := l.hasConnLimits.Load()
++	hasIP := l.hasIPLimits.Load()
++	if !hasConn && !hasIP {
++		return nil
++	}
++
+ 	var lims []traffic.Limiter
+ 
+-	// connection level limiter
+-	if lim, ok := l.connInLimits.Get(key); ok {
+-		if lim != nil {
+-			// cached connection level limiter
+-			lims = append(lims, lim.(traffic.Limiter))
+-			// reset expiration
+-			l.connInLimits.Set(key, lim, defaultExpiration)
+-		}
+-	} else {
+-		// generate a new connection level limiter and cache it
+-		if v, ok := l.generators.Load(ConnLimitKey); ok && v != nil {
+-			lim := v.(*limitGenerator).In()
++	if hasConn {
++		// connection level limiter
++		if lim, ok := l.connInLimits.Get(key); ok {
+ 			if lim != nil {
+-				lims = append(lims, lim)
++				// cached connection level limiter
++				lims = append(lims, lim.(traffic.Limiter))
++				// reset expiration
+ 				l.connInLimits.Set(key, lim, defaultExpiration)
+ 			}
++		} else {
++			// generate a new connection level limiter and cache it
++			if v, ok := l.generators.Load(ConnLimitKey); ok && v != nil {
++				lim := v.(*limitGenerator).In()
++				if lim != nil {
++					lims = append(lims, lim)
++					l.connInLimits.Set(key, lim, defaultExpiration)
++				}
++			}
+ 		}
+ 	}
+ 
+-	host, _, err := net.SplitHostPort(key)
+-	if err != nil {
+-		host = key
+-	}
+-	// IP level limiter
+-	if lim, ok := l.inLimits.Get(host); ok {
+-		// cached IP limiter
+-		if lim != nil {
+-			lims = append(lims, lim.(traffic.Limiter))
+-			// reset expiration to prevent unbounded cache growth
+-			l.inLimits.Set(host, lim, defaultExpiration)
++	if hasIP {
++		host, _, err := net.SplitHostPort(key)
++		if err != nil {
++			host = key
+ 		}
+-	} else {
+-		l.mu.RLock()
+-		ranger := l.cidrGenerators
+-		l.mu.RUnlock()
+-
+-		// CIDR level limiter
+-		if p, _ := ranger.ContainingNetworks(net.ParseIP(host)); len(p) > 0 {
+-			if v, _ := p[0].(*cidrLimitEntry); v != nil {
+-				if lim := v.generator.In(); lim != nil {
+-					lims = append(lims, lim)
+-					l.inLimits.Set(host, lim, defaultExpiration)
++		// IP level limiter
++		if lim, ok := l.inLimits.Get(host); ok {
++			// cached IP limiter
++			if lim != nil {
++				lims = append(lims, lim.(traffic.Limiter))
++				// reset expiration to prevent unbounded cache growth
++				l.inLimits.Set(host, lim, defaultExpiration)
++			}
++		} else {
++			l.mu.RLock()
++			ranger := l.cidrGenerators
++			l.mu.RUnlock()
++
++			// CIDR level limiter
++			if p, _ := ranger.ContainingNetworks(net.ParseIP(host)); len(p) > 0 {
++				if v, _ := p[0].(*cidrLimitEntry); v != nil {
++					if lim := v.generator.In(); lim != nil {
++						lims = append(lims, lim)
++						l.inLimits.Set(host, lim, defaultExpiration)
++					}
+ 				}
+ 			}
+ 		}
+@@ -230,15 +284,10 @@ func (l *trafficLimiter) In(ctx context.Context, key string, opts ...limiter.Opt
+ // Out obtains a traffic output limiter based on key.
+ // For connection scope, the key should be client connection address.
+ func (l *trafficLimiter) Out(ctx context.Context, key string, opts ...limiter.Option) traffic.Limiter {
+-	var options limiter.Options
+-	for _, opt := range opts {
+-		opt(&options)
+-	}
+-
+-	switch options.Scope {
++	switch resolveScope(opts) {
+ 	case limiter.ScopeService:
+-		if lim, ok := l.outLimits.Get(ServiceLimitKey); ok && lim != nil {
+-			return lim.(traffic.Limiter)
++		if p := l.serviceOut.Load(); p != nil {
++			return *p
+ 		}
+ 		return nil
+ 
+@@ -250,50 +299,60 @@ func (l *trafficLimiter) Out(ctx context.Context, key string, opts ...limiter.Op
+ 	default:
+ 	}
+ 
++	hasConn := l.hasConnLimits.Load()
++	hasIP := l.hasIPLimits.Load()
++	if !hasConn && !hasIP {
++		return nil
++	}
++
+ 	var lims []traffic.Limiter
+ 
+-	// connection level limiter
+-	if lim, ok := l.connOutLimits.Get(key); ok {
+-		if lim != nil {
+-			// cached connection level limiter
+-			lims = append(lims, lim.(traffic.Limiter))
+-			// reset expiration
+-			l.connOutLimits.Set(key, lim, defaultExpiration)
+-		}
+-	} else {
+-		// generate a new connection level limiter
+-		if v, ok := l.generators.Load(ConnLimitKey); ok && v != nil {
+-			lim := v.(*limitGenerator).Out()
++	if hasConn {
++		// connection level limiter
++		if lim, ok := l.connOutLimits.Get(key); ok {
+ 			if lim != nil {
+-				lims = append(lims, lim)
++				// cached connection level limiter
++				lims = append(lims, lim.(traffic.Limiter))
++				// reset expiration
+ 				l.connOutLimits.Set(key, lim, defaultExpiration)
+ 			}
++		} else {
++			// generate a new connection level limiter
++			if v, ok := l.generators.Load(ConnLimitKey); ok && v != nil {
++				lim := v.(*limitGenerator).Out()
++				if lim != nil {
++					lims = append(lims, lim)
++					l.connOutLimits.Set(key, lim, defaultExpiration)
++				}
++			}
+ 		}
+ 	}
+ 
+-	host, _, err := net.SplitHostPort(key)
+-	if err != nil {
+-		host = key
+-	}
+-	// IP level limiter
+-	if lim, ok := l.outLimits.Get(host); ok {
+-		if lim != nil {
+-			// cached IP level limiter
+-			lims = append(lims, lim.(traffic.Limiter))
+-			// reset expiration to prevent unbounded cache growth
+-			l.outLimits.Set(host, lim, defaultExpiration)
++	if hasIP {
++		host, _, err := net.SplitHostPort(key)
++		if err != nil {
++			host = key
+ 		}
+-	} else {
+-		l.mu.RLock()
+-		ranger := l.cidrGenerators
+-		l.mu.RUnlock()
+-
+-		// CIDR level limiter
+-		if p, _ := ranger.ContainingNetworks(net.ParseIP(host)); len(p) > 0 {
+-			if v, _ := p[0].(*cidrLimitEntry); v != nil {
+-				if lim := v.generator.Out(); lim != nil {
+-					lims = append(lims, lim)
+-					l.outLimits.Set(host, lim, defaultExpiration)
++		// IP level limiter
++		if lim, ok := l.outLimits.Get(host); ok {
++			if lim != nil {
++				// cached IP level limiter
++				lims = append(lims, lim.(traffic.Limiter))
++				// reset expiration to prevent unbounded cache growth
++				l.outLimits.Set(host, lim, defaultExpiration)
++			}
++		} else {
++			l.mu.RLock()
++			ranger := l.cidrGenerators
++			l.mu.RUnlock()
++
++			// CIDR level limiter
++			if p, _ := ranger.ContainingNetworks(net.ParseIP(host)); len(p) > 0 {
++				if v, _ := p[0].(*cidrLimitEntry); v != nil {
++					if lim := v.generator.Out(); lim != nil {
++						lims = append(lims, lim)
++						l.outLimits.Set(host, lim, defaultExpiration)
++					}
+ 				}
+ 			}
+ 		}
+@@ -355,12 +414,18 @@ func (l *trafficLimiter) reload(ctx context.Context) error {
+ 			lim := v.(traffic.Limiter)
+ 			if value.in <= 0 {
+ 				l.inLimits.Delete(ServiceLimitKey)
++				l.serviceIn.Store(nil)
+ 			} else {
+-				lim.Set(value.in)
++				setLimiterRateBurst(lim, value.in, value.burst)
++				l.serviceIn.Store(&lim)
+ 			}
+ 		} else {
+ 			if value.in > 0 {
+-				l.inLimits.Set(ServiceLimitKey, NewLimiterWithBurst(value.in, value.burst), cache.NoExpiration)
++				lim := NewLimiterWithBurst(value.in, value.burst)
++				l.inLimits.Set(ServiceLimitKey, lim, cache.NoExpiration)
++				l.serviceIn.Store(&lim)
++			} else {
++				l.serviceIn.Store(nil)
+ 			}
+ 		}
+ 
+@@ -368,12 +433,18 @@ func (l *trafficLimiter) reload(ctx context.Context) error {
+ 			lim := v.(traffic.Limiter)
+ 			if value.out <= 0 {
+ 				l.outLimits.Delete(ServiceLimitKey)
++				l.serviceOut.Store(nil)
+ 			} else {
+-				lim.Set(value.out)
++				setLimiterRateBurst(lim, value.out, value.burst)
++				l.serviceOut.Store(&lim)
+ 			}
+ 		} else {
+ 			if value.out > 0 {
+-				l.outLimits.Set(ServiceLimitKey, NewLimiterWithBurst(value.out, value.burst), cache.NoExpiration)
++				lim := NewLimiterWithBurst(value.out, value.burst)
++				l.outLimits.Set(ServiceLimitKey, lim, cache.NoExpiration)
++				l.serviceOut.Store(&lim)
++			} else {
++				l.serviceOut.Store(nil)
+ 			}
+ 		}
+ 		delete(values, ServiceLimitKey)
+@@ -383,19 +454,20 @@ func (l *trafficLimiter) reload(ctx context.Context) error {
+ 	{
+ 		value := values[ConnLimitKey]
+ 
+-		var in, out int
++		var in, out, burst int
+ 		if v, _ := l.generators.Load(ConnLimitKey); v != nil {
+-			in, out = v.(*limitGenerator).in, v.(*limitGenerator).out
++			g := v.(*limitGenerator)
++			in, out, burst = g.in, g.out, g.burst
+ 		}
+ 		l.generators.Store(ConnLimitKey, newLimitGenerator(value.in, value.out, value.burst))
+ 
+ 		if value.in <= 0 {
+ 			l.connInLimits.Flush()
+ 		} else {
+-			if in != value.in {
++			if in != value.in || burst != value.burst {
+ 				for _, item := range l.connInLimits.Items() {
+ 					if v := item.Object; v != nil {
+-						v.(traffic.Limiter).Set(value.in)
++						setLimiterRateBurst(v.(traffic.Limiter), value.in, value.burst)
+ 					}
+ 				}
+ 			}
+@@ -404,18 +476,20 @@ func (l *trafficLimiter) reload(ctx context.Context) error {
+ 		if value.out <= 0 {
+ 			l.connOutLimits.Flush()
+ 		} else {
+-			if out != value.out {
++			if out != value.out || burst != value.burst {
+ 				for _, item := range l.connOutLimits.Items() {
+ 					if v := item.Object; v != nil {
+-						v.(traffic.Limiter).Set(value.out)
++						setLimiterRateBurst(v.(traffic.Limiter), value.out, value.burst)
+ 					}
+ 				}
+ 			}
+ 		}
++		l.hasConnLimits.Store(value.in > 0 || value.out > 0)
+ 		delete(values, ConnLimitKey)
+ 	}
+ 
+ 	cidrGenerators := cidranger.NewPCTrieRanger()
++	hasIPLimits := false
+ 	// IP/CIDR level limiters
+ 	{
+ 		// snapshot of the current limiters
+@@ -427,6 +501,9 @@ func (l *trafficLimiter) reload(ctx context.Context) error {
+ 
+ 		for key, value := range values {
+ 			if _, ipNet, _ := net.ParseCIDR(key); ipNet != nil {
++				if value.in > 0 || value.out > 0 {
++					hasIPLimits = true
++				}
+ 				cidrGenerators.Insert(&cidrLimitEntry{
+ 					ipNet:     *ipNet,
+ 					generator: newLimitGenerator(value.in, value.out, value.burst),
+@@ -434,12 +511,16 @@ func (l *trafficLimiter) reload(ctx context.Context) error {
+ 				continue
+ 			}
+ 
++			if value.in > 0 || value.out > 0 {
++				hasIPLimits = true
++			}
++
+ 			if v, _ := l.inLimits.Get(key); v != nil {
+ 				lim := v.(traffic.Limiter)
+ 				if value.in <= 0 {
+ 					l.inLimits.Delete(key)
+ 				} else {
+-					lim.Set(value.in)
++					setLimiterRateBurst(lim, value.in, value.burst)
+ 				}
+ 				delete(inLimits, key)
+ 			} else {
+@@ -453,7 +534,7 @@ func (l *trafficLimiter) reload(ctx context.Context) error {
+ 				if value.out <= 0 {
+ 					l.outLimits.Delete(key)
+ 				} else {
+-					lim.Set(value.out)
++					setLimiterRateBurst(lim, value.out, value.burst)
+ 				}
+ 				delete(outLimits, key)
+ 			} else {
+@@ -473,9 +554,7 @@ func (l *trafficLimiter) reload(ctx context.Context) error {
+ 						continue
+ 					}
+ 					lim := v.Object.(traffic.Limiter)
+-					if lim.Limit() != in {
+-						lim.Set(in)
+-					}
++					setLimiterRateBurst(lim, in, le.generator.burst)
+ 				}
+ 			} else {
+ 				l.inLimits.Delete(k)
+@@ -490,9 +569,7 @@ func (l *trafficLimiter) reload(ctx context.Context) error {
+ 						continue
+ 					}
+ 					lim := v.Object.(traffic.Limiter)
+-					if lim.Limit() != out {
+-						lim.Set(out)
+-					}
++					setLimiterRateBurst(lim, out, le.generator.burst)
+ 					delete(outLimits, k)
+ 				}
+ 			} else {
+@@ -502,9 +579,9 @@ func (l *trafficLimiter) reload(ctx context.Context) error {
+ 	}
+ 
+ 	l.mu.Lock()
+-	defer l.mu.Unlock()
+-
+ 	l.cidrGenerators = cidrGenerators
++	l.hasIPLimits.Store(hasIPLimits)
++	l.mu.Unlock()
+ 
+ 	return nil
+ }
+diff --git a/limiter/traffic/traffic_test.go b/limiter/traffic/traffic_test.go
+index f7194fb..852fab9 100644
+--- a/limiter/traffic/traffic_test.go
++++ b/limiter/traffic/traffic_test.go
+@@ -571,6 +571,77 @@ func TestIn_ConcurrentAccess(t *testing.T) {
+ 	wg.Wait()
+ }
+ 
++// --- fast-path & burst preservation tests ---
++
++func TestScopeConnFastPathWhenOnlyServiceLimitsConfigured(t *testing.T) {
++	l := newTestTrafficLimiter("$ 10MB 10MB")
++	ctx := context.Background()
++
++	if l.HasScope(limiter.ScopeConn) {
++		t.Fatal("HasScope(ScopeConn) should be false when only service limits are configured")
++	}
++	if !l.HasScope(limiter.ScopeService) {
++		t.Fatal("HasScope(ScopeService) should be true")
++	}
++	if l.HasScope(limiter.ScopeClient) {
++		t.Fatal("HasScope(ScopeClient) should be false")
++	}
++
++	if got := l.In(ctx, "192.0.2.1:54321", limiter.ScopeOption(limiter.ScopeConn)); got != nil {
++		t.Fatalf("expected nil In limiter for ScopeConn, got %v", got)
++	}
++	if got := l.Out(ctx, "192.0.2.1:54321", limiter.ScopeOption(limiter.ScopeConn)); got != nil {
++		t.Fatalf("expected nil Out limiter for ScopeConn, got %v", got)
++	}
++
++	opts := []limiter.Option{limiter.ScopeOption(limiter.ScopeConn)}
++	allocs := testing.AllocsPerRun(1000, func() {
++		_ = l.In(ctx, "192.0.2.1:54321", opts...)
++		_ = l.Out(ctx, "192.0.2.1:54321", opts...)
++	})
++	if allocs > 0 {
++		t.Fatalf("ScopeConn empty fast-path allocated %.2f allocs/op, want 0", allocs)
++	}
++}
++
++func TestReloadPreservesBurst(t *testing.T) {
++	ctx := context.Background()
++	l := newTestTrafficLimiter("$ 100B 100B 500B", "$$ 100B 100B 400B", "192.168.1.1 100B 100B 300B")
++
++	svcIn := l.In(ctx, "$", limiter.ScopeOption(limiter.ScopeService))
++	connIn := l.In(ctx, "10.0.0.1:1234", limiter.ScopeOption(limiter.ScopeConn))
++	ipIn := l.In(ctx, "192.168.1.1:1234", limiter.ScopeOption(limiter.ScopeConn))
++	if svcIn == nil || connIn == nil || ipIn == nil {
++		t.Fatalf("expected non-nil limiters: svc=%v conn=%v ip=%v", svcIn, connIn, ipIn)
++	}
++
++	// Reload identical rules and confirm bursts are preserved rather than reset to rate.
++	if err := l.reload(ctx); err != nil {
++		t.Fatal(err)
++	}
++	if n := svcIn.Wait(ctx, 500); n != 500 {
++		t.Fatalf("service limiter burst wiped on reload: Wait(500) = %d, want 500", n)
++	}
++	if n := connIn.Wait(ctx, 400); n != 400 {
++		t.Fatalf("conn limiter burst wiped on reload: Wait(400) = %d, want 400", n)
++	}
++	if n := ipIn.Wait(ctx, 300); n != 300 {
++		t.Fatalf("ip limiter burst wiped on reload: Wait(300) = %d, want 300", n)
++	}
++
++	// Reload with higher rate than burst -> burst floors to max(burst, rate).
++	l.options.limits = []string{"$ 600B 600B 500B"}
++	if err := l.reload(ctx); err != nil {
++		t.Fatal(err)
++	}
++	if svcIn.Limit() != 600 {
++		t.Fatalf("expected limit 600, got %d", svcIn.Limit())
++	}
++	if n := svcIn.Wait(ctx, 600); n != 600 {
++		t.Fatalf("expected burst floored to rate=600, Wait(600) = %d", n)
++	}
++}
++
+ // --- interface compliance ---
+ 
+ var (
+diff --git a/limiter/traffic/wrapper/conn.go b/limiter/traffic/wrapper/conn.go
+index 429c472..2d313bb 100644
+--- a/limiter/traffic/wrapper/conn.go
++++ b/limiter/traffic/wrapper/conn.go
+@@ -8,6 +8,7 @@ import (
+ 	"errors"
+ 	"io"
+ 	"net"
++	"sync"
+ 	"sync/atomic"
+ 	"syscall"
+ 
+@@ -34,13 +35,19 @@ type DroppedPacketCounter interface {
+ 	DroppedPackets() int64
+ }
+ 
++type scopeChecker interface {
++	HasScope(scope string) bool
++}
++
+ // limitConn wraps a net.Conn with traffic rate limiting applied to reads and writes.
+ type limitConn struct {
+ 	net.Conn
++	rmu     sync.Mutex
+ 	rbuf    bytes.Buffer
+ 	limiter traffic.TrafficLimiter
+ 	opts    []limiter.Option
+ 	key     string
++	scope   string
+ }
+ 
+ // WrapConn wraps a net.Conn with traffic rate limiting. If tlimiter is nil,
+@@ -50,27 +57,57 @@ func WrapConn(c net.Conn, tlimiter traffic.TrafficLimiter, key string, opts ...l
+ 		return c
+ 	}
+ 
++	var lo limiter.Options
++	for _, opt := range opts {
++		opt(&lo)
++	}
++
+ 	return &limitConn{
+ 		Conn:    c,
+ 		limiter: tlimiter,
+ 		opts:    opts,
+ 		key:     key,
++		scope:   lo.Scope,
+ 	}
+ }
+ 
+ func (c *limitConn) Read(b []byte) (n int, err error) {
++	c.rmu.Lock()
++	bufLen := c.rbuf.Len()
++	c.rmu.Unlock()
++
++	if bufLen == 0 {
++		if sc, ok := c.limiter.(scopeChecker); ok && !sc.HasScope(c.scope) {
++			return c.Conn.Read(b)
++		}
++	}
+ 	limiter := c.limiter.In(context.Background(), c.key, c.opts...)
+ 	if limiter == nil || limiter.Limit() <= 0 {
++		if bufLen > 0 {
++			c.rmu.Lock()
++			if c.rbuf.Len() > 0 {
++				n, err = c.rbuf.Read(b)
++				c.rmu.Unlock()
++				return n, err
++			}
++			c.rmu.Unlock()
++		}
+ 		return c.Conn.Read(b)
+ 	}
+ 
+-	if c.rbuf.Len() > 0 {
++	if bufLen > 0 {
+ 		burst := len(b)
+-		if c.rbuf.Len() < burst {
+-			burst = c.rbuf.Len()
++		if bufLen < burst {
++			burst = bufLen
+ 		}
+ 		lim := limiter.Wait(context.Background(), burst)
+-		return c.rbuf.Read(b[:lim])
++		c.rmu.Lock()
++		if c.rbuf.Len() > 0 {
++			n, err = c.rbuf.Read(b[:lim])
++			c.rmu.Unlock()
++			return n, err
++		}
++		c.rmu.Unlock()
+ 	}
+ 
+ 	nn, err := c.Conn.Read(b)
+@@ -80,7 +117,10 @@ func (c *limitConn) Read(b []byte) (n int, err error) {
+ 
+ 	n = limiter.Wait(context.Background(), nn)
+ 	if n < nn {
+-		if _, err = c.rbuf.Write(b[n:nn]); err != nil {
++		c.rmu.Lock()
++		_, err = c.rbuf.Write(b[n:nn])
++		c.rmu.Unlock()
++		if err != nil {
+ 			return 0, err
+ 		}
+ 	}
+@@ -89,6 +129,9 @@ func (c *limitConn) Read(b []byte) (n int, err error) {
+ }
+ 
+ func (c *limitConn) Write(b []byte) (n int, err error) {
++	if sc, ok := c.limiter.(scopeChecker); ok && !sc.HasScope(c.scope) {
++		return c.Conn.Write(b)
++	}
+ 	limiter := c.limiter.Out(context.Background(), c.key, c.opts...)
+ 	if limiter == nil || limiter.Limit() <= 0 {
+ 		return c.Conn.Write(b)
+@@ -117,6 +160,120 @@ func (c *limitConn) UnwrapConn() net.Conn {
+ 	return c.Conn
+ }
+ 
++func (c *limitConn) hasBufferedRead() bool {
++	c.rmu.Lock()
++	has := c.rbuf.Len() > 0
++	c.rmu.Unlock()
++	return has
++}
++
++// UnwrapSplicePacer exposes the underlying connection for Linux splice(2)
++// zero-copy forwarding while decoupling limit checks from blocking sleeps so
++// splice drains and releases its kernel pipe FD before waiting for tokens.
++func (c *limitConn) UnwrapSplicePacer(ctx context.Context) (net.Conn, *xio.SplicePaceHook, *xio.SplicePaceHook, bool) {
++	if c == nil || c.hasBufferedRead() {
++		return nil, nil, nil, false
++	}
++	if c.limiter == nil {
++		return c.Conn, nil, nil, true
++	}
++	if ctx == nil {
++		ctx = context.Background()
++	}
++	sc, hasScopeCheck := c.limiter.(scopeChecker)
++	lookupIn := func() traffic.Limiter {
++		if hasScopeCheck && !sc.HasScope(c.scope) {
++			return nil
++		}
++		lim := c.limiter.In(ctx, c.key, c.opts...)
++		if lim == nil || lim.Limit() <= 0 {
++			return nil
++		}
++		return lim
++	}
++	lookupOut := func() traffic.Limiter {
++		if hasScopeCheck && !sc.HasScope(c.scope) {
++			return nil
++		}
++		lim := c.limiter.Out(ctx, c.key, c.opts...)
++		if lim == nil || lim.Limit() <= 0 {
++			return nil
++		}
++		return lim
++	}
++	makeWait := func(lim traffic.Limiter, n int64) func() {
++		if lim == nil || n <= 0 {
++			return nil
++		}
++		return func() {
++			for rem := int(n); rem > 0; {
++				w := lim.Wait(ctx, rem)
++				if w <= 0 {
++					break
++				}
++				rem -= w
++			}
++		}
++	}
++	onRead := &xio.SplicePaceHook{
++		Active: func() bool {
++			return lookupIn() != nil
++		},
++		Prepare: func(n int64) func() {
++			return makeWait(lookupIn(), n)
++		},
++	}
++	onWrite := &xio.SplicePaceHook{
++		Active: func() bool {
++			return lookupOut() != nil
++		},
++		Prepare: func(n int64) func() {
++			return makeWait(lookupOut(), n)
++		},
++	}
++	return c.Conn, onRead, onWrite, true
++}
++
++// UnwrapSpliceConn exposes the underlying connection for callers using the
++// basic SpliceUnwrapper interface directly.
++func (c *limitConn) UnwrapSpliceConn(ctx context.Context) (net.Conn, func(int64), func(int64), bool) {
++	if c == nil || c.hasBufferedRead() {
++		return nil, nil, nil, false
++	}
++	if c.limiter == nil {
++		return c.Conn, nil, nil, true
++	}
++	if ctx == nil {
++		ctx = context.Background()
++	}
++	pace := func(lim traffic.Limiter, n int64) {
++		if lim == nil || lim.Limit() <= 0 || n <= 0 {
++			return
++		}
++		for rem := int(n); rem > 0; {
++			w := lim.Wait(ctx, rem)
++			if w <= 0 {
++				break
++			}
++			rem -= w
++		}
++	}
++	sc, hasScopeCheck := c.limiter.(scopeChecker)
++	onRead := func(n int64) {
++		if hasScopeCheck && !sc.HasScope(c.scope) {
++			return
++		}
++		pace(c.limiter.In(ctx, c.key, c.opts...), n)
++	}
++	onWrite := func(n int64) {
++		if hasScopeCheck && !sc.HasScope(c.scope) {
++			return
++		}
++		pace(c.limiter.Out(ctx, c.key, c.opts...), n)
++	}
++	return c.Conn, onRead, onWrite, true
++}
++
+ func (c *limitConn) SyscallConn() (rc syscall.RawConn, err error) {
+ 	if sc, ok := c.Conn.(syscall.Conn); ok {
+ 		rc, err = sc.SyscallConn()
+diff --git a/limiter/traffic/wrapper/conn_test.go b/limiter/traffic/wrapper/conn_test.go
+index 291c822..4a8150e 100644
+--- a/limiter/traffic/wrapper/conn_test.go
++++ b/limiter/traffic/wrapper/conn_test.go
+@@ -1,18 +1,22 @@
+ package wrapper
+ 
+ import (
++	"bytes"
+ 	"context"
+ 	"errors"
+ 	"io"
+ 	"net"
++	"sync"
+ 	"syscall"
+ 	"testing"
+ 	"time"
+ 
+ 	"github.com/go-gost/core/limiter"
+ 	"github.com/go-gost/core/limiter/traffic"
+-	xio "github.com/go-gost/x/internal/io"
+ 	ctxutil "github.com/go-gost/x/ctx"
++	xio "github.com/go-gost/x/internal/io"
++	xnet "github.com/go-gost/x/internal/net"
++	xtraffic "github.com/go-gost/x/limiter/traffic"
+ )
+ 
+ // --- mock types ---
+@@ -482,3 +486,327 @@ func readFull(c net.Conn, buf []byte, want int) (int, error) {
+ 	}
+ 	return total, nil
+ }
++
++func TestLimitConn_UnwrapSpliceConn(t *testing.T) {
++	server, client := net.Pipe()
++	defer server.Close()
++	defer client.Close()
++
++	// 1. Nil limiter returns inner conn with nil callbacks.
++	lcNil := &limitConn{Conn: client}
++	inner, onRead, onWrite, ok := lcNil.UnwrapSpliceConn(context.Background())
++	if !ok || inner != client || onRead != nil || onWrite != nil {
++		t.Fatalf("nil limiter unwrap = (%v, %v, %v, %v)", inner, onRead != nil, onWrite != nil, ok)
++	}
++
++	// 2. Non-empty rbuf refuses splice unwrapping so buffered bytes are never skipped.
++	lcBuf := &limitConn{Conn: client}
++	lcBuf.rbuf.WriteString("pending")
++	if _, _, _, ok := lcBuf.UnwrapSpliceConn(context.Background()); ok {
++		t.Fatal("limitConn with non-empty rbuf must return ok=false")
++	}
++
++	// 3. Active limiter paces full chunk via repeated Wait calls up to burst.
++	var waitedIn, waitedOut int
++	inLim := &mockLimiter{
++		limit: 100,
++		waitFunc: func(_ context.Context, n int) int {
++			if n > 30 {
++				n = 30
++			}
++			waitedIn += n
++			return n
++		},
++	}
++	outLim := &mockLimiter{
++		limit: 100,
++		waitFunc: func(_ context.Context, n int) int {
++			if n > 40 {
++				n = 40
++			}
++			waitedOut += n
++			return n
++		},
++	}
++	tl := &mockTrafficLimiter{inLim: inLim, outLim: outLim}
++	lc := WrapConn(client, tl, "k").(*limitConn)
++	inner, onRead, onWrite, ok = lc.UnwrapSpliceConn(context.Background())
++	if !ok || inner != client || onRead == nil || onWrite == nil {
++		t.Fatalf("active limiter unwrap failed: ok=%v inner=%v", ok, inner == client)
++	}
++	onRead(100)
++	onWrite(125)
++	if waitedIn != 100 || waitedOut != 125 {
++		t.Fatalf("pacing totals = (in=%d, out=%d), want (100, 125)", waitedIn, waitedOut)
++	}
++
++	// 4. SplicePacer decouples non-blocking Prepare from blocking Wait so splice can release its pipe first.
++	waitedIn, waitedOut = 0, 0
++	pInner, pRead, pWrite, pOK := lc.UnwrapSplicePacer(context.Background())
++	if !pOK || pInner != client || pRead == nil || pWrite == nil {
++		t.Fatalf("UnwrapSplicePacer failed: ok=%v inner=%v", pOK, pInner == client)
++	}
++	if !pRead.Active() || !pWrite.Active() {
++		t.Fatal("expected SplicePacer Active() == true for active limiters")
++	}
++	waitIn := pRead.Prepare(100)
++	waitOut := pWrite.Prepare(125)
++	if waitIn == nil || waitOut == nil {
++		t.Fatal("expected non-nil wait closures from Prepare")
++	}
++	if waitedIn != 0 || waitedOut != 0 {
++		t.Fatalf("Prepare must not block/wait before returned closure is called: waitedIn=%d waitedOut=%d", waitedIn, waitedOut)
++	}
++	waitIn()
++	waitOut()
++	if waitedIn != 100 || waitedOut != 125 {
++		t.Fatalf("SplicePacer wait totals = (in=%d, out=%d), want (100, 125)", waitedIn, waitedOut)
++	}
++
++	// 5. Empty-scope trafficLimiter reports Active()==false and Prepare()==nil so pipe stays held.
++	svcOnly := xtraffic.NewTrafficLimiter(xtraffic.LimitsOption("$ 10MB 10MB"))
++	if closer, ok := svcOnly.(io.Closer); ok {
++		defer closer.Close()
++	}
++	lcEmptyScope := WrapConn(client, svcOnly, "10.0.0.1:1234", limiter.ScopeOption(limiter.ScopeConn)).(*limitConn)
++	_, eRead, eWrite, eOK := lcEmptyScope.UnwrapSplicePacer(context.Background())
++	if !eOK || eRead == nil || eWrite == nil {
++		t.Fatal("empty-scope limitConn must still unwrap via SplicePacer")
++	}
++	if eRead.Active() || eWrite.Active() {
++		t.Fatal("empty-scope limitConn must report Active()==false")
++	}
++	if eRead.Prepare(65536) != nil || eWrite.Prepare(65536) != nil {
++		t.Fatal("empty-scope limitConn must return nil wait from Prepare")
++	}
++}
++
++func TestLimitConn_PipeEndToEndTCP(t *testing.T) {
++	ln1, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer ln1.Close()
++	ln2, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer ln2.Close()
++
++	s1Ch := make(chan net.Conn, 1)
++	go func() {
++		if c, e := ln1.Accept(); e == nil {
++			s1Ch <- c
++		}
++	}()
++	c1, err := net.Dial("tcp", ln1.Addr().String())
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer c1.Close()
++	s1 := <-s1Ch
++	defer s1.Close()
++
++	u2Ch := make(chan net.Conn, 1)
++	go func() {
++		if c, e := ln2.Accept(); e == nil {
++			u2Ch <- c
++		}
++	}()
++	u1, err := net.Dial("tcp", ln2.Addr().String())
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer u1.Close()
++	u2 := <-u2Ch
++	defer u2.Close()
++
++	tl := xtraffic.NewTrafficLimiter(xtraffic.LimitsOption("$ 4MB 4MB"))
++	if closer, ok := tl.(io.Closer); ok {
++		defer closer.Close()
++	}
++	// Wrap with both service and conn scopes (matching GOST listener stacking).
++	wrapped := WrapConn(
++		WrapConn(s1, tl, xtraffic.ServiceLimitKey, limiter.ScopeOption(limiter.ScopeService)),
++		tl, s1.RemoteAddr().String(), limiter.ScopeOption(limiter.ScopeConn),
++	)
++
++	payload := bytes.Repeat([]byte("L"), 128*1024)
++	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++	defer cancel()
++	pipeDone := make(chan error, 1)
++	go func() {
++		pipeDone <- xnet.Pipe(ctx, wrapped, u1)
++	}()
++
++	gotCh := make(chan []byte, 1)
++	go func() {
++		data, _ := io.ReadAll(u2)
++		_ = u2.(*net.TCPConn).CloseWrite()
++		gotCh <- data
++	}()
++
++	if _, err := c1.Write(payload); err != nil {
++		t.Fatal(err)
++	}
++	_ = c1.(*net.TCPConn).CloseWrite()
++	got := <-gotCh
++	if err := <-pipeDone; err != nil {
++		t.Fatalf("Pipe error: %v", err)
++	}
++	if !bytes.Equal(got, payload) {
++		t.Fatalf("payload mismatch: got %d want %d", len(got), len(payload))
++	}
++}
++
++func TestLimitConn_ConcurrentReadAndUnwrapSpliceRace(t *testing.T) {
++	// 1. Direct concurrent Read (writing + draining rbuf) vs UnwrapSplicePacer/UnwrapSpliceConn.
++	server, client := net.Pipe()
++	defer server.Close()
++	defer client.Close()
++
++	ml := &mockLimiter{
++		limit: 1024,
++		waitFunc: func(_ context.Context, n int) int {
++			if n > 7 {
++				return 7
++			}
++			return n
++		},
++	}
++	lc := WrapConn(client, &mockTrafficLimiter{inLim: ml}, "race-key").(*limitConn)
++
++	const rounds = 64
++	chunk := bytes.Repeat([]byte("R"), 32)
++	go func() {
++		for i := 0; i < rounds; i++ {
++			if _, err := server.Write(chunk); err != nil {
++				return
++			}
++		}
++		server.Close()
++	}()
++
++	stop := make(chan struct{})
++	var wg sync.WaitGroup
++	wg.Add(2)
++	go func() {
++		defer wg.Done()
++		ctx := context.Background()
++		for {
++			select {
++			case <-stop:
++				return
++			default:
++				_, _, _, _ = lc.UnwrapSplicePacer(ctx)
++			}
++		}
++	}()
++	go func() {
++		defer wg.Done()
++		ctx := context.Background()
++		for {
++			select {
++			case <-stop:
++				return
++			default:
++				_, _, _, _ = lc.UnwrapSpliceConn(ctx)
++			}
++		}
++	}()
++
++	got, err := io.ReadAll(lc)
++	close(stop)
++	wg.Wait()
++	if err != nil {
++		t.Fatalf("ReadAll failed: %v", err)
++	}
++	want := bytes.Repeat(chunk, rounds)
++	if !bytes.Equal(got, want) {
++		t.Fatalf("concurrent read mismatch: got %d want %d", len(got), len(want))
++	}
++
++	// 2. End-to-end xnet.Pipe with pending rbuf pre-populated before both halves launch concurrently.
++	ln1, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer ln1.Close()
++	ln2, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer ln2.Close()
++
++	s1Ch := make(chan net.Conn, 1)
++	go func() {
++		if c, e := ln1.Accept(); e == nil {
++			s1Ch <- c
++		}
++	}()
++	c1, err := net.Dial("tcp", ln1.Addr().String())
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer c1.Close()
++	s1 := <-s1Ch
++	defer s1.Close()
++
++	u2Ch := make(chan net.Conn, 1)
++	go func() {
++		if c, e := ln2.Accept(); e == nil {
++			u2Ch <- c
++		}
++	}()
++	u1, err := net.Dial("tcp", ln2.Addr().String())
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer u1.Close()
++	u2 := <-u2Ch
++	defer u2.Close()
++
++	lcPipe := WrapConn(s1, &mockTrafficLimiter{inLim: &mockLimiter{limit: 1 << 20}}, "pipe-rbuf").(*limitConn)
++	prefix := []byte("BUFFERED-PREFIX:")
++	lcPipe.rmu.Lock()
++	lcPipe.rbuf.Write(prefix)
++	lcPipe.rmu.Unlock()
++
++	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++	defer cancel()
++	pipeDone := make(chan error, 1)
++	go func() {
++		pipeDone <- xnet.Pipe(ctx, lcPipe, u1)
++	}()
++
++	gotU2 := make(chan []byte, 1)
++	go func() {
++		data, _ := io.ReadAll(u2)
++		gotU2 <- data
++	}()
++	go func() {
++		_, _ = u2.Write([]byte("reply-from-upstream"))
++		_ = u2.(*net.TCPConn).CloseWrite()
++	}()
++
++	tail := bytes.Repeat([]byte("B"), 16*1024)
++	if _, err := c1.Write(tail); err != nil {
++		t.Fatal(err)
++	}
++	_ = c1.(*net.TCPConn).CloseWrite()
++	reply, err := io.ReadAll(c1)
++	if err != nil {
++		t.Fatalf("read reply failed: %v", err)
++	}
++	if string(reply) != "reply-from-upstream" {
++		t.Fatalf("unexpected reply: %q", string(reply))
++	}
++	if err := <-pipeDone; err != nil {
++		t.Fatalf("xnet.Pipe failed: %v", err)
++	}
++	upstreamGot := <-gotU2
++	expected := append(append([]byte(nil), prefix...), tail...)
++	if !bytes.Equal(upstreamGot, expected) {
++		t.Fatalf("upstream payload mismatch: got %d want %d", len(upstreamGot), len(expected))
++	}
++}
+diff --git a/listener/mtcp/listener.go b/listener/mtcp/listener.go
+index d01db16..853a8ab 100644
+--- a/listener/mtcp/listener.go
++++ b/listener/mtcp/listener.go
+@@ -80,6 +80,7 @@ func (l *mtcpListener) Init(md md.Metadata) (err error) {
+ 
+ 	l.logger.Debugf("pp: %d", l.options.ProxyProtocol)
+ 
++	ln = xnet.WrapNoDelayListener(ln)
+ 	ln = proxyproto.WrapListener(l.options.ProxyProtocol, ln, 10*time.Second)
+ 	ln = metrics.WrapListener(l.options.Service, ln)
+ 	ln = stats.WrapListener(ln, l.options.Stats)
+diff --git a/listener/mtls/listener.go b/listener/mtls/listener.go
+index 3f27791..b77c8ec 100644
+--- a/listener/mtls/listener.go
++++ b/listener/mtls/listener.go
+@@ -76,6 +76,7 @@ func (l *mtlsListener) Init(md md.Metadata) (err error) {
+ 			l.md.keepaliveIdle, l.md.keepaliveInterval, l.md.keepaliveCount)
+ 	}
+ 
++	ln = xnet.WrapNoDelayListener(ln)
+ 	ln = proxyproto.WrapListener(l.options.ProxyProtocol, ln, 10*time.Second)
+ 	ln = metrics.WrapListener(l.options.Service, ln)
+ 	ln = stats.WrapListener(ln, l.options.Stats)
+diff --git a/listener/mws/listener.go b/listener/mws/listener.go
+index 27aa86c..488337d 100644
+--- a/listener/mws/listener.go
++++ b/listener/mws/listener.go
+@@ -72,10 +72,13 @@ func (l *mwsListener) Init(md md.Metadata) (err error) {
+ 		return
+ 	}
+ 
++	readBufSize := ws_util.BufferSize(l.md.readBufferSize, ws_util.DefaultReadBufferSize)
++	writeBufSize := ws_util.BufferSize(l.md.writeBufferSize, ws_util.DefaultWriteBufferSize)
+ 	l.upgrader = &websocket.Upgrader{
+ 		HandshakeTimeout:  l.md.handshakeTimeout,
+-		ReadBufferSize:    l.md.readBufferSize,
+-		WriteBufferSize:   l.md.writeBufferSize,
++		ReadBufferSize:    readBufSize,
++		WriteBufferSize:   writeBufSize,
++		WriteBufferPool:   ws_util.WriteBufferPool(writeBufSize),
+ 		EnableCompression: l.md.enableCompression,
+ 		CheckOrigin:       func(r *http.Request) bool { return true },
+ 	}
+@@ -120,6 +123,7 @@ func (l *mwsListener) Init(md md.Metadata) (err error) {
+ 		l.log.Debugf("tcp keepalive enabled: idle=%v interval=%v count=%d",
+ 			l.md.keepaliveIdle, l.md.keepaliveInterval, l.md.keepaliveCount)
+ 	}
++	ln = xnet.WrapNoDelayListener(ln)
+ 	ln = proxyproto.WrapListener(l.options.ProxyProtocol, ln, 10*time.Second)
+ 	ln = metrics.WrapListener(l.options.Service, ln)
+ 	ln = stats.WrapListener(ln, l.options.Stats)
+diff --git a/listener/ws/listener.go b/listener/ws/listener.go
+index 9f2f851..729577c 100644
+--- a/listener/ws/listener.go
++++ b/listener/ws/listener.go
+@@ -73,10 +73,13 @@ func (l *wsListener) Init(md md.Metadata) (err error) {
+ 		return
+ 	}
+ 
++	readBufSize := ws_util.BufferSize(l.md.readBufferSize, ws_util.DefaultReadBufferSize)
++	writeBufSize := ws_util.BufferSize(l.md.writeBufferSize, ws_util.DefaultWriteBufferSize)
+ 	l.upgrader = &websocket.Upgrader{
+ 		HandshakeTimeout:  l.md.handshakeTimeout,
+-		ReadBufferSize:    l.md.readBufferSize,
+-		WriteBufferSize:   l.md.writeBufferSize,
++		ReadBufferSize:    readBufSize,
++		WriteBufferSize:   writeBufSize,
++		WriteBufferPool:   ws_util.WriteBufferPool(writeBufSize),
+ 		EnableCompression: l.md.enableCompression,
+ 		CheckOrigin:       func(r *http.Request) bool { return true },
+ 	}
+diff --git a/metrics/wrapper/conn.go b/metrics/wrapper/conn.go
+index 0451197..fbe1651 100644
+--- a/metrics/wrapper/conn.go
++++ b/metrics/wrapper/conn.go
+@@ -48,7 +48,7 @@ func (c *serverConn) UnwrapConn() net.Conn {
+ 	return c.Conn
+ }
+ 
+-func (c *serverConn) UnwrapSpliceConn() (net.Conn, func(int64), func(int64), bool) {
++func (c *serverConn) UnwrapSpliceConn(_ context.Context) (net.Conn, func(int64), func(int64), bool) {
+ 	if c == nil {
+ 		return nil, nil, nil, false
+ 	}
+diff --git a/observer/stats/stats.go b/observer/stats/stats.go
+index 7e94929..fbfeb49 100644
+--- a/observer/stats/stats.go
++++ b/observer/stats/stats.go
+@@ -24,12 +24,24 @@ const (
+ // atomically swaps the counter with zero, returning the value at the time
+ // of the call.
+ type Stats struct {
+-	updated      atomic.Bool
+-	totalConns   atomic.Uint64
++	updated atomic.Bool
++	_       [63]byte
++
++	totalConns atomic.Uint64
++	_          [56]byte
++
+ 	currentConns atomic.Uint64
+-	inputBytes   atomic.Uint64
+-	outputBytes  atomic.Uint64
+-	totalErrs    atomic.Uint64
++	_            [56]byte
++
++	inputBytes atomic.Uint64
++	_          [56]byte
++
++	outputBytes atomic.Uint64
++	_           [56]byte
++
++	totalErrs atomic.Uint64
++	_         [56]byte
++
+ 	lanRouted    atomic.Uint64
+ 	lanDenied    atomic.Uint64
+ 	lanWithdrawn atomic.Uint64
+@@ -51,33 +63,51 @@ func (s *Stats) Add(kind stats.Kind, n int64) {
+ 	}
+ 	switch kind {
+ 	case stats.KindTotalConns:
+-		if n > 0 {
+-			s.totalConns.Add(uint64(n))
++		if n <= 0 {
++			return
+ 		}
++		s.totalConns.Add(uint64(n))
+ 	case stats.KindCurrentConns:
++		if n == 0 {
++			return
++		}
+ 		s.currentConns.Add(uint64(n))
+ 	case stats.KindInputBytes:
++		if n <= 0 {
++			return
++		}
+ 		s.inputBytes.Add(uint64(n))
+ 	case stats.KindOutputBytes:
++		if n <= 0 {
++			return
++		}
+ 		s.outputBytes.Add(uint64(n))
+ 	case stats.KindTotalErrs:
+-		if n > 0 {
+-			s.totalErrs.Add(uint64(n))
++		if n <= 0 {
++			return
+ 		}
++		s.totalErrs.Add(uint64(n))
+ 	case KindLanRouted:
+-		if n > 0 {
+-			s.lanRouted.Add(uint64(n))
++		if n <= 0 {
++			return
+ 		}
++		s.lanRouted.Add(uint64(n))
+ 	case KindLanDenied:
+-		if n > 0 {
+-			s.lanDenied.Add(uint64(n))
++		if n <= 0 {
++			return
+ 		}
++		s.lanDenied.Add(uint64(n))
+ 	case KindLanWithdrawn:
+-		if n > 0 {
+-			s.lanWithdrawn.Add(uint64(n))
++		if n <= 0 {
++			return
+ 		}
++		s.lanWithdrawn.Add(uint64(n))
++	default:
++		return
++	}
++	if !s.updated.Load() {
++		s.updated.Store(true)
+ 	}
+-	s.updated.Store(true)
+ }
+ 
+ func (s *Stats) Get(kind stats.Kind) uint64 {
+diff --git a/observer/stats/stats_test.go b/observer/stats/stats_test.go
+index 7b6babe..b22597b 100644
+--- a/observer/stats/stats_test.go
++++ b/observer/stats/stats_test.go
+@@ -2,6 +2,7 @@ package stats
+ 
+ import (
+ 	"testing"
++	"unsafe"
+ 
+ 	"github.com/go-gost/core/observer"
+ 	"github.com/go-gost/core/observer/stats"
+@@ -198,3 +199,41 @@ func TestStatsEvent_Type(t *testing.T) {
+ 		t.Errorf("Type = %q, want %q", ev.Type(), observer.EventStats)
+ 	}
+ }
++
++func TestStats_CacheLinePaddingAndNonPositiveIgnored(t *testing.T) {
++	var st Stats
++	offsets := []struct {
++		name string
++		off  uintptr
++	}{
++		{"updated", unsafe.Offsetof(st.updated)},
++		{"totalConns", unsafe.Offsetof(st.totalConns)},
++		{"currentConns", unsafe.Offsetof(st.currentConns)},
++		{"inputBytes", unsafe.Offsetof(st.inputBytes)},
++		{"outputBytes", unsafe.Offsetof(st.outputBytes)},
++		{"totalErrs", unsafe.Offsetof(st.totalErrs)},
++	}
++	for i := 1; i < len(offsets); i++ {
++		diff := offsets[i].off - offsets[i-1].off
++		if diff < 64 {
++			t.Fatalf("fields %s (%d) and %s (%d) share cache line (delta=%d < 64)",
++				offsets[i-1].name, offsets[i-1].off, offsets[i].name, offsets[i].off, diff)
++		}
++	}
++
++	// Non-positive byte/error/conn updates must be ignored without marking updated.
++	s := NewStats(false)
++	s.Add(stats.KindInputBytes, 0)
++	s.Add(stats.KindInputBytes, -10)
++	s.Add(stats.KindOutputBytes, 0)
++	s.Add(stats.KindOutputBytes, -10)
++	s.Add(stats.KindTotalConns, 0)
++	s.Add(stats.KindTotalErrs, 0)
++	s.Add(stats.KindCurrentConns, 0)
++	if s.IsUpdated() {
++		t.Fatal("non-positive Add calls must not mark Stats as updated")
++	}
++	if s.Get(stats.KindInputBytes) != 0 || s.Get(stats.KindOutputBytes) != 0 {
++		t.Fatal("non-positive byte Add calls must not mutate counters")
++	}
++}
+diff --git a/observer/stats/wrapper/conn.go b/observer/stats/wrapper/conn.go
+index 624758b..2f2e11d 100644
+--- a/observer/stats/wrapper/conn.go
++++ b/observer/stats/wrapper/conn.go
+@@ -51,7 +51,7 @@ func (c *conn) UnwrapConn() net.Conn {
+ 	return c.Conn
+ }
+ 
+-func (c *conn) UnwrapSpliceConn() (net.Conn, func(int64), func(int64), bool) {
++func (c *conn) UnwrapSpliceConn(_ context.Context) (net.Conn, func(int64), func(int64), bool) {
+ 	if c == nil {
+ 		return nil, nil, nil, false
+ 	}
+diff --git a/registry/limiter.go b/registry/limiter.go
+index 7a23c0f..1b5c61b 100644
+--- a/registry/limiter.go
++++ b/registry/limiter.go
+@@ -53,6 +53,17 @@ func (w *trafficLimiterWrapper) Out(ctx context.Context, key string, opts ...lim
+ 	return v.Out(ctx, key, opts...)
+ }
+ 
++func (w *trafficLimiterWrapper) HasScope(scope string) bool {
++	v := w.r.get(w.name)
++	if v == nil {
++		return false
++	}
++	if sc, ok := v.(interface{ HasScope(string) bool }); ok {
++		return sc.HasScope(scope)
++	}
++	return true
++}
++
+ // connLimiterRegistry implements a hot-reload-safe registry for conn.ConnLimiter.
+ type connLimiterRegistry struct {
+ 	registry[conn.ConnLimiter]

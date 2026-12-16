@@ -32,7 +32,7 @@ impl Balance for Ha {
     }
 
     fn new(weights: &[u8], config: Option<HealthCheckConfig>) -> Self {
-        assert!(weights.len() <= u8::MAX as usize);
+        let weights = &weights[..weights.len().min(u8::MAX as usize)];
         let total = weights.len() as u8;
         let backends = (0..weights.len())
             .map(|_| HaBackend {
@@ -49,7 +49,10 @@ impl Balance for Ha {
     }
 
     fn next(&self, _: &Self::State) -> Option<Token> {
-        if self.total <= 1 {
+        if self.total == 0 {
+            return None;
+        }
+        if self.total == 1 {
             return Some(Token(0));
         }
 
@@ -113,6 +116,18 @@ impl Balance for Ha {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ha_empty_returns_none_and_single_returns_zero() {
+        let empty = Ha::new(&[], None);
+        assert_eq!(empty.next(&()), None);
+        let single = Ha::new(&[1], None);
+        assert_eq!(single.next(&()), Some(Token(0)));
+        let oversized = vec![1u8; 300];
+        let clamped = Ha::new(&oversized, None);
+        assert_eq!(clamped.total(), u8::MAX);
+        assert_eq!(clamped.next(&()), Some(Token(0)));
+    }
 
     #[test]
     fn ha_prefers_primary_fails_over_and_rotates_when_all_dead() {

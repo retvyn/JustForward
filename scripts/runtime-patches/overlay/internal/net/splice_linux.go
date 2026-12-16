@@ -13,13 +13,20 @@ import (
 const (
 	spliceMove           = 0x1
 	spliceNonblock       = 0x2
-	spliceChunkSize      = 64 * 1024
-	splicePipePoolCap    = 64
-	spliceMaxActivePipes = 512
+	spliceChunkSize      = 256 * 1024
+	splicePacedChunkSize = 64 * 1024
+	spliceGreedyMinChunk = 32 * 1024
+	fcntlFSetPipeSz      = 1031
+	fcntlFGetPipeSz      = 1032
+	splicePipeShards     = 16
+	splicePipeShardCap   = 16
+	splicePipePoolCap    = splicePipeShards * splicePipeShardCap
+	spliceMaxActivePipes = 2048
 )
 
 type splicePipe struct {
 	r, w int
+	cap  int
 }
 
 func (p *splicePipe) close() {
@@ -36,12 +43,24 @@ func (p *splicePipe) close() {
 	}
 }
 
+type splicePipeShard struct {
+	ch chan *splicePipe
+	_  [56]byte
+}
+
 var (
-	splicePipePool    = make(chan *splicePipe, splicePipePoolCap)
+	splicePipePool    [splicePipeShards]splicePipeShard
+	spliceShardCursor atomic.Uint64
 	spliceActivePipes atomic.Int32
 )
 
-func acquireSplicePipe() (*splicePipe, error) {
+func init() {
+	for i := range splicePipePool {
+		splicePipePool[i].ch = make(chan *splicePipe, splicePipeShardCap)
+	}
+}
+
+func acquireSplicePipe(shardIdx int) (*splicePipe, error) {
 	for {
 		cur := spliceActivePipes.Load()
 		if cur >= spliceMaxActivePipes {
@@ -51,8 +70,9 @@ func acquireSplicePipe() (*splicePipe, error) {
 			break
 		}
 	}
+	shard := &splicePipePool[shardIdx&(splicePipeShards-1)]
 	select {
-	case p := <-splicePipePool:
+	case p := <-shard.ch:
 		if p != nil && p.r >= 0 && p.w >= 0 {
 			return p, nil
 		}
@@ -66,10 +86,22 @@ func acquireSplicePipe() (*splicePipe, error) {
 		spliceActivePipes.Add(-1)
 		return nil, err
 	}
-	return &splicePipe{r: fds[0], w: fds[1]}, nil
+	pipeCap := spliceChunkSize
+	if sz, _, errno := syscall.Syscall(syscall.SYS_FCNTL, uintptr(fds[1]), uintptr(fcntlFSetPipeSz), uintptr(spliceChunkSize)); errno == 0 && sz > 0 {
+		if int(sz) < pipeCap {
+			pipeCap = int(sz)
+		}
+	} else if curSz, _, getErr := syscall.Syscall(syscall.SYS_FCNTL, uintptr(fds[1]), uintptr(fcntlFGetPipeSz), 0); getErr == 0 && curSz > 0 {
+		if int(curSz) < pipeCap {
+			pipeCap = int(curSz)
+		}
+	} else {
+		pipeCap = 64 * 1024
+	}
+	return &splicePipe{r: fds[0], w: fds[1], cap: pipeCap}, nil
 }
 
-func releaseSplicePipe(p *splicePipe, clean bool) {
+func releaseSplicePipe(shardIdx int, p *splicePipe, clean bool) {
 	if p == nil {
 		return
 	}
@@ -78,19 +110,20 @@ func releaseSplicePipe(p *splicePipe, clean bool) {
 		p.close()
 		return
 	}
+	shard := &splicePipePool[shardIdx&(splicePipeShards-1)]
 	select {
-	case splicePipePool <- p:
+	case shard.ch <- p:
 	default:
 		p.close()
 	}
 }
 
 func pipeHalfSplice(ctx context.Context, src, dst io.ReadWriteCloser, readTimeout time.Duration, srcHalfClosed *atomic.Bool) (bool, error) {
-	srcTCP, srcOnRead, ok1 := unwrapSpliceTCP(src, true)
+	srcTCP, srcOnRead, srcPacers, ok1 := unwrapSpliceTCP(ctx, src, true)
 	if !ok1 {
 		return false, nil
 	}
-	dstTCP, dstOnWrite, ok2 := unwrapSpliceTCP(dst, false)
+	dstTCP, dstOnWrite, dstPacers, ok2 := unwrapSpliceTCP(ctx, dst, false)
 	if !ok2 {
 		return false, nil
 	}
@@ -103,14 +136,21 @@ func pipeHalfSplice(ctx context.Context, src, dst io.ReadWriteCloser, readTimeou
 		return false, nil
 	}
 
+	shardIdx := int(spliceShardCursor.Add(1) & (splicePipeShards - 1))
+
 	var pipe *splicePipe
 	pipeClean := true
 	defer func() {
 		if pipe != nil {
-			releaseSplicePipe(pipe, pipeClean)
+			releaseSplicePipe(shardIdx, pipe, pipeClean)
 			pipe = nil
 		}
 	}()
+
+	var (
+		lastDeadline time.Time
+		lastTimeout  time.Duration
+	)
 
 	for {
 		select {
@@ -124,15 +164,27 @@ func pipeHalfSplice(ctx context.Context, src, dst io.ReadWriteCloser, readTimeou
 			effectiveTimeout = tcpWaitTimeout
 		}
 		if effectiveTimeout > 0 {
-			_ = srcTCP.SetReadDeadline(time.Now().Add(effectiveTimeout))
+			now := time.Now()
+			if effectiveTimeout != lastTimeout || lastDeadline.IsZero() || now.Sub(lastDeadline) >= deadlineRefreshInterval(effectiveTimeout) {
+				_ = srcTCP.SetReadDeadline(now.Add(effectiveTimeout))
+				lastDeadline = now
+				lastTimeout = effectiveTimeout
+			}
+		} else if lastTimeout > 0 {
+			_ = srcTCP.SetReadDeadline(time.Time{})
+			lastDeadline = time.Time{}
+			lastTimeout = 0
 		}
+
+		paced := hasActivePacer(srcPacers) || hasActivePacer(dstPacers)
 
 		var inPipe int64
 		var spliceErr error
+		var srcEOF bool
 		acquireFailed := false
 		rawErr := srcRaw.Read(func(fd uintptr) bool {
 			if pipe == nil {
-				p, aerr := acquireSplicePipe()
+				p, aerr := acquireSplicePipe(shardIdx)
 				if aerr != nil {
 					acquireFailed = true
 					return true
@@ -140,111 +192,200 @@ func pipeHalfSplice(ctx context.Context, src, dst io.ReadWriteCloser, readTimeou
 				pipe = p
 				pipeClean = true
 			}
-			for {
-				n, e := syscall.Splice(int(fd), nil, pipe.w, nil, spliceChunkSize, spliceNonblock|spliceMove)
+			pipeLimit := int64(pipe.cap)
+			if pipeLimit <= 0 || pipeLimit > spliceChunkSize {
+				pipeLimit = spliceChunkSize
+			}
+			if paced && pipeLimit > splicePacedChunkSize {
+				pipeLimit = splicePacedChunkSize
+			}
+			for inPipe < pipeLimit {
+				want := int(pipeLimit - inPipe)
+				n, e := syscall.Splice(int(fd), nil, pipe.w, nil, want, spliceNonblock|spliceMove)
 				if e == syscall.EINTR {
 					continue
 				}
+				if n > 0 {
+					inPipe += int64(n)
+					pipeClean = false
+					if int64(n) < spliceGreedyMinChunk || inPipe >= pipeLimit {
+						return true
+					}
+					continue
+				}
 				if e == syscall.EAGAIN {
-					releaseSplicePipe(pipe, true)
+					if inPipe > 0 {
+						return true
+					}
+					releaseSplicePipe(shardIdx, pipe, true)
 					pipe = nil
 					return false
 				}
-				inPipe, spliceErr = n, e
-				if e != nil || n <= 0 {
-					releaseSplicePipe(pipe, true)
+				if e != nil {
+					spliceErr = e
+					if inPipe > 0 {
+						return true
+					}
+					releaseSplicePipe(shardIdx, pipe, true)
 					pipe = nil
-				} else {
-					pipeClean = false
+					return true
 				}
+				// n == 0 && e == nil => EOF
+				if inPipe > 0 {
+					srcEOF = true
+					return true
+				}
+				releaseSplicePipe(shardIdx, pipe, true)
+				pipe = nil
 				return true
 			}
+			return true
 		})
 		if acquireFailed {
 			if pipe != nil {
-				releaseSplicePipe(pipe, pipeClean)
+				releaseSplicePipe(shardIdx, pipe, pipeClean)
 				pipe = nil
 			}
 			return false, nil
 		}
+
+		if inPipe > 0 {
+			pipeClean = false
+			for _, fn := range srcOnRead {
+				fn(inPipe)
+			}
+
+			rem := inPipe
+			for rem > 0 {
+				select {
+				case <-ctx.Done():
+					releaseSplicePipe(shardIdx, pipe, false)
+					pipe = nil
+					return true, ctx.Err()
+				default:
+				}
+				var written int64
+				var werr error
+				wRawErr := dstRaw.Write(func(fd uintptr) bool {
+					for written < rem {
+						n, e := syscall.Splice(pipe.r, nil, int(fd), nil, int(rem-written), spliceNonblock|spliceMove)
+						if e == syscall.EINTR {
+							continue
+						}
+						if n > 0 {
+							written += int64(n)
+							continue
+						}
+						if e == syscall.EAGAIN {
+							return written > 0
+						}
+						werr = e
+						return true
+					}
+					return true
+				})
+				if wRawErr != nil {
+					releaseSplicePipe(shardIdx, pipe, false)
+					pipe = nil
+					return true, wRawErr
+				}
+				if written > 0 {
+					rem -= written
+					for _, fn := range dstOnWrite {
+						fn(written)
+					}
+				}
+				if werr != nil {
+					releaseSplicePipe(shardIdx, pipe, false)
+					pipe = nil
+					return true, werr
+				}
+				if written == 0 {
+					releaseSplicePipe(shardIdx, pipe, false)
+					pipe = nil
+					return true, io.ErrShortWrite
+				}
+			}
+			pipeClean = true
+
+			if len(srcPacers) > 0 || len(dstPacers) > 0 {
+				var wait1, wait2 func()
+				var extraWaits []func()
+				for _, p := range srcPacers {
+					if p == nil || p.Prepare == nil {
+						continue
+					}
+					if w := p.Prepare(inPipe); w != nil {
+						if wait1 == nil {
+							wait1 = w
+						} else if wait2 == nil {
+							wait2 = w
+						} else {
+							extraWaits = append(extraWaits, w)
+						}
+					}
+				}
+				for _, p := range dstPacers {
+					if p == nil || p.Prepare == nil {
+						continue
+					}
+					if w := p.Prepare(inPipe); w != nil {
+						if wait1 == nil {
+							wait1 = w
+						} else if wait2 == nil {
+							wait2 = w
+						} else {
+							extraWaits = append(extraWaits, w)
+						}
+					}
+				}
+				if wait1 != nil {
+					// Drain is complete and pipeClean == true; release pipe before
+					// sleeping in lim.Wait so rate-limited conns pin 0 pipe FDs.
+					if pipe != nil {
+						releaseSplicePipe(shardIdx, pipe, true)
+						pipe = nil
+					}
+					wait1()
+					if wait2 != nil {
+						if err := ctx.Err(); err != nil {
+							return true, err
+						}
+						wait2()
+					}
+					for _, w := range extraWaits {
+						if err := ctx.Err(); err != nil {
+							return true, err
+						}
+						w()
+					}
+				}
+			}
+		}
+
 		if rawErr != nil {
 			if pipe != nil {
-				releaseSplicePipe(pipe, pipeClean)
+				releaseSplicePipe(shardIdx, pipe, pipeClean)
 				pipe = nil
 			}
 			return true, rawErr
 		}
 		if spliceErr != nil {
 			if pipe != nil {
-				releaseSplicePipe(pipe, pipeClean)
+				releaseSplicePipe(shardIdx, pipe, pipeClean)
 				pipe = nil
 			}
-			if spliceErr == syscall.EINVAL || spliceErr == syscall.ENOSYS || spliceErr == syscall.EOPNOTSUPP || spliceErr == syscall.EPERM {
+			if inPipe == 0 && (spliceErr == syscall.EINVAL || spliceErr == syscall.ENOSYS || spliceErr == syscall.EOPNOTSUPP || spliceErr == syscall.EPERM) {
 				return false, nil
 			}
 			return true, spliceErr
 		}
-		if inPipe <= 0 {
+		if srcEOF || inPipe <= 0 {
 			if pipe != nil {
-				releaseSplicePipe(pipe, pipeClean)
+				releaseSplicePipe(shardIdx, pipe, pipeClean)
 				pipe = nil
 			}
 			return true, nil
 		}
-
-		pipeClean = false
-		for _, fn := range srcOnRead {
-			fn(inPipe)
-		}
-
-		rem := inPipe
-		for rem > 0 {
-			select {
-			case <-ctx.Done():
-				releaseSplicePipe(pipe, false)
-				pipe = nil
-				return true, ctx.Err()
-			default:
-			}
-			var written int64
-			var werr error
-			wRawErr := dstRaw.Write(func(fd uintptr) bool {
-				for {
-					n, e := syscall.Splice(pipe.r, nil, int(fd), nil, int(rem), spliceNonblock|spliceMove)
-					if e == syscall.EINTR {
-						continue
-					}
-					if e == syscall.EAGAIN {
-						return false
-					}
-					written, werr = n, e
-					return true
-				}
-			})
-			if wRawErr != nil {
-				releaseSplicePipe(pipe, false)
-				pipe = nil
-				return true, wRawErr
-			}
-			if written > 0 {
-				rem -= written
-				for _, fn := range dstOnWrite {
-					fn(written)
-				}
-			}
-			if werr != nil {
-				releaseSplicePipe(pipe, false)
-				pipe = nil
-				return true, werr
-			}
-			if written == 0 {
-				releaseSplicePipe(pipe, false)
-				pipe = nil
-				return true, io.ErrShortWrite
-			}
-		}
-		pipeClean = true
-		releaseSplicePipe(pipe, true)
-		pipe = nil
 	}
 }

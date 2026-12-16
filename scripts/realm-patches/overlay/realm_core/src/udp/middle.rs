@@ -18,12 +18,164 @@ use crate::endpoint::RemoteAddr;
 use batched::{Packet, SockAddrStore};
 pub(super) use registry::Registry;
 
-/// Per-association `send_back` batch size (16 packets ≈ 26 KiB vs 209 KiB for 128 packets),
-/// reducing per-client RAM by 8x while retaining `recvmmsg`/`sendmmsg` batching.
+/// Per-association `send_back` batch size (16 packets on Linux `batched-udp`).
+/// Buffers are borrowed lazily from [`SEND_BACK_BUF_POOL`] only while draining ready packets,
+/// so idle UDP associations hold 0 bytes of packet buffers instead of ~150 KiB each.
+#[cfg_attr(not(all(target_os = "linux", feature = "batched-udp")), allow(dead_code))]
 pub(crate) const SEND_BACK_BATCH_PACKETS: usize = 16;
+
+#[cfg(all(target_os = "linux", feature = "batched-udp"))]
+const SEND_BACK_POOL_PKTS: usize = SEND_BACK_BATCH_PACKETS;
+#[cfg(not(all(target_os = "linux", feature = "batched-udp")))]
+const SEND_BACK_POOL_PKTS: usize = 1;
+
+const MAX_POOLED_SEND_BACK_BUFS: usize = 64;
+const SEND_BACK_POOL_SHARDS: usize = 16;
+
+#[repr(align(64))]
+struct SendBackShard {
+    bufs: Mutex<Vec<Box<[Packet]>>>,
+}
+
+impl SendBackShard {
+    const fn new() -> Self {
+        Self {
+            bufs: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+struct SendBackBufPool {
+    shards: [SendBackShard; SEND_BACK_POOL_SHARDS],
+    shard_mask: usize,
+    per_shard_cap: usize,
+    pkts_per_buf: usize,
+    cursor: AtomicUsize,
+}
+
+impl SendBackBufPool {
+    const fn new(max_cached: usize, pkts_per_buf: usize) -> Self {
+        let (shard_mask, per_shard_cap) = if max_cached >= SEND_BACK_POOL_SHARDS {
+            (SEND_BACK_POOL_SHARDS - 1, max_cached / SEND_BACK_POOL_SHARDS)
+        } else {
+            (0, max_cached)
+        };
+        Self {
+            shards: [
+                SendBackShard::new(),
+                SendBackShard::new(),
+                SendBackShard::new(),
+                SendBackShard::new(),
+                SendBackShard::new(),
+                SendBackShard::new(),
+                SendBackShard::new(),
+                SendBackShard::new(),
+                SendBackShard::new(),
+                SendBackShard::new(),
+                SendBackShard::new(),
+                SendBackShard::new(),
+                SendBackShard::new(),
+                SendBackShard::new(),
+                SendBackShard::new(),
+                SendBackShard::new(),
+            ],
+            shard_mask,
+            per_shard_cap,
+            pkts_per_buf,
+            cursor: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn next_shard(&self) -> usize {
+        self.cursor.fetch_add(1, Ordering::Relaxed) & self.shard_mask
+    }
+
+    #[inline]
+    fn acquire_shard(&self, shard: usize) -> SendBackBufGuard<'_> {
+        let idx = shard & self.shard_mask;
+        let buf = {
+            let mut guard = self.shards[idx].bufs.lock().unwrap_or_else(|e| e.into_inner());
+            guard.pop()
+        }
+        .unwrap_or_else(|| vec![Packet::new(); self.pkts_per_buf].into_boxed_slice());
+        SendBackBufGuard {
+            pool: self,
+            shard: idx,
+            buf: Some(buf),
+        }
+    }
+
+    #[cfg(test)]
+    fn acquire(&self) -> SendBackBufGuard<'_> {
+        self.acquire_shard(self.next_shard())
+    }
+
+    #[inline]
+    fn release(&self, shard: usize, buf: Box<[Packet]>) {
+        let idx = shard & self.shard_mask;
+        let mut guard = self.shards[idx].bufs.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() < self.per_shard_cap {
+            guard.push(buf);
+            return;
+        }
+        drop(guard);
+        drop(buf);
+    }
+
+    #[cfg(test)]
+    fn cached_len(&self) -> usize {
+        self.shards
+            .iter()
+            .map(|s| s.bufs.lock().unwrap_or_else(|e| e.into_inner()).len())
+            .sum()
+    }
+}
+
+struct SendBackBufGuard<'a> {
+    pool: &'a SendBackBufPool,
+    shard: usize,
+    buf: Option<Box<[Packet]>>,
+}
+
+impl SendBackBufGuard<'_> {
+    #[inline]
+    fn as_slice(&self) -> &[Packet] {
+        self.buf.as_deref().unwrap_or(&[])
+    }
+
+    #[inline]
+    fn as_mut(&mut self) -> &mut [Packet] {
+        self.buf.as_deref_mut().unwrap_or(&mut [])
+    }
+}
+
+impl Drop for SendBackBufGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(buf) = self.buf.take() {
+            self.pool.release(self.shard, buf);
+        }
+    }
+}
+
+static SEND_BACK_BUF_POOL: SendBackBufPool =
+    SendBackBufPool::new(MAX_POOLED_SEND_BACK_BUFS, SEND_BACK_POOL_PKTS);
 
 /// Bounded concurrency for background cold DNS setups so a domain flood cannot spawn unbounded tasks.
 const MAX_INFLIGHT_UDP_RESOLVES: usize = 64;
+
+/// Default bound (seconds) on cold UDP DNS lookups when `connect_timeout == 0` so stalled
+/// upstream resolvers cannot permanently exhaust `MAX_INFLIGHT_UDP_RESOLVES` permits.
+const DEFAULT_UDP_DNS_TIMEOUT_SECS: usize = 10;
+
+#[inline]
+fn udp_dns_timeout_secs(target: &UdpEndpointTarget) -> usize {
+    if target.conn_opts.connect_timeout > 0 {
+        target.conn_opts.connect_timeout
+    } else {
+        DEFAULT_UDP_DNS_TIMEOUT_SECS
+    }
+}
 
 /// Maximum buffered packets per client while its initial cold DNS lookup is in flight.
 const MAX_PENDING_PACKETS_PER_CLIENT: usize = 16;
@@ -107,6 +259,7 @@ mod registry {
             }
         }
 
+        #[allow(dead_code)]
         pub fn iter(&self) -> std::slice::Iter<'_, Packet> {
             self.pkts[..self.cursor as usize].iter()
         }
@@ -413,7 +566,11 @@ async fn resolve_and_associate_single(
     }
 
     let mut last_err = None;
-    for resolved in resolve_addr(candidate).await?.iter() {
+    let dns_timeout = udp_dns_timeout_secs(target);
+    let addrs = crate::time::timeoutfut(resolve_addr(candidate), dns_timeout)
+        .await
+        .map_err(|_| Error::new(ErrorKind::TimedOut, "udp dns resolve timeout"))??;
+    for resolved in addrs.iter() {
         log::debug!("[udp]{} resolved as {}", candidate, resolved);
         match socket::associate(&resolved, &target.conn_opts) {
             Ok(sock) => return Ok((resolved, sock)),
@@ -500,10 +657,16 @@ async fn resolve_and_run_send_back(
     pending_resolves: PendingResolveMap,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
+    if *shutdown_rx.borrow() {
+        pending_resolves.remove(&laddr);
+        drop(permit);
+        return;
+    }
+
     let created = tokio::select! {
         biased;
-        _ = shutdown_rx.changed() => {
-            if *shutdown_rx.borrow() {
+        res = shutdown_rx.changed() => {
+            if res.is_err() || *shutdown_rx.borrow() {
                 pending_resolves.remove(&laddr);
                 return;
             }
@@ -528,7 +691,7 @@ async fn resolve_and_run_send_back(
         }
     };
 
-    let queued = {
+    let (queued, timeout_secs) = {
         let mut pending = pending_resolves.map.lock().unwrap_or_else(|e| e.into_inner());
         let queued = pending.remove(&laddr).unwrap_or_default();
         pending_resolves.inflight.store(pending.len(), Ordering::Release);
@@ -540,10 +703,11 @@ async fn resolve_and_run_send_back(
             log::debug!("[udp]discarding stale async association for {} => {}", laddr, assoc.remote_key);
             return;
         }
+        let timeout_secs = latest.conn_opts.associate_timeout;
         if !sockmap.insert(laddr, assoc.clone()) {
             return;
         }
-        queued
+        (queued, timeout_secs)
     };
 
     log::info!(
@@ -579,7 +743,6 @@ async fn resolve_and_run_send_back(
         assoc.touch();
     }
 
-    let timeout_secs = target.conn_opts.associate_timeout;
     send_back(lis, laddr, assoc, resolved, timeout_secs, sockmap, shutdown_rx, cancel_rx).await;
 }
 
@@ -606,15 +769,20 @@ pub async fn associate_and_relay_managed(
 
         let recv_res = tokio::select! {
             biased;
-            _ = shutdown_rx.changed() => {
-                if *shutdown_rx.borrow() {
+            res = shutdown_rx.changed() => {
+                if res.is_err() || *shutdown_rx.borrow() {
                     pending_resolves.clear();
                     sockmap.clear();
                     return Ok(());
                 }
                 continue;
             }
-            _ = target_rx.changed() => {
+            res = target_rx.changed() => {
+                if res.is_err() {
+                    pending_resolves.clear();
+                    sockmap.clear();
+                    return Ok(());
+                }
                 target = target_rx.borrow_and_update().clone();
                 let mut valid = Vec::with_capacity(1 + target.extra_raddrs.len());
                 valid.push(target.raddr.clone());
@@ -786,60 +954,77 @@ async fn send_back(
     mut shutdown_rx: watch::Receiver<bool>,
     mut cancel_rx: watch::Receiver<bool>,
 ) {
-    let mut registry = Registry::new(SEND_BACK_BATCH_PACKETS);
-    let laddr_s: SockAddrStore = laddr.into();
-    let timeout_ns = (timeout_secs as u64).saturating_mul(1_000_000_000);
-    let mut last_reply_ns = monotonic_now_ns();
+    enum WaitOutcome {
+        Shutdown,
+        TimedOut,
+        Readable(Result<()>),
+    }
 
-    loop {
+    let laddr_s: SockAddrStore = laddr.into();
+    let pool_shard = SEND_BACK_BUF_POOL.next_shard();
+    let timeout_ns = (timeout_secs as u64).saturating_mul(1_000_000_000);
+    let timeout_dur = Duration::from_secs(timeout_secs as u64);
+    let mut last_reply_ns = monotonic_now_ns();
+    // Single pinned timer reused across the entire lifetime of this UDP association
+    // (0 timer-wheel mutations per packet batch vs 2/batch with per-iteration tokio::time::timeout).
+    let idle_sleep = tokio::time::sleep(if timeout_secs > 0 {
+        timeout_dur
+    } else {
+        Duration::from_secs(86_400)
+    });
+    tokio::pin!(idle_sleep);
+
+    'outer: loop {
         if *shutdown_rx.borrow() || *cancel_rx.borrow() {
             break;
         }
 
-        let res = if timeout_secs == 0 {
+        // Wait for socket readability BEFORE acquiring a pooled packet batch so idle
+        // associations hold 0 bytes of packet buffers.
+        let outcome = if timeout_secs == 0 {
             tokio::select! {
                 biased;
-                _ = shutdown_rx.changed() => {
-                    if *shutdown_rx.borrow() {
-                        break;
+                res = shutdown_rx.changed() => {
+                    if res.is_err() || *shutdown_rx.borrow() {
+                        WaitOutcome::Shutdown
+                    } else {
+                        continue;
                     }
-                    continue;
                 }
-                _ = cancel_rx.changed() => {
-                    if *cancel_rx.borrow() {
-                        break;
+                res = cancel_rx.changed() => {
+                    if res.is_err() || *cancel_rx.borrow() {
+                        WaitOutcome::Shutdown
+                    } else {
+                        continue;
                     }
-                    continue;
                 }
-                r = registry.batched_recv_on(&assoc.sock) => Ok(r),
+                r = assoc.sock.readable() => WaitOutcome::Readable(r),
             }
         } else {
-            let elapsed_ns = monotonic_now_ns().saturating_sub(assoc.last_active_ns());
-            if elapsed_ns >= timeout_ns {
-                log::debug!("[udp]rear recvfrom idle timeout for {}", laddr);
-                break;
-            }
-            let remaining = Duration::from_nanos((timeout_ns - elapsed_ns).max(1_000_000));
             tokio::select! {
                 biased;
-                _ = shutdown_rx.changed() => {
-                    if *shutdown_rx.borrow() {
-                        break;
+                res = shutdown_rx.changed() => {
+                    if res.is_err() || *shutdown_rx.borrow() {
+                        WaitOutcome::Shutdown
+                    } else {
+                        continue;
                     }
-                    continue;
                 }
-                _ = cancel_rx.changed() => {
-                    if *cancel_rx.borrow() {
-                        break;
+                res = cancel_rx.changed() => {
+                    if res.is_err() || *cancel_rx.borrow() {
+                        WaitOutcome::Shutdown
+                    } else {
+                        continue;
                     }
-                    continue;
                 }
-                r = tokio::time::timeout(remaining, registry.batched_recv_on(&assoc.sock)) => r,
+                r = assoc.sock.readable() => WaitOutcome::Readable(r),
+                _ = &mut idle_sleep => WaitOutcome::TimedOut,
             }
         };
 
-        match res {
-            Err(_) => {
+        match outcome {
+            WaitOutcome::Shutdown => break,
+            WaitOutcome::TimedOut => {
                 // Re-check bidirectional activity before expiring so active unidirectional
                 // client->remote streams (syslog, RTP, telemetry, heartbeats) stay alive.
                 let now = monotonic_now_ns();
@@ -878,41 +1063,129 @@ async fn send_back(
                     );
                     break;
                 }
+                let remaining_ns = timeout_ns.saturating_sub(elapsed_ns).max(1_000_000);
+                idle_sleep
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + Duration::from_nanos(remaining_ns));
                 continue;
             }
-            Ok(Err(e)) => {
+            WaitOutcome::Readable(Err(e)) => {
                 if is_transient_udp_error(&e) {
-                    log::debug!("[udp]transient rear recvfrom error for {}: {}", laddr, e);
+                    log::debug!("[udp]transient rear readable error for {}: {}", laddr, e);
+                    if is_resource_pressure_udp_error(&e) {
+                        tokio::select! {
+                            biased;
+                            res = shutdown_rx.changed() => {
+                                if res.is_err() || *shutdown_rx.borrow() {
+                                    break 'outer;
+                                }
+                            }
+                            res = cancel_rx.changed() => {
+                                if res.is_err() || *cancel_rx.borrow() {
+                                    break 'outer;
+                                }
+                            }
+                            _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+                        }
+                    }
                     continue;
                 }
-                #[cfg(feature = "balance")]
-                if assoc.balancer.has_failover() && is_failover_udp_error(&e) {
-                    assoc.balancer.on_failure(assoc.token);
-                }
-                log::error!("[udp]rear recvfrom failed for {}: {}", laddr, e);
+                log::error!("[udp]rear readable failed for {}: {}", laddr, e);
                 break;
             }
-            Ok(Ok(())) => {
-                last_reply_ns = monotonic_now_ns();
-                assoc.touch();
-                log::debug!("[udp]rear batched recvfrom[{}]", registry.count());
-            }
-        }
+            WaitOutcome::Readable(Ok(())) => {
+                // Borrow a pooled packet batch only while actively draining ready datagrams.
+                let mut buf = SEND_BACK_BUF_POOL.acquire_shard(pool_shard);
+                const MAX_BURST_BATCHES: usize = 4;
+                for _ in 0..MAX_BURST_BATCHES {
+                    match batched::try_recv_some(&assoc.sock, buf.as_mut()) {
+                        Err(ref e) if e.kind() == ErrorKind::WouldBlock => {
+                            // Tokio readiness cleared; drop `buf` back to pool and return to select!.
+                            break;
+                        }
+                        Err(e) => {
+                            if is_transient_udp_error(&e) {
+                                log::debug!("[udp]transient rear recvfrom error for {}: {}", laddr, e);
+                                if timeout_secs > 0
+                                    && monotonic_now_ns().saturating_sub(assoc.last_active_ns()) >= timeout_ns
+                                {
+                                    break 'outer;
+                                }
+                                if is_resource_pressure_udp_error(&e) {
+                                    // Release pooled packet batch before backing off under memory pressure.
+                                    drop(buf);
+                                    tokio::select! {
+                                        biased;
+                                        _ = shutdown_rx.changed() => {
+                                            if *shutdown_rx.borrow() {
+                                                break 'outer;
+                                            }
+                                        }
+                                        _ = cancel_rx.changed() => {
+                                            if *cancel_rx.borrow() {
+                                                break 'outer;
+                                            }
+                                        }
+                                        _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+                                    }
+                                    continue 'outer;
+                                }
+                                break;
+                            }
+                            #[cfg(feature = "balance")]
+                            if assoc.balancer.has_failover() && is_failover_udp_error(&e) {
+                                assoc.balancer.on_failure(assoc.token);
+                            }
+                            log::error!("[udp]rear recvfrom failed for {}: {}", laddr, e);
+                            break 'outer;
+                        }
+                        Ok(0) => break,
+                        Ok(n) => {
+                            let now = monotonic_now_ns();
+                            last_reply_ns = now;
+                            assoc.touch_at(now);
+                            log::debug!("[udp]rear batched recvfrom[{}]", n);
 
-        let pkts = registry.iter().map(|pkt| pkt.ref_with_addr(&laddr_s));
-        if let Err(e) = batched::send_all(&lsock, pkts).await {
-            if is_transient_udp_error(&e) {
-                log::debug!("[udp]transient sendto client error for {}: {}", laddr, e);
-                continue;
+                            let pkts = buf.as_slice()[..n].iter().map(|pkt| pkt.ref_with_addr(&laddr_s));
+                            if let Err(e) = batched::send_all(&lsock, pkts).await {
+                                if is_transient_udp_error(&e) {
+                                    log::debug!("[udp]transient sendto client error for {}: {}", laddr, e);
+                                    break;
+                                }
+                                log::error!("[udp]failed to sendto client {}: {}", laddr, e);
+                                break 'outer;
+                            }
+                        }
+                    }
+                }
             }
-            log::error!("[udp]failed to sendto client {}: {}", laddr, e);
-            break;
         }
     }
 
     if sockmap.remove_if_same(&laddr, &assoc.sock) {
         log::debug!("[udp]remove association for {}", laddr);
     }
+}
+
+fn is_resource_pressure_udp_error(e: &Error) -> bool {
+    if e.kind() == ErrorKind::OutOfMemory {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(code) = e.raw_os_error() {
+        // ENOMEM (12), ENOBUFS (105)
+        if matches!(code, 12 | 105) {
+            return true;
+        }
+    }
+    #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))]
+    if let Some(code) = e.raw_os_error() {
+        // ENOMEM (12), ENOBUFS (55)
+        if matches!(code, 12 | 55) {
+            return true;
+        }
+    }
+    false
 }
 
 fn is_transient_udp_error(e: &Error) -> bool {
@@ -965,6 +1238,59 @@ mod tests {
             assert!(is_failover_udp_error(&Error::from_raw_os_error(51))); // ENETUNREACH
         }
         assert!(!is_failover_udp_error(&Error::new(ErrorKind::WouldBlock, "eagain")));
+    }
+
+    #[test]
+    fn send_back_buf_pool_reuses_and_enforces_cap() {
+        let pool = SendBackBufPool::new(2, 1);
+        let b1 = pool.acquire();
+        let b2 = pool.acquire();
+        let b3 = pool.acquire();
+        assert_eq!(b1.as_slice().len(), 1);
+        assert_eq!(pool.cached_len(), 0);
+        drop(b1);
+        drop(b2);
+        drop(b3);
+        // Pool cap is 2; 3rd buffer is dropped cleanly instead of growing unboundedly.
+        assert_eq!(pool.cached_len(), 2);
+        let reused = pool.acquire();
+        assert_eq!(pool.cached_len(), 1);
+        drop(reused);
+        assert_eq!(pool.cached_len(), 2);
+    }
+
+    #[test]
+    fn bench_send_back_buf_pool_multithreaded_contention() {
+        let pool = Arc::new(SendBackBufPool::new(MAX_POOLED_SEND_BACK_BUFS, 1));
+        let threads = 8usize;
+        let iters = if cfg!(debug_assertions) { 2_000 } else { 50_000 };
+        let t0 = std::time::Instant::now();
+        let mut handles = Vec::with_capacity(threads);
+        for _ in 0..threads {
+            let pool = Arc::clone(&pool);
+            handles.push(std::thread::spawn(move || {
+                let shard = pool.next_shard();
+                for _ in 0..iters {
+                    let mut g = pool.acquire_shard(shard);
+                    g.as_mut()[0].cursor = 1;
+                    drop(g);
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let elapsed = t0.elapsed();
+        let total = (threads * iters) as f64;
+        eprintln!(
+            "[bench] realm_core::SendBackBufPool ({}x{}): {:.1} ns/op ({:.0} ops/s), cached={}",
+            threads,
+            iters,
+            elapsed.as_nanos() as f64 / total,
+            total / elapsed.as_secs_f64().max(1e-9),
+            pool.cached_len()
+        );
+        assert!(pool.cached_len() <= MAX_POOLED_SEND_BACK_BUFS);
     }
 
     #[tokio::test]
@@ -1327,5 +1653,59 @@ mod tests {
         for task in tasks {
             task.abort();
         }
+    }
+
+    #[tokio::test]
+    async fn udp_dns_timeout_policy_and_precancelled_shutdown_release_permit() {
+        let mut target = UdpEndpointTarget {
+            raddr: RemoteAddr::DomainName("example.invalid".to_string(), 53),
+            conn_opts: ConnectOpts::default(),
+            extra_raddrs: Vec::new(),
+        };
+        assert_eq!(udp_dns_timeout_secs(&target), DEFAULT_UDP_DNS_TIMEOUT_SECS);
+        target.conn_opts.connect_timeout = 3;
+        assert_eq!(udp_dns_timeout_secs(&target), 3);
+
+        // Pre-cancelled shutdown_rx must release the resolve semaphore permit and
+        // clear pending_resolves immediately without starting a DNS lookup.
+        let lis = Arc::new(socket::bind(&"127.0.0.1:0".parse().unwrap(), BindOpts::default()).unwrap());
+        let laddr: SocketAddr = "127.0.0.1:45678".parse().unwrap();
+        let target = Arc::new(target);
+        let (_target_tx, target_rx) = watch::channel(target.clone());
+        let (_shutdown_tx, shutdown_rx) = watch::channel(true);
+        let sockmap = Arc::new(SockMap::new());
+        let pending = Arc::new(PendingResolves::new());
+        {
+            let mut map = pending.map.lock().unwrap();
+            map.insert(laddr, vec![b"pkt".to_vec().into_boxed_slice()]);
+            pending.inflight.store(map.len(), Ordering::Release);
+        }
+        let sem = Arc::new(Semaphore::new(1));
+        let permit = sem.clone().try_acquire_owned().unwrap();
+        #[cfg(feature = "balance")]
+        let first = (realm_lb::Token(0), target.raddr.clone());
+        #[cfg(not(feature = "balance"))]
+        let first = target.raddr.clone();
+
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            resolve_and_run_send_back(
+                permit,
+                lis,
+                laddr,
+                target,
+                target_rx,
+                first,
+                CandidateCursor::new(),
+                sockmap,
+                pending.clone(),
+                shutdown_rx,
+            ),
+        )
+        .await
+        .expect("pre-cancelled async UDP DNS setup hung");
+
+        assert!(!pending.has_inflight(), "pending_resolves should be cleared on shutdown");
+        assert_eq!(sem.available_permits(), 1, "resolve semaphore permit must be released");
     }
 }

@@ -18,7 +18,52 @@ use crate::endpoint::ProxyOpts;
 const V1_MAGIC: &[u8; 6] = b"PROXY ";
 const V1_MAX_LEN: usize = 107;
 const V2_MAGIC: &[u8; 12] = b"\x0D\x0A\x0D\x0A\x00\x0D\x0A\x51\x55\x49\x54\x0A";
-const V2_MAX_LEN: usize = 65_536;
+const V2_MAX_PAYLOAD_LEN: usize = 4096;
+
+/// Fail-fast validation of the 16-byte PROXY protocol v2 header BEFORE allocating
+/// payload memory or waiting for slow-loris payload bytes.
+/// Returns `Ok(addr_len)` when the fixed header is structurally valid.
+fn validate_v2_header(hdr: &[u8; 16]) -> Result<usize> {
+    if &hdr[..12] != V2_MAGIC {
+        return Err(Error::new(ErrorKind::InvalidData, "invalid proxy-protocol-v2 signature"));
+    }
+    if (hdr[12] & 0xF0) != 0x20 {
+        return Err(Error::new(ErrorKind::InvalidData, "invalid proxy-protocol-v2 version"));
+    }
+    let cmd = hdr[12] & 0x0F;
+    if cmd > 0x01 {
+        return Err(Error::new(ErrorKind::InvalidData, "invalid proxy-protocol-v2 command"));
+    }
+    let addr_len = u16::from_be_bytes([hdr[14], hdr[15]]) as usize;
+    if addr_len > V2_MAX_PAYLOAD_LEN {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "proxy-protocol-v2 header exceeds maximum length",
+        ));
+    }
+    if cmd == 0x01 {
+        let fam = hdr[13];
+        let min_len = match fam {
+            0x00 => 0,
+            0x11 | 0x12 => 12,
+            0x21 | 0x22 => 36,
+            0x31 | 0x32 => 216,
+            _ => {
+                return Err(Error::new(
+                    ErrorKind::InvalidData,
+                    "invalid proxy-protocol-v2 address family/protocol",
+                ));
+            }
+        };
+        if addr_len < min_len {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "proxy-protocol-v2 payload shorter than address family minimum",
+            ));
+        }
+    }
+    Ok(addr_len)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProxyInfo {
@@ -61,6 +106,41 @@ fn find_crlf(buf: &[u8]) -> Option<usize> {
     buf.windows(2).position(|w| w == b"\r\n")
 }
 
+/// Fail-fast validation for PROXY protocol v1 header bytes (before CRLF).
+/// Rejects NUL bytes, bare LF, CR not followed by LF, and non-printable ASCII
+/// control bytes immediately instead of stalling until accept_proxy_timeout.
+fn validate_v1_prefix(buf: &[u8]) -> Result<()> {
+    for (i, &b) in buf.iter().enumerate() {
+        if b == b'\r' {
+            if let Some(&next) = buf.get(i + 1) {
+                if next != b'\n' {
+                    return Err(Error::new(
+                        ErrorKind::InvalidData,
+                        "proxy-protocol-v1 bare cr without lf",
+                    ));
+                }
+            }
+            continue;
+        }
+        if b == b'\n' {
+            if i == 0 || buf[i - 1] != b'\r' {
+                return Err(Error::new(
+                    ErrorKind::InvalidData,
+                    "proxy-protocol-v1 bare lf without cr",
+                ));
+            }
+            continue;
+        }
+        if b < 0x20 || b > 0x7E {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "proxy-protocol-v1 invalid control byte",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Read and consume a fragmented PROXY v1 or v2 header directly from `src` without
 /// `MSG_PEEK` polling, guaranteeing immediate EOF detection even when `deadline` is `None`.
 async fn read_fragmented_proxy_header(src: &mut TcpStream, deadline: Option<Instant>) -> Result<Vec<u8>> {
@@ -71,13 +151,38 @@ async fn read_fragmented_proxy_header(src: &mut TcpStream, deadline: Option<Inst
         let mut buf = Vec::with_capacity(V1_MAX_LEN);
         buf.extend_from_slice(&prefix);
         let mut byte = [0u8; 1];
+        let mut saw_cr = false;
         while buf.len() < V1_MAX_LEN {
             read_exact_bounded(src, &mut byte, deadline).await?;
-            buf.push(byte[0]);
-            let len = buf.len();
-            if len >= 2 && buf[len - 2] == b'\r' && buf[len - 1] == b'\n' {
-                return Ok(buf);
+            let b = byte[0];
+            if saw_cr {
+                if b == b'\n' {
+                    buf.push(b);
+                    return Ok(buf);
+                }
+                return Err(Error::new(
+                    ErrorKind::InvalidData,
+                    "proxy-protocol-v1 bare cr without lf",
+                ));
             }
+            if b == b'\r' {
+                saw_cr = true;
+                buf.push(b);
+                continue;
+            }
+            if b == b'\n' {
+                return Err(Error::new(
+                    ErrorKind::InvalidData,
+                    "proxy-protocol-v1 bare lf without cr",
+                ));
+            }
+            if b < 0x20 || b > 0x7E {
+                return Err(Error::new(
+                    ErrorKind::InvalidData,
+                    "proxy-protocol-v1 invalid control byte",
+                ));
+            }
+            buf.push(b);
         }
         return Err(Error::new(
             ErrorKind::InvalidData,
@@ -89,20 +194,8 @@ async fn read_fragmented_proxy_header(src: &mut TcpStream, deadline: Option<Inst
         let mut hdr = [0u8; 16];
         hdr[..6].copy_from_slice(&prefix);
         read_exact_bounded(src, &mut hdr[6..16], deadline).await?;
-        if &hdr[..12] != V2_MAGIC {
-            return Err(Error::new(ErrorKind::InvalidData, "invalid proxy-protocol-v2 signature"));
-        }
-        if (hdr[12] & 0xF0) != 0x20 {
-            return Err(Error::new(ErrorKind::InvalidData, "invalid proxy-protocol-v2 version"));
-        }
-        let addr_len = u16::from_be_bytes([hdr[14], hdr[15]]) as usize;
+        let addr_len = validate_v2_header(&hdr)?;
         let total_len = 16 + addr_len;
-        if total_len > V2_MAX_LEN {
-            return Err(Error::new(
-                ErrorKind::InvalidData,
-                "proxy-protocol-v2 header exceeds maximum length",
-            ));
-        }
         let mut buf = vec![0u8; total_len];
         buf[..16].copy_from_slice(&hdr);
         if addr_len > 0 {
@@ -133,14 +226,18 @@ pub async fn handle_accept_proxy(src: &mut TcpStream, accept_proxy_timeout: usiz
     let cur = &stack_buf[..n];
 
     let complete_in_peek = if n >= V1_MAGIC.len() && cur.starts_with(V1_MAGIC) {
-        if find_crlf(&cur[..n.min(V1_MAX_LEN)]).is_some() {
+        let v1_window = &cur[..n.min(V1_MAX_LEN)];
+        if let Some(crlf_pos) = find_crlf(v1_window) {
+            validate_v1_prefix(&v1_window[..crlf_pos + 2])?;
             true
-        } else if n >= V1_MAX_LEN {
-            return Err(Error::new(
-                ErrorKind::InvalidData,
-                "proxy-protocol-v1 header too long without crlf",
-            ));
         } else {
+            validate_v1_prefix(v1_window)?;
+            if n >= V1_MAX_LEN {
+                return Err(Error::new(
+                    ErrorKind::InvalidData,
+                    "proxy-protocol-v1 header too long without crlf",
+                ));
+            }
             false
         }
     } else if n < V1_MAGIC.len() && V1_MAGIC.starts_with(cur) {
@@ -149,16 +246,10 @@ pub async fn handle_accept_proxy(src: &mut TcpStream, accept_proxy_timeout: usiz
         if n < 16 {
             false
         } else {
-            if (cur[12] & 0xF0) != 0x20 {
-                return Err(Error::new(ErrorKind::InvalidData, "invalid proxy-protocol-v2 version"));
-            }
-            let total_len = 16 + u16::from_be_bytes([cur[14], cur[15]]) as usize;
-            if total_len > V2_MAX_LEN {
-                return Err(Error::new(
-                    ErrorKind::InvalidData,
-                    "proxy-protocol-v2 header exceeds maximum length",
-                ));
-            }
+            let mut hdr = [0u8; 16];
+            hdr.copy_from_slice(&cur[..16]);
+            let addr_len = validate_v2_header(&hdr)?;
+            let total_len = 16 + addr_len;
             n >= total_len
         }
     } else if n < V2_MAGIC.len() && V2_MAGIC.starts_with(cur) {
@@ -229,7 +320,7 @@ pub async fn handle_send_proxy(
         }
     };
 
-    let header = encode(make_header(client_addr, server_addr, send_proxy_version)).map_err(Error::other)?;
+    let header = encode(make_header(client_addr, server_addr, send_proxy_version)?).map_err(Error::other)?;
     debug!("[tcp]send initial {} bytes: {:x?}", header.len(), header);
     dst.write_all(&header).await?;
 
@@ -268,66 +359,49 @@ pub async fn handle_proxy(src: &mut TcpStream, dst: &mut TcpStream, opts: ProxyO
     Ok(())
 }
 
-macro_rules! unpack {
-    ($addr: expr, sin4) => {
-        match $addr {
-            SocketAddr::V4(x) => x,
-            _ => unreachable!(),
-        }
-    };
-    ($addr: expr, sin6) => {
-        match $addr {
-            SocketAddr::V6(x) => x,
-            _ => unreachable!(),
-        }
-    };
-}
-
-fn make_header(client_addr: SocketAddr, server_addr: SocketAddr, send_proxy_version: usize) -> ProxyHeader {
+fn make_header(client_addr: SocketAddr, server_addr: SocketAddr, send_proxy_version: usize) -> Result<ProxyHeader> {
     match send_proxy_version {
         1 => make_header_v1(client_addr, server_addr),
         _ => make_header_v2(client_addr, server_addr),
     }
 }
 
-fn make_header_v1(client_addr: SocketAddr, server_addr: SocketAddr) -> ProxyHeader {
+fn make_header_v1(client_addr: SocketAddr, server_addr: SocketAddr) -> Result<ProxyHeader> {
     debug!("[tcp]send proxy-protocol-v1: {} => {}", client_addr, server_addr);
 
-    if client_addr.is_ipv4() {
-        ProxyHeader::Version1 {
-            addresses: v1::ProxyAddresses::Ipv4 {
-                source: unpack!(client_addr, sin4),
-                destination: unpack!(server_addr, sin4),
-            },
+    let addresses = match (client_addr, server_addr) {
+        (SocketAddr::V4(source), SocketAddr::V4(destination)) => v1::ProxyAddresses::Ipv4 { source, destination },
+        (SocketAddr::V6(source), SocketAddr::V6(destination)) => v1::ProxyAddresses::Ipv6 { source, destination },
+        _ => {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "proxy-protocol-v1 address family mismatch",
+            ));
         }
-    } else {
-        ProxyHeader::Version1 {
-            addresses: v1::ProxyAddresses::Ipv6 {
-                source: unpack!(client_addr, sin6),
-                destination: unpack!(server_addr, sin6),
-            },
-        }
-    }
+    };
+
+    Ok(ProxyHeader::Version1 { addresses })
 }
 
-fn make_header_v2(client_addr: SocketAddr, server_addr: SocketAddr) -> ProxyHeader {
+fn make_header_v2(client_addr: SocketAddr, server_addr: SocketAddr) -> Result<ProxyHeader> {
     debug!("[tcp]send proxy-protocol-v2: {} => {}", client_addr, server_addr);
 
-    ProxyHeader::Version2 {
+    let addresses = match (client_addr, server_addr) {
+        (SocketAddr::V4(source), SocketAddr::V4(destination)) => v2::ProxyAddresses::Ipv4 { source, destination },
+        (SocketAddr::V6(source), SocketAddr::V6(destination)) => v2::ProxyAddresses::Ipv6 { source, destination },
+        _ => {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "proxy-protocol-v2 address family mismatch",
+            ));
+        }
+    };
+
+    Ok(ProxyHeader::Version2 {
         command: v2::ProxyCommand::Proxy,
         transport_protocol: v2::ProxyTransportProtocol::Stream,
-        addresses: if client_addr.is_ipv4() {
-            v2::ProxyAddresses::Ipv4 {
-                source: unpack!(client_addr, sin4),
-                destination: unpack!(server_addr, sin4),
-            }
-        } else {
-            v2::ProxyAddresses::Ipv6 {
-                source: unpack!(client_addr, sin6),
-                destination: unpack!(server_addr, sin6),
-            }
-        },
-    }
+        addresses,
+    })
 }
 
 fn handle_header(header: ProxyHeader) -> Option<(SocketAddr, SocketAddr)> {
@@ -422,11 +496,17 @@ mod tests {
         let (c, s) = normalize_pair(mapped_client, mapped_server);
         assert_eq!(c, "203.0.113.10:54321".parse().unwrap());
         assert_eq!(s, "10.0.0.1:443".parse().unwrap());
-        let encoded = encode(make_header(c, s, 1)).unwrap();
+        let encoded = encode(make_header(c, s, 1).unwrap()).unwrap();
         assert_eq!(
             std::str::from_utf8(&encoded).unwrap(),
             "PROXY TCP4 203.0.113.10 10.0.0.1 54321 443\r\n"
         );
+
+        // Mismatched address families return InvalidInput instead of panicking.
+        let v4: SocketAddr = "192.0.2.1:1234".parse().unwrap();
+        let v6: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
+        assert_eq!(make_header(v4, v6, 1).unwrap_err().kind(), ErrorKind::InvalidInput);
+        assert_eq!(make_header(v6, v4, 2).unwrap_err().kind(), ErrorKind::InvalidInput);
     }
 
     #[tokio::test]
@@ -502,5 +582,45 @@ mod tests {
         let (mut srv4, _) = lis4.accept().await.unwrap();
         assert!(handle_accept_proxy(&mut srv4, 5).await.is_err());
         c4.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn rejects_malformed_v1_control_bytes_and_bad_v2_version_fast() {
+        // Each malformed partial frame stays open (silent peer) so a non-fail-fast
+        // parser would hang for the 5-second timeout instead of returning InvalidData immediately.
+        let cases: &[&[u8]] = &[
+            b"PROXY TCP4 \x00",       // NUL byte
+            b"PROXY TCP4 1.2.3.4\n",  // bare LF without CR
+            b"PROXY TCP4 1.2.3.4\rX", // CR followed by non-LF
+            b"\x0D\x0A\x0D\x0A\x00\x0D\x0A\x51\x55\x49\x54\x0A\x31\x11\x00\x0C", // v2 bad version nibble (3)
+            b"\x0D\x0A\x0D\x0A\x00\x0D\x0A\x51\x55\x49\x54\x0A\x22\x11\x00\x0C", // v2 invalid command (2)
+            b"\x0D\x0A\x0D\x0A\x00\x0D\x0A\x51\x55\x49\x54\x0A\x21\x99\x00\x0C", // v2 invalid family (0x99)
+            b"\x0D\x0A\x0D\x0A\x00\x0D\x0A\x51\x55\x49\x54\x0A\x21\x11\x00\x04", // v2 TCP4 addr_len < 12
+            b"\x0D\x0A\x0D\x0A\x00\x0D\x0A\x51\x55\x49\x54\x0A\x21\x21\x00\x10", // v2 TCP6 addr_len < 36
+            b"\x0D\x0A\x0D\x0A\x00\x0D\x0A\x51\x55\x49\x54\x0A\x21\x11\x10\x01", // v2 addr_len = 4097 (> 4096 cap)
+        ];
+
+        for &payload in cases {
+            let lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = lis.local_addr().unwrap();
+            let hold = tokio::spawn(async move {
+                let mut s = TcpStream::connect(addr).await.unwrap();
+                // Trickle first 4 bytes then rest to exercise fragmented path too.
+                let split = 4.min(payload.len());
+                s.write_all(&payload[..split]).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                let _ = s.write_all(&payload[split..]).await;
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            });
+            let (mut srv, _) = lis.accept().await.unwrap();
+            let started = Instant::now();
+            let err = tokio::time::timeout(Duration::from_millis(500), handle_accept_proxy(&mut srv, 5))
+                .await
+                .expect("malformed proxy header stalled instead of failing fast")
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidData);
+            assert!(started.elapsed() < Duration::from_millis(400));
+            hold.abort();
+        }
     }
 }

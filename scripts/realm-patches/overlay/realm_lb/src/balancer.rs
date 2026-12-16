@@ -155,7 +155,7 @@ impl Balancer {
                 u8::MAX
             ));
         }
-        let weights: Vec<u8> = match weights_str {
+        let mut weights: Vec<u8> = match weights_str {
             Some(ws) if !ws.is_empty() => {
                 let mut parsed = Vec::new();
                 for item in ws.split(',') {
@@ -175,6 +175,13 @@ impl Balancer {
             }
             _ => vec![1u8; total_peers],
         };
+        if total_peers > 0 {
+            if weights.len() > total_peers {
+                weights.truncate(total_peers);
+            } else if weights.len() < total_peers {
+                weights.resize(total_peers, 1);
+            }
+        }
         Ok(Self::new(strategy, &weights, config))
     }
 
@@ -209,5 +216,32 @@ mod tests {
         assert!(Balancer::try_parse_from_str("ha", 256, None).is_err());
         let too_many_weights = format!("roundrobin: {}", vec!["1"; 256].join(","));
         assert!(Balancer::try_parse_from_str(&too_many_weights, 2, None).is_err());
+
+        // Hot-reload mismatch normalization: excess weights truncate to total_peers,
+        // missing/empty weights pad with default weight 1 so failover tokens stay in bounds.
+        let truncated = Balancer::try_parse_from_str(
+            "roundrobin: 1, 2, 3, 4",
+            2,
+            Some(HealthCheckConfig {
+                max_fails: 1,
+                fail_timeout_ms: 60_000,
+            }),
+        )
+        .unwrap();
+        assert_eq!(truncated.total(), 2);
+        let ip = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+        truncated.on_failure(Token(0));
+        for _ in 0..8 {
+            assert_eq!(
+                truncated.next(BalanceCtx { src_ip: &ip }),
+                Some(Token(1)),
+                "truncated balancer must never emit out-of-range tokens or hammer failed backend 0"
+            );
+        }
+
+        let padded = Balancer::try_parse_from_str("ha: 2", 3, Some(HealthCheckConfig::default())).unwrap();
+        assert_eq!(padded.total(), 3);
+        let empty_weights = Balancer::try_parse_from_str("roundrobin: , ,", 3, None).unwrap();
+        assert_eq!(empty_weights.total(), 3);
     }
 }

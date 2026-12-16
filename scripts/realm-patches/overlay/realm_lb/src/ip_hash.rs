@@ -63,7 +63,7 @@ impl Balance for IpHash {
     }
 
     fn new(weights: &[u8], config: Option<HealthCheckConfig>) -> Self {
-        assert!(weights.len() <= u8::MAX as usize);
+        let weights = &weights[..weights.len().min(u8::MAX as usize)];
 
         let health = (0..weights.len())
             .map(|_| BackendHealth {
@@ -82,7 +82,10 @@ impl Balance for IpHash {
         }
 
         let ratio = replica_ratio(weights);
-        let count = weights.iter().map(|x| (*x).max(1) as usize * ratio as usize).sum();
+        let count = weights
+            .iter()
+            .map(|x| (*x).max(1) as usize * ratio as usize + 1)
+            .sum();
         let mut nodes: Vec<Node> = Vec::with_capacity(count);
 
         for (n, weight) in weights
@@ -110,7 +113,10 @@ impl Balance for IpHash {
     }
 
     fn next(&self, state: &Self::State) -> Option<Token> {
-        if self.total <= 1 {
+        if self.total == 0 {
+            return None;
+        }
+        if self.total == 1 || self.nodes.is_empty() {
             return Some(Token(0));
         }
 
@@ -343,5 +349,18 @@ mod tests {
         // When backup recovers, primary is still in cooldown so traffic shifts cleanly to backup.
         iphash.on_success(backup);
         assert_eq!(iphash.next(&ip), Some(backup));
+    }
+
+    #[test]
+    fn ih_handles_empty_and_clamps_over_u8_max_weights_without_panicking() {
+        let ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+        let empty = IpHash::new(&[], None);
+        assert_eq!(empty.total(), 0);
+        assert_eq!(empty.next(&ip), None);
+
+        let oversized = vec![1u8; 300];
+        let clamped = IpHash::new(&oversized, None);
+        assert_eq!(clamped.total(), u8::MAX);
+        assert!(clamped.next(&ip).is_some());
     }
 }

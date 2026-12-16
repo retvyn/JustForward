@@ -37,7 +37,7 @@ impl Balance for RoundRobin {
     }
 
     fn new(weights: &[u8], config: Option<HealthCheckConfig>) -> Self {
-        assert!(weights.len() <= u8::MAX as usize);
+        let weights = &weights[..weights.len().min(u8::MAX as usize)];
 
         let health = (0..weights.len())
             .map(|_| BackendHealth {
@@ -80,7 +80,10 @@ impl Balance for RoundRobin {
 
     #[allow(clippy::significant_drop_in_scrutinee)]
     fn next(&self, _: &Self::State) -> Option<Token> {
-        if self.total <= 1 {
+        if self.total == 0 {
+            return None;
+        }
+        if self.total == 1 {
             return Some(Token(0));
         }
 
@@ -88,8 +91,10 @@ impl Balance for RoundRobin {
         let mut nodes = self.nodes.lock().unwrap_or_else(|e| e.into_inner());
         let mut tw: i32 = 0;
         let mut best: Option<&mut Node> = None;
+        let mut best_probe_until: Option<u64> = None;
 
         for p in nodes.iter_mut() {
+            let mut candidate_probe_until: Option<u64> = None;
             if let Some(cfg) = &self.config {
                 let h = &self.health[p.token.0 as usize];
                 let fails = h.fails.load(Ordering::Acquire);
@@ -98,16 +103,11 @@ impl Balance for RoundRobin {
                     if now < until {
                         continue;
                     }
-                    // Cooldown expired: grant a short half-open probe lease via CAS so only
-                    // one probe tries the recovering backend while others use healthy nodes.
+                    // Cooldown expired: defer arming the half-open probe lease until AFTER
+                    // this node actually wins `best`, so a lower-weight recovering node does
+                    // not burn its probe window without ever being dispatched.
                     if until != 0 {
-                        let probe_until = now.saturating_add(cfg.fail_timeout_ms.clamp(1, 2_000));
-                        if h.cooldown_until_ms
-                            .compare_exchange(until, probe_until, Ordering::AcqRel, Ordering::Relaxed)
-                            .is_err()
-                        {
-                            continue;
-                        }
+                        candidate_probe_until = Some(until);
                     }
                 }
             }
@@ -118,21 +118,36 @@ impl Balance for RoundRobin {
             if let Some(ref x) = best {
                 if p.cw > x.cw {
                     best = Some(p);
+                    best_probe_until = candidate_probe_until;
                 }
             } else {
                 best = Some(p);
+                best_probe_until = candidate_probe_until;
             }
         }
 
         if let Some(x) = best {
+            let tok = x.token;
             x.cw -= tw;
             if x.ew < x.weight {
                 x.ew += 1;
             }
-            return Some(x.token);
+            if let (Some(cfg), Some(until)) = (&self.config, best_probe_until) {
+                let probe_until = now.saturating_add(cfg.fail_timeout_ms.clamp(1, 2_000));
+                let _ = self.health[tok.0 as usize].cooldown_until_ms.compare_exchange(
+                    until,
+                    probe_until,
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                );
+            }
+            return Some(tok);
         }
 
         // All backends are in cooldown: rotate across all candidates rather than returning None.
+        if nodes.is_empty() {
+            return None;
+        }
         let idx = (self.fallback_cursor.fetch_add(1, Ordering::Relaxed) as usize) % nodes.len();
         Some(nodes[idx].token)
     }
@@ -257,5 +272,45 @@ mod tests {
             h.join().unwrap();
         }
         assert!(rr.health[0].cooldown_until_ms.load(Ordering::Acquire) > now_ms());
+    }
+
+    #[test]
+    fn rr_does_not_burn_half_open_probe_lease_before_node_is_selected() {
+        let cfg = HealthCheckConfig {
+            max_fails: 1,
+            fail_timeout_ms: 25,
+        };
+        // Backend 1 has much higher weight (10) than failed backend 0 (ew=1 after failure).
+        let rr = RoundRobin::new(&[1, 10], Some(cfg));
+        rr.on_failure(Token(0));
+
+        // Wait for backend 0's cooldown to expire.
+        std::thread::sleep(std::time::Duration::from_millis(35));
+
+        // Backend 0 MUST actually receive a half-open probe within a single smooth-WRR cycle
+        // (<= 12 calls) rather than burning its probe lease while backend 1 wins `best`.
+        let mut probed = false;
+        for _ in 0..12 {
+            if rr.next(&()) == Some(Token(0)) {
+                probed = true;
+                break;
+            }
+        }
+        assert!(probed, "recovering lower-weight backend must not be starved of its half-open probe");
+        // Immediately after being picked for probe, backend 0's probe lease is armed to prevent stampede.
+        assert!(rr.health[0].cooldown_until_ms.load(Ordering::Acquire) > now_ms());
+        assert_eq!(rr.next(&()), Some(Token(1)));
+    }
+
+    #[test]
+    fn rr_handles_empty_and_clamps_over_u8_max_weights_without_panicking() {
+        let empty = RoundRobin::new(&[], None);
+        assert_eq!(empty.total(), 0);
+        assert_eq!(empty.next(&()), None);
+
+        let oversized = vec![1u8; 300];
+        let clamped = RoundRobin::new(&oversized, None);
+        assert_eq!(clamped.total(), u8::MAX);
+        assert!(clamped.next(&()).is_some());
     }
 }

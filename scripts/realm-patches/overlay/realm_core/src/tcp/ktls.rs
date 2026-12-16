@@ -217,6 +217,31 @@ mod cork {
     }
 }
 
+#[cfg(feature = "transport")]
+const MSG_KEY_UPDATE: u8 = 24;
+
+#[cfg(feature = "transport")]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn contains_key_update_handshake_msg(record: &[u8]) -> bool {
+    let mut pos = 0usize;
+    while pos < record.len() {
+        if record[pos] == MSG_KEY_UPDATE {
+            return true;
+        }
+        if pos + 4 > record.len() {
+            break;
+        }
+        let msg_len = ((record[pos + 1] as usize) << 16)
+            | ((record[pos + 2] as usize) << 8)
+            | (record[pos + 3] as usize);
+        pos = match pos.checked_add(4 + msg_len) {
+            Some(next) if next > pos => next,
+            _ => break,
+        };
+    }
+    false
+}
+
 #[cfg(all(target_os = "linux", feature = "transport"))]
 mod linux_impl {
     use std::collections::VecDeque;
@@ -226,6 +251,7 @@ mod linux_impl {
     use std::sync::{Mutex, OnceLock};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::task::{Context, Poll, ready};
+    use std::time::Duration;
 
     use kaminari::tls::rustls::{CipherSuite, Connection, ConnectionTrafficSecrets, ProtocolVersion};
     use kaminari::tls::tokio_rustls;
@@ -235,7 +261,7 @@ mod linux_impl {
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, Interest, ReadBuf};
     use tokio::net::TcpStream;
 
-    use super::CorkStream;
+    use super::{CorkStream, MSG_KEY_UPDATE, contains_key_update_handshake_msg};
 
     const SOL_TCP: libc::c_int = 6;
     const TCP_ULP: libc::c_int = 31;
@@ -255,11 +281,13 @@ mod linux_impl {
     const TLS_RECORD_TYPE_ALERT: u8 = 0x15;
     const TLS_RECORD_TYPE_HANDSHAKE: u8 = 0x16;
     const TLS_RECORD_TYPE_APP_DATA: u8 = 0x17;
-    const MSG_KEY_UPDATE: u8 = 24;
     const TLS_ALERT_LEVEL_WARNING: u8 = 1;
     const TLS_ALERT_LEVEL_FATAL: u8 = 2;
     const TLS_ALERT_CLOSE_NOTIFY: u8 = 0;
     const MAX_TLS_PLAINTEXT_RECORD: usize = 16384;
+    const MAX_HANDSHAKE_CHUNKS: usize = 8;
+    const MAX_CONTROL_RECORDS_PER_POLL: usize = 32;
+    const MAX_DRAINED_RUSTLS_BYTES: usize = 256 * 1024;
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -320,26 +348,6 @@ mod linux_impl {
             iv_tail = [(iv_tail[0] ^ 0x80) & 0x80, 0, 0, 0, 0, 0, 0, 0];
         }
         (salt, iv_tail)
-    }
-
-    pub(super) fn contains_key_update_handshake_msg(record: &[u8]) -> bool {
-        let mut pos = 0usize;
-        while pos < record.len() {
-            if record[pos] == MSG_KEY_UPDATE {
-                return true;
-            }
-            if pos + 4 > record.len() {
-                break;
-            }
-            let msg_len = ((record[pos + 1] as usize) << 16)
-                | ((record[pos + 2] as usize) << 8)
-                | (record[pos + 3] as usize);
-            pos = match pos.checked_add(4 + msg_len) {
-                Some(next) if next > pos => next,
-                _ => break,
-            };
-        }
-        false
     }
 
     impl KernelCryptoInfo {
@@ -453,6 +461,7 @@ mod linux_impl {
     }
 
     fn setup_ulp(fd: RawFd) -> Result<()> {
+        // SAFETY: fd is an open TCP socket descriptor and b"tls\0" is a valid 4-byte NUL-terminated buffer.
         let ret = unsafe { libc::setsockopt(fd, SOL_TCP, TCP_ULP, b"tls\0".as_ptr() as *const libc::c_void, 4) };
         if ret < 0 {
             return Err(Error::last_os_error());
@@ -461,6 +470,7 @@ mod linux_impl {
     }
 
     fn setup_tls_dir(fd: RawFd, dir: libc::c_int, info: &KernelCryptoInfo) -> Result<()> {
+        // SAFETY: fd is an open TCP socket with TLS ULP enabled; info.as_ptr() points to a repr(C) struct of info.size() bytes.
         let ret = unsafe { libc::setsockopt(fd, SOL_TLS, dir, info.as_ptr(), info.size()) };
         if ret < 0 {
             return Err(Error::last_os_error());
@@ -520,7 +530,7 @@ mod linux_impl {
         let Ok(addr) = lis.local_addr() else {
             return false;
         };
-        let Ok(client) = std::net::TcpStream::connect(addr) else {
+        let Ok(client) = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(200)) else {
             return false;
         };
         let Ok((_server, _)) = lis.accept() else {
@@ -598,16 +608,24 @@ mod linux_impl {
             iov_len: alert_payload.len(),
         };
         let mut cmsg_buf = AlignedCmsgBuf([0u8; 64]);
+        // SAFETY: CMSG_SPACE is a pure alignment calculation with no pointer dereference.
+        let cmsg_space = unsafe { libc::CMSG_SPACE(1) } as usize;
+        if cmsg_space > cmsg_buf.0.len() {
+            return Err(Error::other("kTLS control message buffer too small"));
+        }
+        // SAFETY: libc::msghdr is a plain C struct for which an all-zero value is valid.
         let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
         msg.msg_iov = &mut iov as *mut libc::iovec;
         msg.msg_iovlen = 1 as _;
         msg.msg_control = cmsg_buf.0.as_mut_ptr() as *mut libc::c_void;
-        msg.msg_controllen = unsafe { libc::CMSG_SPACE(1) } as _;
+        msg.msg_controllen = cmsg_space as _;
 
+        // SAFETY: msg.msg_control points to an 8-byte-aligned buffer of length cmsg_space >= CMSG_SPACE(1).
         let cmsg = unsafe { libc::CMSG_FIRSTHDR(&msg) };
         if cmsg.is_null() {
             return Err(Error::other("CMSG_FIRSTHDR returned null"));
         }
+        // SAFETY: cmsg is non-null and points within cmsg_buf with capacity for CMSG_SPACE(1) bytes.
         unsafe {
             (*cmsg).cmsg_level = SOL_TLS;
             (*cmsg).cmsg_type = TLS_SET_RECORD_TYPE;
@@ -616,6 +634,7 @@ mod linux_impl {
         }
 
         loop {
+            // SAFETY: fd is a valid open socket and msg references live stack iov/cmsg buffers for the syscall duration.
             let ret = unsafe { libc::sendmsg(fd, &msg, libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT) };
             if ret < 0 {
                 let err = Error::last_os_error();
@@ -647,12 +666,14 @@ mod linux_impl {
                 iov_len: data_buf.len(),
             };
             let mut cmsg_buf = AlignedCmsgBuf([0u8; 64]);
+            // SAFETY: libc::msghdr is a plain C struct for which an all-zero value is valid.
             let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
             msg.msg_iov = &mut iov as *mut libc::iovec;
             msg.msg_iovlen = 1 as _;
             msg.msg_control = cmsg_buf.0.as_mut_ptr() as *mut libc::c_void;
             msg.msg_controllen = cmsg_buf.0.len() as _;
 
+            // SAFETY: fd is an open socket; msg references live mutable data_buf and aligned cmsg_buf for the syscall.
             let n = unsafe { libc::recvmsg(fd, &mut msg, libc::MSG_DONTWAIT) };
             if n < 0 {
                 let err = Error::last_os_error();
@@ -666,10 +687,16 @@ mod linux_impl {
             }
 
             let mut record_type: Option<u8> = None;
+            // SAFETY: msg was populated by recvmsg with msg_control pointing to aligned cmsg_buf.
             let mut cmsg = unsafe { libc::CMSG_FIRSTHDR(&msg) };
             while !cmsg.is_null() {
+                // SAFETY: cmsg is a valid pointer inside cmsg_buf returned by CMSG_FIRSTHDR/CMSG_NXTHDR;
+                // verify cmsg_len covers at least 1 payload byte before dereferencing CMSG_DATA(cmsg).
                 unsafe {
-                    if (*cmsg).cmsg_level == SOL_TLS && (*cmsg).cmsg_type == TLS_GET_RECORD_TYPE {
+                    if (*cmsg).cmsg_level == SOL_TLS
+                        && (*cmsg).cmsg_type == TLS_GET_RECORD_TYPE
+                        && ((*cmsg).cmsg_len as usize) >= (libc::CMSG_LEN(1) as usize)
+                    {
                         record_type = Some(*libc::CMSG_DATA(cmsg));
                         break;
                     }
@@ -710,11 +737,13 @@ mod linux_impl {
         }
     }
 
+    #[inline(never)]
     fn drain_ktls_control_record(
         stream: &TcpStream,
         draining_handshake: &AtomicBool,
     ) -> ControlRecordOutcome {
-        let mut data_buf = vec![0u8; MAX_TLS_PLAINTEXT_RECORD];
+        let mut data_buf = [0u8; MAX_TLS_PLAINTEXT_RECORD];
+        let mut handshake_chunks = 0usize;
         loop {
             let (chunk_len, record_type, flags) = match recv_ktls_record(stream, &mut data_buf) {
                 Ok(v) => v,
@@ -740,7 +769,7 @@ mod linux_impl {
                     let continuing = draining_handshake.load(Ordering::Acquire);
                     if !continuing
                         && (data_buf[0] == MSG_KEY_UPDATE
-                            || (!more_in_record && contains_key_update_handshake_msg(&data_buf[..chunk_len])))
+                            || contains_key_update_handshake_msg(&data_buf[..chunk_len]))
                     {
                         draining_handshake.store(false, Ordering::Release);
                         return ControlRecordOutcome::Err(Error::new(
@@ -749,6 +778,14 @@ mod linux_impl {
                         ));
                     }
                     if more_in_record {
+                        handshake_chunks += 1;
+                        if handshake_chunks >= MAX_HANDSHAKE_CHUNKS {
+                            draining_handshake.store(false, Ordering::Release);
+                            return ControlRecordOutcome::Err(Error::new(
+                                ErrorKind::InvalidData,
+                                "post-handshake kTLS control record exceeded chunk limit",
+                            ));
+                        }
                         draining_handshake.store(true, Ordering::Release);
                         continue;
                     }
@@ -870,6 +907,7 @@ mod linux_impl {
             if self.read_closed.load(Ordering::Acquire) {
                 return Poll::Ready(Ok(0));
             }
+            let mut control_iters = 0usize;
             loop {
                 ready!(self.x_poll_read_ready(cx))?;
                 match self.x_try_io(Interest::READABLE, || match syscall() {
@@ -894,7 +932,15 @@ mod linux_impl {
                     }
                     Err(ref e) if e.raw_os_error() == Some(libc::EIO) => {
                         match drain_ktls_control_record(&self.inner, &self.draining_handshake) {
-                            ControlRecordOutcome::Continue | ControlRecordOutcome::WouldBlock => continue,
+                            ControlRecordOutcome::Continue => {
+                                control_iters += 1;
+                                if control_iters >= MAX_CONTROL_RECORDS_PER_POLL {
+                                    cx.waker().wake_by_ref();
+                                    return Poll::Pending;
+                                }
+                                continue;
+                            }
+                            ControlRecordOutcome::WouldBlock => continue,
                             ControlRecordOutcome::AppData(bytes) => {
                                 self.push_pending(&bytes);
                                 return Poll::Ready(Err(Error::new(
@@ -923,6 +969,7 @@ mod linux_impl {
             if self.read_closed.load(Ordering::Acquire) {
                 return Poll::Ready(Ok(()));
             }
+            let mut control_iters = 0usize;
             loop {
                 let res = Pin::new(&mut self.inner).poll_read(cx, buf);
                 if let Poll::Ready(Ok(())) = res {
@@ -932,7 +979,15 @@ mod linux_impl {
                 if let Poll::Ready(Err(ref e)) = res {
                     if e.raw_os_error() == Some(libc::EIO) {
                         match drain_ktls_control_record(&self.inner, &self.draining_handshake) {
-                            ControlRecordOutcome::Continue | ControlRecordOutcome::WouldBlock => continue,
+                            ControlRecordOutcome::Continue => {
+                                control_iters += 1;
+                                if control_iters >= MAX_CONTROL_RECORDS_PER_POLL {
+                                    cx.waker().wake_by_ref();
+                                    return Poll::Pending;
+                                }
+                                continue;
+                            }
+                            ControlRecordOutcome::WouldBlock => continue,
                             ControlRecordOutcome::AppData(bytes) => {
                                 self.push_pending(&bytes);
                                 self.drain_pending_into(buf);
@@ -1018,7 +1073,15 @@ mod linux_impl {
         loop {
             match stream.read(&mut chunk).await {
                 Ok(0) => break,
-                Ok(n) => out.extend_from_slice(&chunk[..n]),
+                Ok(n) => {
+                    if out.len().saturating_add(n) > MAX_DRAINED_RUSTLS_BYTES {
+                        return Err(Error::new(
+                            ErrorKind::InvalidData,
+                            "pre-kTLS rustls buffer exceeded 256 KiB cap",
+                        ));
+                    }
+                    out.extend_from_slice(&chunk[..n]);
+                }
                 Err(ref e) if e.kind() == ErrorKind::UnexpectedEof => break,
                 Err(e) => return Err(e),
             }
@@ -1259,10 +1322,28 @@ mod tests {
         assert_eq!(out, b"\x16\x03\x03\x00\x02OK");
     }
 
+    #[test]
+    fn detects_coalesced_and_truncated_key_update_handshake_messages() {
+        use super::contains_key_update_handshake_msg;
+
+        // Standalone KeyUpdate(type=24, len=1)
+        assert!(contains_key_update_handshake_msg(&[24, 0, 0, 1, 0]));
+        // Coalesced NewSessionTicket(type=4, len=2) + KeyUpdate(type=24, len=1)
+        assert!(contains_key_update_handshake_msg(&[4, 0, 0, 2, 0xaa, 0xbb, 24, 0, 0, 1, 0]));
+        // Coalesced NewSessionTicket + KeyUpdate followed by truncated trailing message (more_in_record case)
+        assert!(contains_key_update_handshake_msg(&[4, 0, 0, 2, 0xaa, 0xbb, 24, 0, 0, 1, 0, 4, 0x01]));
+        // Ticket only & truncated trailing header must return false without panicking
+        assert!(!contains_key_update_handshake_msg(&[4, 0, 0, 2, 0xaa, 0xbb]));
+        assert!(!contains_key_update_handshake_msg(&[4, 0, 0, 10, 0xaa]));
+        assert!(!contains_key_update_handshake_msg(&[4, 0]));
+        assert!(!contains_key_update_handshake_msg(&[]));
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn tls12_gcm_ktls_iv_avoids_nonce_reuse_and_detects_coalesced_key_update() {
-        use super::linux_impl::{aes_gcm_ktls_iv, contains_key_update_handshake_msg};
+        use super::contains_key_update_handshake_msg;
+        use super::linux_impl::aes_gcm_ktls_iv;
         use kaminari::tls::rustls::ProtocolVersion;
 
         let iv_low = [1, 2, 3, 4, 0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0];

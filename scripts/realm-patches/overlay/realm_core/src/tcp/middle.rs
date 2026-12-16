@@ -199,17 +199,26 @@ pub(super) async fn connect_and_relay(
         }
     };
 
-    // 4. Post-connect PROXY protocol send.
+    // 4. Post-connect PROXY protocol send (bounded against slow-loris / 0-window backends).
     #[cfg(feature = "proxy")]
     if proxy_opts.send_proxy {
-        proxy::handle_send_proxy(
-            &local,
-            Some(peer_addr),
-            &mut remote,
-            proxy_info,
-            proxy_opts.send_proxy_version,
+        let send_timeout = if conn_opts.connect_timeout > 0 {
+            conn_opts.connect_timeout
+        } else {
+            10
+        };
+        crate::time::timeoutfut(
+            proxy::handle_send_proxy(
+                &local,
+                Some(peer_addr),
+                &mut remote,
+                proxy_info,
+                proxy_opts.send_proxy_version,
+            ),
+            send_timeout,
         )
-        .await?;
+        .await
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "proxy header write timed out"))??;
     }
 
     // 5. Bidirectional relay (kTLS + splice zero-copy on Linux, or plain splice / userspace copy).
@@ -233,4 +242,58 @@ pub(super) async fn connect_and_relay(
     }
 
     Ok(())
+}
+
+#[cfg(all(test, feature = "balance"))]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn failover_retries_healthy_backup_when_primary_refuses_connection() {
+        // Reserve a closed port for primary (refuses connections immediately).
+        let dead_lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead_lis.local_addr().unwrap();
+        drop(dead_lis);
+
+        // Live backup echoes 4 bytes.
+        let backup_lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backup_addr = backup_lis.local_addr().unwrap();
+        let backup_task = tokio::spawn(async move {
+            let (mut s, _) = backup_lis.accept().await.unwrap();
+            let mut buf = [0u8; 4];
+            s.read_exact(&mut buf).await.unwrap();
+            s.write_all(&buf).await.unwrap();
+            let _ = s.shutdown().await;
+        });
+
+        let front_lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let front_addr = front_lis.local_addr().unwrap();
+
+        let mut conn_opts = ConnectOpts::default();
+        conn_opts.connect_timeout = 2;
+        conn_opts.balancer = realm_lb::Balancer::parse_from_str("failover: 1, 1");
+
+        let target = Arc::new(TcpEndpointTarget {
+            raddr: RemoteAddr::SocketAddr(dead_addr),
+            conn_opts,
+            extra_raddrs: vec![RemoteAddr::SocketAddr(backup_addr)],
+        });
+
+        let relay_task = tokio::spawn(async move {
+            let (local, peer) = front_lis.accept().await.unwrap();
+            connect_and_relay(local, peer, target).await
+        });
+
+        let mut cli = TcpStream::connect(front_addr).await.unwrap();
+        cli.write_all(b"ping").await.unwrap();
+        let mut echoed = [0u8; 4];
+        cli.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(&echoed, b"ping");
+        let _ = cli.shutdown().await;
+
+        relay_task.await.unwrap().unwrap();
+        backup_task.await.unwrap();
+    }
 }

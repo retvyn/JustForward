@@ -87,11 +87,11 @@ impl<'h, 'b: 'h, const N: usize> Response<'h, 'b, N> {
             httparse::Status::Partial => return Err(HandshakeError::NotEnoughData),
         };
 
-        if response.version.unwrap() != 1_u8 {
+        if response.version != Some(1_u8) {
             return Err(HandshakeError::HttpVersion);
         }
 
-        if response.code.unwrap() != 101_u16 {
+        if response.code != Some(101_u16) {
             return Err(HandshakeError::HttpSatusCode);
         }
 
@@ -103,7 +103,7 @@ impl<'h, 'b: 'h, const N: usize> Response<'h, 'b, N> {
             HEADER_SEC_WEBSOCKET_ACCEPT,
         ];
 
-        filter_header(headers, &mut required_headers, self.other_headers);
+        let other_header_len = filter_header(headers, &mut required_headers, self.other_headers);
 
         let [upgrade_hdr, connection_hdr, sec_accept_hdr] = required_headers;
 
@@ -125,10 +125,8 @@ impl<'h, 'b: 'h, const N: usize> Response<'h, 'b, N> {
 
         self.sec_accept = sec_accept_hdr.value;
 
-        let other_header_len = headers.len() - required_headers.len();
-
         let other_headers: &'h mut [HttpHeader<'b>] = unsafe { &mut *(self.other_headers as *mut _) };
-        self.other_headers = unsafe { other_headers.get_unchecked_mut(0..other_header_len) };
+        self.other_headers = &mut other_headers[..other_header_len];
 
         Ok(decode_n)
     }

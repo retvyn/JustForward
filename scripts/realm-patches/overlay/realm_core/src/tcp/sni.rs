@@ -6,6 +6,7 @@ use tokio::net::TcpStream;
 use tokio::time::{Instant, sleep, timeout_at};
 
 const MAX_TLS_RECORD_LEN: usize = 18_432;
+const MAX_CLIENT_HELLO_LEN: usize = 32_768;
 const SNI_PEEK_TIMEOUT: Duration = Duration::from_millis(1500);
 
 #[derive(Debug, PartialEq, Eq)]
@@ -32,10 +33,13 @@ pub fn parse_sni_status(buf: &[u8]) -> SniStatus {
     if buf.len() < 5 {
         return SniStatus::NeedMore;
     }
+    if buf[2] > 0x04 {
+        return SniStatus::NotTlsOrNoSni;
+    }
 
     // Fast path: single TLS record containing the entire ClientHello (zero heap allocation).
     let first_rec_len = u16::from_be_bytes([buf[3], buf[4]]) as usize;
-    if first_rec_len > MAX_TLS_RECORD_LEN {
+    if first_rec_len == 0 || first_rec_len > MAX_TLS_RECORD_LEN {
         return SniStatus::NotTlsOrNoSni;
     }
     let first_rec_end = 5 + first_rec_len;
@@ -47,6 +51,9 @@ pub fn parse_sni_status(buf: &[u8]) -> SniStatus {
         let hs_len = ((first_payload[1] as usize) << 16)
             | ((first_payload[2] as usize) << 8)
             | (first_payload[3] as usize);
+        if hs_len == 0 || hs_len > MAX_CLIENT_HELLO_LEN {
+            return SniStatus::NotTlsOrNoSni;
+        }
         if 4 + hs_len <= first_rec_len {
             let available = first_payload.len().min(4 + hs_len);
             let is_partial = available < 4 + hs_len;
@@ -61,15 +68,15 @@ pub fn parse_sni_status(buf: &[u8]) -> SniStatus {
 
     while offset < buf.len() {
         if offset + 5 > buf.len() {
-            return SniStatus::NeedMore;
+            break;
         }
-        if buf[offset] != 0x16 || buf[offset + 1] != 0x03 {
+        if buf[offset] != 0x16 || buf[offset + 1] != 0x03 || buf[offset + 2] > 0x04 {
             non_handshake_seen = true;
             break;
         }
 
         let rec_len = u16::from_be_bytes([buf[offset + 3], buf[offset + 4]]) as usize;
-        if rec_len > MAX_TLS_RECORD_LEN {
+        if rec_len == 0 || rec_len > MAX_TLS_RECORD_LEN {
             return SniStatus::NotTlsOrNoSni;
         }
         let rec_payload_start = offset + 5;
@@ -77,7 +84,10 @@ pub fn parse_sni_status(buf: &[u8]) -> SniStatus {
 
         let available_end = std::cmp::min(rec_payload_end, buf.len());
         if available_end > rec_payload_start {
-            handshake_payload.extend_from_slice(&buf[rec_payload_start..available_end]);
+            let max_total = expected_handshake_len.unwrap_or(4 + MAX_CLIENT_HELLO_LEN);
+            let room = max_total.saturating_sub(handshake_payload.len());
+            let copy_len = (available_end - rec_payload_start).min(room);
+            handshake_payload.extend_from_slice(&buf[rec_payload_start..rec_payload_start + copy_len]);
         }
 
         if expected_handshake_len.is_none() && handshake_payload.len() >= 4 {
@@ -87,6 +97,9 @@ pub fn parse_sni_status(buf: &[u8]) -> SniStatus {
             let h_len = ((handshake_payload[1] as usize) << 16)
                 | ((handshake_payload[2] as usize) << 8)
                 | (handshake_payload[3] as usize);
+            if h_len == 0 || h_len > MAX_CLIENT_HELLO_LEN {
+                return SniStatus::NotTlsOrNoSni;
+            }
             expected_handshake_len = Some(4 + h_len);
         }
 
@@ -97,7 +110,7 @@ pub fn parse_sni_status(buf: &[u8]) -> SniStatus {
         }
 
         if buf.len() < rec_payload_end {
-            return SniStatus::NeedMore;
+            break;
         }
 
         offset = rec_payload_end;
@@ -117,6 +130,9 @@ pub fn parse_sni_status(buf: &[u8]) -> SniStatus {
     let handshake_len = ((handshake_payload[1] as usize) << 16)
         | ((handshake_payload[2] as usize) << 8)
         | (handshake_payload[3] as usize);
+    if handshake_len == 0 || handshake_len > MAX_CLIENT_HELLO_LEN {
+        return SniStatus::NotTlsOrNoSni;
+    }
 
     let body_end = handshake_payload.len().min(4 + handshake_len);
     let is_partial = !non_handshake_seen && body_end < 4 + handshake_len;
@@ -124,6 +140,14 @@ pub fn parse_sni_status(buf: &[u8]) -> SniStatus {
 }
 
 fn parse_client_hello_sni(handshake: &[u8], handshake_len: usize, is_partial: bool) -> SniStatus {
+    // Minimum valid TLS ClientHello body: legacy_version(2) + random(32) + session_id_len(1)
+    // + cipher_suites_len(2) + >=1 cipher suite(2) + comp_methods_len(1) + >=1 comp method(1) = 41.
+    if handshake_len < 41 {
+        return SniStatus::NotTlsOrNoSni;
+    }
+    if handshake.len() >= 2 && (handshake[0] != 0x03 || handshake[1] > 0x04) {
+        return SniStatus::NotTlsOrNoSni;
+    }
     if handshake.len() < 34 {
         return if is_partial { SniStatus::NeedMore } else { SniStatus::NotTlsOrNoSni };
     }
@@ -133,19 +157,37 @@ fn parse_client_hello_sni(handshake: &[u8], handshake_len: usize, is_partial: bo
         return if is_partial { SniStatus::NeedMore } else { SniStatus::NotTlsOrNoSni };
     }
     let session_id_len = handshake[pos] as usize;
+    if session_id_len > 32 {
+        return SniStatus::NotTlsOrNoSni;
+    }
     pos += 1 + session_id_len;
+    if pos + 2 > handshake_len {
+        return SniStatus::NotTlsOrNoSni;
+    }
 
     if pos + 2 > handshake.len() {
         return if is_partial { SniStatus::NeedMore } else { SniStatus::NotTlsOrNoSni };
     }
     let cipher_suites_len = u16::from_be_bytes([handshake[pos], handshake[pos + 1]]) as usize;
+    if cipher_suites_len == 0 || (cipher_suites_len & 1) != 0 {
+        return SniStatus::NotTlsOrNoSni;
+    }
     pos += 2 + cipher_suites_len;
+    if pos + 1 > handshake_len {
+        return SniStatus::NotTlsOrNoSni;
+    }
 
     if pos + 1 > handshake.len() {
         return if is_partial { SniStatus::NeedMore } else { SniStatus::NotTlsOrNoSni };
     }
     let comp_methods_len = handshake[pos] as usize;
+    if comp_methods_len == 0 {
+        return SniStatus::NotTlsOrNoSni;
+    }
     pos += 1 + comp_methods_len;
+    if pos + 2 > handshake_len {
+        return SniStatus::NotTlsOrNoSni;
+    }
 
     if pos + 2 > handshake.len() {
         return if is_partial { SniStatus::NeedMore } else { SniStatus::NotTlsOrNoSni };
@@ -178,8 +220,11 @@ fn parse_client_hello_sni(handshake: &[u8], handshake_len: usize, is_partial: bo
             }
             let sn_list_len = u16::from_be_bytes([handshake[sn_pos], handshake[sn_pos + 1]]) as usize;
             sn_pos += 2;
+            if sn_pos + sn_list_len > sn_end {
+                return SniStatus::NotTlsOrNoSni;
+            }
 
-            let list_end = std::cmp::min(sn_end, sn_pos + sn_list_len);
+            let list_end = sn_pos + sn_list_len;
             while sn_pos + 3 <= list_end {
                 let name_type = handshake[sn_pos];
                 let name_len = u16::from_be_bytes([handshake[sn_pos + 1], handshake[sn_pos + 2]]) as usize;
@@ -187,9 +232,11 @@ fn parse_client_hello_sni(handshake: &[u8], handshake_len: usize, is_partial: bo
                 if sn_pos + name_len > list_end {
                     break;
                 }
-                if name_type == 0 {
+                if name_type == 0 && name_len > 0 {
                     if let Ok(host) = std::str::from_utf8(&handshake[sn_pos..sn_pos + name_len]) {
-                        return SniStatus::Found(host.to_string());
+                        if !host.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+                            return SniStatus::Found(host.to_string());
+                        }
                     }
                 }
                 sn_pos += name_len;
@@ -200,7 +247,7 @@ fn parse_client_hello_sni(handshake: &[u8], handshake_len: usize, is_partial: bo
         pos += ext_len;
     }
 
-    if pos < ext_end && is_partial {
+    if pos < ext_end && ext_end - pos >= 4 && is_partial {
         SniStatus::NeedMore
     } else {
         SniStatus::NotTlsOrNoSni
@@ -292,9 +339,10 @@ pub fn match_sni(pattern: &str, sni: &str) -> bool {
         return true;
     }
     if let Some(suffix) = pattern.strip_prefix("*.") {
-        if sni.len() > suffix.len() + 1
+        if !suffix.is_empty()
+            && sni.len() > suffix.len() + 1
             && sni.as_bytes()[sni.len() - suffix.len() - 1] == b'.'
-            && sni[sni.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+            && sni.as_bytes()[sni.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
         {
             return true;
         }
@@ -315,6 +363,7 @@ mod tests {
         assert!(match_sni("*", "anything.local"));
         assert!(!match_sni("*.example.com", "example.com"));
         assert!(!match_sni("*.example.com", "badexample.com"));
+        assert!(!match_sni("*.", "foo."));
     }
 
     #[test]
@@ -371,6 +420,62 @@ mod tests {
         assert_eq!(parse_sni_status(&bad_follow), SniStatus::NotTlsOrNoSni);
     }
 
+    #[test]
+    fn test_parse_sni_malformed_edge_cases() {
+        // 1. Zero-length TLS Handshake record is illegal per RFC 8446 §5.1.
+        assert_eq!(
+            parse_sni_status(&[0x16, 0x03, 0x01, 0x00, 0x00]),
+            SniStatus::NotTlsOrNoSni
+        );
+        // 2. Invalid TLS minor version (> 0x04).
+        assert_eq!(
+            parse_sni_status(&[0x16, 0x03, 0x09, 0x00, 0x05, 0x01, 0x00, 0x00, 0x01, 0x00]),
+            SniStatus::NotTlsOrNoSni
+        );
+        // 3. Odd cipher_suites_len (3 bytes) must be rejected immediately.
+        let mut odd_cs = vec![0x01, 0, 0, 0, 0x03, 0x03];
+        odd_cs.extend_from_slice(&[0u8; 32]);
+        odd_cs.push(0); // session_id_len
+        odd_cs.extend_from_slice(&3u16.to_be_bytes()); // odd cipher suites length
+        odd_cs.extend_from_slice(&[0x13, 0x01, 0x00]);
+        odd_cs.push(1);
+        odd_cs.push(0);
+        let l = (odd_cs.len() - 4) as u32;
+        odd_cs[1..4].copy_from_slice(&l.to_be_bytes()[1..4]);
+        let mut rec = vec![0x16, 0x03, 0x01];
+        rec.extend_from_slice(&(odd_cs.len() as u16).to_be_bytes());
+        rec.extend_from_slice(&odd_cs);
+        assert_eq!(parse_sni_status(&rec), SniStatus::NotTlsOrNoSni);
+
+        // 4. Empty SNI hostname (name_len = 0), non-UTF8, and control-char hostnames return NotTlsOrNoSni.
+        for bad_host in [&b""[..], &[0xFF, 0xFE, 0xFD], b"bad\r\nhost", b"bad\x00host"] {
+            let mut sni_ext = Vec::new();
+            sni_ext.extend_from_slice(&0x0000u16.to_be_bytes());
+            let sn_list_len = (bad_host.len() + 3) as u16;
+            sni_ext.extend_from_slice(&(sn_list_len + 2).to_be_bytes());
+            sni_ext.extend_from_slice(&sn_list_len.to_be_bytes());
+            sni_ext.push(0x00);
+            sni_ext.extend_from_slice(&(bad_host.len() as u16).to_be_bytes());
+            sni_ext.extend_from_slice(bad_host);
+
+            let mut hs = vec![0x01, 0, 0, 0, 0x03, 0x03];
+            hs.extend_from_slice(&[0u8; 32]);
+            hs.push(0);
+            hs.extend_from_slice(&2u16.to_be_bytes());
+            hs.extend_from_slice(&[0x13, 0x01]);
+            hs.push(1);
+            hs.push(0);
+            hs.extend_from_slice(&(sni_ext.len() as u16).to_be_bytes());
+            hs.extend_from_slice(&sni_ext);
+            let hl = (hs.len() - 4) as u32;
+            hs[1..4].copy_from_slice(&hl.to_be_bytes()[1..4]);
+            let mut r = vec![0x16, 0x03, 0x01];
+            r.extend_from_slice(&(hs.len() as u16).to_be_bytes());
+            r.extend_from_slice(&hs);
+            assert_eq!(parse_sni_status(&r), SniStatus::NotTlsOrNoSni);
+        }
+    }
+
     #[tokio::test]
     async fn peek_sni_fast_exits_non_tls_and_bounds_silent_server_speaks_first() {
         // 1. Non-TLS (HTTP / SSH client) returns None immediately without waiting for timeout.
@@ -401,5 +506,74 @@ mod tests {
         assert_eq!(res2, None);
         assert!(started2.elapsed() < Duration::from_millis(250));
         c2.await.unwrap();
+
+        // 5. Absurd ClientHello handshake length (> 32 KiB) & invalid session_id_len (> 32) fail fast.
+        assert_eq!(
+            parse_sni_status(&[0x16, 0x03, 0x01, 0x00, 0x10, 0x01, 0xFF, 0xFF, 0xFF, 0x03, 0x03]),
+            SniStatus::NotTlsOrNoSni
+        );
+        let mut bad_sid = vec![0x01, 0, 0, 0, 0x03, 0x03];
+        bad_sid.extend_from_slice(&[0u8; 32]);
+        bad_sid.push(33); // RFC 8446 max session_id_len is 32
+        bad_sid.extend_from_slice(&[0u8; 33]);
+        let hl = (bad_sid.len() - 4) as u32;
+        bad_sid[1..4].copy_from_slice(&hl.to_be_bytes()[1..4]);
+        let mut sid_rec = vec![0x16, 0x03, 0x01];
+        sid_rec.extend_from_slice(&(bad_sid.len() as u16).to_be_bytes());
+        sid_rec.extend_from_slice(&bad_sid);
+        assert_eq!(parse_sni_status(&sid_rec), SniStatus::NotTlsOrNoSni);
+
+        // 6. Partial ClientHello whose cipher_suites_len overflows handshake_len fails fast
+        //    instead of spinning as NeedMore; minimum handshake_len (< 41) also fails fast.
+        let mut overflow_cs = vec![0x01, 0x00, 0x00, 0x30, 0x03, 0x03]; // handshake_len = 48
+        overflow_cs.extend_from_slice(&[0u8; 32]);
+        overflow_cs.push(0); // session_id_len = 0
+        overflow_cs.extend_from_slice(&200u16.to_be_bytes()); // 200 > 48 remaining!
+        let mut overflow_rec = vec![0x16, 0x03, 0x01, 0x00, 0x34]; // rec_len = 52 (partial: only 41 bytes sent)
+        overflow_rec.extend_from_slice(&overflow_cs);
+        assert_eq!(parse_sni_status(&overflow_rec), SniStatus::NotTlsOrNoSni);
+
+        // 7. Handshake length below minimum valid ClientHello (< 41) rejects immediately.
+        assert_eq!(
+            parse_sni_status(&[0x16, 0x03, 0x01, 0x00, 0x10, 0x01, 0x00, 0x00, 0x0c, 0x03, 0x03]),
+            SniStatus::NotTlsOrNoSni
+        );
+
+        // 8. Multi-record ClientHello where SNI is already in record 1 while record 2 is partial
+        //    returns Found immediately without waiting for record 2 to finish.
+        let host = b"fast.example.com";
+        let mut sni_ext = Vec::new();
+        sni_ext.extend_from_slice(&0x0000u16.to_be_bytes());
+        let sn_list_len = (host.len() + 3) as u16;
+        sni_ext.extend_from_slice(&(sn_list_len + 2).to_be_bytes());
+        sni_ext.extend_from_slice(&sn_list_len.to_be_bytes());
+        sni_ext.push(0x00);
+        sni_ext.extend_from_slice(&(host.len() as u16).to_be_bytes());
+        sni_ext.extend_from_slice(host);
+        // Add a second padding extension (200 bytes) that spills into record 2.
+        let mut exts = sni_ext;
+        exts.extend_from_slice(&0x0015u16.to_be_bytes());
+        exts.extend_from_slice(&200u16.to_be_bytes());
+        exts.extend_from_slice(&[0u8; 200]);
+
+        let mut hs = vec![0x01, 0, 0, 0, 0x03, 0x03];
+        hs.extend_from_slice(&[0u8; 32]);
+        hs.push(0);
+        hs.extend_from_slice(&2u16.to_be_bytes());
+        hs.extend_from_slice(&[0x13, 0x01]);
+        hs.push(1);
+        hs.push(0);
+        hs.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+        hs.extend_from_slice(&exts);
+        let hl = (hs.len() - 4) as u32;
+        hs[1..4].copy_from_slice(&hl.to_be_bytes()[1..4]);
+
+        let rec1_len = hs.len() - 180; // includes complete SNI ext, spills padding into rec 2
+        let mut partial_multi = vec![0x16, 0x03, 0x01];
+        partial_multi.extend_from_slice(&(rec1_len as u16).to_be_bytes());
+        partial_multi.extend_from_slice(&hs[..rec1_len]);
+        // Record 2 header + only 4 of 180 bytes received so far
+        partial_multi.extend_from_slice(&[0x16, 0x03, 0x01, 0x00, 180, 0, 0, 0, 0]);
+        assert_eq!(parse_sni_status(&partial_multi), SniStatus::Found("fast.example.com".into()));
     }
 }

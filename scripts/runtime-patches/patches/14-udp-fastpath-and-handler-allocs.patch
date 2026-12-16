@@ -1,0 +1,1065 @@
+diff --git a/handler/forward/local/forward.go b/handler/forward/local/forward.go
+index b34c84b..bd4fc62 100644
+--- a/handler/forward/local/forward.go
++++ b/handler/forward/local/forward.go
+@@ -8,10 +8,11 @@ import (
+ 	"time"
+ 
+ 	quicdissector "github.com/go-gost/quic-dissector"
++	"github.com/go-gost/core/bypass"
+ 	"github.com/go-gost/core/chain"
++	"github.com/go-gost/core/common/bufpool"
+ 	"github.com/go-gost/core/hop"
+ 	"github.com/go-gost/core/logger"
+-	"github.com/go-gost/core/bypass"
+ 	xbypass "github.com/go-gost/x/bypass"
+ 	xctx "github.com/go-gost/x/ctx"
+ 	ictx "github.com/go-gost/x/internal/ctx"
+@@ -90,19 +91,29 @@ func (h *forwardHandler) dialTarget(ctx context.Context, conn net.Conn, ro *xrec
+ 		ro.Network = attemptNetwork
+ 		ro.Host = addr
+ 
+-		attemptLog := log.WithFields(map[string]any{
+-			"node":    target.Name,
+-			"dst":     addr,
+-			"network": attemptNetwork,
+-		})
+-
+-		attemptLog.Debugf("%s >> %s", conn.RemoteAddr(), addr)
++		debugLog := log.IsLevelEnabled(logger.DebugLevel)
++		attemptLog := log
++		if debugLog {
++			attemptLog = log.WithFields(map[string]any{
++				"node":    target.Name,
++				"dst":     addr,
++				"network": attemptNetwork,
++			})
++			attemptLog.Debugf("%s >> %s", conn.RemoteAddr(), addr)
++		}
+ 
+ 		var buf bytes.Buffer
+ 		cc, err := h.options.Router.Dial(ictx.ContextWithBuffer(ctx, &buf), attemptNetwork, addr)
+ 		ro.Route = buf.String()
+ 		if err != nil {
+ 			lastErr = err
++			if !debugLog {
++				attemptLog = log.WithFields(map[string]any{
++					"node":    target.Name,
++					"dst":     addr,
++					"network": attemptNetwork,
++				})
++			}
+ 			attemptLog.Error(err)
+ 			// TODO: the router itself may be failed due to the failed node in the router,
+ 			// the dead marker may be a wrong operation.
+@@ -124,7 +135,9 @@ func (h *forwardHandler) dialTarget(ctx context.Context, conn net.Conn, ro *xrec
+ 			xctx.DstAddrFromContext(ctx),
+ 			cc)
+ 
+-		attemptLog = attemptLog.WithFields(map[string]any{"src": cc.LocalAddr().String(), "dst": cc.RemoteAddr().String()})
++		if debugLog {
++			attemptLog = attemptLog.WithFields(map[string]any{"src": cc.LocalAddr().String(), "dst": cc.RemoteAddr().String()})
++		}
+ 		ro.SrcAddr = cc.LocalAddr().String()
+ 		ro.DstAddr = cc.RemoteAddr().String()
+ 
+@@ -179,14 +192,20 @@ func (h *forwardHandler) handleRawForwarding(ctx context.Context, conn net.Conn,
+ 		}
+ 	}
+ 
+-	t := time.Now()
+-	log.Infof("%s <-> %s", conn.RemoteAddr(), dr.target.Addr)
++	infoLog := log.IsLevelEnabled(logger.InfoLevel)
++	var t time.Time
++	if infoLog {
++		t = time.Now()
++		log.Infof("%s <-> %s", conn.RemoteAddr(), dr.target.Addr)
++	}
+ 	if err := xnet.Pipe(ctx, conn, dr.cc, xnet.WithReadTimeout(h.md.idleTimeout)); err != nil {
+ 		log.Debugf("pipe: %v", err)
+ 	}
+-	log.WithFields(map[string]any{
+-		"duration": time.Since(t),
+-	}).Infof("%s >-< %s", conn.RemoteAddr(), dr.target.Addr)
++	if infoLog {
++		log.WithFields(map[string]any{
++			"duration": time.Since(t),
++		}).Infof("%s >-< %s", conn.RemoteAddr(), dr.target.Addr)
++	}
+ 
+ 	return nil
+ }
+@@ -200,7 +219,8 @@ func (h *forwardHandler) handleRawForwarding(ctx context.Context, conn net.Conn,
+ // The method reuses dialTarget for the shared hop-selection, Router.Dial,
+ // proxyproto, and recorder preamble.
+ func (h *forwardHandler) handleRawDatagram(ctx context.Context, conn net.Conn, ro *xrecorder.HandlerRecorderObject, log logger.Logger, network string) error {
+-	bufp := make([]byte, h.md.bufferSize)
++	bufp := bufpool.Get(h.md.bufferSize)
++	defer bufpool.Put(bufp)
+ 	n, err := conn.Read(bufp)
+ 	if err != nil {
+ 		log.Debugf("conn read: %v", err)
+@@ -234,8 +254,12 @@ func (h *forwardHandler) handleRawDatagram(ctx context.Context, conn net.Conn, r
+ 	}
+ 	defer dr.cc.Close()
+ 
+-	t := time.Now()
+-	log.Infof("%s <-> %s", conn.RemoteAddr(), dr.target.Addr)
++	infoLog := log.IsLevelEnabled(logger.InfoLevel)
++	var t time.Time
++	if infoLog {
++		t = time.Now()
++		log.Infof("%s <-> %s", conn.RemoteAddr(), dr.target.Addr)
++	}
+ 
+ 	if _, err := dr.cc.Write(clientDgram); err != nil {
+ 		log.Debugf("outbound write: %v", err)
+@@ -267,9 +291,11 @@ func (h *forwardHandler) handleRawDatagram(ctx context.Context, conn net.Conn, r
+ 		return err
+ 	}
+ 
+-	log.WithFields(map[string]any{
+-		"duration": time.Since(t),
+-	}).Infof("%s >-< %s", conn.RemoteAddr(), dr.target.Addr)
++	if infoLog {
++		log.WithFields(map[string]any{
++			"duration": time.Since(t),
++		}).Infof("%s >-< %s", conn.RemoteAddr(), dr.target.Addr)
++	}
+ 
+ 	return nil
+ }
+diff --git a/handler/forward/local/handler.go b/handler/forward/local/handler.go
+index 2f32c2f..0cc1697 100644
+--- a/handler/forward/local/handler.go
++++ b/handler/forward/local/handler.go
+@@ -74,6 +74,7 @@ import (
+ 	"github.com/go-gost/core/bypass"
+ 	"github.com/go-gost/core/handler"
+ 	"github.com/go-gost/core/hop"
++	"github.com/go-gost/core/logger"
+ 	md "github.com/go-gost/core/metadata"
+ 	"github.com/go-gost/core/observer/stats"
+ 	"github.com/go-gost/core/recorder"
+@@ -174,36 +175,45 @@ func (h *forwardHandler) Handle(ctx context.Context, conn net.Conn, opts ...hand
+ 	start := time.Now()
+ 	ro := h.newRecorderObject(ctx, conn, start)
+ 	network := ro.Network
++	infoLog := h.options.Logger.IsLevelEnabled(logger.InfoLevel)
++	needConnStats := h.recorder.Recorder != nil || infoLog
++
++	log := h.options.Logger
++	if infoLog {
++		log = log.WithFields(map[string]any{
++			"network": ro.Network,
++			"remote":  conn.RemoteAddr().String(),
++			"local":   conn.LocalAddr().String(),
++			"client":  ro.ClientAddr,
++			"sid":     ro.SID,
++		})
++		log.Infof("%s <> %s", conn.RemoteAddr(), conn.LocalAddr())
++	}
+ 
+-	log := h.options.Logger.WithFields(map[string]any{
+-		"network": ro.Network,
+-		"remote":  conn.RemoteAddr().String(),
+-		"local":   conn.LocalAddr().String(),
+-		"client":  ro.ClientAddr,
+-		"sid":     ro.SID,
+-	})
+-	log.Infof("%s <> %s", conn.RemoteAddr(), conn.LocalAddr())
+-
+-	pStats := xstats.Stats{}
+-	conn = stats_wrapper.WrapConn(conn, &pStats)
+-
+-	defer func() {
+-		if err != nil {
+-			ro.Err = err.Error()
+-		}
+-		ro.InputBytes = pStats.Get(stats.KindInputBytes)
+-		ro.OutputBytes = pStats.Get(stats.KindOutputBytes)
+-		ro.Duration = time.Since(start)
+-		if err := ro.Record(ctx, h.recorder.Recorder); err != nil {
+-			log.Errorf("record: %v", err)
+-		}
++	if needConnStats {
++		pStats := xstats.Stats{}
++		conn = stats_wrapper.WrapConn(conn, &pStats)
+ 
+-		log.WithFields(map[string]any{
+-			"duration":    time.Since(start),
+-			"inputBytes":  ro.InputBytes,
+-			"outputBytes": ro.OutputBytes,
+-		}).Infof("%s >< %s", conn.RemoteAddr(), conn.LocalAddr())
+-	}()
++		defer func() {
++			if err != nil {
++				ro.Err = err.Error()
++			}
++			ro.InputBytes = pStats.Get(stats.KindInputBytes)
++			ro.OutputBytes = pStats.Get(stats.KindOutputBytes)
++			ro.Duration = time.Since(start)
++			if err := ro.Record(ctx, h.recorder.Recorder); err != nil {
++				log.Errorf("record: %v", err)
++			}
++
++			if infoLog {
++				log.WithFields(map[string]any{
++					"duration":    time.Since(start),
++					"inputBytes":  ro.InputBytes,
++					"outputBytes": ro.OutputBytes,
++				}).Infof("%s >< %s", conn.RemoteAddr(), conn.LocalAddr())
++			}
++		}()
++	}
+ 
+ 	if !h.checkRateLimit(conn.RemoteAddr()) {
+ 		return rate_limiter.ErrRateLimit
+diff --git a/handler/relay/bind.go b/handler/relay/bind.go
+index 10f22cb..2b97dad 100644
+--- a/handler/relay/bind.go
++++ b/handler/relay/bind.go
+@@ -3,6 +3,7 @@ package relay
+ import (
+ 	"context"
+ 	"fmt"
++	"io"
+ 	"net"
+ 	"strconv"
+ 	"time"
+@@ -65,19 +66,22 @@ func (h *relayHandler) handleBind(ctx context.Context, conn net.Conn, network, a
+ 	log.Debugf("%s >> %s", conn.RemoteAddr(), address)
+ 
+ 	// --- Traffic limiter + stats wrapper ---
+-	{
++	if h.limiter != nil || h.options.Observer != nil {
+ 		clientID := ctxvalue.ClientIDFromContext(ctx)
+-		rw := traffic_wrapper.WrapReadWriter(
+-			h.limiter,
+-			conn,
+-			string(clientID),
+-			limiter.ScopeOption(limiter.ScopeClient),
+-			limiter.ServiceOption(h.options.Service),
+-			limiter.NetworkOption(network),
+-			limiter.AddrOption(address),
+-			limiter.ClientOption(string(clientID)),
+-			limiter.SrcOption(conn.RemoteAddr().String()),
+-		)
++		rw := io.ReadWriter(conn)
++		if h.limiter != nil {
++			rw = traffic_wrapper.WrapReadWriter(
++				h.limiter,
++				rw,
++				string(clientID),
++				limiter.ScopeOption(limiter.ScopeClient),
++				limiter.ServiceOption(h.options.Service),
++				limiter.NetworkOption(network),
++				limiter.AddrOption(address),
++				limiter.ClientOption(string(clientID)),
++				limiter.SrcOption(conn.RemoteAddr().String()),
++			)
++		}
+ 		if h.options.Observer != nil {
+ 			pstats := h.stats.Stats(string(clientID))
+ 			pstats.Add(stats.KindTotalConns, 1)
+diff --git a/handler/relay/conn.go b/handler/relay/conn.go
+index 4f21ad7..6c403db 100644
+--- a/handler/relay/conn.go
++++ b/handler/relay/conn.go
+@@ -2,11 +2,15 @@ package relay
+ 
+ import (
+ 	"bytes"
++	"context"
+ 	"encoding/binary"
+ 	"errors"
+ 	"io"
+ 	"math"
+ 	"net"
++	"sync"
++
++	xio "github.com/go-gost/x/internal/io"
+ )
+ 
+ // tcpConn wraps a TCP connection with response header buffering (wbuf).
+@@ -21,6 +25,7 @@ import (
+ //     write is "wbuf + b" but the caller only cares that "b" was "processed".
+ type tcpConn struct {
+ 	net.Conn
++	wmu  sync.Mutex
+ 	wbuf bytes.Buffer
+ }
+ 
+@@ -30,15 +35,51 @@ func (c *tcpConn) Read(b []byte) (n int, err error) {
+ 
+ func (c *tcpConn) Write(b []byte) (n int, err error) {
+ 	n = len(b) // always return len(b), not actual bytes written
++	c.wmu.Lock()
+ 	if c.wbuf.Len() > 0 {
+ 		c.wbuf.Write(b) // append data after the cached header
+ 		_, err = c.wbuf.WriteTo(c.Conn)
++		c.wmu.Unlock()
+ 		return
+ 	}
++	c.wmu.Unlock()
+ 	_, err = c.Conn.Write(b)
+ 	return
+ }
+ 
++// UnwrapSpliceConn implements xio.SpliceUnwrapper so TCP relay connections can stay on
++// Linux zero-copy splice(2) whenever no buffered response header remains in wbuf.
++func (c *tcpConn) UnwrapSpliceConn(_ context.Context) (net.Conn, func(int64), func(int64), bool) {
++	if c == nil || !c.wmu.TryLock() {
++		return nil, nil, nil, false
++	}
++	empty := c.wbuf.Len() == 0
++	c.wmu.Unlock()
++	if !empty {
++		return nil, nil, nil, false
++	}
++	return c.Conn, nil, nil, true
++}
++
++func (c *tcpConn) CloseRead() error {
++	if sc, ok := c.Conn.(xio.CloseRead); ok {
++		return sc.CloseRead()
++	}
++	return xio.ErrUnsupported
++}
++
++func (c *tcpConn) CloseWrite() error {
++	c.wmu.Lock()
++	if c.wbuf.Len() > 0 {
++		_, _ = c.wbuf.WriteTo(c.Conn)
++	}
++	c.wmu.Unlock()
++	if sc, ok := c.Conn.(xio.CloseWrite); ok {
++		return sc.CloseWrite()
++	}
++	return xio.ErrUnsupported
++}
++
+ // udpConn wraps UDP datagrams over a stream connection.
+ //
+ // When the GOST relay protocol carries UDP over a TCP/stream transport,
+diff --git a/handler/relay/conn_test.go b/handler/relay/conn_test.go
+index f4cba22..b461f73 100644
+--- a/handler/relay/conn_test.go
++++ b/handler/relay/conn_test.go
+@@ -2,8 +2,14 @@ package relay
+ 
+ import (
+ 	"bytes"
++	"context"
+ 	"io"
++	"net"
++	"sync"
+ 	"testing"
++	"time"
++
++	xnet "github.com/go-gost/x/internal/net"
+ )
+ 
+ func TestTCPConn_WriteWithCachedHeader(t *testing.T) {
+@@ -226,4 +232,143 @@ func TestUDPConn_ReadPartial(t *testing.T) {
+ 	if err == nil {
+ 		t.Error("expected error for truncated data")
+ 	}
++}
++
++func TestTCPConn_UnwrapSpliceConn(t *testing.T) {
++	fc := &fakeConn{}
++	tc := &tcpConn{Conn: fc}
++
++	inner, onRead, onWrite, ok := tc.UnwrapSpliceConn(context.Background())
++	if !ok || inner != fc || onRead != nil || onWrite != nil {
++		t.Fatalf("expected clean unwrap when wbuf empty, got inner=%v ok=%v", inner, ok)
++	}
++
++	// Buffered relay header must block splice unwrap until flushed.
++	tc.wbuf.WriteString("HDR")
++	if _, _, _, ok := tc.UnwrapSpliceConn(context.Background()); ok {
++		t.Fatal("expected unwrap=false while wbuf has pending header bytes")
++	}
++
++	if _, err := tc.Write([]byte("payload")); err != nil {
++		t.Fatalf("Write failed: %v", err)
++	}
++	inner, _, _, ok = tc.UnwrapSpliceConn(context.Background())
++	if !ok || inner != fc {
++		t.Fatalf("expected unwrap=true after wbuf drained, got inner=%v ok=%v", inner, ok)
++	}
++}
++
++func TestTCPConn_ConcurrentWriteAndUnwrapSpliceRace(t *testing.T) {
++	// 1. Direct concurrent Write (mutating wbuf) vs UnwrapSpliceConn.
++	fc := &fakeConn{}
++	tc := &tcpConn{Conn: fc}
++	tc.wbuf.WriteString("HDR:")
++
++	stop := make(chan struct{})
++	var wg sync.WaitGroup
++	wg.Add(1)
++	go func() {
++		defer wg.Done()
++		ctx := context.Background()
++		for {
++			select {
++			case <-stop:
++				return
++			default:
++				_, _, _, _ = tc.UnwrapSpliceConn(ctx)
++			}
++		}
++	}()
++
++	for i := 0; i < 64; i++ {
++		if _, err := tc.Write([]byte("chunk")); err != nil {
++			close(stop)
++			wg.Wait()
++			t.Fatalf("Write %d failed: %v", i, err)
++		}
++	}
++	close(stop)
++	wg.Wait()
++
++	// 2. End-to-end xnet.Pipe with pending wbuf header before both halves launch concurrently.
++	ln1, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer ln1.Close()
++	ln2, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer ln2.Close()
++
++	s1Ch := make(chan net.Conn, 1)
++	go func() {
++		if c, e := ln1.Accept(); e == nil {
++			s1Ch <- c
++		}
++	}()
++	c1, err := net.Dial("tcp", ln1.Addr().String())
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer c1.Close()
++	s1 := <-s1Ch
++	defer s1.Close()
++
++	u2Ch := make(chan net.Conn, 1)
++	go func() {
++		if c, e := ln2.Accept(); e == nil {
++			u2Ch <- c
++		}
++	}()
++	u1, err := net.Dial("tcp", ln2.Addr().String())
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer u1.Close()
++	u2 := <-u2Ch
++	defer u2.Close()
++
++	tcPipe := &tcpConn{Conn: s1}
++	header := []byte("RELAY-RESP:")
++	tcPipe.wbuf.Write(header)
++
++	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++	defer cancel()
++	pipeDone := make(chan error, 1)
++	go func() {
++		pipeDone <- xnet.Pipe(ctx, tcPipe, u1)
++	}()
++
++	gotU2 := make(chan []byte, 1)
++	go func() {
++		data, _ := io.ReadAll(u2)
++		gotU2 <- data
++	}()
++	replyBody := bytes.Repeat([]byte("S"), 16*1024)
++	go func() {
++		_, _ = u2.Write(replyBody)
++		_ = u2.(*net.TCPConn).CloseWrite()
++	}()
++
++	reqBody := bytes.Repeat([]byte("C"), 16*1024)
++	if _, err := c1.Write(reqBody); err != nil {
++		t.Fatal(err)
++	}
++	_ = c1.(*net.TCPConn).CloseWrite()
++	clientGot, err := io.ReadAll(c1)
++	if err != nil {
++		t.Fatalf("client read failed: %v", err)
++	}
++	if err := <-pipeDone; err != nil {
++		t.Fatalf("xnet.Pipe failed: %v", err)
++	}
++	wantClient := append(append([]byte(nil), header...), replyBody...)
++	if !bytes.Equal(clientGot, wantClient) {
++		t.Fatalf("client payload mismatch: got %d want %d", len(clientGot), len(wantClient))
++	}
++	if got := <-gotU2; !bytes.Equal(got, reqBody) {
++		t.Fatalf("upstream payload mismatch: got %d want %d", len(got), len(reqBody))
++	}
+ }
+\ No newline at end of file
+diff --git a/handler/relay/connect.go b/handler/relay/connect.go
+index 67e86e1..5bbe04a 100644
+--- a/handler/relay/connect.go
++++ b/handler/relay/connect.go
+@@ -78,19 +78,24 @@ func (h *relayHandler) handleConnect(ctx context.Context, conn net.Conn, network
+ 
+ 	// --- Traffic limiter + stats wrapper ---
+ 	// clientID is used as the key for traffic limiting and stats collection.
+-	{
++	// Skip wrapping when neither client limiter nor observer is configured so TCP
++	// connections stay unwrapped for Linux zero-copy splice(2) without extra allocs.
++	if h.limiter != nil || h.options.Observer != nil {
+ 		clientID := xctx.ClientIDFromContext(ctx)
+-		rw := traffic_wrapper.WrapReadWriter(
+-			h.limiter,
+-			conn,
+-			string(clientID),
+-			limiter.ScopeOption(limiter.ScopeClient),
+-			limiter.ServiceOption(h.options.Service),
+-			limiter.NetworkOption(network),
+-			limiter.AddrOption(address),
+-			limiter.ClientOption(string(clientID)),
+-			limiter.SrcOption(conn.RemoteAddr().String()),
+-		)
++		rw := io.ReadWriter(conn)
++		if h.limiter != nil {
++			rw = traffic_wrapper.WrapReadWriter(
++				h.limiter,
++				rw,
++				string(clientID),
++				limiter.ScopeOption(limiter.ScopeClient),
++				limiter.ServiceOption(h.options.Service),
++				limiter.NetworkOption(network),
++				limiter.AddrOption(address),
++				limiter.ClientOption(string(clientID)),
++				limiter.SrcOption(conn.RemoteAddr().String()),
++			)
++		}
+ 		if h.options.Observer != nil {
+ 			pstats := h.stats.Stats(string(clientID))
+ 			pstats.Add(stats.KindTotalConns, 1)
+@@ -248,12 +253,18 @@ func (h *relayHandler) handleConnect(ctx context.Context, conn net.Conn, network
+ 	}
+ 
+ 	// --- Bidirectional data copy ---
+-	t := time.Now()
+-	log.Infof("%s <-> %s", conn.RemoteAddr(), address)
++	infoLog := log.IsLevelEnabled(logger.InfoLevel)
++	var t time.Time
++	if infoLog {
++		t = time.Now()
++		log.Infof("%s <-> %s", conn.RemoteAddr(), address)
++	}
+ 	xnet.Pipe(ctx, conn, cc)
+-	log.WithFields(map[string]any{
+-		"duration": time.Since(t),
+-	}).Infof("%s >-< %s", conn.RemoteAddr(), address)
++	if infoLog {
++		log.WithFields(map[string]any{
++			"duration": time.Since(t),
++		}).Infof("%s >-< %s", conn.RemoteAddr(), address)
++	}
+ 
+ 	return nil
+ }
+diff --git a/handler/relay/forward.go b/handler/relay/forward.go
+index e6c7c95..fc2ede2 100644
+--- a/handler/relay/forward.go
++++ b/handler/relay/forward.go
+@@ -4,6 +4,7 @@ import (
+ 	"bytes"
+ 	"context"
+ 	"errors"
++	"io"
+ 	"net"
+ 	"time"
+ 
+@@ -67,19 +68,24 @@ func (h *relayHandler) handleForward(ctx context.Context, conn net.Conn, network
+ 	log.Debugf("%s >> %s", conn.RemoteAddr(), target.Addr)
+ 
+ 	// --- Traffic limiter + stats wrapper ---
+-	{
++	// Skip wrapping when neither client limiter nor observer is configured so TCP
++	// connections stay unwrapped for Linux zero-copy splice(2) without extra allocs.
++	if h.limiter != nil || h.options.Observer != nil {
+ 		clientID := ctxvalue.ClientIDFromContext(ctx)
+-		rw := wrapper.WrapReadWriter(
+-			h.limiter,
+-			conn,
+-			string(clientID),
+-			limiter.ServiceOption(h.options.Service),
+-			limiter.ScopeOption(limiter.ScopeClient),
+-			limiter.NetworkOption(network),
+-			limiter.AddrOption(target.Addr),
+-			limiter.ClientOption(string(clientID)),
+-			limiter.SrcOption(conn.RemoteAddr().String()),
+-		)
++		rw := io.ReadWriter(conn)
++		if h.limiter != nil {
++			rw = wrapper.WrapReadWriter(
++				h.limiter,
++				rw,
++				string(clientID),
++				limiter.ServiceOption(h.options.Service),
++				limiter.ScopeOption(limiter.ScopeClient),
++				limiter.NetworkOption(network),
++				limiter.AddrOption(target.Addr),
++				limiter.ClientOption(string(clientID)),
++				limiter.SrcOption(conn.RemoteAddr().String()),
++			)
++		}
+ 		if h.options.Observer != nil {
+ 			pstats := h.stats.Stats(string(clientID))
+ 			pstats.Add(stats.KindTotalConns, 1)
+@@ -140,24 +146,30 @@ func (h *relayHandler) handleForward(ctx context.Context, conn net.Conn, network
+ 		}
+ 		conn = rc
+ 	default:
+-		rc := &tcpConn{
+-			Conn: conn,
+-		}
+ 		if !h.md.noDelay {
++			rc := &tcpConn{
++				Conn: conn,
++			}
+ 			// Buffer the response header, merged with the first data packet.
+ 			if _, err := resp.WriteTo(&rc.wbuf); err != nil {
+ 				return err
+ 			}
++			conn = rc
+ 		}
+-		conn = rc
+ 	}
+ 
+-	t := time.Now()
+-	log.Debugf("%s <-> %s", conn.RemoteAddr(), target.Addr)
++	debugLog := log.IsLevelEnabled(logger.DebugLevel)
++	var t time.Time
++	if debugLog {
++		t = time.Now()
++		log.Debugf("%s <-> %s", conn.RemoteAddr(), target.Addr)
++	}
+ 	xnet.Pipe(ctx, conn, cc)
+-	log.WithFields(map[string]any{
+-		"duration": time.Since(t),
+-	}).Debugf("%s >-< %s", conn.RemoteAddr(), target.Addr)
++	if debugLog {
++		log.WithFields(map[string]any{
++			"duration": time.Since(t),
++		}).Debugf("%s >-< %s", conn.RemoteAddr(), target.Addr)
++	}
+ 
+ 	return nil
+ }
+\ No newline at end of file
+diff --git a/handler/relay/handler.go b/handler/relay/handler.go
+index f3a507c..6bb4cb0 100644
+--- a/handler/relay/handler.go
++++ b/handler/relay/handler.go
+@@ -12,6 +12,7 @@ import (
+ 	"github.com/go-gost/core/hop"
+ 	"github.com/go-gost/core/limiter"
+ 	"github.com/go-gost/core/limiter/traffic"
++	"github.com/go-gost/core/logger"
+ 	md "github.com/go-gost/core/metadata"
+ 	"github.com/go-gost/core/observer/stats"
+ 	"github.com/go-gost/core/recorder"
+@@ -177,36 +178,45 @@ func (h *relayHandler) Handle(ctx context.Context, conn net.Conn, opts ...handle
+ 		ro.ClientAddr = srcAddr.String()
+ 	}
+ 
+-	log := h.options.Logger.WithFields(map[string]any{
+-		"network": ro.Network,
+-		"remote":  conn.RemoteAddr().String(),
+-		"local":   conn.LocalAddr().String(),
+-		"client":  ro.ClientAddr,
+-		"sid":     ro.SID,
+-	})
+-
+-	log.Infof("%s <> %s", conn.RemoteAddr(), conn.LocalAddr())
++	infoLog := h.options.Logger.IsLevelEnabled(logger.InfoLevel)
++	needConnStats := h.recorder.Recorder != nil || infoLog
++
++	log := h.options.Logger
++	if infoLog {
++		log = log.WithFields(map[string]any{
++			"network": ro.Network,
++			"remote":  conn.RemoteAddr().String(),
++			"local":   conn.LocalAddr().String(),
++			"client":  ro.ClientAddr,
++			"sid":     ro.SID,
++		})
++		log.Infof("%s <> %s", conn.RemoteAddr(), conn.LocalAddr())
++	}
+ 
+-	pStats := xstats.Stats{}
+-	conn = stats_wrapper.WrapConn(conn, &pStats)
++	if needConnStats {
++		pStats := xstats.Stats{}
++		conn = stats_wrapper.WrapConn(conn, &pStats)
+ 
+-	defer func() {
+-		if err != nil {
+-			ro.Err = err.Error()
+-		}
+-		ro.InputBytes = pStats.Get(stats.KindInputBytes)
+-		ro.OutputBytes = pStats.Get(stats.KindOutputBytes)
+-		ro.Duration = time.Since(start)
+-		if err := ro.Record(ctx, h.recorder.Recorder); err != nil {
+-			log.Errorf("record: %v", err)
+-		}
++		defer func() {
++			if err != nil {
++				ro.Err = err.Error()
++			}
++			ro.InputBytes = pStats.Get(stats.KindInputBytes)
++			ro.OutputBytes = pStats.Get(stats.KindOutputBytes)
++			ro.Duration = time.Since(start)
++			if err := ro.Record(ctx, h.recorder.Recorder); err != nil {
++				log.Errorf("record: %v", err)
++			}
+ 
+-		log.WithFields(map[string]any{
+-			"duration":    time.Since(start),
+-			"inputBytes":  ro.InputBytes,
+-			"outputBytes": ro.OutputBytes,
+-		}).Infof("%s >< %s", conn.RemoteAddr(), conn.LocalAddr())
+-	}()
++			if infoLog {
++				log.WithFields(map[string]any{
++					"duration":    time.Since(start),
++					"inputBytes":  ro.InputBytes,
++					"outputBytes": ro.OutputBytes,
++				}).Infof("%s >< %s", conn.RemoteAddr(), conn.LocalAddr())
++			}
++		}()
++	}
+ 
+ 	if !h.checkRateLimit(conn.RemoteAddr()) {
+ 		return rate_limiter.ErrRateLimit
+diff --git a/internal/net/udp/listener.go b/internal/net/udp/listener.go
+index 064f63a..6706550 100644
+--- a/internal/net/udp/listener.go
++++ b/internal/net/udp/listener.go
+@@ -3,6 +3,7 @@ package udp
+ import (
+ 	"errors"
+ 	"net"
++	"net/netip"
+ 	"strconv"
+ 	"sync"
+ 	"sync/atomic"
+@@ -130,6 +131,7 @@ func (ln *listener) listenLoop() {
+ 		}
+ 
+ 		if err := c.WriteQueue(b[:n]); err != nil {
++			bufpool.Put(b)
+ 			ln.config.Logger.Warn("data discarded: ", err)
+ 		}
+ 	}
+@@ -154,14 +156,65 @@ func (ln *listener) Close() error {
+ 	return nil
+ }
+ 
++func makeUDPConnKey(laddr, peer net.Addr, ifIndex int) (udpConnKey, bool) {
++	lu, lok := laddr.(*net.UDPAddr)
++	pu, pok := peer.(*net.UDPAddr)
++	if !lok || !pok || lu == nil || pu == nil {
++		return udpConnKey{}, false
++	}
++	if lu.Port < 0 || lu.Port > 65535 || pu.Port < 0 || pu.Port > 65535 {
++		return udpConnKey{}, false
++	}
++	la, lok := netip.AddrFromSlice(lu.IP)
++	pa, pok := netip.AddrFromSlice(pu.IP)
++	if !lok || !pok {
++		return udpConnKey{}, false
++	}
++	la = la.Unmap()
++	pa = pa.Unmap()
++	if lu.Zone != "" {
++		la = la.WithZone(lu.Zone)
++	}
++	if pu.Zone != "" {
++		pa = pa.WithZone(pu.Zone)
++	}
++	return udpConnKey{
++		local:   netip.AddrPortFrom(la, uint16(lu.Port)),
++		peer:    netip.AddrPortFrom(pa, uint16(pu.Port)),
++		ifIndex: ifIndex,
++	}, true
++}
++
+ func (ln *listener) getConn(raddr net.Addr) *conn {
+ 	laddr := ln.Addr()
+ 	peer := raddr
+ 	var packet *packetAddr
++	ifIndex := 0
+ 	if received, ok := raddr.(*packetAddr); ok {
+ 		packet = received
+ 		laddr, peer = received.local, received.Addr
++		ifIndex = received.ifIndex
++	}
++
++	if udpKey, ok := makeUDPConnKey(laddr, peer, ifIndex); ok {
++		c, found := ln.connPool.GetUDP(udpKey)
++		if found && !c.isClosed() {
++			return c
++		}
++
++		c = newConn(ln.conn, laddr, peer, ln.config.ReadQueueSize, ln.config.Keepalive)
++		c.packet = packet
++		select {
++		case ln.cqueue <- c:
++			ln.connPool.SetUDP(udpKey, c)
++			return c
++		default:
++			c.Close()
++			ln.config.Logger.Warnf("connection queue is full, client %s discarded", peer)
++			return nil
++		}
+ 	}
++
+ 	key := laddr.String() + "|" + peer.String()
+ 	if packet != nil {
+ 		key += "|" + strconv.Itoa(packet.ifIndex)
+@@ -237,7 +290,11 @@ func (c *conn) WriteTo(b []byte, addr net.Addr) (n int, err error) {
+ 	c.SetIdle(false)
+ 
+ 	if c.packet != nil {
+-		addr = &packetAddr{Addr: addr, local: c.packet.local, control: c.packet.control, ifIndex: c.packet.ifIndex}
++		if addr == c.packet.Addr {
++			addr = c.packet
++		} else {
++			addr = &packetAddr{Addr: addr, local: c.packet.local, control: c.packet.control, ifIndex: c.packet.ifIndex}
++		}
+ 	}
+ 	return c.PacketConn.WriteTo(b, addr)
+ }
+@@ -284,7 +341,9 @@ func (c *conn) SetIdle(idle bool) {
+ 	if idle {
+ 		v = 1
+ 	}
+-	atomic.StoreInt32(&c.idle, v)
++	if atomic.LoadInt32(&c.idle) != v {
++		atomic.StoreInt32(&c.idle, v)
++	}
+ }
+ 
+ func (c *conn) WriteQueue(b []byte) error {
+diff --git a/internal/net/udp/pool.go b/internal/net/udp/pool.go
+index 232d03d..59a2a18 100644
+--- a/internal/net/udp/pool.go
++++ b/internal/net/udp/pool.go
+@@ -1,23 +1,33 @@
+ package udp
+ 
+ import (
++	"net/netip"
+ 	"sync"
+ 	"time"
+ 
+ 	"github.com/go-gost/core/logger"
+ )
+ 
++type udpConnKey struct {
++	local   netip.AddrPort
++	peer    netip.AddrPort
++	ifIndex int
++}
++
+ type connPool struct {
+-	m      sync.Map
+-	ttl    time.Duration
+-	closed chan struct{}
+-	logger logger.Logger
++	mu         sync.RWMutex
++	udpConns   map[udpConnKey]*conn
++	otherConns map[any]*conn
++	ttl        time.Duration
++	closed     chan struct{}
++	logger     logger.Logger
+ }
+ 
+ func newConnPool(ttl time.Duration) *connPool {
+ 	p := &connPool{
+-		ttl:    ttl,
+-		closed: make(chan struct{}),
++		udpConns: make(map[udpConnKey]*conn),
++		ttl:      ttl,
++		closed:   make(chan struct{}),
+ 	}
+ 	go p.idleCheck()
+ 	return p
+@@ -28,15 +38,40 @@ func (p *connPool) WithLogger(logger logger.Logger) *connPool {
+ 	return p
+ }
+ 
++func (p *connPool) GetUDP(key udpConnKey) (c *conn, ok bool) {
++	if p == nil {
++		return
++	}
++
++	p.mu.RLock()
++	c, ok = p.udpConns[key]
++	p.mu.RUnlock()
++	return
++}
++
++func (p *connPool) SetUDP(key udpConnKey, c *conn) {
++	if p == nil {
++		return
++	}
++
++	p.mu.Lock()
++	if p.udpConns == nil {
++		p.udpConns = make(map[udpConnKey]*conn)
++	}
++	p.udpConns[key] = c
++	p.mu.Unlock()
++}
++
+ func (p *connPool) Get(key any) (c *conn, ok bool) {
+ 	if p == nil {
+ 		return
+ 	}
+ 
+-	v, ok := p.m.Load(key)
+-	if ok {
+-		c, ok = v.(*conn)
++	p.mu.RLock()
++	if p.otherConns != nil {
++		c, ok = p.otherConns[key]
+ 	}
++	p.mu.RUnlock()
+ 	return
+ }
+ 
+@@ -45,14 +80,21 @@ func (p *connPool) Set(key any, c *conn) {
+ 		return
+ 	}
+ 
+-	p.m.Store(key, c)
++	p.mu.Lock()
++	if p.otherConns == nil {
++		p.otherConns = make(map[any]*conn)
++	}
++	p.otherConns[key] = c
++	p.mu.Unlock()
+ }
+ 
+ func (p *connPool) Delete(key any) {
+ 	if p == nil {
+ 		return
+ 	}
+-	p.m.Delete(key)
++	p.mu.Lock()
++	delete(p.otherConns, key)
++	p.mu.Unlock()
+ }
+ 
+ func (p *connPool) Close() {
+@@ -68,44 +110,76 @@ func (p *connPool) Close() {
+ 
+ 	close(p.closed)
+ 
+-	p.m.Range(func(k, v any) bool {
+-		if c, ok := v.(*conn); ok && c != nil {
+-			c.Close()
++	p.mu.Lock()
++	toClose := make([]*conn, 0, len(p.udpConns)+len(p.otherConns))
++	for _, c := range p.udpConns {
++		if c != nil {
++			toClose = append(toClose, c)
+ 		}
+-		return true
+-	})
++	}
++	for _, c := range p.otherConns {
++		if c != nil {
++			toClose = append(toClose, c)
++		}
++	}
++	p.udpConns = nil
++	p.otherConns = nil
++	p.mu.Unlock()
++
++	for _, c := range toClose {
++		c.Close()
++	}
+ }
+ 
+ func (p *connPool) idleCheck() {
+ 	ticker := time.NewTicker(p.ttl)
+ 	defer ticker.Stop()
+ 
++	var toClose []*conn
+ 	for {
+ 		select {
+ 		case <-ticker.C:
+ 			size := 0
+ 			idles := 0
+-			p.m.Range(func(key, value any) bool {
+-				c, ok := value.(*conn)
+-				if !ok || c == nil {
+-					p.Delete(key)
+-					return true
++			toClose = toClose[:0]
++
++			p.mu.Lock()
++			for key, c := range p.udpConns {
++				if c == nil {
++					delete(p.udpConns, key)
++					continue
+ 				}
+ 				size++
+-
+ 				if c.IsIdle() {
+ 					idles++
+-					p.Delete(key)
+-					c.Close()
+-					return true
++					delete(p.udpConns, key)
++					toClose = append(toClose, c)
++					continue
+ 				}
+-
+ 				c.SetIdle(true)
++			}
++			for key, c := range p.otherConns {
++				if c == nil {
++					delete(p.otherConns, key)
++					continue
++				}
++				size++
++				if c.IsIdle() {
++					idles++
++					delete(p.otherConns, key)
++					toClose = append(toClose, c)
++					continue
++				}
++				c.SetIdle(true)
++			}
++			p.mu.Unlock()
+ 
+-				return true
+-			})
++			for i, c := range toClose {
++				c.Close()
++				toClose[i] = nil
++			}
+ 
+-			if idles > 0 {
++			if idles > 0 && p.logger != nil {
+ 				p.logger.Debugf("connection pool: size=%d, idle=%d", size, idles)
+ 			}
+ 		case <-p.closed:

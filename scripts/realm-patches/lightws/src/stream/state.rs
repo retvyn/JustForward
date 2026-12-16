@@ -95,7 +95,8 @@ impl<IO, Role, Guard> Stream<IO, Role, Guard> {
     /// Check if a `Pong` response frame is queued or partially written.
     #[inline]
     pub const fn has_pending_pong(&self) -> bool {
-        self.heartbeat.pong_pending || matches!(&self.write_state, WriteState::WritePong(..))
+        !self.write_shutdown
+            && (self.heartbeat.pong_pending || matches!(&self.write_state, WriteState::WritePong(..)))
     }
 
     /// Get the most recent ping.

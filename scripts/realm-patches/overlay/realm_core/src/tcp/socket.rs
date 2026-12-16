@@ -129,7 +129,10 @@ pub async fn connect(raddr: &RemoteAddr, conn_opts: &ConnectOpts) -> Result<TcpS
     let mut last_err = None;
     let keepalive = keepalive::build(conn_opts);
 
-    for addr in resolve_addr(raddr).await?.iter() {
+    let addrs = timeoutfut(resolve_addr(raddr), *connect_timeout)
+        .await
+        .map_err(|_| Error::new(ErrorKind::TimedOut, "dns resolve timeout"))??;
+    for addr in addrs.iter() {
         log::debug!("[tcp]{} resolved as {}", raddr, addr);
 
         let socket = match new_socket(&addr, *send_mptcp) {
@@ -208,8 +211,8 @@ pub(super) mod keepalive {
             kpa = TcpKeepalive::with_interval(kpa, secs);
         }
         #[cfg(not(target_os = "openbsd"))]
-        {
-            let probe = *tcp_keepalive_probe as u32;
+        if *tcp_keepalive_probe > 0 {
+            let probe = (*tcp_keepalive_probe).min(u32::MAX as usize) as u32;
             kpa = TcpKeepalive::with_retries(kpa, probe);
         }
 
@@ -245,5 +248,59 @@ mod tests {
         assert_eq!(dual_stack_wildcard_fallback(&v6_lo, false, &eafnosupport), None);
         assert_eq!(dual_stack_wildcard_fallback(&v4_any, false, &eafnosupport), None);
         assert_eq!(dual_stack_wildcard_fallback(&v6_any, false, &eaddrinuse), None);
+    }
+
+    #[tokio::test]
+    async fn connect_handles_bind_address_and_zero_or_bounded_timeout() {
+        let lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live_addr = lis.local_addr().unwrap();
+        let accept_task = tokio::spawn(async move {
+            let _ = lis.accept().await;
+            let _ = lis.accept().await;
+        });
+
+        let mut opts = ConnectOpts::default();
+        opts.connect_timeout = 0;
+        opts.bind_address = Some(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)));
+        let s1 = connect(&RemoteAddr::SocketAddr(live_addr), &opts).await.unwrap();
+        assert_eq!(s1.peer_addr().unwrap(), live_addr);
+        drop(s1);
+
+        opts.connect_timeout = 2;
+        let s2 = connect(&RemoteAddr::SocketAddr(live_addr), &opts).await.unwrap();
+        assert_eq!(s2.peer_addr().unwrap(), live_addr);
+        drop(s2);
+
+        // IPv4 bind_address against IPv6 target fails cleanly with an error instead of panicking.
+        let v6_target = RemoteAddr::SocketAddr(SocketAddr::V6(SocketAddrV6::new(
+            Ipv6Addr::LOCALHOST,
+            9,
+            0,
+            0,
+        )));
+        let err = connect(&v6_target, &opts).await.unwrap_err();
+        assert_ne!(err.kind(), ErrorKind::TimedOut);
+
+        accept_task.abort();
+    }
+
+    #[test]
+    fn keepalive_build_skips_zero_probe_retries_so_setsockopt_succeeds() {
+        let mut opts = ConnectOpts::default();
+        assert!(keepalive::build(&opts).is_none());
+
+        opts.tcp_keepalive = 15;
+        opts.tcp_keepalive_probe = 0;
+        let kpa = keepalive::build(&opts).expect("keepalive should be built");
+
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let sock = new_socket(&addr, false).unwrap();
+        sock.set_tcp_keepalive(&kpa)
+            .expect("setsockopt keepalive must succeed when tcp_keepalive_probe == 0");
+
+        opts.tcp_keepalive_probe = 3;
+        let kpa_with_probe = keepalive::build(&opts).expect("keepalive with probe should be built");
+        sock.set_tcp_keepalive(&kpa_with_probe)
+            .expect("setsockopt keepalive must succeed when tcp_keepalive_probe > 0");
     }
 }

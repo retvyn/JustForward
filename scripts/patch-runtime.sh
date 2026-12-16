@@ -111,12 +111,20 @@ if [ "${JUSTFORWARD_SKIP_RUNTIME_TESTS:-0}" != "1" ]; then
       ./handler/socks/v5 \
       ./listener/tcp \
       ./listener/udp \
+      ./listener/rtcp \
+      ./listener/rudp \
+      ./listener/quic \
+      ./listener/ws \
       ./dialer/tcp \
       ./dialer/tls \
       ./dialer/ws \
+      ./dialer/quic \
       ./dialer/mtcp \
       ./dialer/mtls \
       ./dialer/mws \
+      ./connector/direct \
+      ./connector/relay \
+      ./connector/tunnel \
       ./metrics \
       ./admission/plugin \
       ./auth/plugin \

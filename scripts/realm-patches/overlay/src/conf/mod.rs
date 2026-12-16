@@ -1,5 +1,6 @@
-use std::fs;
-use std::io::{Result, Error};
+use std::fs::{self, File};
+use std::io::{Error, Read, Result};
+use std::path::{Path, PathBuf};
 
 use walkdir::WalkDir;
 use clap::ArgMatches;
@@ -59,6 +60,24 @@ pub struct FullConf {
     pub endpoints: Vec<EndpointConf>,
 }
 
+const MAX_CONF_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+fn read_conf_file_bounded(path: &Path) -> std::result::Result<String, String> {
+    let file = File::open(path).map_err(|e| format!("failed to open {}: {}", path.display(), e))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_CONF_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("failed to read {}: {}", path.display(), e))?;
+    if bytes.len() as u64 > MAX_CONF_FILE_BYTES {
+        return Err(format!(
+            "config file {} exceeds {} byte limit",
+            path.display(),
+            MAX_CONF_FILE_BYTES
+        ));
+    }
+    String::from_utf8(bytes).map_err(|e| format!("invalid utf-8 in {}: {}", path.display(), e))
+}
+
 impl FullConf {
     #[allow(unused)]
     pub fn new(log: LogConf, dns: DnsConf, network: NetConf, endpoints: Vec<EndpointConf>) -> Self {
@@ -74,30 +93,37 @@ impl FullConf {
         let mtd = fs::metadata(file).map_err(|e| format!("failed to open {}: {}", file, e))?;
 
         if mtd.is_file() {
-            let conf = fs::read_to_string(file).map_err(|e| format!("failed to open {}: {}", file, e))?;
+            let conf = read_conf_file_bounded(Path::new(file))?;
             return Self::from_conf_str(&conf).map_err(|e| format!("failed to parse {}: {}", file, e));
         }
 
-        let mut full_conf = FullConf::default();
-        for entry in WalkDir::new(file)
+        if !mtd.is_dir() {
+            return Err(format!("config path {} is neither a regular file nor a directory", file));
+        }
+
+        let mut paths: Vec<PathBuf> = WalkDir::new(file)
             .follow_links(true)
             .into_iter()
-            .filter_entry(|e| e.file_name().to_str().is_some_and(|x| !x.starts_with('.')))
+            .filter_entry(|e| e.depth() == 0 || e.file_name().to_str().is_some_and(|x| !x.starts_with('.')))
             .filter_map(|e| e.ok())
             .filter(|e| e.file_type().is_file())
             .filter(|e| e.path().extension().is_some_and(|s| s == "toml" || s == "json"))
-        {
-            let conf_part = fs::read_to_string(entry.path())
-                .map_err(|e| format!("failed to open {}: {}", entry.path().to_string_lossy(), e))?;
+            .map(|e| e.into_path())
+            .collect();
+        paths.sort();
+
+        let mut full_conf = FullConf::default();
+        for path in paths {
+            let conf_part = read_conf_file_bounded(&path)?;
             let conf_part = Self::from_conf_str(&conf_part)
-                .map_err(|e| format!("failed to parse {}: {}", entry.path().to_string_lossy(), e))?;
+                .map_err(|e| format!("failed to parse {}: {}", path.display(), e))?;
             full_conf.take_fields(conf_part);
         }
         Ok(full_conf)
     }
 
-    pub fn from_conf_file(file: &str) -> Self {
-        Self::try_from_conf_file(file).unwrap_or_else(|e| panic!("{e}"))
+    pub fn from_conf_file(file: &str) -> std::result::Result<Self, String> {
+        Self::try_from_conf_file(file)
     }
 
     pub fn from_conf_str(s: &str) -> Result<Self> {
@@ -196,4 +222,40 @@ macro_rules! empty {
         )*
         res
     }}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn from_conf_file_is_fallible_and_reads_dot_prefixed_root_dir() {
+        let missing = "/nonexistent/justforward-realm-w14-missing.toml";
+        assert!(FullConf::from_conf_file(missing).is_err());
+
+        let base = std::env::temp_dir().join(format!(
+            ".realm-w14-conf-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&base).unwrap();
+        fs::write(
+            base.join("01.toml"),
+            "[[endpoints]]\nlisten = \"127.0.0.1:10000\"\nremote = \"127.0.0.1:20000\"\n",
+        )
+        .unwrap();
+        fs::write(
+            base.join(".ignored.toml"),
+            "[[endpoints]]\nlisten = \"127.0.0.1:10001\"\nremote = \"127.0.0.1:20001\"\n",
+        )
+        .unwrap();
+
+        let loaded = FullConf::from_conf_file(&base.to_string_lossy()).unwrap();
+        let _ = fs::remove_dir_all(&base);
+        assert_eq!(loaded.endpoints.len(), 1);
+        assert_eq!(loaded.endpoints[0].listen, "127.0.0.1:10000");
+    }
 }

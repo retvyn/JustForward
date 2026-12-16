@@ -1,4 +1,4 @@
-use std::io::Result;
+use std::io::{Error, ErrorKind, Result};
 use std::task::{Poll, ready};
 
 use super::super::state::{HeadStore, ReadState};
@@ -54,7 +54,12 @@ where
     F: FnMut(&mut IO, &mut [u8]) -> Poll<Result<usize>>,
     Role: RoleHelper,
 {
-    debug_assert!(buf.len() >= 14);
+    if buf.len() < 14 {
+        return Poll::Ready(Err(Error::new(
+            ErrorKind::InvalidInput,
+            "lightws read buffer must be at least 14 bytes",
+        )));
+    }
 
     loop {
         match stream.read_state {

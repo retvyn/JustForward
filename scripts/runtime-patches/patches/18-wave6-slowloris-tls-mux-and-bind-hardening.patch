@@ -1,0 +1,1064 @@
+diff --git a/api/service/service.go b/api/service/service.go
+index 7c63593..ed7c417 100644
+--- a/api/service/service.go
++++ b/api/service/service.go
+@@ -4,6 +4,8 @@ import (
+ 	"context"
+ 	"net"
+ 	"net/http"
++	"sync"
++	"time"
+ 
+ 	"github.com/gin-gonic/gin"
+ 	"github.com/go-gost/core/auth"
+@@ -37,10 +39,17 @@ func AutherOption(auther auth.Authenticator) Option {
+ 	}
+ }
+ 
++const (
++	defaultReadHeaderTimeout = 15 * time.Second
++	defaultIdleTimeout       = 30 * time.Second
++	defaultMaxHeaderBytes    = 64 << 10
++)
++
+ type server struct {
+-	s      *http.Server
+-	ln     net.Listener
+-	cclose chan struct{}
++	s         *http.Server
++	ln        net.Listener
++	cclose    chan struct{}
++	closeOnce sync.Once
+ }
+ 
+ func NewService(network, addr string, opts ...Option) (service.Service, error) {
+@@ -70,7 +79,10 @@ func NewService(network, addr string, opts ...Option) (service.Service, error) {
+ 
+ 	return &server{
+ 		s: &http.Server{
+-			Handler: r,
++			Handler:           r,
++			ReadHeaderTimeout: defaultReadHeaderTimeout,
++			IdleTimeout:       defaultIdleTimeout,
++			MaxHeaderBytes:    defaultMaxHeaderBytes,
+ 		},
+ 		ln:     ln,
+ 		cclose: make(chan struct{}),
+@@ -86,6 +98,9 @@ func (s *server) Addr() net.Addr {
+ }
+ 
+ func (s *server) Close() error {
++	s.closeOnce.Do(func() {
++		close(s.cclose)
++	})
+ 	return s.s.Close()
+ }
+ 
+diff --git a/handler/relay/bind.go b/handler/relay/bind.go
+index 463142c..9e404b8 100644
+--- a/handler/relay/bind.go
++++ b/handler/relay/bind.go
+@@ -213,10 +213,24 @@ func (h *relayHandler) bindTCP(ctx context.Context, conn net.Conn, network, addr
+ 			"kind": "service",
+ 		})),
+ 	)
++	defer srv.Close()
+ 
+ 	log = log.WithFields(map[string]any{})
+ 	log.Infof("bind on %s/%s OK", ln.Addr(), ln.Addr().Network())
+ 
++	bindDone := make(chan struct{})
++	defer close(bindDone)
++	if ctx != nil && ctx.Done() != nil {
++		go func() {
++			select {
++			case <-ctx.Done():
++				_ = session.Close()
++				_ = srv.Close()
++			case <-bindDone:
++			}
++		}()
++	}
++
+ 	// Goroutine: accept and discard unexpected mux connections.
+ 	// Normal inbound connections are handled by tcpHandler via session.GetConn().
+ 	go func() {
+diff --git a/internal/util/mux/mux.go b/internal/util/mux/mux.go
+index 9c57e9f..127334c 100644
+--- a/internal/util/mux/mux.go
++++ b/internal/util/mux/mux.go
+@@ -153,9 +153,25 @@ func openAwaited[T net.Conn](ctx context.Context, timeout time.Duration, open fu
+ 	}
+ 
+ 	ch := make(chan result, 1)
++	var abandoned atomic.Bool
+ 	go func() {
+ 		v, err := open()
++		if abandoned.Load() {
++			if err == nil {
++				_ = v.Close()
++			}
++			return
++		}
+ 		ch <- result{v: v, err: err}
++		if abandoned.Load() {
++			select {
++			case r := <-ch:
++				if r.err == nil {
++					_ = r.v.Close()
++				}
++			default:
++			}
++		}
+ 	}()
+ 
+ 	bound, ctxBound := openBound(ctx, timeout)
+@@ -173,12 +189,17 @@ func openAwaited[T net.Conn](ctx context.Context, timeout time.Duration, open fu
+ 	case <-ctx.Done():
+ 	}
+ 
+-	// The open may still succeed later; that stream has no owner left.
+-	go func() {
+-		if r := <-ch; r.err == nil {
+-			r.v.Close()
++	// Mark abandoned and drain ch if the opener sent concurrently. Exactly one
++	// side (opener or waiter) can receive the buffered result and close it,
++	// avoiding an extra cleanup goroutine per timed-out or cancelled open.
++	abandoned.Store(true)
++	select {
++	case r := <-ch:
++		if r.err == nil {
++			_ = r.v.Close()
+ 		}
+-	}()
++	default:
++	}
+ 
+ 	if err := ctx.Err(); err != nil {
+ 		return zero, err
+diff --git a/internal/util/tls/listener.go b/internal/util/tls/listener.go
+index 95aa6af..a1f1412 100644
+--- a/internal/util/tls/listener.go
++++ b/internal/util/tls/listener.go
+@@ -4,20 +4,36 @@ import (
+ 	"context"
+ 	"crypto/tls"
+ 	"net"
++	"sync"
++	"sync/atomic"
++	"time"
+ 
+ 	"github.com/go-gost/x/ctx"
+ )
+ 
++// DefaultHandshakeTimeout bounds the server-side TLS handshake when callers do
++// not configure a deadline before the first Read/Write (slow-loris protection).
++const DefaultHandshakeTimeout = 15 * time.Second
++
+ type listener struct {
+ 	net.Listener
+-	config *tls.Config
++	config           *tls.Config
++	handshakeTimeout time.Duration
+ }
+ 
+ func NewListener(inner net.Listener, config *tls.Config) net.Listener {
+-	l := new(listener)
+-	l.Listener = inner
+-	l.config = config
+-	return l
++	return NewListenerWithTimeout(inner, config, DefaultHandshakeTimeout)
++}
++
++func NewListenerWithTimeout(inner net.Listener, config *tls.Config, handshakeTimeout time.Duration) net.Listener {
++	if handshakeTimeout <= 0 {
++		handshakeTimeout = DefaultHandshakeTimeout
++	}
++	return &listener{
++		Listener:         inner,
++		config:           config,
++		handshakeTimeout: handshakeTimeout,
++	}
+ }
+ 
+ func (l *listener) Accept() (net.Conn, error) {
+@@ -26,12 +42,97 @@ func (l *listener) Accept() (net.Conn, error) {
+ 		return nil, err
+ 	}
+ 	return &tlsConn{
+-		Conn: tls.Server(c, l.config),
++		Conn:             tls.Server(c, l.config),
++		handshakeTimeout: l.handshakeTimeout,
+ 	}, nil
+ }
+ 
+ type tlsConn struct {
+ 	*tls.Conn
++	handshakeTimeout time.Duration
++	handshaked       atomic.Bool
++	readDeadlineSet  atomic.Bool
++	writeDeadlineSet atomic.Bool
++	hsMu             sync.Mutex
++}
++
++func (c *tlsConn) ensureHandshake() error {
++	if c.handshaked.Load() || c.handshakeTimeout <= 0 {
++		return nil
++	}
++	if c.readDeadlineSet.Load() || c.writeDeadlineSet.Load() {
++		return nil
++	}
++	c.hsMu.Lock()
++	defer c.hsMu.Unlock()
++	if c.handshaked.Load() {
++		return nil
++	}
++	if c.readDeadlineSet.Load() || c.writeDeadlineSet.Load() {
++		return nil
++	}
++	hsCtx, cancel := context.WithTimeout(context.Background(), c.handshakeTimeout)
++	defer cancel()
++	err := c.Conn.HandshakeContext(hsCtx)
++	if err == nil {
++		c.handshaked.Store(true)
++	}
++	return err
++}
++
++func (c *tlsConn) Handshake() error {
++	err := c.Conn.Handshake()
++	if err == nil {
++		c.handshaked.Store(true)
++	}
++	return err
++}
++
++func (c *tlsConn) HandshakeContext(hsCtx context.Context) error {
++	err := c.Conn.HandshakeContext(hsCtx)
++	if err == nil {
++		c.handshaked.Store(true)
++	}
++	return err
++}
++
++func (c *tlsConn) Read(b []byte) (int, error) {
++	if err := c.ensureHandshake(); err != nil {
++		return 0, err
++	}
++	n, err := c.Conn.Read(b)
++	if err == nil && !c.handshaked.Load() {
++		c.handshaked.Store(true)
++	}
++	return n, err
++}
++
++func (c *tlsConn) Write(b []byte) (int, error) {
++	if err := c.ensureHandshake(); err != nil {
++		return 0, err
++	}
++	n, err := c.Conn.Write(b)
++	if err == nil && !c.handshaked.Load() {
++		c.handshaked.Store(true)
++	}
++	return n, err
++}
++
++func (c *tlsConn) SetDeadline(t time.Time) error {
++	set := !t.IsZero()
++	c.readDeadlineSet.Store(set)
++	c.writeDeadlineSet.Store(set)
++	return c.Conn.SetDeadline(t)
++}
++
++func (c *tlsConn) SetReadDeadline(t time.Time) error {
++	c.readDeadlineSet.Store(!t.IsZero())
++	return c.Conn.SetReadDeadline(t)
++}
++
++func (c *tlsConn) SetWriteDeadline(t time.Time) error {
++	c.writeDeadlineSet.Store(!t.IsZero())
++	return c.Conn.SetWriteDeadline(t)
+ }
+ 
+ func (c *tlsConn) Context() context.Context {
+diff --git a/listener/mtcp/listener.go b/listener/mtcp/listener.go
+index 04a0a9f..1aa8cfc 100644
+--- a/listener/mtcp/listener.go
++++ b/listener/mtcp/listener.go
+@@ -15,6 +15,7 @@ import (
+ 	xnet "github.com/go-gost/x/internal/net"
+ 	"github.com/go-gost/x/internal/net/proxyproto"
+ 	"github.com/go-gost/x/internal/util/mux"
++	"github.com/go-gost/x/internal/util/sessionretire"
+ 	climiter "github.com/go-gost/x/limiter/conn/wrapper"
+ 	limiter_wrapper "github.com/go-gost/x/limiter/traffic/wrapper"
+ 	metrics "github.com/go-gost/x/metrics/wrapper"
+@@ -115,13 +116,38 @@ func (l *mtcpListener) Close() error {
+ 			close(l.closed)
+ 		}
+ 	})
++	var err error
+ 	if l.ln != nil {
+-		return l.ln.Close()
++		err = l.ln.Close()
++	}
++	drainConnQueue(l.cqueue)
++	return err
++}
++
++func drainConnQueue(q chan net.Conn) {
++	if q == nil {
++		return
++	}
++	for {
++		select {
++		case conn := <-q:
++			if conn != nil {
++				_ = conn.Close()
++			}
++		default:
++			return
++		}
+ 	}
+-	return nil
+ }
+ 
+ func (l *mtcpListener) Accept() (conn net.Conn, err error) {
++	if l.closed != nil {
++		select {
++		case <-l.closed:
++			return nil, listener.ErrClosed
++		default:
++		}
++	}
+ 	var ok bool
+ 	select {
+ 	case conn = <-l.cqueue:
+@@ -201,6 +227,14 @@ func (l *mtcpListener) listenLoop() {
+ func (l *mtcpListener) mux(conn net.Conn) {
+ 	defer conn.Close()
+ 
++	if l.closed != nil {
++		select {
++		case <-l.closed:
++			return
++		default:
++		}
++	}
++
+ 	session, err := mux.ServerSession(conn, l.md.muxCfg)
+ 	if err != nil {
+ 		if l.logger != nil {
+@@ -210,6 +244,18 @@ func (l *mtcpListener) mux(conn net.Conn) {
+ 	}
+ 	defer session.Close()
+ 
++	muxDone := make(chan struct{})
++	defer close(muxDone)
++	if l.closed != nil {
++		go func() {
++			select {
++			case <-l.closed:
++				sessionretire.Gracefully(session)
++			case <-muxDone:
++			}
++		}()
++	}
++
+ 	for {
+ 		stream, err := session.Accept()
+ 		if err != nil {
+@@ -219,11 +265,28 @@ func (l *mtcpListener) mux(conn net.Conn) {
+ 			return
+ 		}
+ 
++		if l.closed != nil {
++			select {
++			case <-l.closed:
++				stream.Close()
++				return
++			default:
++			}
++		}
++
+ 		select {
+ 		case <-l.closed:
+ 			stream.Close()
+ 			return
+ 		case l.cqueue <- stream:
++			if l.closed != nil {
++				select {
++				case <-l.closed:
++					drainConnQueue(l.cqueue)
++					return
++				default:
++				}
++			}
+ 		default:
+ 			stream.Close()
+ 			if l.logger != nil {
+diff --git a/listener/mtls/listener.go b/listener/mtls/listener.go
+index ec9cc2f..9fbc018 100644
+--- a/listener/mtls/listener.go
++++ b/listener/mtls/listener.go
+@@ -15,6 +15,7 @@ import (
+ 	xnet "github.com/go-gost/x/internal/net"
+ 	"github.com/go-gost/x/internal/net/proxyproto"
+ 	"github.com/go-gost/x/internal/util/mux"
++	"github.com/go-gost/x/internal/util/sessionretire"
+ 	xtls "github.com/go-gost/x/internal/util/tls"
+ 	climiter "github.com/go-gost/x/limiter/conn/wrapper"
+ 	limiter_wrapper "github.com/go-gost/x/limiter/traffic/wrapper"
+@@ -88,7 +89,7 @@ func (l *mtlsListener) Init(md md.Metadata) (err error) {
+ 	ln = admission.WrapListener(l.options.Service, l.options.Admission, ln)
+ 	ln = limiter_wrapper.WrapListener(l.options.Service, ln, l.options.TrafficLimiter)
+ 	ln = climiter.WrapListener(l.options.ConnLimiter, ln)
+-	l.Listener = xtls.NewListener(ln, l.options.TLSConfig)
++	l.Listener = xtls.NewListenerWithTimeout(ln, l.options.TLSConfig, l.md.handshakeTimeout)
+ 
+ 	l.cqueue = make(chan net.Conn, l.md.backlog)
+ 	l.errChan = make(chan error, 1)
+@@ -107,13 +108,38 @@ func (l *mtlsListener) Close() error {
+ 			close(l.closed)
+ 		}
+ 	})
++	var err error
+ 	if l.Listener != nil {
+-		return l.Listener.Close()
++		err = l.Listener.Close()
++	}
++	drainConnQueue(l.cqueue)
++	return err
++}
++
++func drainConnQueue(q chan net.Conn) {
++	if q == nil {
++		return
++	}
++	for {
++		select {
++		case conn := <-q:
++			if conn != nil {
++				_ = conn.Close()
++			}
++		default:
++			return
++		}
+ 	}
+-	return nil
+ }
+ 
+ func (l *mtlsListener) Accept() (conn net.Conn, err error) {
++	if l.closed != nil {
++		select {
++		case <-l.closed:
++			return nil, listener.ErrClosed
++		default:
++		}
++	}
+ 	var ok bool
+ 	select {
+ 	case conn = <-l.cqueue:
+@@ -194,6 +220,44 @@ func (l *mtlsListener) listenLoop() {
+ func (l *mtlsListener) mux(conn net.Conn) {
+ 	defer conn.Close()
+ 
++	if l.closed != nil {
++		select {
++		case <-l.closed:
++			return
++		default:
++		}
++	}
++
++	if hs, ok := conn.(interface{ HandshakeContext(context.Context) error }); ok {
++		timeout := l.md.handshakeTimeout
++		if timeout <= 0 {
++			timeout = defaultHandshakeTimeout
++		}
++		hsCtx, cancel := context.WithTimeout(context.Background(), timeout)
++		var hsDone chan struct{}
++		if l.closed != nil {
++			hsDone = make(chan struct{})
++			go func() {
++				select {
++				case <-l.closed:
++					cancel()
++				case <-hsDone:
++				}
++			}()
++		}
++		err := hs.HandshakeContext(hsCtx)
++		if hsDone != nil {
++			close(hsDone)
++		}
++		cancel()
++		if err != nil {
++			if l.logger != nil {
++				l.logger.Warnf("tls handshake: %v", err)
++			}
++			return
++		}
++	}
++
+ 	session, err := mux.ServerSession(conn, l.md.muxCfg)
+ 	if err != nil {
+ 		if l.logger != nil {
+@@ -203,6 +267,18 @@ func (l *mtlsListener) mux(conn net.Conn) {
+ 	}
+ 	defer session.Close()
+ 
++	muxDone := make(chan struct{})
++	defer close(muxDone)
++	if l.closed != nil {
++		go func() {
++			select {
++			case <-l.closed:
++				sessionretire.Gracefully(session)
++			case <-muxDone:
++			}
++		}()
++	}
++
+ 	for {
+ 		stream, err := session.Accept()
+ 		if err != nil {
+@@ -212,11 +288,28 @@ func (l *mtlsListener) mux(conn net.Conn) {
+ 			return
+ 		}
+ 
++		if l.closed != nil {
++			select {
++			case <-l.closed:
++				stream.Close()
++				return
++			default:
++			}
++		}
++
+ 		select {
+ 		case <-l.closed:
+ 			stream.Close()
+ 			return
+ 		case l.cqueue <- stream:
++			if l.closed != nil {
++				select {
++				case <-l.closed:
++					drainConnQueue(l.cqueue)
++					return
++				default:
++				}
++			}
+ 		default:
+ 			stream.Close()
+ 			if l.logger != nil {
+diff --git a/listener/mtls/metadata.go b/listener/mtls/metadata.go
+index 73ab040..7e48d3b 100644
+--- a/listener/mtls/metadata.go
++++ b/listener/mtls/metadata.go
+@@ -9,12 +9,14 @@ import (
+ )
+ 
+ const (
+-	defaultBacklog = 128
++	defaultBacklog          = 128
++	defaultHandshakeTimeout = 15 * time.Second
+ )
+ 
+ type metadata struct {
+ 	muxCfg            *mux.Config
+ 	backlog           int
++	handshakeTimeout  time.Duration
+ 	mptcp             bool
+ 	keepalive         bool
+ 	keepaliveIdle     time.Duration
+@@ -27,6 +29,10 @@ func (l *mtlsListener) parseMetadata(md mdata.Metadata) (err error) {
+ 	if l.md.backlog <= 0 {
+ 		l.md.backlog = defaultBacklog
+ 	}
++	l.md.handshakeTimeout = mdutil.GetDuration(md, "tls.handshakeTimeout", "handshakeTimeout")
++	if l.md.handshakeTimeout <= 0 {
++		l.md.handshakeTimeout = defaultHandshakeTimeout
++	}
+ 
+ 	l.md.muxCfg = &mux.Config{
+ 		Version:           mdutil.GetInt(md, "mux.version"),
+diff --git a/listener/mws/listener.go b/listener/mws/listener.go
+index 9cab006..294a8db 100644
+--- a/listener/mws/listener.go
++++ b/listener/mws/listener.go
+@@ -2,9 +2,12 @@ package mws
+ 
+ import (
+ 	"context"
++	stdlog "log"
+ 	"net"
+ 	"net/http"
+ 	"net/http/httputil"
++	"strings"
++	"sync"
+ 	"time"
+ 
+ 	"github.com/go-gost/core/limiter"
+@@ -17,6 +20,7 @@ import (
+ 	xhttp "github.com/go-gost/x/internal/net/http"
+ 	"github.com/go-gost/x/internal/net/proxyproto"
+ 	"github.com/go-gost/x/internal/util/mux"
++	"github.com/go-gost/x/internal/util/sessionretire"
+ 	xtls "github.com/go-gost/x/internal/util/tls"
+ 	ws_util "github.com/go-gost/x/internal/util/ws"
+ 	climiter "github.com/go-gost/x/limiter/conn/wrapper"
+@@ -38,6 +42,8 @@ type mwsListener struct {
+ 	srv        *http.Server
+ 	cqueue     chan net.Conn
+ 	errChan    chan error
++	closed     chan struct{}
++	closeOnce  sync.Once
+ 	tlsEnabled bool
+ 	log        logger.Logger
+ 	md         metadata
+@@ -50,6 +56,7 @@ func NewListener(opts ...listener.Option) listener.Listener {
+ 		opt(&options)
+ 	}
+ 	return &mwsListener{
++		closed:  make(chan struct{}),
+ 		log:     options.Logger,
+ 		options: options,
+ 	}
+@@ -61,6 +68,7 @@ func NewTLSListener(opts ...listener.Option) listener.Listener {
+ 		opt(&options)
+ 	}
+ 	return &mwsListener{
++		closed:     make(chan struct{}),
+ 		tlsEnabled: true,
+ 		log:        options.Logger,
+ 		options:    options,
+@@ -93,10 +101,16 @@ func (l *mwsListener) Init(md md.Metadata) (err error) {
+ 		Addr:              l.options.Addr,
+ 		Handler:           mux,
+ 		ReadHeaderTimeout: l.md.readHeaderTimeout,
++		IdleTimeout:       defaultIdleTimeout,
++		MaxHeaderBytes:    defaultMaxHeaderBytes,
++		ErrorLog:          stdlog.New(&logWriter{log: l.log}, "", 0),
+ 	}
+ 
+ 	l.cqueue = make(chan net.Conn, l.md.backlog)
+ 	l.errChan = make(chan error, 1)
++	if l.closed == nil {
++		l.closed = make(chan struct{})
++	}
+ 
+ 	network := "tcp"
+ 	if xnet.IsIPv4(l.options.Addr) {
+@@ -135,7 +149,7 @@ func (l *mwsListener) Init(md md.Metadata) (err error) {
+ 	}
+ 
+ 	if l.tlsEnabled {
+-		ln = xtls.NewListener(ln, l.options.TLSConfig)
++		ln = xtls.NewListenerWithTimeout(ln, l.options.TLSConfig, l.md.handshakeTimeout)
+ 	}
+ 
+ 	l.addr = ln.Addr()
+@@ -152,6 +166,13 @@ func (l *mwsListener) Init(md md.Metadata) (err error) {
+ }
+ 
+ func (l *mwsListener) Accept() (conn net.Conn, err error) {
++	if l.closed != nil {
++		select {
++		case <-l.closed:
++			return nil, listener.ErrClosed
++		default:
++		}
++	}
+ 	var ok bool
+ 	select {
+ 	case conn = <-l.cqueue:
+@@ -165,6 +186,8 @@ func (l *mwsListener) Accept() (conn net.Conn, err error) {
+ 			limiter.SrcOption(conn.RemoteAddr().String()),
+ 		)
+ 
++	case <-l.closed:
++		err = listener.ErrClosed
+ 	case err, ok = <-l.errChan:
+ 		if !ok {
+ 			err = listener.ErrClosed
+@@ -174,7 +197,33 @@ func (l *mwsListener) Accept() (conn net.Conn, err error) {
+ }
+ 
+ func (l *mwsListener) Close() error {
+-	return l.srv.Close()
++	l.closeOnce.Do(func() {
++		if l.closed != nil {
++			close(l.closed)
++		}
++	})
++	var err error
++	if l.srv != nil {
++		err = l.srv.Close()
++	}
++	drainConnQueue(l.cqueue)
++	return err
++}
++
++func drainConnQueue(q chan net.Conn) {
++	if q == nil {
++		return
++	}
++	for {
++		select {
++		case conn := <-q:
++			if conn != nil {
++				_ = conn.Close()
++			}
++		default:
++			return
++		}
++	}
+ }
+ 
+ func (l *mwsListener) Addr() net.Addr {
+@@ -220,6 +269,14 @@ func (l *mwsListener) upgrade(w http.ResponseWriter, r *http.Request) {
+ func (l *mwsListener) mux(conn net.Conn, log logger.Logger) {
+ 	defer conn.Close()
+ 
++	if l.closed != nil {
++		select {
++		case <-l.closed:
++			return
++		default:
++		}
++	}
++
+ 	session, err := mux.ServerSession(conn, l.md.muxCfg)
+ 	if err != nil {
+ 		log.Error(err)
+@@ -227,6 +284,18 @@ func (l *mwsListener) mux(conn net.Conn, log logger.Logger) {
+ 	}
+ 	defer session.Close()
+ 
++	muxDone := make(chan struct{})
++	defer close(muxDone)
++	if l.closed != nil {
++		go func() {
++			select {
++			case <-l.closed:
++				sessionretire.Gracefully(session)
++			case <-muxDone:
++			}
++		}()
++	}
++
+ 	for {
+ 		stream, err := session.Accept()
+ 		if err != nil {
+@@ -234,11 +303,42 @@ func (l *mwsListener) mux(conn net.Conn, log logger.Logger) {
+ 			return
+ 		}
+ 
++		if l.closed != nil {
++			select {
++			case <-l.closed:
++				stream.Close()
++				return
++			default:
++			}
++		}
++
+ 		select {
++		case <-l.closed:
++			stream.Close()
++			return
+ 		case l.cqueue <- stream:
++			if l.closed != nil {
++				select {
++				case <-l.closed:
++					drainConnQueue(l.cqueue)
++					return
++				default:
++				}
++			}
+ 		default:
+ 			stream.Close()
+ 			log.Warnf("connection queue is full, client %s discarded", stream.RemoteAddr())
+ 		}
+ 	}
+ }
++
++type logWriter struct {
++	log logger.Logger
++}
++
++func (w *logWriter) Write(p []byte) (n int, err error) {
++	if w.log != nil {
++		w.log.Debug(strings.TrimSpace(string(p)))
++	}
++	return len(p), nil
++}
+diff --git a/listener/mws/metadata.go b/listener/mws/metadata.go
+index 80c4f80..86318b5 100644
+--- a/listener/mws/metadata.go
++++ b/listener/mws/metadata.go
+@@ -10,8 +10,12 @@ import (
+ )
+ 
+ const (
+-	defaultPath    = "/ws"
+-	defaultBacklog = 128
++	defaultPath              = "/ws"
++	defaultBacklog           = 128
++	defaultHandshakeTimeout  = 15 * time.Second
++	defaultReadHeaderTimeout = 15 * time.Second
++	defaultIdleTimeout       = 30 * time.Second
++	defaultMaxHeaderBytes    = 64 << 10
+ )
+ 
+ type metadata struct {
+@@ -47,7 +51,13 @@ func (l *mwsListener) parseMetadata(md mdata.Metadata) (err error) {
+ 	}
+ 
+ 	l.md.handshakeTimeout = mdutil.GetDuration(md, "ws.handshakeTimeout", "handshakeTimeout")
++	if l.md.handshakeTimeout <= 0 {
++		l.md.handshakeTimeout = defaultHandshakeTimeout
++	}
+ 	l.md.readHeaderTimeout = mdutil.GetDuration(md, "ws.readHeaderTimeout", "readHeaderTimeout")
++	if l.md.readHeaderTimeout <= 0 {
++		l.md.readHeaderTimeout = defaultReadHeaderTimeout
++	}
+ 	l.md.readBufferSize = mdutil.GetInt(md, "ws.readBufferSize", "readBufferSize")
+ 	l.md.writeBufferSize = mdutil.GetInt(md, "ws.writeBufferSize", "writeBufferSize")
+ 	l.md.enableCompression = mdutil.GetBool(md, "ws.enableCompression", "enableCompression")
+diff --git a/listener/tls/listener.go b/listener/tls/listener.go
+index 1510f88..efa96a4 100644
+--- a/listener/tls/listener.go
++++ b/listener/tls/listener.go
+@@ -79,7 +79,7 @@ func (l *tlsListener) Init(md md.Metadata) (err error) {
+ 	ln = admission.WrapListener(l.options.Service, l.options.Admission, ln)
+ 	ln = limiter_wrapper.WrapListener(l.options.Service, ln, l.options.TrafficLimiter)
+ 	ln = climiter.WrapListener(l.options.ConnLimiter, ln)
+-	l.ln = xtls.NewListener(ln, l.options.TLSConfig)
++	l.ln = xtls.NewListenerWithTimeout(ln, l.options.TLSConfig, l.md.handshakeTimeout)
+ 
+ 	return
+ }
+diff --git a/listener/tls/metadata.go b/listener/tls/metadata.go
+index c647d2f..f883504 100644
+--- a/listener/tls/metadata.go
++++ b/listener/tls/metadata.go
+@@ -7,7 +7,12 @@ import (
+ 	mdutil "github.com/go-gost/x/metadata/util"
+ )
+ 
++const (
++	defaultHandshakeTimeout = 15 * time.Second
++)
++
+ type metadata struct {
++	handshakeTimeout  time.Duration
+ 	mptcp             bool
+ 	keepalive         bool
+ 	keepaliveIdle     time.Duration
+@@ -16,6 +21,10 @@ type metadata struct {
+ }
+ 
+ func (l *tlsListener) parseMetadata(md mdata.Metadata) (err error) {
++	l.md.handshakeTimeout = mdutil.GetDuration(md, "tls.handshakeTimeout", "handshakeTimeout")
++	if l.md.handshakeTimeout <= 0 {
++		l.md.handshakeTimeout = defaultHandshakeTimeout
++	}
+ 	l.md.mptcp = mdutil.GetBool(md, "mptcp")
+ 	l.md.keepalive = mdutil.GetBool(md, "keepalive")
+ 	l.md.keepaliveIdle = mdutil.GetDuration(md, "keepalive.idle")
+diff --git a/listener/ws/listener.go b/listener/ws/listener.go
+index 6aad38e..082d784 100644
+--- a/listener/ws/listener.go
++++ b/listener/ws/listener.go
+@@ -7,6 +7,7 @@ import (
+ 	"net/http"
+ 	"net/http/httputil"
+ 	"strings"
++	"sync"
+ 	"time"
+ 
+ 	"github.com/go-gost/core/limiter"
+@@ -40,6 +41,8 @@ type wsListener struct {
+ 	tlsEnabled bool
+ 	cqueue     chan net.Conn
+ 	errChan    chan error
++	closed     chan struct{}
++	closeOnce  sync.Once
+ 	log        logger.Logger
+ 	md         metadata
+ 	options    listener.Options
+@@ -51,6 +54,7 @@ func NewListener(opts ...listener.Option) listener.Listener {
+ 		opt(&options)
+ 	}
+ 	return &wsListener{
++		closed:  make(chan struct{}),
+ 		log:     options.Logger,
+ 		options: options,
+ 	}
+@@ -63,6 +67,7 @@ func NewTLSListener(opts ...listener.Option) listener.Listener {
+ 	}
+ 	return &wsListener{
+ 		tlsEnabled: true,
++		closed:     make(chan struct{}),
+ 		log:        options.Logger,
+ 		options:    options,
+ 	}
+@@ -90,6 +95,8 @@ func (l *wsListener) Init(md md.Metadata) (err error) {
+ 		Addr:              l.options.Addr,
+ 		Handler:           mux,
+ 		ReadHeaderTimeout: l.md.readHeaderTimeout,
++		IdleTimeout:       defaultIdleTimeout,
++		MaxHeaderBytes:    defaultMaxHeaderBytes,
+ 		// Route HTTP server errors (TLS handshake failures, malformed
+ 		// requests) to the GOST logger instead of the default stderr
+ 		// output via log.Printf. Without this, network scanners and
+@@ -100,6 +107,9 @@ func (l *wsListener) Init(md md.Metadata) (err error) {
+ 
+ 	l.cqueue = make(chan net.Conn, l.md.backlog)
+ 	l.errChan = make(chan error, 1)
++	if l.closed == nil {
++		l.closed = make(chan struct{})
++	}
+ 
+ 	network := "tcp"
+ 	if xnet.IsIPv4(l.options.Addr) {
+@@ -138,7 +148,7 @@ func (l *wsListener) Init(md md.Metadata) (err error) {
+ 	}
+ 
+ 	if l.tlsEnabled {
+-		ln = xtls.NewListener(ln, l.options.TLSConfig)
++		ln = xtls.NewListenerWithTimeout(ln, l.options.TLSConfig, l.md.handshakeTimeout)
+ 	}
+ 
+ 	l.addr = ln.Addr()
+@@ -155,6 +165,13 @@ func (l *wsListener) Init(md md.Metadata) (err error) {
+ }
+ 
+ func (l *wsListener) Accept() (conn net.Conn, err error) {
++	if l.closed != nil {
++		select {
++		case <-l.closed:
++			return nil, listener.ErrClosed
++		default:
++		}
++	}
+ 	var ok bool
+ 	select {
+ 	case conn = <-l.cqueue:
+@@ -168,6 +185,8 @@ func (l *wsListener) Accept() (conn net.Conn, err error) {
+ 			limiter.SrcOption(conn.RemoteAddr().String()),
+ 		)
+ 
++	case <-l.closed:
++		err = listener.ErrClosed
+ 	case err, ok = <-l.errChan:
+ 		if !ok {
+ 			err = listener.ErrClosed
+@@ -177,7 +196,33 @@ func (l *wsListener) Accept() (conn net.Conn, err error) {
+ }
+ 
+ func (l *wsListener) Close() error {
+-	return l.srv.Close()
++	l.closeOnce.Do(func() {
++		if l.closed != nil {
++			close(l.closed)
++		}
++	})
++	var err error
++	if l.srv != nil {
++		err = l.srv.Close()
++	}
++	drainConnQueue(l.cqueue)
++	return err
++}
++
++func drainConnQueue(q chan net.Conn) {
++	if q == nil {
++		return
++	}
++	for {
++		select {
++		case conn := <-q:
++			if conn != nil {
++				_ = conn.Close()
++			}
++		default:
++			return
++		}
++	}
+ }
+ 
+ func (l *wsListener) Addr() net.Addr {
+@@ -219,8 +264,27 @@ func (l *wsListener) upgrade(w http.ResponseWriter, r *http.Request) {
+ 		ctx = xctx.ContextWithSrcAddr(ctx, &net.TCPAddr{IP: clientIP})
+ 	}
+ 
++	if l.closed != nil {
++		select {
++		case <-l.closed:
++			conn.Close()
++			return
++		default:
++		}
++	}
++
+ 	select {
++	case <-l.closed:
++		conn.Close()
++		return
+ 	case l.cqueue <- ws_util.ContextConn(ctx, conn):
++		if l.closed != nil {
++			select {
++			case <-l.closed:
++				drainConnQueue(l.cqueue)
++			default:
++			}
++		}
+ 	default:
+ 		conn.Close()
+ 		log.Warnf("connection queue is full, client %s discarded", conn.RemoteAddr())
+@@ -237,6 +301,8 @@ type logWriter struct {
+ }
+ 
+ func (w *logWriter) Write(p []byte) (n int, err error) {
+-	w.log.Debug(strings.TrimSpace(string(p)))
++	if w.log != nil {
++		w.log.Debug(strings.TrimSpace(string(p)))
++	}
+ 	return len(p), nil
+ }
+diff --git a/listener/ws/metadata.go b/listener/ws/metadata.go
+index b75d2c9..ccc40a7 100644
+--- a/listener/ws/metadata.go
++++ b/listener/ws/metadata.go
+@@ -9,8 +9,12 @@ import (
+ )
+ 
+ const (
+-	defaultPath    = "/ws"
+-	defaultBacklog = 128
++	defaultPath              = "/ws"
++	defaultBacklog           = 128
++	defaultHandshakeTimeout  = 15 * time.Second
++	defaultReadHeaderTimeout = 15 * time.Second
++	defaultIdleTimeout       = 30 * time.Second
++	defaultMaxHeaderBytes    = 64 << 10
+ )
+ 
+ type metadata struct {
+@@ -44,7 +48,13 @@ func (l *wsListener) parseMetadata(md mdata.Metadata) (err error) {
+ 	}
+ 
+ 	l.md.handshakeTimeout = mdutil.GetDuration(md, "ws.handshakeTimeout", "handshakeTimeout")
++	if l.md.handshakeTimeout <= 0 {
++		l.md.handshakeTimeout = defaultHandshakeTimeout
++	}
+ 	l.md.readHeaderTimeout = mdutil.GetDuration(md, "ws.readHeaderTimeout", "readHeaderTimeout")
++	if l.md.readHeaderTimeout <= 0 {
++		l.md.readHeaderTimeout = defaultReadHeaderTimeout
++	}
+ 	l.md.readBufferSize = mdutil.GetInt(md, "ws.readBufferSize", "readBufferSize")
+ 	l.md.writeBufferSize = mdutil.GetInt(md, "ws.writeBufferSize", "writeBufferSize")
+ 	l.md.enableCompression = mdutil.GetBool(md, "ws.enableCompression", "enableCompression")

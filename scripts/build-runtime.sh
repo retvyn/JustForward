@@ -28,7 +28,12 @@ CACHED_TARBALL="$CACHE_DIR/gost-$SOURCE_COMMIT.tar.gz"
 CACHE_CANDIDATE=""
 CURRENT_CANDIDATE=""
 SOURCE_TMP="$(mktemp -d)"
-trap 'rm -rf -- "$SOURCE_TMP" "${CACHE_CANDIDATE:-}" "${CURRENT_CANDIDATE:-}"' EXIT
+cleanup() {
+  rm -rf -- "$SOURCE_TMP" "${CACHE_CANDIDATE:-}" "${CURRENT_CANDIDATE:-}"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 SOURCE_URL="https://codeload.github.com/go-gost/gost/tar.gz/$SOURCE_COMMIT"
 
 verify_source_tarball() {
@@ -50,6 +55,7 @@ else
   CACHE_CANDIDATE="$(mktemp "$CACHE_DIR/.gost-$SOURCE_COMMIT.tar.gz.XXXXXX")"
   cp "$SOURCE_TMP/source.tar.gz" "$CACHE_CANDIDATE"
   mv -f -- "$CACHE_CANDIDATE" "$CACHED_TARBALL"
+  CACHE_CANDIDATE=""
 fi
 verify_source_tarball "$SOURCE_TMP/source.tar.gz"
 tar -xzf "$SOURCE_TMP/source.tar.gz" -C "$SOURCE_TMP"
@@ -76,7 +82,7 @@ fi
 
 for arch in "${ARCHS[@]}"; do
   artifact="$OUT_DIR/gost-$arch"
-  candidate="$artifact.building"
+  candidate="$(mktemp "$OUT_DIR/.gost-$arch.building.XXXXXX")"
   CURRENT_CANDIDATE="$candidate"
   echo "[runtime] building justforward-runtime $RUNTIME_VERSION from go-gost $SOURCE_COMMIT for linux/$arch"
   (

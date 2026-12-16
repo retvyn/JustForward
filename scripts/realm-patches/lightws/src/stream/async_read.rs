@@ -36,14 +36,16 @@ where
                     .map_ok(|_| buf.filled().len())
             },
             buf.initialize_unfilled(),
-        )
-        .map_ok(|n| buf.advance(n));
+        );
+        let decoded_bytes = matches!(res, Poll::Ready(Ok(n)) if n > 0);
         if this.has_pending_pong() {
             if let Poll::Ready(Err(e)) = this.poll_flush_pong(cx) {
-                return Poll::Ready(Err(e));
+                if !decoded_bytes {
+                    return Poll::Ready(Err(e));
+                }
             }
         }
-        res
+        res.map_ok(|n| buf.advance(n))
     }
 }
 
@@ -80,9 +82,12 @@ where
                 },
                 buf.initialize_unfilled(),
             );
+            let decoded_bytes = matches!(res, Poll::Ready(Ok(n)) if n > 0);
             if this.has_pending_pong() {
                 if let Poll::Ready(Err(e)) = this.poll_flush_pong(cx) {
-                    return Poll::Ready(Err(e));
+                    if !decoded_bytes {
+                        return Poll::Ready(Err(e));
+                    }
                 }
             }
             match res {

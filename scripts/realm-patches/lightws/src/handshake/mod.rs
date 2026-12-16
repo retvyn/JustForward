@@ -178,8 +178,9 @@ fn filter_header<'h>(
     all: &[httparse::Header<'h>],
     required: &mut [HttpHeader<'h>],
     other: &mut [HttpHeader<'h>],
-) {
+) -> usize {
     let mut other_iter = other.iter_mut();
+    let mut written = 0usize;
     for hdr in all.iter() {
         let name = hdr.name.as_bytes();
 
@@ -189,12 +190,13 @@ fn filter_header<'h>(
             .find(|h| h.name.eq_ignore_ascii_case(name))
         {
             h.value = hdr.value;
-        } else {
-            let other_hdr = other_iter.next().unwrap();
+        } else if let Some(other_hdr) = other_iter.next() {
             other_hdr.name = name;
             other_hdr.value = hdr.value;
+            written += 1;
         }
     }
+    written
 }
 
 /// Static http headers

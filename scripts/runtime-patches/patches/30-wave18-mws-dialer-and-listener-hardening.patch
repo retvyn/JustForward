@@ -1,0 +1,415 @@
+diff --git a/dialer/mws/dialer.go b/dialer/mws/dialer.go
+index e14816d..44a0d3e 100644
+--- a/dialer/mws/dialer.go
++++ b/dialer/mws/dialer.go
+@@ -18,10 +18,13 @@ import (
+ 	"github.com/go-gost/x/internal/util/mux"
+ 	"github.com/go-gost/x/internal/util/sessionretire"
+ 	ws_util "github.com/go-gost/x/internal/util/ws"
++	xlogger "github.com/go-gost/x/logger"
+ 	"github.com/go-gost/x/registry"
+ 	"github.com/gorilla/websocket"
+ )
+ 
++const maxMuxSessions = 1024
++
+ func init() {
+ 	registry.DialerRegistry().Register("mws", NewDialer)
+ 	registry.DialerRegistry().Register("mwss", NewTLSDialer)
+@@ -52,6 +55,9 @@ func NewDialer(opts ...dialer.Option) dialer.Dialer {
+ 			opt(&options)
+ 		}
+ 	}
++	if options.Logger == nil {
++		options.Logger = xlogger.Nop()
++	}
+ 
+ 	return &mwsDialer{
+ 		sessions: make(map[string]*muxSession),
+@@ -67,6 +73,9 @@ func NewTLSDialer(opts ...dialer.Option) dialer.Dialer {
+ 			opt(&options)
+ 		}
+ 	}
++	if options.Logger == nil {
++		options.Logger = xlogger.Nop()
++	}
+ 
+ 	return &mwsDialer{
+ 		tlsEnabled: true,
+@@ -84,7 +93,11 @@ func (d *mwsDialer) Init(md md.Metadata) (err error) {
+ 	if !d.tlsEnabled {
+ 		return nil
+ 	}
+-	return d.md.ech.Init(d.options.Logger, d.options.TLSConfig)
++	log := d.options.Logger
++	if log == nil {
++		log = xlogger.Nop()
++	}
++	return d.md.ech.Init(log, d.options.TLSConfig)
+ }
+ 
+ // Multiplex implements dialer.Multiplexer interface.
+@@ -93,6 +106,9 @@ func (d *mwsDialer) Multiplex() bool {
+ }
+ 
+ func (d *mwsDialer) Dial(ctx context.Context, addr string, opts ...dialer.DialOption) (conn net.Conn, err error) {
++	if d == nil {
++		return nil, net.ErrClosed
++	}
+ 	var options dialer.DialOptions
+ 	for _, opt := range opts {
+ 		if opt != nil {
+@@ -142,18 +158,23 @@ func (d *mwsDialer) Dial(ctx context.Context, addr string, opts ...dialer.DialOp
+ 	// Register the conn as a session still waiting for its handshake. A racing
+ 	// Dial may have registered one meanwhile; that one wins and this conn is
+ 	// dropped. If the dialer was retired while the dial was in flight, release
+-	// conn immediately.
++	// conn immediately outside sessionMutex.
+ 	d.sessionMutex.Lock()
+-	defer d.sessionMutex.Unlock()
+ 	if d.retired {
++		d.sessionMutex.Unlock()
+ 		conn.Close()
+ 		return nil, net.ErrClosed
+ 	}
+ 	if session, ok := d.sessions[sessionKey]; ok && !session.IsClosed() {
++		shared := sharedMuxConn{Conn: session.conn}
++		d.sessionMutex.Unlock()
+ 		conn.Close()
+-		return sharedMuxConn{Conn: session.conn}, nil
++		return shared, nil
+ 	}
++	evicted := d.pruneSessionsLocked(sessionKey)
+ 	d.sessions[sessionKey] = &muxSession{conn: conn}
++	d.sessionMutex.Unlock()
++	closeMuxSessions(evicted)
+ 	return conn, nil
+ }
+ 
+@@ -195,6 +216,9 @@ func (d *mwsDialer) sessionConn(addr string) (net.Conn, error) {
+ 
+ // Handshake implements dialer.Handshaker
+ func (d *mwsDialer) Handshake(ctx context.Context, conn net.Conn, options ...dialer.HandshakeOption) (net.Conn, error) {
++	if d == nil {
++		return nil, net.ErrClosed
++	}
+ 	if conn == nil {
+ 		return nil, errors.New("mws: nil connection")
+ 	}
+@@ -351,14 +375,62 @@ func (d *mwsDialer) sessionForHandshake(ctx context.Context, addr string, baseCo
+ 			}
+ 			return nil, false, net.ErrClosed
+ 		}
++		evicted := d.pruneSessionsLocked(addr)
+ 		d.sessions[addr] = s
+ 		d.sessionMutex.Unlock()
++		closeMuxSessions(evicted)
+ 		return s, true, nil
+ 	}
+ 
+ 	return session, false, nil
+ }
+ 
++// pruneSessionsLocked sweeps closed established sessions and enforces maxMuxSessions
++// without disturbing in-flight placeholders (session == nil).
++func (d *mwsDialer) pruneSessionsLocked(excludeAddr string) []*muxSession {
++	var evicted []*muxSession
++	for k, s := range d.sessions {
++		if k == excludeAddr {
++			continue
++		}
++		if s == nil {
++			delete(d.sessions, k)
++			continue
++		}
++		if s.session != nil && s.IsClosed() {
++			delete(d.sessions, k)
++			evicted = append(evicted, s)
++		}
++	}
++	if len(d.sessions) >= maxMuxSessions {
++		for k, s := range d.sessions {
++			if k == excludeAddr || s == nil || s.session == nil {
++				continue
++			}
++			delete(d.sessions, k)
++			evicted = append(evicted, s)
++			break
++		}
++	}
++	return evicted
++}
++
++func closeMuxSessions(sessions []*muxSession) {
++	for _, s := range sessions {
++		if s == nil {
++			continue
++		}
++		if !s.IsClosed() && s.NumStreams() > 0 {
++			sessionretire.Gracefully(s)
++			continue
++		}
++		s.Close()
++		if s.conn != nil {
++			s.conn.Close()
++		}
++	}
++}
++
+ // builderFor returns the builder for addr with a reference held.
+ func (d *mwsDialer) builderFor(addr string) (*sessionBuilder, error) {
+ 	d.sessionMutex.Lock()
+diff --git a/dialer/mws/metadata.go b/dialer/mws/metadata.go
+index 438c3e5..a1bcc65 100644
+--- a/dialer/mws/metadata.go
++++ b/dialer/mws/metadata.go
+@@ -77,6 +77,7 @@ func (d *mwsDialer) parseMetadata(md mdata.Metadata) (err error) {
+ 		d.md.header = h
+ 	}
+ 
++	d.md.keepaliveInterval = 0
+ 	if mdutil.GetBool(md, "ws.keepalive", "keepalive") {
+ 		d.md.keepaliveInterval = mdutil.GetDuration(md, "ttl", "keepalive.interval")
+ 		if d.md.keepaliveInterval <= 0 {
+diff --git a/listener/mws/listener.go b/listener/mws/listener.go
+index 294a8db..eeec72f 100644
+--- a/listener/mws/listener.go
++++ b/listener/mws/listener.go
+@@ -25,6 +25,7 @@ import (
+ 	ws_util "github.com/go-gost/x/internal/util/ws"
+ 	climiter "github.com/go-gost/x/limiter/conn/wrapper"
+ 	limiter_wrapper "github.com/go-gost/x/limiter/traffic/wrapper"
++	xlogger "github.com/go-gost/x/logger"
+ 	metrics "github.com/go-gost/x/metrics/wrapper"
+ 	stats "github.com/go-gost/x/observer/stats/wrapper"
+ 	"github.com/go-gost/x/registry"
+@@ -44,6 +45,7 @@ type mwsListener struct {
+ 	errChan    chan error
+ 	closed     chan struct{}
+ 	closeOnce  sync.Once
++	closeErr   error
+ 	tlsEnabled bool
+ 	log        logger.Logger
+ 	md         metadata
+@@ -53,7 +55,12 @@ type mwsListener struct {
+ func NewListener(opts ...listener.Option) listener.Listener {
+ 	options := listener.Options{}
+ 	for _, opt := range opts {
+-		opt(&options)
++		if opt != nil {
++			opt(&options)
++		}
++	}
++	if options.Logger == nil {
++		options.Logger = xlogger.Nop()
+ 	}
+ 	return &mwsListener{
+ 		closed:  make(chan struct{}),
+@@ -65,7 +72,12 @@ func NewListener(opts ...listener.Option) listener.Listener {
+ func NewTLSListener(opts ...listener.Option) listener.Listener {
+ 	options := listener.Options{}
+ 	for _, opt := range opts {
+-		opt(&options)
++		if opt != nil {
++			opt(&options)
++		}
++	}
++	if options.Logger == nil {
++		options.Logger = xlogger.Nop()
+ 	}
+ 	return &mwsListener{
+ 		closed:     make(chan struct{}),
+@@ -75,6 +87,13 @@ func NewTLSListener(opts ...listener.Option) listener.Listener {
+ 	}
+ }
+ 
++func (l *mwsListener) logger() logger.Logger {
++	if l != nil && l.log != nil {
++		return l.log
++	}
++	return xlogger.Nop()
++}
++
+ func (l *mwsListener) Init(md md.Metadata) (err error) {
+ 	if err = l.parseMetadata(md); err != nil {
+ 		return
+@@ -121,7 +140,7 @@ func (l *mwsListener) Init(md md.Metadata) (err error) {
+ 	lc.SetMultipathTCP(false)
+ 	if l.md.mptcp {
+ 		lc.SetMultipathTCP(true)
+-		l.log.Debugf("mptcp enabled: %v", lc.MultipathTCP())
++		l.logger().Debugf("mptcp enabled: %v", lc.MultipathTCP())
+ 	}
+ 	ln, err := lc.Listen(context.Background(), network, l.options.Addr)
+ 	if err != nil {
+@@ -134,7 +153,7 @@ func (l *mwsListener) Init(md md.Metadata) (err error) {
+ 			Interval: l.md.keepaliveInterval,
+ 			Count:    l.md.keepaliveCount,
+ 		})
+-		l.log.Debugf("tcp keepalive enabled: idle=%v interval=%v count=%d",
++		l.logger().Debugf("tcp keepalive enabled: idle=%v interval=%v count=%d",
+ 			l.md.keepaliveIdle, l.md.keepaliveInterval, l.md.keepaliveCount)
+ 	}
+ 	ln = xnet.WrapNoDelayListener(ln)
+@@ -166,6 +185,9 @@ func (l *mwsListener) Init(md md.Metadata) (err error) {
+ }
+ 
+ func (l *mwsListener) Accept() (conn net.Conn, err error) {
++	if l == nil {
++		return nil, listener.ErrClosed
++	}
+ 	if l.closed != nil {
+ 		select {
+ 		case <-l.closed:
+@@ -173,17 +195,27 @@ func (l *mwsListener) Accept() (conn net.Conn, err error) {
+ 		default:
+ 		}
+ 	}
++	if l.cqueue == nil && l.errChan == nil {
++		return nil, listener.ErrClosed
++	}
+ 	var ok bool
+ 	select {
+ 	case conn = <-l.cqueue:
++		var remoteStr, localNet string
++		if a := conn.RemoteAddr(); a != nil {
++			remoteStr = a.String()
++		}
++		if a := conn.LocalAddr(); a != nil {
++			localNet = a.Network()
++		}
+ 		conn = limiter_wrapper.WrapConn(
+ 			conn,
+ 			l.options.TrafficLimiter,
+-			conn.RemoteAddr().String(),
++			remoteStr,
+ 			limiter.ScopeOption(limiter.ScopeConn),
+ 			limiter.ServiceOption(l.options.Service),
+-			limiter.NetworkOption(conn.LocalAddr().Network()),
+-			limiter.SrcOption(conn.RemoteAddr().String()),
++			limiter.NetworkOption(localNet),
++			limiter.SrcOption(remoteStr),
+ 		)
+ 
+ 	case <-l.closed:
+@@ -197,17 +229,19 @@ func (l *mwsListener) Accept() (conn net.Conn, err error) {
+ }
+ 
+ func (l *mwsListener) Close() error {
++	if l == nil {
++		return nil
++	}
+ 	l.closeOnce.Do(func() {
+ 		if l.closed != nil {
+ 			close(l.closed)
+ 		}
++		if l.srv != nil {
++			l.closeErr = l.srv.Close()
++		}
++		drainConnQueue(l.cqueue)
+ 	})
+-	var err error
+-	if l.srv != nil {
+-		err = l.srv.Close()
+-	}
+-	drainConnQueue(l.cqueue)
+-	return err
++	return l.closeErr
+ }
+ 
+ func drainConnQueue(q chan net.Conn) {
+@@ -227,28 +261,43 @@ func drainConnQueue(q chan net.Conn) {
+ }
+ 
+ func (l *mwsListener) Addr() net.Addr {
++	if l == nil {
++		return nil
++	}
+ 	return l.addr
+ }
+ 
+ func (l *mwsListener) upgrade(w http.ResponseWriter, r *http.Request) {
+ 	clientIP := xhttp.GetClientIP(r)
+-	cip := ""
+-	if clientIP != nil {
+-		cip = clientIP.String()
++	baseLog := l.logger()
++	var log logger.Logger
++	withFields := func() logger.Logger {
++		if log != nil {
++			return log
++		}
++		cip := ""
++		if clientIP != nil {
++			cip = clientIP.String()
++		}
++		localAddr := ""
++		if l.addr != nil {
++			localAddr = l.addr.String()
++		}
++		log = baseLog.WithFields(map[string]any{
++			"local":  localAddr,
++			"remote": r.RemoteAddr,
++			"client": cip,
++		})
++		return log
+ 	}
+-	log := l.log.WithFields(map[string]any{
+-		"local":  l.addr.String(),
+-		"remote": r.RemoteAddr,
+-		"client": cip,
+-	})
+-	if log.IsLevelEnabled(logger.TraceLevel) {
++	if baseLog.IsLevelEnabled(logger.TraceLevel) {
+ 		dump, _ := httputil.DumpRequest(r, false)
+-		log.Trace(string(dump))
++		withFields().Trace(string(dump))
+ 	}
+ 
+ 	conn, err := l.upgrader.Upgrade(w, r, l.md.header)
+ 	if err != nil {
+-		log.Error(err)
++		withFields().Error(err)
+ 		return
+ 	}
+ 
+@@ -263,10 +312,10 @@ func (l *mwsListener) upgrade(w http.ResponseWriter, r *http.Request) {
+ 		ctx = xctx.ContextWithSrcAddr(ctx, &net.TCPAddr{IP: clientIP})
+ 	}
+ 
+-	l.mux(ws_util.ContextConn(ctx, conn), log)
++	l.mux(ws_util.ContextConn(ctx, conn), withFields)
+ }
+ 
+-func (l *mwsListener) mux(conn net.Conn, log logger.Logger) {
++func (l *mwsListener) mux(conn net.Conn, withFields func() logger.Logger) {
+ 	defer conn.Close()
+ 
+ 	if l.closed != nil {
+@@ -279,7 +328,7 @@ func (l *mwsListener) mux(conn net.Conn, log logger.Logger) {
+ 
+ 	session, err := mux.ServerSession(conn, l.md.muxCfg)
+ 	if err != nil {
+-		log.Error(err)
++		withFields().Error(err)
+ 		return
+ 	}
+ 	defer session.Close()
+@@ -299,7 +348,7 @@ func (l *mwsListener) mux(conn net.Conn, log logger.Logger) {
+ 	for {
+ 		stream, err := session.Accept()
+ 		if err != nil {
+-			log.Error("accept stream: ", err)
++			withFields().Error("accept stream: ", err)
+ 			return
+ 		}
+ 
+@@ -327,7 +376,7 @@ func (l *mwsListener) mux(conn net.Conn, log logger.Logger) {
+ 			}
+ 		default:
+ 			stream.Close()
+-			log.Warnf("connection queue is full, client %s discarded", stream.RemoteAddr())
++			withFields().Warnf("connection queue is full, client %s discarded", stream.RemoteAddr())
+ 		}
+ 	}
+ }

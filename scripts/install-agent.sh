@@ -22,8 +22,8 @@ RELEASE_VERSION="${JUSTFORWARD_AGENT_RELEASE_VERSION:-}"
 FALLBACK_RELEASE_VERSION="${FALLBACK_RELEASE_VERSION:-}"
 GITHUB_ACCELERATOR_DEFAULT_ENABLED="${GITHUB_ACCELERATOR_DEFAULT_ENABLED:-false}"
 GITHUB_ACCELERATOR_DEFAULT_URL="${GITHUB_ACCELERATOR_DEFAULT_URL:-}"
-RUNTIME_VERSION="${JUSTFORWARD_RUNTIME_VERSION:-3.3.3-justforward.5}"
-REALM_VERSION="${JUSTFORWARD_REALM_VERSION:-2.9.6-justforward.2}"
+RUNTIME_VERSION="${JUSTFORWARD_RUNTIME_VERSION:-3.3.3-justforward.6}"
+REALM_VERSION="${JUSTFORWARD_REALM_VERSION:-2.9.6-justforward.3}"
 # --- END JUSTFORWARD PANEL DEFAULTS ---
 
 PANEL_URL_ENV_EXPLICIT="false"; [ "${PANEL_URL+x}" = "x" ] && [ -n "${PANEL_URL:-}" ] && PANEL_URL_ENV_EXPLICIT="true"
@@ -33,7 +33,7 @@ DEFAULT_GITHUB_REPO="https://github.com/retvyn/JustForward"
 GITHUB_REPO="${JUSTFORWARD_GITHUB_REPO:-$DEFAULT_GITHUB_REPO}"
 GITHUB_ACCELERATOR_ENABLED="${GITHUB_ACCELERATOR_ENABLED:-${GITHUB_ACCELERATOR_DEFAULT_ENABLED:-false}}"
 GITHUB_ACCELERATOR_URL="${GITHUB_ACCELERATOR_URL:-${GITHUB_ACCELERATOR_DEFAULT_URL:-}}"
-JUSTFORWARD_REALM_VERSION="${JUSTFORWARD_REALM_VERSION:-${REALM_VERSION:-2.9.6-justforward.2}}"; JUSTFORWARD_REALM_SHA256="${JUSTFORWARD_REALM_SHA256:-}"
+JUSTFORWARD_REALM_VERSION="${JUSTFORWARD_REALM_VERSION:-${REALM_VERSION:-2.9.6-justforward.3}}"; JUSTFORWARD_REALM_SHA256="${JUSTFORWARD_REALM_SHA256:-}"
 JUSTFORWARD_AGENT_PROXY="${JUSTFORWARD_AGENT_PROXY:-}"; JUSTFORWARD_CURL_CONNECT_TIMEOUT="${JUSTFORWARD_CURL_CONNECT_TIMEOUT:-15}"
 JUSTFORWARD_CURL_LOW_SPEED_LIMIT="${JUSTFORWARD_CURL_LOW_SPEED_LIMIT:-1024}"
 JUSTFORWARD_CURL_LOW_SPEED_TIME="${JUSTFORWARD_CURL_LOW_SPEED_TIME:-${JUSTFORWARD_CURL_ASSET_LOW_SPEED_TIME:-20}}"
@@ -675,7 +675,7 @@ runtime_self_check() {
   _rsc_out="$("$_rsc_bin" -V 2>&1 || "$_rsc_bin" --version 2>&1 || true)"
   _rsc_help="$("$_rsc_bin" -h 2>&1 || true)"
   printf '%s\n' "$_rsc_help" | grep -qi -- "-l" && printf '%s\n' "$_rsc_help" | grep -qi -- "-f" || return 1
-  printf '%s\n' "$_rsc_out" | grep -Fq "justforward-runtime ${RUNTIME_VERSION:-3.3.3-justforward.5} ("
+  printf '%s\n' "$_rsc_out" | grep -Fq "justforward-runtime ${RUNTIME_VERSION:-3.3.3-justforward.6} ("
 }
 
 realm_self_check() {
@@ -683,7 +683,7 @@ realm_self_check() {
   _rlsc_out="$("$_rlsc_bin" -v 2>&1 || "$_rlsc_bin" --version 2>&1 || true)"
   _rlsc_help="$("$_rlsc_bin" -h 2>&1 || true)"
   printf '%s\n' "$_rlsc_help" | grep -Fq -- "-c" && printf '%s\n' "$_rlsc_help" | grep -Fq -- "--api-unix" || return 1
-  printf '%s\n' "$_rlsc_out" | grep -Fq "justforward-realm ${REALM_VERSION:-2.9.6-justforward.2} "
+  printf '%s\n' "$_rlsc_out" | grep -Fq "justforward-realm ${REALM_VERSION:-2.9.6-justforward.3} "
 }
 
 dataplane_self_check() {

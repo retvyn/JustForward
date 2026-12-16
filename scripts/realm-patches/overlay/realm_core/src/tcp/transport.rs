@@ -1,7 +1,5 @@
 use std::io::{Error, ErrorKind, Result};
 use std::time::Duration;
-#[cfg(target_os = "linux")]
-use futures::try_join;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -43,7 +41,9 @@ mod hybrid_copy {
     #[cfg(not(feature = "brutal-shutdown"))]
     use std::time::Duration;
 
-    use realm_io::{AsyncRawIO, buf_size, pipe_size};
+    use realm_io::{
+        AsyncRawIO, PooledPipe, buf_size, next_pipe_shard, release_pipe, try_acquire_pipe,
+    };
     use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
     #[cfg(not(feature = "brutal-shutdown"))]
     use tokio::time::{Instant, Sleep};
@@ -51,41 +51,11 @@ mod hybrid_copy {
     #[cfg(not(feature = "brutal-shutdown"))]
     const HALF_CLOSE_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
-    struct OwnedPipe {
-        rd: RawFd,
-        wr: RawFd,
-    }
-
-    impl OwnedPipe {
-        fn new() -> Result<Self> {
-            let mut fds = [0 as libc::c_int; 2];
-            if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } < 0 {
-                return Err(Error::last_os_error());
-            }
-            let sz = pipe_size();
-            if sz != 16 * 0x1000 {
-                unsafe {
-                    let _ = libc::fcntl(fds[1], libc::F_SETPIPE_SZ, sz as libc::c_int);
-                }
-            }
-            Ok(Self {
-                rd: fds[0],
-                wr: fds[1],
-            })
-        }
-    }
-
-    impl Drop for OwnedPipe {
-        fn drop(&mut self) {
-            unsafe {
-                libc::close(self.rd);
-                libc::close(self.wr);
-            }
-        }
-    }
-
     #[inline]
     fn splice_n(r: RawFd, w: RawFd, n: usize) -> isize {
+        // SAFETY: `r` and `w` are valid open file descriptors (TCP/kTLS socket or kernel pipe)
+        // for the duration of the syscall, and null loff_t pointers instruct Linux splice(2) to
+        // use stream/pipe positions without dereferencing user pointers.
         unsafe {
             libc::splice(
                 r,
@@ -99,7 +69,8 @@ mod hybrid_copy {
     }
 
     struct HybridDir {
-        pipe: Option<OwnedPipe>,
+        pipe: Option<PooledPipe>,
+        pipe_shard: usize,
         pipe_len: usize,
         mem: Vec<u8>,
         mem_pos: usize,
@@ -110,31 +81,36 @@ mod hybrid_copy {
         amt: u64,
     }
 
+    impl Drop for HybridDir {
+        fn drop(&mut self) {
+            // Return clean pipe to the shard; if `pipe_len > 0` (dirty), `PooledPipe::drop` closes it.
+            self.release_clean_pipe();
+        }
+    }
+
     impl HybridDir {
         fn new() -> Self {
-            match OwnedPipe::new() {
-                Ok(pipe) => Self {
-                    pipe: Some(pipe),
-                    pipe_len: 0,
-                    mem: Vec::new(),
-                    mem_pos: 0,
-                    mem_cap: 0,
-                    userspace: false,
-                    read_done: false,
-                    need_flush: false,
-                    amt: 0,
-                },
-                Err(_) => Self {
-                    pipe: None,
-                    pipe_len: 0,
-                    mem: vec![0u8; buf_size().max(4096)],
-                    mem_pos: 0,
-                    mem_cap: 0,
-                    userspace: true,
-                    read_done: false,
-                    need_flush: false,
-                    amt: 0,
-                },
+            // Lazily acquire a pooled pipe on first readable event so idle kTLS connections hold 0 pipe FDs.
+            Self {
+                pipe: None,
+                pipe_shard: next_pipe_shard(),
+                pipe_len: 0,
+                mem: Vec::new(),
+                mem_pos: 0,
+                mem_cap: 0,
+                userspace: false,
+                read_done: false,
+                need_flush: false,
+                amt: 0,
+            }
+        }
+
+        #[inline]
+        fn release_clean_pipe(&mut self) {
+            if self.pipe_len == 0 {
+                if let Some(pipe) = self.pipe.take() {
+                    release_pipe(self.pipe_shard, pipe);
+                }
             }
         }
 
@@ -145,17 +121,19 @@ mod hybrid_copy {
         }
 
         fn drain_pipe_into_mem(&mut self) -> Result<usize> {
-            let Some(pipe_rd) = self.pipe.as_ref().map(|p| p.rd) else {
+            let Some(pipe_rd) = self.pipe.as_ref().map(|p| p.read_fd()) else {
                 self.pipe_len = 0;
                 return Ok(0);
             };
             self.ensure_mem();
             let to_read = self.pipe_len.min(self.mem.len());
             if to_read == 0 {
-                self.pipe = None;
+                self.release_clean_pipe();
                 return Ok(0);
             }
             loop {
+                // SAFETY: `pipe_rd` is the open read end of `self.pipe`, `self.mem` is initialized
+                // with length >= `to_read`, and `self.mem.as_mut_ptr()` is uniquely borrowed here.
                 let n = unsafe {
                     libc::read(
                         pipe_rd,
@@ -169,13 +147,13 @@ mod hybrid_copy {
                     self.mem_pos = 0;
                     self.mem_cap = n;
                     if self.pipe_len == 0 {
-                        self.pipe = None;
+                        self.release_clean_pipe();
                     }
                     return Ok(n);
                 }
                 if n == 0 {
                     self.pipe_len = 0;
-                    self.pipe = None;
+                    self.release_clean_pipe();
                     return Ok(0);
                 }
                 let err = Error::last_os_error();
@@ -211,14 +189,16 @@ mod hybrid_copy {
                         }
                         break;
                     }
-                    let pipe_rd = self.pipe.as_ref().unwrap().rd;
+                    let Some(pipe_rd) = self.pipe.as_ref().map(|p| p.read_fd()) else {
+                        return Poll::Ready(Err(Error::new(ErrorKind::BrokenPipe, "missing splice pipe")));
+                    };
                     let pending = self.pipe_len;
                     match w.poll_write_raw(cx, || splice_n(pipe_rd, w.as_raw_fd(), pending)) {
                         Poll::Ready(Ok(0)) => {
                             return Poll::Ready(Err(ErrorKind::WriteZero.into()));
                         }
                         Poll::Ready(Ok(n)) => {
-                            self.pipe_len -= n;
+                            self.pipe_len = self.pipe_len.saturating_sub(n);
                             self.amt += n as u64;
                             self.need_flush = true;
                         }
@@ -241,17 +221,43 @@ mod hybrid_copy {
 
                 // 3. Buffers are empty: if EOF reached, flush `w` and complete this direction.
                 if self.read_done {
+                    self.release_clean_pipe();
                     ready!(Pin::new(&mut *w).poll_flush(cx))?;
                     return Poll::Ready(Ok(self.amt));
                 }
 
                 // 4. Read more data (zero-copy splice when active, else userspace AsyncRead).
                 if !self.userspace {
-                    if let Some(pipe_wr) = self.pipe.as_ref().map(|p| p.wr) {
-                        match r.poll_read_raw(cx, || splice_n(r.as_raw_fd(), pipe_wr, isize::MAX as usize)) {
+                    let mut acquire_fallback = false;
+                    let pipe_slot = &mut self.pipe;
+                    let shard = self.pipe_shard;
+                    let res = r.poll_read_raw(cx, || {
+                        let p = match pipe_slot.as_ref() {
+                            Some(p) => p,
+                            None => match try_acquire_pipe(shard) {
+                                Ok(Some(p)) => pipe_slot.insert(p),
+                                Ok(None) | Err(_) => {
+                                    acquire_fallback = true;
+                                    // SAFETY: Linux thread-local errno pointer; setting EOPNOTSUPP ensures
+                                    // `poll_read_raw` exits immediately without looping on stale errno.
+                                    unsafe {
+                                        *libc::__errno_location() = libc::EOPNOTSUPP;
+                                    }
+                                    return -1;
+                                }
+                            },
+                        };
+                        splice_n(r.as_raw_fd(), p.write_fd(), p.capacity())
+                    });
+
+                    if acquire_fallback {
+                        self.userspace = true;
+                        self.release_clean_pipe();
+                    } else {
+                        match res {
                             Poll::Ready(Ok(0)) => {
                                 self.read_done = true;
-                                self.pipe = None;
+                                self.release_clean_pipe();
                                 continue;
                             }
                             Poll::Ready(Ok(n)) => {
@@ -265,11 +271,14 @@ mod hybrid_copy {
                                 // Pipe is empty (`pipe_len == 0`); switch cleanly to userspace
                                 // without disrupting the reverse direction.
                                 self.userspace = true;
-                                self.pipe = None;
-                                continue;
+                                self.release_clean_pipe();
                             }
-                            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                            Poll::Ready(Err(e)) => {
+                                self.release_clean_pipe();
+                                return Poll::Ready(Err(e));
+                            }
                             Poll::Pending => {
+                                self.release_clean_pipe();
                                 if self.need_flush {
                                     ready!(Pin::new(&mut *w).poll_flush(cx))?;
                                     self.need_flush = false;
@@ -277,8 +286,6 @@ mod hybrid_copy {
                                 return Poll::Pending;
                             }
                         }
-                    } else {
-                        self.userspace = true;
                     }
                 }
 
@@ -366,6 +373,8 @@ mod hybrid_copy {
         half_close_idle: Option<Pin<Box<Sleep>>>,
         #[cfg(not(feature = "brutal-shutdown"))]
         last_progress: (u8, u64, usize, usize, usize),
+        #[cfg(not(feature = "brutal-shutdown"))]
+        had_progress: bool,
     }
 
     impl<'a, A, B> Future for BidiHybrid<'a, A, B>
@@ -384,6 +393,7 @@ mod hybrid_copy {
                 b_to_a,
                 half_close_idle,
                 last_progress,
+                had_progress,
             } = self.get_mut();
             #[cfg(feature = "brutal-shutdown")]
             let BidiHybrid {
@@ -406,6 +416,7 @@ mod hybrid_copy {
                         match half_close_idle {
                             None => {
                                 *last_progress = cur;
+                                *had_progress = false;
                                 let mut timer = Box::pin(tokio::time::sleep(HALF_CLOSE_IDLE_TIMEOUT));
                                 if timer.as_mut().poll(cx).is_ready() {
                                     return Poll::Ready(Ok((x, b_to_a.bytes_transferred())));
@@ -416,10 +427,19 @@ mod hybrid_copy {
                             Some(timer) => {
                                 if cur != *last_progress {
                                     *last_progress = cur;
-                                    timer.as_mut().reset(Instant::now() + HALF_CLOSE_IDLE_TIMEOUT);
+                                    *had_progress = true;
                                 }
                                 if timer.as_mut().poll(cx).is_ready() {
-                                    Poll::Ready(Ok((x, b_to_a.bytes_transferred())))
+                                    if *had_progress {
+                                        *had_progress = false;
+                                        timer.as_mut().reset(Instant::now() + HALF_CLOSE_IDLE_TIMEOUT);
+                                        if timer.as_mut().poll(cx).is_ready() {
+                                            return Poll::Ready(Ok((x, b_to_a.bytes_transferred())));
+                                        }
+                                        Poll::Pending
+                                    } else {
+                                        Poll::Ready(Ok((x, b_to_a.bytes_transferred())))
+                                    }
                                 } else {
                                     Poll::Pending
                                 }
@@ -431,6 +451,7 @@ mod hybrid_copy {
                         match half_close_idle {
                             None => {
                                 *last_progress = cur;
+                                *had_progress = false;
                                 let mut timer = Box::pin(tokio::time::sleep(HALF_CLOSE_IDLE_TIMEOUT));
                                 if timer.as_mut().poll(cx).is_ready() {
                                     return Poll::Ready(Ok((a_to_b.bytes_transferred(), y)));
@@ -441,10 +462,19 @@ mod hybrid_copy {
                             Some(timer) => {
                                 if cur != *last_progress {
                                     *last_progress = cur;
-                                    timer.as_mut().reset(Instant::now() + HALF_CLOSE_IDLE_TIMEOUT);
+                                    *had_progress = true;
                                 }
                                 if timer.as_mut().poll(cx).is_ready() {
-                                    Poll::Ready(Ok((a_to_b.bytes_transferred(), y)))
+                                    if *had_progress {
+                                        *had_progress = false;
+                                        timer.as_mut().reset(Instant::now() + HALF_CLOSE_IDLE_TIMEOUT);
+                                        if timer.as_mut().poll(cx).is_ready() {
+                                            return Poll::Ready(Ok((a_to_b.bytes_transferred(), y)));
+                                        }
+                                        Poll::Pending
+                                    } else {
+                                        Poll::Ready(Ok((a_to_b.bytes_transferred(), y)))
+                                    }
                                 } else {
                                     Poll::Pending
                                 }
@@ -480,6 +510,8 @@ mod hybrid_copy {
             half_close_idle: None,
             #[cfg(not(feature = "brutal-shutdown"))]
             last_progress: (0, 0, 0, 0, 0),
+            #[cfg(not(feature = "brutal-shutdown"))]
+            had_progress: false,
         }
         .await
     }
@@ -509,7 +541,9 @@ async fn run_relay_ktls_tcp(src: TcpStream, dst: TcpStream, ac: &MixAccept, cc: 
             }
             Ok::<(), std::io::Error>(())
         };
-        try_join!(flush_a, flush_b)?;
+        tokio::time::timeout(HANDSHAKE_TIMEOUT, futures::future::try_join(flush_a, flush_b))
+            .await
+            .map_err(|_| Error::new(ErrorKind::TimedOut, "post-handshake flush timed out"))??;
         hybrid_copy::bidi_hybrid_zero_copy(&mut a, &mut b).await.map(|_| ())
     }
 
@@ -532,7 +566,9 @@ async fn run_relay_ktls_tcp(src: TcpStream, dst: TcpStream, ac: &MixAccept, cc: 
             }
             Ok::<(), std::io::Error>(())
         };
-        try_join!(flush_a, flush_b)?;
+        tokio::time::timeout(HANDSHAKE_TIMEOUT, futures::future::try_join(flush_a, flush_b))
+            .await
+            .map_err(|_| Error::new(ErrorKind::TimedOut, "post-handshake flush timed out"))??;
         let buf1 = CopyBuffer::new(vec![0u8; buf_size()]);
         let buf2 = CopyBuffer::new(vec![0u8; buf_size()]);
         bidi_copy_buf(&mut a, &mut b, buf1, buf2).await.map(|_| ())
@@ -542,14 +578,20 @@ async fn run_relay_ktls_tcp(src: TcpStream, dst: TcpStream, ac: &MixAccept, cc: 
         match ac {
             MixAccept::Plain(_) => Ok(MaybeKtlsStream::Plain(src)),
             MixAccept::Tls(tls_ac) => accept_tls_ktls(src, tls_ac).await,
-            _ => unreachable!(),
+            _ => Err(Error::new(
+                ErrorKind::Unsupported,
+                "unsupported accept transport mix for kTLS path",
+            )),
         }
     };
     let right_fut = async {
         match cc {
             MixConnect::Plain(_) => Ok(MaybeKtlsStream::Plain(dst)),
             MixConnect::Tls(tls_cc) => connect_tls_ktls(dst, tls_cc).await,
-            _ => unreachable!(),
+            _ => Err(Error::new(
+                ErrorKind::Unsupported,
+                "unsupported connect transport mix for kTLS path",
+            )),
         }
     };
 
@@ -645,11 +687,26 @@ where
     AC: AsyncAccept<S>,
     CC: AsyncConnect<S>,
 {
+    handshake_and_relay_with_timeout(src, dst, ac, cc, HANDSHAKE_TIMEOUT).await
+}
+
+async fn handshake_and_relay_with_timeout<S, AC, CC>(
+    src: S,
+    dst: S,
+    ac: &AC,
+    cc: &CC,
+    hs_timeout: Duration,
+) -> Result<()>
+where
+    S: IOStream,
+    AC: AsyncAccept<S>,
+    CC: AsyncConnect<S>,
+{
     let mut buf1 = vec![0; buf_size()];
     let mut buf2 = vec![0; buf_size()];
 
     let (mut src, mut dst) = tokio::time::timeout(
-        HANDSHAKE_TIMEOUT,
+        hs_timeout,
         futures::future::try_join(ac.accept(src, &mut buf1), cc.connect(dst, &mut buf2)),
     )
     .await
@@ -818,5 +875,124 @@ mod tests {
         assert_eq!(&pong, b"\x8a\x04ping");
         drop(cli);
         let _ = tokio::time::timeout(Duration::from_secs(1), exit_task).await;
+    }
+
+    #[cfg(not(feature = "brutal-shutdown"))]
+    #[tokio::test]
+    async fn ws_to_plain_graceful_half_close_drains_final_client_data_and_ping() {
+        let ws_conf = WsConf {
+            host: "edge.example.com".to_string(),
+            path: "/jf-halfclose".to_string(),
+        };
+
+        // Backend immediately sends its banner and shuts down its WRITE half while continuing
+        // to read the client's remaining upload until EOF!
+        let backend_lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend_addr = backend_lis.local_addr().unwrap();
+        let backend_task = tokio::spawn(async move {
+            let (mut s, _) = backend_lis.accept().await.unwrap();
+            s.write_all(b"BANNER").await.unwrap();
+            s.shutdown().await.unwrap();
+            let mut uploaded = Vec::new();
+            s.read_to_end(&mut uploaded).await.unwrap();
+            uploaded
+        });
+
+        let ws_lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_addr = ws_lis.local_addr().unwrap();
+        let relay_task = tokio::spawn(async move {
+            let (src, _) = ws_lis.accept().await.unwrap();
+            let dst = TcpStream::connect(backend_addr).await.unwrap();
+            let ac = MixAccept::Ws(WsAccept::new(NopAccept {}, ws_conf));
+            let cc = MixConnect::Plain(NopConnect {});
+            run_relay(src, dst, &ac, &cc).await
+        });
+
+        let mut cli = TcpStream::connect(ws_addr).await.unwrap();
+        let req = b"GET /jf-halfclose HTTP/1.1\r\nHost: edge.example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+        cli.write_all(req).await.unwrap();
+
+        // Read HTTP 101 + WS Binary("BANNER") + TCP EOF from backend half-close!
+        let mut wire = Vec::new();
+        let mut tmp = [0u8; 512];
+        loop {
+            let n = tokio::time::timeout(Duration::from_secs(2), cli.read(&mut tmp))
+                .await
+                .expect("timed out waiting for backend half-close")
+                .unwrap();
+            if n == 0 {
+                break;
+            }
+            wire.extend_from_slice(&tmp[..n]);
+        }
+        assert!(wire.windows(6).any(|w| w == b"BANNER"), "missing backend banner before half-close");
+
+        // Now that the server's WS write side is already shut down, send masked
+        // [Binary("AFTER_HALF_CLOSE"), Ping("hb"), Close]. Relay must NOT fail with BrokenPipe!
+        let mask = [0x5Au8, 0xA5, 0x3C, 0xC3];
+        let payload = b"AFTER_HALF_CLOSE";
+        let mut frame = vec![0x82u8, 0x80 | (payload.len() as u8)];
+        frame.extend_from_slice(&mask);
+        for (i, &b) in payload.iter().enumerate() {
+            frame.push(b ^ mask[i % 4]);
+        }
+        let ping_data = b"hb";
+        frame.extend_from_slice(&[0x89u8, 0x80 | (ping_data.len() as u8)]);
+        frame.extend_from_slice(&mask);
+        for (i, &b) in ping_data.iter().enumerate() {
+            frame.push(b ^ mask[i % 4]);
+        }
+        frame.extend_from_slice(&[0x88u8, 0x80]);
+        frame.extend_from_slice(&mask);
+
+        cli.write_all(&frame).await.unwrap();
+        cli.shutdown().await.unwrap();
+
+        let uploaded = tokio::time::timeout(Duration::from_secs(2), backend_task)
+            .await
+            .expect("backend did not finish reading after WS half-close")
+            .unwrap();
+        assert_eq!(uploaded, b"AFTER_HALF_CLOSE");
+        tokio::time::timeout(Duration::from_secs(2), relay_task)
+            .await
+            .expect("relay did not exit cleanly after bidirectional close")
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn tls_slow_loris_handshake_times_out_with_default_ktls_disabled() {
+        let tls_conf = kaminari::opt::get_tls_server_conf("tls;servername=slowloris.example.com").unwrap();
+        assert!(
+            !tls_conf.ktls,
+            "kTLS must stay opt-in (false by default)"
+        );
+        let ac = MixAccept::Tls(kaminari::tls::TlsAccept::new(NopAccept {}, tls_conf));
+        let cc = MixConnect::Plain(NopConnect {});
+
+        let backend_lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend_addr = backend_lis.local_addr().unwrap();
+        let _backend_task = tokio::spawn(async move {
+            let _ = backend_lis.accept().await;
+        });
+
+        let front_lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let front_addr = front_lis.local_addr().unwrap();
+
+        // Silent slow-loris TCP client connects and never sends a TLS ClientHello.
+        let _silent_client = TcpStream::connect(front_addr).await.unwrap();
+        let (src, _) = front_lis.accept().await.unwrap();
+        let dst = TcpStream::connect(backend_addr).await.unwrap();
+
+        let start = std::time::Instant::now();
+        let err = handshake_and_relay_with_timeout(src, dst, &ac, &cc, Duration::from_millis(120))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::TimedOut);
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "slow-loris TLS handshake timed out too slowly: {:?}",
+            start.elapsed()
+        );
     }
 }

@@ -1,0 +1,114 @@
+diff --git a/stream.go b/stream.go
+index 114e75c..0dc3d3c 100644
+--- a/stream.go
++++ b/stream.go
+@@ -460,7 +460,17 @@ func (s *stream) waitRead() error {
+ 	case <-deadline:
+ 		return ErrTimeout
+ 	case <-s.die:
+-		return io.ErrClosedPipe
++		s.bufferLock.Lock()
++		defer s.bufferLock.Unlock()
++		if s.bufferRing.len() > 0 {
++			return nil
++		}
++		select {
++		case <-s.chFinEvent:
++			return io.EOF
++		default:
++			return io.ErrClosedPipe
++		}
+ 	}
+ 
+ }
+diff --git a/stream_test.go b/stream_test.go
+index 193b37b..5a1f99f 100644
+--- a/stream_test.go
++++ b/stream_test.go
+@@ -433,3 +433,86 @@ func TestHalfCloseV2(t *testing.T) {
+ 		t.Fatalf("response mismatch: got %v, want %v", responseBuf, responseData)
+ 	}
+ }
++
++func TestHalfCloseWaitReadDrainsBufferedData(t *testing.T) {
++	for _, ver := range []int{1, 2} {
++		ln, err := net.Listen("tcp", "127.0.0.1:0")
++		if err != nil {
++			t.Fatal(err)
++		}
++		config := DefaultConfig()
++		config.Version = ver
++		config.KeepAliveDisabled = true
++
++		serverSessionCh := make(chan *Session, 1)
++		go func() {
++			conn, err := ln.Accept()
++			if err != nil {
++				return
++			}
++			sess, _ := Server(conn, config)
++			serverSessionCh <- sess
++		}()
++
++		conn, err := net.Dial("tcp", ln.Addr().String())
++		if err != nil {
++			ln.Close()
++			t.Fatal(err)
++		}
++		clientSession, _ := Client(conn, config)
++		serverSession := <-serverSessionCh
++
++		for iter := 0; iter < 50; iter++ {
++			clientStream, err := clientSession.OpenStream()
++			if err != nil {
++				t.Fatalf("v%d iter %d open: %v", ver, iter, err)
++			}
++			serverStream, err := serverSession.AcceptStream()
++			if err != nil {
++				t.Fatalf("v%d iter %d accept: %v", ver, iter, err)
++			}
++
++			// Start reader blocked in waitRead() after CloseWrite(), then server writes + closes immediately.
++			if _, err := clientStream.Write([]byte("req")); err != nil {
++				t.Fatalf("v%d iter %d write: %v", ver, iter, err)
++			}
++			if err := clientStream.CloseWrite(); err != nil {
++				t.Fatalf("v%d iter %d CloseWrite: %v", ver, iter, err)
++			}
++
++			readRes := make(chan struct {
++				data []byte
++				err  error
++			}, 1)
++			go func() {
++				data, err := io.ReadAll(clientStream)
++				readRes <- struct {
++					data []byte
++					err  error
++				}{data: data, err: err}
++			}()
++
++			req := make([]byte, 3)
++			if _, err := io.ReadFull(serverStream, req); err != nil {
++				t.Fatalf("v%d iter %d server read: %v", ver, iter, err)
++			}
++			if _, err := serverStream.Write([]byte("echo:req")); err != nil {
++				t.Fatalf("v%d iter %d server write: %v", ver, iter, err)
++			}
++			_ = serverStream.Close()
++
++			res := <-readRes
++			if res.err != nil {
++				t.Fatalf("v%d iter %d client ReadAll err: %v (got %q)", ver, iter, res.err, string(res.data))
++			}
++			if string(res.data) != "echo:req" {
++				t.Fatalf("v%d iter %d client got %q, want %q", ver, iter, string(res.data), "echo:req")
++			}
++			_ = clientStream.Close()
++		}
++
++		_ = clientSession.Close()
++		_ = serverSession.Close()
++		_ = ln.Close()
++	}
++}

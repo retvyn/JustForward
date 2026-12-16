@@ -40,7 +40,10 @@ fn main() {
                 (conf, opts, None, api_opts)
             }
             CmdInput::Config(path, opts, api_opts) => {
-                let mut conf = FullConf::from_conf_file(&path);
+                let mut conf = FullConf::try_from_conf_file(&path).unwrap_or_else(|e| {
+                    eprintln!("failed to load config {}: {}", path, e);
+                    std::process::exit(1);
+                });
                 conf.apply_global_opts().apply_cmd_opts(opts.clone());
                 (conf, opts, Some(path), api_opts)
             }
@@ -70,13 +73,19 @@ fn start_from_conf(
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
-        .unwrap();
+        .unwrap_or_else(|e| {
+            eprintln!("failed to build tokio runtime: {}", e);
+            std::process::exit(1);
+        });
 
     #[cfg(not(feature = "multi-thread"))]
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .unwrap();
+        .unwrap_or_else(|e| {
+            eprintln!("failed to build tokio runtime: {}", e);
+            std::process::exit(1);
+        });
 
     rt.block_on(run_daemon(full, cmd_override, config_path, api_opts));
 }
@@ -85,7 +94,7 @@ fn setup_log(log: LogConf) {
     println!("log: {}", log);
 
     let (level, output) = log.build();
-    fern::Dispatch::new()
+    if let Err(e) = fern::Dispatch::new()
         .format(|out, message, record| {
             out.finish(format_args!(
                 "{}[{}][{}]{}",
@@ -98,7 +107,9 @@ fn setup_log(log: LogConf) {
         .level(level)
         .chain(output)
         .apply()
-        .unwrap_or_else(|e| panic!("failed to setup logger: {}", e))
+    {
+        eprintln!("failed to setup logger: {}", e);
+    }
 }
 
 fn setup_dns(dns: DnsConf) {
@@ -145,6 +156,8 @@ async fn run_daemon(
     }
 
     let (api_err_tx, mut api_err_rx) = tokio::sync::mpsc::channel::<String>(2);
+    let (daemon_shutdown_tx, daemon_shutdown_rx) = tokio::sync::watch::channel(false);
+    let mut bg_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
 
     #[cfg(unix)]
     let bound_unix_sock = if let Some(unix_sock) = api_opts.unix_socket.clone() {
@@ -160,14 +173,15 @@ async fn run_daemon(
         let mgr = manager.clone();
         let sock_for_log = unix_sock.clone();
         let err_tx = api_err_tx.clone();
-        tokio::spawn(async move {
-            if let Err(e) = api::serve_unix_listener(listener, &sock_for_log, mgr).await {
+        let sd_rx = daemon_shutdown_rx.clone();
+        bg_tasks.push(tokio::spawn(async move {
+            if let Err(e) = api::serve_unix_listener_with_shutdown(listener, &sock_for_log, mgr, sd_rx).await {
                 let msg = format!("unix control server failed: {}", e);
                 log::error!("[api] {}", msg);
                 eprintln!("[api] {}", msg);
                 let _ = err_tx.send(msg).await;
             }
-        });
+        }));
         Some((unix_sock, sock_id))
     } else {
         None
@@ -179,6 +193,8 @@ async fn run_daemon(
             Err(e) => {
                 log::error!("[api] tcp control server bind failed: {}", e);
                 eprintln!("[api] tcp control server bind failed: {}", e);
+                let _ = daemon_shutdown_tx.send(true);
+                stop_background_tasks(bg_tasks).await;
                 manager.shutdown_all().await;
                 #[cfg(unix)]
                 if let Some((ref unix_sock, sock_id)) = bound_unix_sock {
@@ -193,52 +209,68 @@ async fn run_daemon(
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
         let err_tx = api_err_tx.clone();
-        tokio::spawn(async move {
-            if let Err(e) = api::serve_tcp_listener(listener, &tcp_addr, mgr, api_key).await {
+        let sd_rx = daemon_shutdown_rx.clone();
+        bg_tasks.push(tokio::spawn(async move {
+            if let Err(e) = api::serve_tcp_listener_with_shutdown(listener, &tcp_addr, mgr, api_key, sd_rx).await {
                 let msg = format!("tcp control server failed: {}", e);
                 log::error!("[api] {}", msg);
                 eprintln!("[api] {}", msg);
                 let _ = err_tx.send(msg).await;
             }
-        });
+        }));
     }
 
     #[cfg(unix)]
     if config_path.is_some() {
         let mgr = manager.clone();
-        tokio::spawn(async move {
+        let mut sd_rx = daemon_shutdown_rx.clone();
+        bg_tasks.push(tokio::spawn(async move {
             use tokio::signal::unix::{SignalKind, signal};
             match signal(SignalKind::hangup()) {
-                Ok(mut sighup) => {
-                    while sighup.recv().await.is_some() {
-                        log::info!("[reload] SIGHUP received, reloading config");
-                        match mgr.reload_from_disk().await {
-                            Ok(s) => {
-                                log::info!(
-                                    "[reload] done added={} updated={} rebound={} removed={} unchanged={} errors={}",
-                                    s.added,
-                                    s.updated,
-                                    s.rebound,
-                                    s.removed,
-                                    s.unchanged,
-                                    s.errors.len()
-                                );
-                                for err in &s.errors {
-                                    log::error!("[reload] endpoint error: {}", err);
-                                }
+                Ok(mut sighup) => loop {
+                    tokio::select! {
+                        res = sd_rx.changed() => {
+                            if res.is_err() || *sd_rx.borrow() {
+                                break;
                             }
-                            Err(e) => {
-                                log::error!("[reload] failed (keeping active endpoints): {}", e);
+                        }
+                        sig = sighup.recv() => {
+                            if sig.is_none() {
+                                break;
+                            }
+                            log::info!("[reload] SIGHUP received, reloading config");
+                            match mgr.reload_from_disk().await {
+                                Ok(s) => {
+                                    log::info!(
+                                        "[reload] done added={} updated={} rebound={} removed={} unchanged={} errors={}",
+                                        s.added,
+                                        s.updated,
+                                        s.rebound,
+                                        s.removed,
+                                        s.unchanged,
+                                        s.errors.len()
+                                    );
+                                    for err in &s.errors {
+                                        log::error!("[reload] endpoint error: {}", err);
+                                    }
+                                }
+                                Err(e) => {
+                                    log::error!("[reload] failed (keeping active endpoints): {}", e);
+                                }
                             }
                         }
                     }
-                }
+                },
                 Err(e) => log::warn!("[reload] failed to register SIGHUP handler: {}", e),
             }
-        });
+        }));
     }
 
     let api_failed = wait_for_daemon_exit(wait_for_shutdown_signal(), &mut api_err_rx).await;
+    // Stop control API listeners & SIGHUP reloader BEFORE shutting down endpoints so no
+    // concurrent API request or reload can spawn new listeners during teardown.
+    let _ = daemon_shutdown_tx.send(true);
+    stop_background_tasks(bg_tasks).await;
     drop(api_err_tx);
     manager.shutdown_all().await;
 
@@ -249,6 +281,18 @@ async fn run_daemon(
 
     if api_failed {
         std::process::exit(1);
+    }
+}
+
+async fn stop_background_tasks(tasks: Vec<tokio::task::JoinHandle<()>>) {
+    for mut handle in tasks {
+        if tokio::time::timeout(std::time::Duration::from_secs(1), &mut handle)
+            .await
+            .is_err()
+        {
+            handle.abort();
+            let _ = handle.await;
+        }
     }
 }
 

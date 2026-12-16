@@ -41,13 +41,14 @@ impl<IO: AsyncRead + AsyncWrite + Unpin, Role: ClientRole> Endpoint<IO, Role> {
         buf: &mut [u8],
         response: &mut Response<'h, 'b, N>,
     ) -> Result<(usize, usize)> {
-        let total = buf.len();
+        const MAX_HANDSHAKE_BYTES: usize = 16 * 1024;
+        let total = buf.len().min(MAX_HANDSHAKE_BYTES);
         let mut offset = 0usize;
 
         poll_fn(|cx| {
             while offset < total {
                 let n = {
-                    let mut rbuf = ReadBuf::new(&mut buf[offset..]);
+                    let mut rbuf = ReadBuf::new(&mut buf[offset..total]);
                     ready!(Pin::new(&mut *io).poll_read(cx, &mut rbuf))?;
                     rbuf.filled().len()
                 };

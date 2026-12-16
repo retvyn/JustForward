@@ -1,0 +1,580 @@
+diff --git a/connector/http2/connector.go b/connector/http2/connector.go
+index 0943c4c..2bac15e 100644
+--- a/connector/http2/connector.go
++++ b/connector/http2/connector.go
+@@ -71,19 +71,20 @@ func (c *http2Connector) Connect(ctx context.Context, conn net.Conn, network, ad
+ 	// Without GetBody the retry reuses the body the first attempt already
+ 	// closed (golang/go#82177).
+ 	body := httptunnel.NewBody()
++	hdr := make(http.Header)
++	if c.md.header != nil {
++		hdr = c.md.header.Clone()
++	}
+ 	req := &http.Request{
+ 		Method:     http.MethodConnect,
+ 		URL:        &url.URL{Scheme: "https", Host: conn.RemoteAddr().String()},
+ 		Host:       address,
+ 		ProtoMajor: 2,
+ 		ProtoMinor: 0,
+-		Header:     c.md.header,
++		Header:     hdr,
+ 		Body:       body.Reader(),
+ 		GetBody:    body.GetBody,
+ 	}
+-	if req.Header == nil {
+-		req.Header = make(http.Header)
+-	}
+ 
+ 	if user := c.options.Auth; user != nil {
+ 		u := user.Username()
+@@ -97,12 +98,12 @@ func (c *http2Connector) Connect(ctx context.Context, conn net.Conn, network, ad
+ 		log.Trace(string(dump))
+ 	}
+ 
+-	connectCtx := ctx
+-	if c.md.connectTimeout > 0 {
+-		var cancel context.CancelFunc
+-		connectCtx, cancel = context.WithTimeout(ctx, c.md.connectTimeout)
+-		defer cancel()
++	timeout := c.md.connectTimeout
++	if timeout <= 0 {
++		timeout = defaultConnectTimeout
+ 	}
++	connectCtx, connectCancel := context.WithTimeout(ctx, timeout)
++	defer connectCancel()
+ 
+ 	// Honor cancellation until CONNECT response headers arrive, while allowing
+ 	// an established tunnel to outlive the caller's connection setup context.
+diff --git a/connector/http2/metadata.go b/connector/http2/metadata.go
+index 46ae549..729f3f8 100644
+--- a/connector/http2/metadata.go
++++ b/connector/http2/metadata.go
+@@ -8,6 +8,10 @@ import (
+ 	mdutil "github.com/go-gost/x/metadata/util"
+ )
+ 
++const (
++	defaultConnectTimeout = 15 * time.Second
++)
++
+ type metadata struct {
+ 	connectTimeout time.Duration
+ 	header         http.Header
+@@ -20,6 +24,9 @@ func (c *http2Connector) parseMetadata(md mdata.Metadata) (err error) {
+ 	)
+ 
+ 	c.md.connectTimeout = mdutil.GetDuration(md, connectTimeout)
++	if c.md.connectTimeout <= 0 {
++		c.md.connectTimeout = defaultConnectTimeout
++	}
+ 	if mm := mdutil.GetStringMapString(md, header); len(mm) > 0 {
+ 		hd := http.Header{}
+ 		for k, v := range mm {
+diff --git a/connector/relay/bind.go b/connector/relay/bind.go
+index a9cbbe9..e428e77 100644
+--- a/connector/relay/bind.go
++++ b/connector/relay/bind.go
+@@ -5,6 +5,7 @@ import (
+ 	"fmt"
+ 	"net"
+ 	"strconv"
++	"time"
+ 
+ 	"github.com/go-gost/core/connector"
+ 	"github.com/go-gost/core/logger"
+@@ -40,7 +41,7 @@ func (c *relayConnector) Bind(ctx context.Context, conn net.Conn, network, addre
+ }
+ 
+ func (c *relayConnector) bindTCP(ctx context.Context, conn net.Conn, network, address string, log logger.Logger) (net.Listener, error) {
+-	laddr, err := c.bind(conn, relay.CmdBind, network, address)
++	laddr, err := c.bindContext(ctx, conn, relay.CmdBind, network, address)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -60,7 +61,7 @@ func (c *relayConnector) bindTCP(ctx context.Context, conn net.Conn, network, ad
+ }
+ 
+ func (c *relayConnector) bindUDP(ctx context.Context, conn net.Conn, network, address string, opts *connector.BindOptions, log logger.Logger) (net.Listener, error) {
+-	laddr, err := c.bind(conn, relay.FUDP|relay.CmdBind, network, address)
++	laddr, err := c.bindContext(ctx, conn, relay.FUDP|relay.CmdBind, network, address)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -81,6 +82,12 @@ func (c *relayConnector) bindUDP(ctx context.Context, conn net.Conn, network, ad
+ 	return ln, nil
+ }
+ 
++func (c *relayConnector) bindContext(ctx context.Context, conn net.Conn, cmd relay.CmdType, network, address string) (net.Addr, error) {
++	conn.SetDeadline(c.connectDeadline(ctx))
++	defer conn.SetDeadline(time.Time{})
++	return c.bind(conn, cmd, network, address)
++}
++
+ func (c *relayConnector) bind(conn net.Conn, cmd relay.CmdType, network, address string) (net.Addr, error) {
+ 	req := relay.Request{
+ 		Version: relay.Version1,
+diff --git a/connector/relay/connector.go b/connector/relay/connector.go
+index f19d346..a9b84dc 100644
+--- a/connector/relay/connector.go
++++ b/connector/relay/connector.go
+@@ -49,17 +49,9 @@ func (c *relayConnector) Connect(ctx context.Context, conn net.Conn, network, ad
+ 	})
+ 	log.Debugf("connect %s/%s", address, network)
+ 
+-	var deadline time.Time
+-	if c.md.connectTimeout > 0 {
+-		deadline = time.Now().Add(c.md.connectTimeout)
+-	}
+-	if ctxDeadline, ok := ctx.Deadline(); ok && (deadline.IsZero() || ctxDeadline.Before(deadline)) {
+-		deadline = ctxDeadline
+-	}
+-	if !deadline.IsZero() {
+-		conn.SetDeadline(deadline)
+-		defer conn.SetDeadline(time.Time{})
+-	}
++	deadline := c.connectDeadline(ctx)
++	conn.SetDeadline(deadline)
++	defer conn.SetDeadline(time.Time{})
+ 
+ 	req := relay.Request{
+ 		Version: relay.Version1,
+@@ -151,3 +143,15 @@ func (c *relayConnector) Connect(ctx context.Context, conn net.Conn, network, ad
+ 
+ 	return conn, nil
+ }
++
++func (c *relayConnector) connectDeadline(ctx context.Context) time.Time {
++	timeout := c.md.connectTimeout
++	if timeout <= 0 {
++		timeout = defaultConnectTimeout
++	}
++	deadline := time.Now().Add(timeout)
++	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
++		deadline = ctxDeadline
++	}
++	return deadline
++}
+diff --git a/connector/relay/metadata.go b/connector/relay/metadata.go
+index 28bdedc..ce44624 100644
+--- a/connector/relay/metadata.go
++++ b/connector/relay/metadata.go
+@@ -8,6 +8,10 @@ import (
+ 	mdutil "github.com/go-gost/x/metadata/util"
+ )
+ 
++const (
++	defaultConnectTimeout = 15 * time.Second
++)
++
+ type metadata struct {
+ 	connectTimeout time.Duration
+ 	noDelay        bool
+@@ -21,6 +25,9 @@ func (c *relayConnector) parseMetadata(md mdata.Metadata) (err error) {
+ 	)
+ 
+ 	c.md.connectTimeout = mdutil.GetDuration(md, connectTimeout)
++	if c.md.connectTimeout <= 0 {
++		c.md.connectTimeout = defaultConnectTimeout
++	}
+ 	c.md.noDelay = mdutil.GetBool(md, noDelay)
+ 
+ 	c.md.muxCfg = &mux.Config{
+diff --git a/connector/sni/conn.go b/connector/sni/conn.go
+index 36471cf..8495368 100644
+--- a/connector/sni/conn.go
++++ b/connector/sni/conn.go
+@@ -35,7 +35,7 @@ func (c *sniClientConn) obfuscate(p []byte) ([]byte, error) {
+ 		return p, nil
+ 	}
+ 
+-	if c.obfuscated {
++	if c.obfuscated || len(p) == 0 {
+ 		return p, nil
+ 	}
+ 
+diff --git a/connector/socks/v4/connector.go b/connector/socks/v4/connector.go
+index 01db2cc..0c54a6e 100644
+--- a/connector/socks/v4/connector.go
++++ b/connector/socks/v4/connector.go
+@@ -92,10 +92,16 @@ func (c *socks4Connector) Connect(ctx context.Context, conn net.Conn, network, a
+ 		}
+ 	}
+ 
+-	if c.md.connectTimeout > 0 {
+-		conn.SetDeadline(time.Now().Add(c.md.connectTimeout))
+-		defer conn.SetDeadline(time.Time{})
++	timeout := c.md.connectTimeout
++	if timeout <= 0 {
++		timeout = defaultConnectTimeout
+ 	}
++	deadline := time.Now().Add(timeout)
++	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
++		deadline = ctxDeadline
++	}
++	conn.SetDeadline(deadline)
++	defer conn.SetDeadline(time.Time{})
+ 
+ 	var userid []byte
+ 	if c.options.Auth != nil {
+diff --git a/connector/socks/v4/metadata.go b/connector/socks/v4/metadata.go
+index daed547..40bd48a 100644
+--- a/connector/socks/v4/metadata.go
++++ b/connector/socks/v4/metadata.go
+@@ -7,6 +7,10 @@ import (
+ 	mdutil "github.com/go-gost/x/metadata/util"
+ )
+ 
++const (
++	defaultConnectTimeout = 15 * time.Second
++)
++
+ type metadata struct {
+ 	connectTimeout time.Duration
+ 	disable4a      bool
+@@ -19,6 +23,9 @@ func (c *socks4Connector) parseMetadata(md mdata.Metadata) (err error) {
+ 	)
+ 
+ 	c.md.connectTimeout = mdutil.GetDuration(md, connectTimeout)
++	if c.md.connectTimeout <= 0 {
++		c.md.connectTimeout = defaultConnectTimeout
++	}
+ 	c.md.disable4a = mdutil.GetBool(md, disable4a)
+ 
+ 	return
+diff --git a/connector/socks/v5/bind.go b/connector/socks/v5/bind.go
+index 3c15898..4a08d41 100644
+--- a/connector/socks/v5/bind.go
++++ b/connector/socks/v5/bind.go
+@@ -4,6 +4,7 @@ import (
+ 	"context"
+ 	"fmt"
+ 	"net"
++	"time"
+ 
+ 	"github.com/go-gost/core/connector"
+ 	"github.com/go-gost/core/logger"
+@@ -44,7 +45,7 @@ func (c *socks5Connector) Bind(ctx context.Context, conn net.Conn, network, addr
+ }
+ 
+ func (c *socks5Connector) bindTCP(ctx context.Context, conn net.Conn, network, address string, log logger.Logger) (net.Listener, error) {
+-	laddr, err := c.bind(conn, gosocks5.CmdBind, network, address, log)
++	laddr, err := c.bind(ctx, conn, gosocks5.CmdBind, network, address, log)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -57,7 +58,7 @@ func (c *socks5Connector) bindTCP(ctx context.Context, conn net.Conn, network, a
+ }
+ 
+ func (c *socks5Connector) muxBindTCP(ctx context.Context, conn net.Conn, network, address string, log logger.Logger) (net.Listener, error) {
+-	laddr, err := c.bind(conn, socks.CmdMuxBind, network, address, log)
++	laddr, err := c.bind(ctx, conn, socks.CmdMuxBind, network, address, log)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -75,7 +76,7 @@ func (c *socks5Connector) muxBindTCP(ctx context.Context, conn net.Conn, network
+ }
+ 
+ func (c *socks5Connector) bindUDP(ctx context.Context, conn net.Conn, network, address string, opts *connector.BindOptions, log logger.Logger) (net.Listener, error) {
+-	laddr, err := c.bind(conn, socks.CmdUDPTun, network, address, log)
++	laddr, err := c.bind(ctx, conn, socks.CmdUDPTun, network, address, log)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -94,7 +95,10 @@ func (c *socks5Connector) bindUDP(ctx context.Context, conn net.Conn, network, a
+ 	return ln, nil
+ }
+ 
+-func (l *socks5Connector) bind(conn net.Conn, cmd uint8, network, address string, log logger.Logger) (net.Addr, error) {
++func (l *socks5Connector) bind(ctx context.Context, conn net.Conn, cmd uint8, network, address string, log logger.Logger) (net.Addr, error) {
++	conn.SetDeadline(l.connectDeadline(ctx))
++	defer conn.SetDeadline(time.Time{})
++
+ 	addr := gosocks5.Addr{}
+ 	addr.ParseFrom(address)
+ 	req := gosocks5.NewRequest(cmd, &addr)
+diff --git a/connector/socks/v5/connector.go b/connector/socks/v5/connector.go
+index 84873e5..3105367 100644
+--- a/connector/socks/v5/connector.go
++++ b/connector/socks/v5/connector.go
+@@ -78,10 +78,8 @@ func (c *socks5Connector) Handshake(ctx context.Context, conn net.Conn) (net.Con
+ 		"local":  conn.LocalAddr().String(),
+ 	})
+ 
+-	if c.md.connectTimeout > 0 {
+-		conn.SetDeadline(time.Now().Add(c.md.connectTimeout))
+-		defer conn.SetDeadline(time.Time{})
+-	}
++	conn.SetDeadline(c.connectDeadline(ctx))
++	defer conn.SetDeadline(time.Time{})
+ 
+ 	cc := gosocks5.ClientConn(conn, c.selector)
+ 	if err := cc.Handleshake(); err != nil {
+@@ -102,10 +100,8 @@ func (c *socks5Connector) Connect(ctx context.Context, conn net.Conn, network, a
+ 	})
+ 	log.Debugf("connect %s/%s", address, network)
+ 
+-	if c.md.connectTimeout > 0 {
+-		conn.SetDeadline(time.Now().Add(c.md.connectTimeout))
+-		defer conn.SetDeadline(time.Time{})
+-	}
++	conn.SetDeadline(c.connectDeadline(ctx))
++	defer conn.SetDeadline(time.Time{})
+ 
+ 	var cOpts connector.ConnectOptions
+ 	for _, opt := range opts {
+@@ -241,3 +237,15 @@ func (c *socks5Connector) relayUDP(ctx context.Context, conn net.Conn, addr net.
+ 		logger:     log,
+ 	}, nil
+ }
++
++func (c *socks5Connector) connectDeadline(ctx context.Context) time.Time {
++	timeout := c.md.connectTimeout
++	if timeout <= 0 {
++		timeout = defaultConnectTimeout
++	}
++	deadline := time.Now().Add(timeout)
++	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
++		deadline = ctxDeadline
++	}
++	return deadline
++}
+diff --git a/connector/socks/v5/metadata.go b/connector/socks/v5/metadata.go
+index 8d6b11b..ec50a00 100644
+--- a/connector/socks/v5/metadata.go
++++ b/connector/socks/v5/metadata.go
+@@ -9,7 +9,8 @@ import (
+ )
+ 
+ const (
+-	defaultUDPBufferSize = 4096
++	defaultUDPBufferSize  = 4096
++	defaultConnectTimeout = 15 * time.Second
+ )
+ 
+ type metadata struct {
+@@ -23,6 +24,9 @@ type metadata struct {
+ 
+ func (c *socks5Connector) parseMetadata(md mdata.Metadata) (err error) {
+ 	c.md.connectTimeout = mdutil.GetDuration(md, "timeout")
++	if c.md.connectTimeout <= 0 {
++		c.md.connectTimeout = defaultConnectTimeout
++	}
+ 	c.md.noTLS = mdutil.GetBool(md, "notls")
+ 	c.md.relay = mdutil.GetString(md, "relay")
+ 	c.md.udpBufferSize = mdutil.GetInt(md, "udp.bufferSize", "udpBufferSize")
+diff --git a/dialer/grpc/dialer.go b/dialer/grpc/dialer.go
+index ed08391..91c98ef 100644
+--- a/dialer/grpc/dialer.go
++++ b/dialer/grpc/dialer.go
+@@ -4,6 +4,7 @@ import (
+ 	"context"
+ 	"net"
+ 	"sync"
++	"time"
+ 
+ 	"github.com/go-gost/core/dialer"
+ 	md "github.com/go-gost/core/metadata"
+@@ -23,8 +24,17 @@ func init() {
+ 	registry.DialerRegistry().Register("grpc", NewDialer)
+ }
+ 
++const (
++	defaultStreamOpenTimeout = 15 * time.Second
++)
++
++type grpcClientEntry struct {
++	cc     *grpc.ClientConn
++	client pb.GostTunelClientX
++}
++
+ type grpcDialer struct {
+-	clients     map[string]pb.GostTunelClientX
++	clients     map[string]*grpcClientEntry
+ 	clientMutex sync.Mutex
+ 	md          metadata
+ 	options     dialer.Options
+@@ -37,7 +47,7 @@ func NewDialer(opts ...dialer.Option) dialer.Dialer {
+ 	}
+ 
+ 	return &grpcDialer{
+-		clients: make(map[string]pb.GostTunelClientX),
++		clients: make(map[string]*grpcClientEntry),
+ 		options: options,
+ 	}
+ }
+@@ -59,9 +69,7 @@ func (d *grpcDialer) Multiplex() bool {
+ 
+ func (d *grpcDialer) Dial(ctx context.Context, addr string, opts ...dialer.DialOption) (net.Conn, error) {
+ 	d.clientMutex.Lock()
+-	defer d.clientMutex.Unlock()
+-
+-	client, ok := d.clients[addr]
++	entry, ok := d.clients[addr]
+ 	if !ok {
+ 		var options dialer.DialOptions
+ 		for _, opt := range opts {
+@@ -85,6 +93,8 @@ func (d *grpcDialer) Dial(ctx context.Context, addr string, opts ...dialer.DialO
+ 					return nil, err
+ 				}
+ 
++				xnet.ApplyNoDelay(conn)
++
+ 				if d.md.tcpKeepalive {
+ 					xnet.ApplyKeepalive(conn, net.KeepAliveConfig{
+ 						Enable:   true,
+@@ -96,8 +106,8 @@ func (d *grpcDialer) Dial(ctx context.Context, addr string, opts ...dialer.DialO
+ 
+ 				conn = proxyproto.WrapClientConn(
+ 					d.options.ProxyProtocol,
+-					xctx.SrcAddrFromContext(ctx),
+-					xctx.DstAddrFromContext(ctx),
++					xctx.SrcAddrFromContext(c),
++					xctx.DstAddrFromContext(c),
+ 					conn)
+ 
+ 				return conn, nil
+@@ -115,6 +125,7 @@ func (d *grpcDialer) Dial(ctx context.Context, addr string, opts ...dialer.DialO
+ 			}
+ 			tlsCfg, err := d.md.ech.Apply(ctx, d.options.TLSConfig, serverName)
+ 			if err != nil {
++				d.clientMutex.Unlock()
+ 				return nil, err
+ 			}
+ 			grpcOpts = append(grpcOpts, grpc.WithTransportCredentials(credentials.NewTLS(tlsCfg)))
+@@ -132,15 +143,34 @@ func (d *grpcDialer) Dial(ctx context.Context, addr string, opts ...dialer.DialO
+ 
+ 		cc, err := grpc.NewClient(addr, grpcOpts...)
+ 		if err != nil {
+-			d.options.Logger.Error(err)
++			d.clientMutex.Unlock()
++			if d.options.Logger != nil {
++				d.options.Logger.Error(err)
++			}
+ 			return nil, err
+ 		}
+-		client = pb.NewGostTunelClientX(cc)
+-		d.clients[addr] = client
++		entry = &grpcClientEntry{
++			cc:     cc,
++			client: pb.NewGostTunelClientX(cc),
++		}
++		d.clients[addr] = entry
++	}
++	d.clientMutex.Unlock()
++
++	openCtx := ctx
++	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
++		var openCancel context.CancelFunc
++		openCtx, openCancel = context.WithTimeout(ctx, defaultStreamOpenTimeout)
++		defer openCancel()
+ 	}
+ 
+-	ctx2, cancel := context.WithCancel(context.Background())
+-	cli, err := client.TunnelX(ctx2, d.md.path)
++	ctx2, cancel := context.WithCancel(context.WithoutCancel(ctx))
++	stopCancel := context.AfterFunc(openCtx, cancel)
++	cli, err := entry.client.TunnelX(ctx2, d.md.path)
++	stopCancel()
++	if openCtx.Err() != nil {
++		err = openCtx.Err()
++	}
+ 	if err != nil {
+ 		cancel()
+ 		if !d.md.insecure {
+@@ -152,7 +182,12 @@ func (d *grpcDialer) Dial(ctx context.Context, addr string, opts ...dialer.DialO
+ 				sn = d.options.TLSConfig.ServerName
+ 			}
+ 			if rerr := d.md.ech.OnDialError(ctx, err, sn); rerr != nil {
+-				delete(d.clients, addr)
++				d.clientMutex.Lock()
++				if d.clients[addr] == entry {
++					delete(d.clients, addr)
++				}
++				d.clientMutex.Unlock()
++				_ = entry.cc.Close()
+ 				return nil, rerr
+ 			}
+ 		}
+diff --git a/dialer/quic/dialer.go b/dialer/quic/dialer.go
+index 09a6a8d..8ba892b 100644
+--- a/dialer/quic/dialer.go
++++ b/dialer/quic/dialer.go
+@@ -87,7 +87,9 @@ func (d *quicDialer) Dial(ctx context.Context, addr string, opts ...dialer.DialO
+ 
+ 		session, err = d.initSession(ctx, udpAddr, pc)
+ 		if err != nil {
+-			d.logger.Error(err)
++			if d.logger != nil {
++				d.logger.Error(err)
++			}
+ 			pc.Close()
+ 			d.sessionMutex.Unlock()
+ 			return nil, err
+@@ -112,9 +114,16 @@ func (d *quicDialer) Dial(ctx context.Context, addr string, opts ...dialer.DialO
+ }
+ 
+ func (d *quicDialer) initSession(ctx context.Context, addr net.Addr, conn net.PacketConn) (*quicSession, error) {
++	hsTimeout := d.md.handshakeTimeout
++	if hsTimeout <= 0 {
++		hsTimeout = defaultHandshakeTimeout
++	}
++	hsCtx, cancel := context.WithTimeout(ctx, hsTimeout)
++	defer cancel()
++
+ 	quicConfig := &quic.Config{
+ 		KeepAlivePeriod:      d.md.keepAlivePeriod,
+-		HandshakeIdleTimeout: d.md.handshakeTimeout,
++		HandshakeIdleTimeout: hsTimeout,
+ 		MaxIdleTimeout:       d.md.maxIdleTimeout,
+ 		Versions: []quic.Version{
+ 			quic.Version1,
+@@ -134,18 +143,21 @@ func (d *quicDialer) initSession(ctx context.Context, addr net.Addr, conn net.Pa
+ 			serverName = h
+ 		}
+ 	}
+-	tlsCfg, err := d.md.ech.Apply(ctx, tlsCfg, serverName)
++	tlsCfg, err := d.md.ech.Apply(hsCtx, tlsCfg, serverName)
+ 	if err != nil {
+ 		return nil, err
+ 	}
++	if tlsCfg == nil {
++		return nil, errors.New("quic: tls config is required")
++	}
+ 	tlsCfg = tlsCfg.Clone()
+ 	if len(tlsCfg.NextProtos) == 0 {
+ 		tlsCfg.NextProtos = []string{"h3", "quic/v1"}
+ 	}
+ 
+-	session, err := quic.DialEarly(ctx, conn, addr, tlsCfg, quicConfig)
++	session, err := quic.DialEarly(hsCtx, conn, addr, tlsCfg, quicConfig)
+ 	if err != nil {
+-		if rerr := d.md.ech.OnDialError(ctx, err, serverName); rerr != nil {
++		if rerr := d.md.ech.OnDialError(hsCtx, err, serverName); rerr != nil {
+ 			return nil, rerr
+ 		}
+ 		return nil, err
+diff --git a/dialer/quic/metadata.go b/dialer/quic/metadata.go
+index 0043a9c..15b3640 100644
+--- a/dialer/quic/metadata.go
++++ b/dialer/quic/metadata.go
+@@ -8,6 +8,10 @@ import (
+ 	mdutil "github.com/go-gost/x/metadata/util"
+ )
+ 
++const (
++	defaultHandshakeTimeout = 15 * time.Second
++)
++
+ type metadata struct {
+ 	keepAlivePeriod  time.Duration
+ 	maxIdleTimeout   time.Duration
+@@ -42,6 +46,9 @@ func (d *quicDialer) parseMetadata(md mdata.Metadata) (err error) {
+ 		}
+ 	}
+ 	d.md.handshakeTimeout = mdutil.GetDuration(md, handshakeTimeout)
++	if d.md.handshakeTimeout <= 0 {
++		d.md.handshakeTimeout = defaultHandshakeTimeout
++	}
+ 	d.md.maxIdleTimeout = mdutil.GetDuration(md, maxIdleTimeout)
+ 	if d.md.maxIdleTimeout <= 0 {
+ 		d.md.maxIdleTimeout = 90 * time.Second

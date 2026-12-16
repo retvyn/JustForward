@@ -1,0 +1,1234 @@
+diff --git a/connector/direct/connector.go b/connector/direct/connector.go
+index c1c8794..3d0f9f1 100644
+--- a/connector/direct/connector.go
++++ b/connector/direct/connector.go
+@@ -10,6 +10,7 @@ import (
+ 	"net"
+ 
+ 	"github.com/go-gost/core/connector"
++	"github.com/go-gost/core/logger"
+ 	md "github.com/go-gost/core/metadata"
+ 	ctxvalue "github.com/go-gost/x/ctx"
+ 	"github.com/go-gost/x/registry"
+@@ -29,7 +30,9 @@ type directConnector struct {
+ func NewConnector(opts ...connector.Option) connector.Connector {
+ 	options := connector.Options{}
+ 	for _, opt := range opts {
+-		opt(&options)
++		if opt != nil {
++			opt(&options)
++		}
+ 	}
+ 
+ 	return &directConnector{
+@@ -44,7 +47,9 @@ func (c *directConnector) Init(md md.Metadata) (err error) {
+ func (c *directConnector) Connect(ctx context.Context, _ net.Conn, network, address string, opts ...connector.ConnectOption) (net.Conn, error) {
+ 	var cOpts connector.ConnectOptions
+ 	for _, opt := range opts {
+-		opt(&cOpts)
++		if opt != nil {
++			opt(&cOpts)
++		}
+ 	}
+ 
+ 	if c.md.action == "reject" {
+@@ -59,8 +64,11 @@ func (c *directConnector) Connect(ctx context.Context, _ net.Conn, network, addr
+ 	if err != nil {
+ 		return nil, err
+ 	}
++	if conn == nil {
++		return nil, errors.New("direct: dialer returned nil connection")
++	}
+ 
+-	if c.options.Logger != nil {
++	if c.options.Logger != nil && c.options.Logger.IsLevelEnabled(logger.DebugLevel) {
+ 		var localAddr, remoteAddr string
+ 		if addr := conn.LocalAddr(); addr != nil {
+ 			localAddr = addr.String()
+diff --git a/connector/relay/bind.go b/connector/relay/bind.go
+index e428e77..b23e3fe 100644
+--- a/connector/relay/bind.go
++++ b/connector/relay/bind.go
+@@ -2,6 +2,7 @@ package relay
+ 
+ import (
+ 	"context"
++	"errors"
+ 	"fmt"
+ 	"net"
+ 	"strconv"
+@@ -17,7 +18,11 @@ import (
+ 
+ // Bind implements connector.Binder.
+ func (c *relayConnector) Bind(ctx context.Context, conn net.Conn, network, address string, opts ...connector.BindOption) (net.Listener, error) {
+-	log := c.options.Logger.WithFields(map[string]any{
++	if c == nil || conn == nil {
++		return nil, errors.New("relay: nil connection")
++	}
++
++	log := c.logger().WithFields(map[string]any{
+ 		"network": network,
+ 		"address": address,
+ 	})
+@@ -25,7 +30,9 @@ func (c *relayConnector) Bind(ctx context.Context, conn net.Conn, network, addre
+ 
+ 	options := connector.BindOptions{}
+ 	for _, opt := range opts {
+-		opt(&options)
++		if opt != nil {
++			opt(&options)
++		}
+ 	}
+ 
+ 	switch network {
+@@ -119,7 +126,9 @@ func (c *relayConnector) bind(conn net.Conn, cmd relay.CmdType, network, address
+ 			address = net.JoinHostPort("0.0.0.0", p)
+ 		}
+ 	}
+-	fa.ParseFrom(address)
++	if err := fa.ParseFrom(address); err != nil {
++		return nil, err
++	}
+ 	req.Features = append(req.Features, fa)
+ 	if _, err := req.WriteTo(conn); err != nil {
+ 		return nil, err
+diff --git a/connector/relay/connector.go b/connector/relay/connector.go
+index a9b84dc..ff44a5c 100644
+--- a/connector/relay/connector.go
++++ b/connector/relay/connector.go
+@@ -3,15 +3,18 @@ package relay
+ import (
+ 	"bytes"
+ 	"context"
++	"errors"
+ 	"fmt"
+ 	"net"
+ 	"time"
+ 
+ 	"github.com/go-gost/core/connector"
++	"github.com/go-gost/core/logger"
+ 	md "github.com/go-gost/core/metadata"
+ 	"github.com/go-gost/relay"
+ 	ctxvalue "github.com/go-gost/x/ctx"
+ 	relay_util "github.com/go-gost/x/internal/util/relay"
++	xlogger "github.com/go-gost/x/logger"
+ 	"github.com/go-gost/x/registry"
+ )
+ 
+@@ -27,7 +30,12 @@ type relayConnector struct {
+ func NewConnector(opts ...connector.Option) connector.Connector {
+ 	options := connector.Options{}
+ 	for _, opt := range opts {
+-		opt(&options)
++		if opt != nil {
++			opt(&options)
++		}
++	}
++	if options.Logger == nil {
++		options.Logger = xlogger.Nop()
+ 	}
+ 
+ 	return &relayConnector{
+@@ -35,19 +43,41 @@ func NewConnector(opts ...connector.Option) connector.Connector {
+ 	}
+ }
+ 
++func (c *relayConnector) logger() logger.Logger {
++	if c != nil && c.options.Logger != nil {
++		return c.options.Logger
++	}
++	return xlogger.Nop()
++}
++
++func addrString(addr net.Addr) string {
++	if addr == nil {
++		return ""
++	}
++	return addr.String()
++}
++
+ func (c *relayConnector) Init(md md.Metadata) (err error) {
+ 	return c.parseMetadata(md)
+ }
+ 
+ func (c *relayConnector) Connect(ctx context.Context, conn net.Conn, network, address string, opts ...connector.ConnectOption) (net.Conn, error) {
+-	log := c.options.Logger.WithFields(map[string]any{
+-		"remote":  conn.RemoteAddr().String(),
+-		"local":   conn.LocalAddr().String(),
+-		"network": network,
+-		"address": address,
+-		"sid":     string(ctxvalue.SidFromContext(ctx)),
+-	})
+-	log.Debugf("connect %s/%s", address, network)
++	if c == nil || conn == nil {
++		return nil, errors.New("relay: nil connection")
++	}
++
++	baseLog := c.logger()
++	var log logger.Logger
++	if baseLog.IsLevelEnabled(logger.DebugLevel) {
++		log = baseLog.WithFields(map[string]any{
++			"remote":  addrString(conn.RemoteAddr()),
++			"local":   addrString(conn.LocalAddr()),
++			"network": network,
++			"address": address,
++			"sid":     string(ctxvalue.SidFromContext(ctx)),
++		})
++		log.Debugf("connect %s/%s", address, network)
++	}
+ 
+ 	deadline := c.connectDeadline(ctx)
+ 	conn.SetDeadline(deadline)
+@@ -71,7 +101,9 @@ func (c *relayConnector) Connect(ctx context.Context, conn net.Conn, network, ad
+ 			if err != nil {
+ 				return nil, err
+ 			}
+-			log.Debugf("associate on %s OK", baddr)
++			if log != nil {
++				log.Debugf("associate on %s OK", baddr)
++			}
+ 
+ 			return relay_util.UDPTunClientConn(conn, nil), nil
+ 		}
+@@ -137,7 +169,17 @@ func (c *relayConnector) Connect(ctx context.Context, conn net.Conn, network, ad
+ 		conn = cc
+ 	default:
+ 		err := fmt.Errorf("network %s is unsupported", network)
+-		log.Error(err)
++		if log != nil {
++			log.Error(err)
++		} else {
++			baseLog.WithFields(map[string]any{
++				"remote":  addrString(conn.RemoteAddr()),
++				"local":   addrString(conn.LocalAddr()),
++				"network": network,
++				"address": address,
++				"sid":     string(ctxvalue.SidFromContext(ctx)),
++			}).Error(err)
++		}
+ 		return nil, err
+ 	}
+ 
+diff --git a/connector/relay/listener.go b/connector/relay/listener.go
+index 810c39f..8450e1c 100644
+--- a/connector/relay/listener.go
++++ b/connector/relay/listener.go
+@@ -20,6 +20,9 @@ type bindListener struct {
+ }
+ 
+ func (p *bindListener) Accept() (net.Conn, error) {
++	if p == nil || p.session == nil {
++		return nil, net.ErrClosed
++	}
+ 	cc, err := p.session.Accept()
+ 	if err != nil {
+ 		return nil, err
+@@ -28,7 +31,9 @@ func (p *bindListener) Accept() (net.Conn, error) {
+ 	conn, err := p.getPeerConn(cc)
+ 	if err != nil {
+ 		cc.Close()
+-		p.logger.Errorf("get peer failed: %s", err)
++		if p.logger != nil {
++			p.logger.Errorf("get peer failed: %s", err)
++		}
+ 		return nil, err
+ 	}
+ 
+@@ -97,9 +102,15 @@ func (p *bindListener) getPeerConn(conn net.Conn) (net.Conn, error) {
+ }
+ 
+ func (p *bindListener) Addr() net.Addr {
++	if p == nil {
++		return nil
++	}
+ 	return p.addr
+ }
+ 
+ func (p *bindListener) Close() error {
++	if p == nil || p.session == nil {
++		return nil
++	}
+ 	return p.session.Close()
+ }
+diff --git a/connector/tunnel/bind.go b/connector/tunnel/bind.go
+index a176b82..efb441e 100644
+--- a/connector/tunnel/bind.go
++++ b/connector/tunnel/bind.go
+@@ -2,9 +2,11 @@ package tunnel
+ 
+ import (
+ 	"context"
++	"errors"
+ 	"fmt"
+ 	"net"
+ 	"strconv"
++	"time"
+ 
+ 	"github.com/go-gost/core/connector"
+ 	"github.com/go-gost/relay"
+@@ -13,8 +15,11 @@ import (
+ 
+ // Bind implements connector.Binder.
+ func (c *tunnelConnector) Bind(ctx context.Context, conn net.Conn, network, address string, opts ...connector.BindOption) (net.Listener, error) {
++	if c == nil || conn == nil {
++		return nil, errors.New("tunnel: nil connection")
++	}
+ 
+-	addr, cid, err := c.initTunnel(conn, network, address)
++	addr, cid, err := c.initTunnel(ctx, conn, network, address)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -23,7 +28,7 @@ func (c *tunnelConnector) Bind(ctx context.Context, conn net.Conn, network, addr
+ 	if v, _, _ := net.SplitHostPort(addr.String()); v != "" {
+ 		endpoint = v
+ 	}
+-	log := c.options.Logger.WithFields(map[string]any{
++	log := c.logger().WithFields(map[string]any{
+ 		"endpoint": endpoint,
+ 		"tunnel":   c.md.tunnelID.String(),
+ 	})
+@@ -43,13 +48,17 @@ func (c *tunnelConnector) Bind(ctx context.Context, conn net.Conn, network, addr
+ 	}, nil
+ }
+ 
+-func (c *tunnelConnector) initTunnel(conn net.Conn, network, address string) (addr net.Addr, cid relay.ConnectorID, err error) {
++func (c *tunnelConnector) initTunnel(ctx context.Context, conn net.Conn, network, address string) (addr net.Addr, cid relay.ConnectorID, err error) {
++	conn.SetDeadline(c.connectDeadline(ctx))
++	defer conn.SetDeadline(time.Time{})
++
+ 	req := relay.Request{
+ 		Version: relay.Version1,
+ 		Cmd:     relay.CmdBind,
+ 	}
+ 
+-	if network == "udp" {
++	switch network {
++	case "udp", "udp4", "udp6":
+ 		req.Cmd |= relay.FUDP
+ 		req.Features = append(req.Features, &relay.NetworkFeature{
+ 			Network: relay.NetworkUDP,
+@@ -65,14 +74,18 @@ func (c *tunnelConnector) initTunnel(conn net.Conn, network, address string) (ad
+ 	}
+ 
+ 	af := &relay.AddrFeature{}
+-	af.ParseFrom(conn.LocalAddr().String()) // src address
++	_ = af.ParseFrom(addrString(conn.LocalAddr())) // src address
+ 	req.Features = append(req.Features, af)
+ 
+ 	af = &relay.AddrFeature{}
+ 	if h, p, e := net.SplitHostPort(address); e == nil && h == "" {
+ 		address = net.JoinHostPort("0.0.0.0", p)
+ 	}
+-	af.ParseFrom(address)
++	if address != "" {
++		if err = af.ParseFrom(address); err != nil {
++			return nil, cid, err
++		}
++	}
+ 	req.Features = append(req.Features, af) // dst address
+ 
+ 	req.Features = append(req.Features, &relay.TunnelFeature{
+@@ -113,6 +126,10 @@ func (c *tunnelConnector) initTunnel(conn net.Conn, network, address string) (ad
+ 			}
+ 		}
+ 	}
++	if addr == nil {
++		err = errors.New("tunnel: missing bind address")
++		return nil, cid, err
++	}
+ 
+ 	return
+ }
+diff --git a/connector/tunnel/connector.go b/connector/tunnel/connector.go
+index f43287c..ec5cb3a 100644
+--- a/connector/tunnel/connector.go
++++ b/connector/tunnel/connector.go
+@@ -2,14 +2,17 @@ package tunnel
+ 
+ import (
+ 	"context"
++	"errors"
+ 	"fmt"
+ 	"net"
+ 	"time"
+ 
+ 	"github.com/go-gost/core/connector"
++	"github.com/go-gost/core/logger"
+ 	md "github.com/go-gost/core/metadata"
+ 	"github.com/go-gost/relay"
+ 	xctx "github.com/go-gost/x/ctx"
++	xlogger "github.com/go-gost/x/logger"
+ 	"github.com/go-gost/x/registry"
+ )
+ 
+@@ -25,7 +28,12 @@ type tunnelConnector struct {
+ func NewConnector(opts ...connector.Option) connector.Connector {
+ 	options := connector.Options{}
+ 	for _, opt := range opts {
+-		opt(&options)
++		if opt != nil {
++			opt(&options)
++		}
++	}
++	if options.Logger == nil {
++		options.Logger = xlogger.Nop()
+ 	}
+ 
+ 	return &tunnelConnector{
+@@ -33,25 +41,77 @@ func NewConnector(opts ...connector.Option) connector.Connector {
+ 	}
+ }
+ 
++func (c *tunnelConnector) logger() logger.Logger {
++	if c != nil && c.options.Logger != nil {
++		return c.options.Logger
++	}
++	return xlogger.Nop()
++}
++
++func addrString(addr net.Addr) string {
++	if addr == nil {
++		return ""
++	}
++	return addr.String()
++}
++
++func (c *tunnelConnector) connectDeadline(ctx context.Context) time.Time {
++	timeout := c.md.connectTimeout
++	if timeout <= 0 {
++		timeout = defaultConnectTimeout
++	}
++	deadline := time.Now().Add(timeout)
++	if ctx != nil {
++		if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
++			deadline = ctxDeadline
++		}
++	}
++	return deadline
++}
++
+ func (c *tunnelConnector) Init(md md.Metadata) (err error) {
+ 	return c.parseMetadata(md)
+ }
+ 
+ func (c *tunnelConnector) Connect(ctx context.Context, conn net.Conn, network, address string, opts ...connector.ConnectOption) (net.Conn, error) {
+-	log := c.options.Logger.WithFields(map[string]any{
+-		"network": network,
+-		"address": address,
+-		"remote":  conn.RemoteAddr().String(),
+-		"local":   conn.LocalAddr().String(),
+-		"sid":     xctx.SidFromContext(ctx).String(),
+-	})
+-	log.Debugf("connect %s/%s", address, network)
++	if c == nil || conn == nil {
++		return nil, errors.New("tunnel: nil connection")
++	}
+ 
+-	if c.md.connectTimeout > 0 {
+-		conn.SetDeadline(time.Now().Add(c.md.connectTimeout))
+-		defer conn.SetDeadline(time.Time{})
++	baseLog := c.logger()
++	var log logger.Logger
++	if baseLog.IsLevelEnabled(logger.DebugLevel) {
++		log = baseLog.WithFields(map[string]any{
++			"network": network,
++			"address": address,
++			"remote":  addrString(conn.RemoteAddr()),
++			"local":   addrString(conn.LocalAddr()),
++			"sid":     xctx.SidFromContext(ctx).String(),
++		})
++		log.Debugf("connect %s/%s", address, network)
++	}
++
++	switch network {
++	case "tcp", "tcp4", "tcp6", "udp", "udp4", "udp6":
++	default:
++		err := fmt.Errorf("network %s is unsupported", network)
++		if log != nil {
++			log.Error(err)
++		} else {
++			baseLog.WithFields(map[string]any{
++				"network": network,
++				"address": address,
++				"remote":  addrString(conn.RemoteAddr()),
++				"local":   addrString(conn.LocalAddr()),
++				"sid":     xctx.SidFromContext(ctx).String(),
++			}).Error(err)
++		}
++		return nil, err
+ 	}
+ 
++	conn.SetDeadline(c.connectDeadline(ctx))
++	defer conn.SetDeadline(time.Time{})
++
+ 	req := relay.Request{
+ 		Version: relay.Version1,
+ 		Cmd:     relay.CmdConnect,
+@@ -73,17 +133,21 @@ func (c *tunnelConnector) Connect(ctx context.Context, conn net.Conn, network, a
+ 		})
+ 	}
+ 
+-	srcAddr := conn.RemoteAddr().String()
++	srcAddr := addrString(conn.RemoteAddr())
+ 	if v := xctx.SrcAddrFromContext(ctx); v != nil {
+ 		srcAddr = v.String()
+ 	}
+ 
+ 	af := &relay.AddrFeature{}
+-	af.ParseFrom(srcAddr)
++	_ = af.ParseFrom(srcAddr)
+ 	req.Features = append(req.Features, af) // src address
+ 
+ 	af = &relay.AddrFeature{}
+-	af.ParseFrom(address)
++	if address != "" {
++		if err := af.ParseFrom(address); err != nil {
++			return nil, err
++		}
++	}
+ 	req.Features = append(req.Features, af) // dst address
+ 
+ 	req.Features = append(req.Features, &relay.TunnelFeature{
+@@ -109,10 +173,6 @@ func (c *tunnelConnector) Connect(ctx context.Context, conn net.Conn, network, a
+ 		conn = &udpConn{
+ 			Conn: conn,
+ 		}
+-	default:
+-		err := fmt.Errorf("network %s is unsupported", network)
+-		log.Error(err)
+-		return nil, err
+ 	}
+ 
+ 	return conn, nil
+diff --git a/connector/tunnel/listener.go b/connector/tunnel/listener.go
+index 87a3a0a..6748431 100644
+--- a/connector/tunnel/listener.go
++++ b/connector/tunnel/listener.go
+@@ -20,6 +20,9 @@ type bindListener struct {
+ }
+ 
+ func (p *bindListener) Accept() (net.Conn, error) {
++	if p == nil || p.session == nil {
++		return nil, net.ErrClosed
++	}
+ 	cc, err := p.session.Accept()
+ 	if err != nil {
+ 		return nil, err
+@@ -28,7 +31,9 @@ func (p *bindListener) Accept() (net.Conn, error) {
+ 	conn, err := p.getPeerConn(cc)
+ 	if err != nil {
+ 		cc.Close()
+-		p.logger.Errorf("get peer failed: %s", err)
++		if p.logger != nil {
++			p.logger.Errorf("get peer failed: %s", err)
++		}
+ 		return nil, err
+ 	}
+ 
+@@ -91,9 +96,15 @@ func (p *bindListener) getPeerConn(conn net.Conn) (net.Conn, error) {
+ }
+ 
+ func (p *bindListener) Addr() net.Addr {
++	if p == nil {
++		return nil
++	}
+ 	return p.addr
+ }
+ 
+ func (p *bindListener) Close() error {
++	if p == nil || p.session == nil {
++		return nil
++	}
+ 	return p.session.Close()
+ }
+diff --git a/connector/tunnel/metadata.go b/connector/tunnel/metadata.go
+index d4e8818..f8dd0d2 100644
+--- a/connector/tunnel/metadata.go
++++ b/connector/tunnel/metadata.go
+@@ -11,6 +11,10 @@ import (
+ 	"github.com/google/uuid"
+ )
+ 
++const (
++	defaultConnectTimeout = 15 * time.Second
++)
++
+ var (
+ 	ErrInvalidTunnelID = errors.New("tunnel: invalid tunnel ID")
+ )
+@@ -24,6 +28,9 @@ type metadata struct {
+ 
+ func (c *tunnelConnector) parseMetadata(md mdata.Metadata) (err error) {
+ 	c.md.connectTimeout = mdutil.GetDuration(md, "connectTimeout")
++	if c.md.connectTimeout <= 0 {
++		c.md.connectTimeout = defaultConnectTimeout
++	}
+ 
+ 	if s := mdutil.GetString(md, "tunnelID", "tunnel.id"); s != "" {
+ 		uuid, err := uuid.Parse(s)
+diff --git a/dialer/mws/dialer.go b/dialer/mws/dialer.go
+index fd86634..e14816d 100644
+--- a/dialer/mws/dialer.go
++++ b/dialer/mws/dialer.go
+@@ -48,7 +48,9 @@ type sessionBuilder struct {
+ func NewDialer(opts ...dialer.Option) dialer.Dialer {
+ 	options := dialer.Options{}
+ 	for _, opt := range opts {
+-		opt(&options)
++		if opt != nil {
++			opt(&options)
++		}
+ 	}
+ 
+ 	return &mwsDialer{
+@@ -61,7 +63,9 @@ func NewDialer(opts ...dialer.Option) dialer.Dialer {
+ func NewTLSDialer(opts ...dialer.Option) dialer.Dialer {
+ 	options := dialer.Options{}
+ 	for _, opt := range opts {
+-		opt(&options)
++		if opt != nil {
++			opt(&options)
++		}
+ 	}
+ 
+ 	return &mwsDialer{
+@@ -91,7 +95,9 @@ func (d *mwsDialer) Multiplex() bool {
+ func (d *mwsDialer) Dial(ctx context.Context, addr string, opts ...dialer.DialOption) (conn net.Conn, err error) {
+ 	var options dialer.DialOptions
+ 	for _, opt := range opts {
+-		opt(&options)
++		if opt != nil {
++			opt(&options)
++		}
+ 	}
+ 
+ 	sessionKey := options.Host
+@@ -107,6 +113,9 @@ func (d *mwsDialer) Dial(ctx context.Context, addr string, opts ...dialer.DialOp
+ 
+ 	// The dial runs outside sessionMutex: an unreachable node must not stall
+ 	// dials to other addresses.
++	if options.Dialer == nil {
++		return nil, errors.New("mws: missing dialer")
++	}
+ 	ctx = ictx.ContextWithMPTCP(ctx, d.md.mptcp)
+ 	conn, err = options.Dialer.Dial(ctx, "tcp", addr)
+ 	if err != nil {
+@@ -186,16 +195,28 @@ func (d *mwsDialer) sessionConn(addr string) (net.Conn, error) {
+ 
+ // Handshake implements dialer.Handshaker
+ func (d *mwsDialer) Handshake(ctx context.Context, conn net.Conn, options ...dialer.HandshakeOption) (net.Conn, error) {
++	if conn == nil {
++		return nil, errors.New("mws: nil connection")
++	}
+ 	opts := &dialer.HandshakeOptions{}
+ 	for _, option := range options {
+-		option(opts)
++		if option != nil {
++			option(opts)
++		}
+ 	}
+ 
+ 	var log logger.Logger
+ 	if d.options.Logger != nil {
++		var localAddr, remoteAddr string
++		if a := conn.LocalAddr(); a != nil {
++			localAddr = a.String()
++		}
++		if a := conn.RemoteAddr(); a != nil {
++			remoteAddr = a.String()
++		}
+ 		log = d.options.Logger.WithFields(map[string]any{
+-			"local":  conn.LocalAddr().String(),
+-			"remote": conn.RemoteAddr().String(),
++			"local":  localAddr,
++			"remote": remoteAddr,
+ 		})
+ 	}
+ 
+@@ -469,6 +490,9 @@ func (d *mwsDialer) initSession(ctx context.Context, host string, conn net.Conn,
+ 
+ 	c, resp, err := dialer.DialContext(hsCtx, url.String(), d.md.header)
+ 	if err != nil {
++		if resp != nil && resp.Body != nil {
++			resp.Body.Close()
++		}
+ 		if d.tlsEnabled {
+ 			serverName := ""
+ 			if d.options.TLSConfig != nil {
+@@ -480,20 +504,23 @@ func (d *mwsDialer) initSession(ctx context.Context, host string, conn net.Conn,
+ 		}
+ 		return nil, err
+ 	}
+-	resp.Body.Close()
++	if resp != nil && resp.Body != nil {
++		resp.Body.Close()
++	}
+ 
+ 	conn.SetDeadline(time.Time{})
+ 	deadlineCleared = true
+ 
+ 	cc := ws_util.Conn(c)
+ 
+-	if d.md.keepaliveInterval > 0 {
++	interval := d.md.keepaliveInterval
++	if interval > 0 {
+ 		if log != nil {
+-			log.Debugf("keepalive is enabled, ttl: %v", d.md.keepaliveInterval)
++			log.Debugf("keepalive is enabled, ttl: %v", interval)
+ 		}
+-		c.SetReadDeadline(time.Now().Add(d.md.keepaliveInterval * 2))
++		c.SetReadDeadline(time.Now().Add(interval * 2))
+ 		c.SetPongHandler(func(string) error {
+-			c.SetReadDeadline(time.Now().Add(d.md.keepaliveInterval * 2))
++			c.SetReadDeadline(time.Now().Add(interval * 2))
+ 			return nil
+ 		})
+ 	}
+@@ -506,14 +533,17 @@ func (d *mwsDialer) initSession(ctx context.Context, host string, conn net.Conn,
+ 		}
+ 		return nil, err
+ 	}
+-	if d.md.keepaliveInterval > 0 {
+-		go d.keepAlive(cc, optAddr, session)
++	if interval > 0 {
++		go d.keepAlive(cc, optAddr, session, interval)
+ 	}
+ 	return &muxSession{conn: cc, session: session}, nil
+ }
+ 
+-func (d *mwsDialer) keepAlive(conn ws_util.WebsocketConn, optAddr string, session mux.Session) {
+-	ticker := time.NewTicker(d.md.keepaliveInterval)
++func (d *mwsDialer) keepAlive(conn ws_util.WebsocketConn, optAddr string, session mux.Session, interval time.Duration) {
++	if conn == nil || interval <= 0 {
++		return
++	}
++	ticker := time.NewTicker(interval)
+ 	defer ticker.Stop()
+ 
+ 	for range ticker.C {
+diff --git a/dialer/quic/conn.go b/dialer/quic/conn.go
+index 1ddde99..5b9bb97 100644
+--- a/dialer/quic/conn.go
++++ b/dialer/quic/conn.go
+@@ -2,17 +2,26 @@ package quic
+ 
+ import (
+ 	"context"
++	"errors"
+ 	"net"
++	"sync"
+ 	"time"
+ 
+ 	"github.com/quic-go/quic-go"
+ )
+ 
+ type quicSession struct {
+-	session *quic.Conn
++	session   *quic.Conn
++	transport *quic.Transport
++	pc        net.PacketConn
++	closeOnce sync.Once
++	closeErr  error
+ }
+ 
+ func (session *quicSession) GetConn(ctx context.Context) (*quicConn, error) {
++	if session == nil || session.session == nil {
++		return nil, net.ErrClosed
++	}
+ 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+ 	defer cancel()
+ 	stream, err := session.session.OpenStreamSync(ctx)
+@@ -27,6 +36,9 @@ func (session *quicSession) GetConn(ctx context.Context) (*quicConn, error) {
+ }
+ 
+ func (session *quicSession) IsClosed() bool {
++	if session == nil || session.session == nil {
++		return true
++	}
+ 	select {
+ 	case <-session.session.Context().Done():
+ 		return true
+@@ -36,7 +48,23 @@ func (session *quicSession) IsClosed() bool {
+ }
+ 
+ func (session *quicSession) Close() error {
+-	return session.session.CloseWithError(quic.ApplicationErrorCode(0), "closed")
++	if session == nil {
++		return nil
++	}
++	session.closeOnce.Do(func() {
++		var errs []error
++		if session.session != nil {
++			errs = append(errs, session.session.CloseWithError(quic.ApplicationErrorCode(0), "closed"))
++		}
++		if session.transport != nil {
++			errs = append(errs, session.transport.Close())
++		}
++		if session.pc != nil {
++			errs = append(errs, session.pc.Close())
++		}
++		session.closeErr = errors.Join(errs...)
++	})
++	return session.closeErr
+ }
+ 
+ type quicConn struct {
+diff --git a/dialer/quic/dialer.go b/dialer/quic/dialer.go
+index 8ba892b..5bb6c75 100644
+--- a/dialer/quic/dialer.go
++++ b/dialer/quic/dialer.go
+@@ -10,10 +10,13 @@ import (
+ 	"github.com/go-gost/core/logger"
+ 	md "github.com/go-gost/core/metadata"
+ 	quic_util "github.com/go-gost/x/internal/util/quic"
++	xlogger "github.com/go-gost/x/logger"
+ 	"github.com/go-gost/x/registry"
+ 	"github.com/quic-go/quic-go"
+ )
+ 
++const maxQuicSessions = 1024
++
+ func init() {
+ 	registry.DialerRegistry().Register("quic", NewDialer)
+ }
+@@ -21,6 +24,7 @@ func init() {
+ type quicDialer struct {
+ 	sessions     map[string]*quicSession
+ 	sessionMutex sync.Mutex
++	closed       bool
+ 	logger       logger.Logger
+ 	md           metadata
+ 	options      dialer.Options
+@@ -29,7 +33,12 @@ type quicDialer struct {
+ func NewDialer(opts ...dialer.Option) dialer.Dialer {
+ 	options := dialer.Options{}
+ 	for _, opt := range opts {
+-		opt(&options)
++		if opt != nil {
++			opt(&options)
++		}
++	}
++	if options.Logger == nil {
++		options.Logger = xlogger.Nop()
+ 	}
+ 
+ 	return &quicDialer{
+@@ -39,14 +48,24 @@ func NewDialer(opts ...dialer.Option) dialer.Dialer {
+ 	}
+ }
+ 
++func (d *quicDialer) log() logger.Logger {
++	if d != nil && d.logger != nil {
++		return d.logger
++	}
++	return xlogger.Nop()
++}
++
+ func (d *quicDialer) Init(md md.Metadata) (err error) {
+ 	if err = d.parseMetadata(md); err != nil {
+ 		return
+ 	}
+-	return d.md.ech.Init(d.logger, d.options.TLSConfig)
++	return d.md.ech.Init(d.log(), d.options.TLSConfig)
+ }
+ 
+ func (d *quicDialer) Dial(ctx context.Context, addr string, opts ...dialer.DialOption) (conn net.Conn, err error) {
++	if d == nil {
++		return nil, net.ErrClosed
++	}
+ 	if _, _, err := net.SplitHostPort(addr); err != nil {
+ 		addr = net.JoinHostPort(addr, "0")
+ 	}
+@@ -56,28 +75,43 @@ func (d *quicDialer) Dial(ctx context.Context, addr string, opts ...dialer.DialO
+ 		return nil, err
+ 	}
+ 
++	var stale *quicSession
+ 	d.sessionMutex.Lock()
+-
++	if d.closed {
++		d.sessionMutex.Unlock()
++		return nil, net.ErrClosed
++	}
+ 	session, ok := d.sessions[addr]
+-	if session != nil && session.IsClosed() {
++	if ok && (session == nil || session.IsClosed()) {
+ 		delete(d.sessions, addr) // session is dead
++		stale = session
++		session = nil
+ 		ok = false
+ 	}
++	d.sessionMutex.Unlock()
++
++	if stale != nil {
++		stale.Close()
++	}
++
+ 	if !ok {
+ 		options := &dialer.DialOptions{}
+ 		for _, opt := range opts {
+-			opt(options)
++			if opt != nil {
++				opt(options)
++			}
++		}
++		if options.Dialer == nil {
++			return nil, errors.New("quic: missing dialer")
+ 		}
+ 
+ 		c, err := options.Dialer.Dial(ctx, "udp", "")
+ 		if err != nil {
+-			d.sessionMutex.Unlock()
+ 			return nil, err
+ 		}
+ 		pc, ok := c.(net.PacketConn)
+ 		if !ok {
+ 			c.Close()
+-			d.sessionMutex.Unlock()
+ 			return nil, errors.New("quic: wrong connection type")
+ 		}
+ 
+@@ -85,19 +119,54 @@ func (d *quicDialer) Dial(ctx context.Context, addr string, opts ...dialer.DialO
+ 			pc = quic_util.CipherPacketConn(pc, d.md.cipherKey)
+ 		}
+ 
+-		session, err = d.initSession(ctx, udpAddr, pc)
++		newSession, err := d.initSession(ctx, udpAddr, pc)
+ 		if err != nil {
+-			if d.logger != nil {
+-				d.logger.Error(err)
+-			}
++			d.log().Error(err)
+ 			pc.Close()
+-			d.sessionMutex.Unlock()
+ 			return nil, err
+ 		}
+ 
+-		d.sessions[addr] = session
++		var evicted []*quicSession
++		d.sessionMutex.Lock()
++		if d.closed {
++			d.sessionMutex.Unlock()
++			newSession.Close()
++			return nil, net.ErrClosed
++		}
++		if existing, exists := d.sessions[addr]; exists && existing != nil && !existing.IsClosed() {
++			session = existing
++			evicted = append(evicted, newSession)
++		} else {
++			if exists && existing != nil {
++				evicted = append(evicted, existing)
++				delete(d.sessions, addr)
++			}
++			for k, s := range d.sessions {
++				if s == nil || s.IsClosed() {
++					delete(d.sessions, k)
++					if s != nil {
++						evicted = append(evicted, s)
++					}
++				}
++			}
++			if len(d.sessions) >= maxQuicSessions {
++				for k, s := range d.sessions {
++					delete(d.sessions, k)
++					if s != nil {
++						evicted = append(evicted, s)
++					}
++					break
++				}
++			}
++			d.sessions[addr] = newSession
++			session = newSession
++		}
++		d.sessionMutex.Unlock()
++
++		for _, s := range evicted {
++			s.Close()
++		}
+ 	}
+-	d.sessionMutex.Unlock()
+ 
+ 	conn, err = session.GetConn(ctx)
+ 	if err != nil {
+@@ -105,14 +174,36 @@ func (d *quicDialer) Dial(ctx context.Context, addr string, opts ...dialer.DialO
+ 		if d.sessions[addr] == session {
+ 			delete(d.sessions, addr)
+ 		}
+-		session.Close()
+ 		d.sessionMutex.Unlock()
++		session.Close()
+ 		return nil, err
+ 	}
+ 
+ 	return
+ }
+ 
++func (d *quicDialer) Close() error {
++	if d == nil {
++		return nil
++	}
++	d.sessionMutex.Lock()
++	d.closed = true
++	sessions := make([]*quicSession, 0, len(d.sessions))
++	for _, s := range d.sessions {
++		if s != nil {
++			sessions = append(sessions, s)
++		}
++	}
++	d.sessions = make(map[string]*quicSession)
++	d.sessionMutex.Unlock()
++
++	var errs []error
++	for _, s := range sessions {
++		errs = append(errs, s.Close())
++	}
++	return errors.Join(errs...)
++}
++
+ func (d *quicDialer) initSession(ctx context.Context, addr net.Addr, conn net.PacketConn) (*quicSession, error) {
+ 	hsTimeout := d.md.handshakeTimeout
+ 	if hsTimeout <= 0 {
+@@ -155,14 +246,20 @@ func (d *quicDialer) initSession(ctx context.Context, addr net.Addr, conn net.Pa
+ 		tlsCfg.NextProtos = []string{"h3", "quic/v1"}
+ 	}
+ 
+-	session, err := quic.DialEarly(hsCtx, conn, addr, tlsCfg, quicConfig)
++	tr := &quic.Transport{Conn: conn}
++	session, err := tr.DialEarly(hsCtx, addr, tlsCfg, quicConfig)
+ 	if err != nil {
++		tr.Close()
+ 		if rerr := d.md.ech.OnDialError(hsCtx, err, serverName); rerr != nil {
+ 			return nil, rerr
+ 		}
+ 		return nil, err
+ 	}
+-	return &quicSession{session: session}, nil
++	return &quicSession{
++		session:   session,
++		transport: tr,
++		pc:        conn,
++	}, nil
+ }
+ 
+ // Multiplex implements dialer.Multiplexer interface.
+diff --git a/dialer/ws/dialer.go b/dialer/ws/dialer.go
+index c80b0d3..213e47e 100644
+--- a/dialer/ws/dialer.go
++++ b/dialer/ws/dialer.go
+@@ -2,17 +2,21 @@ package ws
+ 
+ import (
+ 	"context"
++	"errors"
+ 	"net"
+ 	"net/url"
++	"sync"
+ 	"time"
+ 
+ 	"github.com/go-gost/core/dialer"
++	"github.com/go-gost/core/logger"
+ 	md "github.com/go-gost/core/metadata"
+ 	xctx "github.com/go-gost/x/ctx"
+ 	ictx "github.com/go-gost/x/internal/ctx"
+ 	xnet "github.com/go-gost/x/internal/net"
+ 	"github.com/go-gost/x/internal/net/proxyproto"
+ 	ws_util "github.com/go-gost/x/internal/util/ws"
++	xlogger "github.com/go-gost/x/logger"
+ 	"github.com/go-gost/x/registry"
+ 	"github.com/gorilla/websocket"
+ )
+@@ -31,7 +35,12 @@ type wsDialer struct {
+ func NewDialer(opts ...dialer.Option) dialer.Dialer {
+ 	options := dialer.Options{}
+ 	for _, opt := range opts {
+-		opt(&options)
++		if opt != nil {
++			opt(&options)
++		}
++	}
++	if options.Logger == nil {
++		options.Logger = xlogger.Nop()
+ 	}
+ 
+ 	return &wsDialer{
+@@ -42,7 +51,12 @@ func NewDialer(opts ...dialer.Option) dialer.Dialer {
+ func NewTLSDialer(opts ...dialer.Option) dialer.Dialer {
+ 	options := dialer.Options{}
+ 	for _, opt := range opts {
+-		opt(&options)
++		if opt != nil {
++			opt(&options)
++		}
++	}
++	if options.Logger == nil {
++		options.Logger = xlogger.Nop()
+ 	}
+ 
+ 	return &wsDialer{
+@@ -51,6 +65,13 @@ func NewTLSDialer(opts ...dialer.Option) dialer.Dialer {
+ 	}
+ }
+ 
++func (d *wsDialer) logger() logger.Logger {
++	if d != nil && d.options.Logger != nil {
++		return d.options.Logger
++	}
++	return xlogger.Nop()
++}
++
+ func (d *wsDialer) Init(md md.Metadata) (err error) {
+ 	if err = d.parseMetadata(md); err != nil {
+ 		return err
+@@ -59,19 +80,25 @@ func (d *wsDialer) Init(md md.Metadata) (err error) {
+ 	if !d.tlsEnabled {
+ 		return nil
+ 	}
+-	return d.md.ech.Init(d.options.Logger, d.options.TLSConfig)
++	return d.md.ech.Init(d.logger(), d.options.TLSConfig)
+ }
+ 
+ func (d *wsDialer) Dial(ctx context.Context, addr string, opts ...dialer.DialOption) (net.Conn, error) {
+ 	var options dialer.DialOptions
+ 	for _, opt := range opts {
+-		opt(&options)
++		if opt != nil {
++			opt(&options)
++		}
++	}
++	if options.Dialer == nil {
++		return nil, errors.New("ws: missing dialer")
+ 	}
+ 
+ 	ctx = ictx.ContextWithMPTCP(ctx, d.md.mptcp)
+ 	conn, err := options.Dialer.Dial(ctx, "tcp", addr)
+ 	if err != nil {
+-		d.options.Logger.Error(err)
++		d.logger().Error(err)
++		return nil, err
+ 	}
+ 
+ 	xnet.ApplyNoDelay(conn)
+@@ -96,9 +123,14 @@ func (d *wsDialer) Dial(ctx context.Context, addr string, opts ...dialer.DialOpt
+ 
+ // Handshake implements dialer.Handshaker
+ func (d *wsDialer) Handshake(ctx context.Context, conn net.Conn, options ...dialer.HandshakeOption) (net.Conn, error) {
++	if conn == nil {
++		return nil, errors.New("ws: nil connection")
++	}
+ 	opts := &dialer.HandshakeOptions{}
+ 	for _, option := range options {
+-		option(opts)
++		if option != nil {
++			option(opts)
++		}
+ 	}
+ 
+ 	hsTimeout := d.md.handshakeTimeout
+@@ -151,6 +183,9 @@ func (d *wsDialer) Handshake(ctx context.Context, conn net.Conn, options ...dial
+ 
+ 	c, resp, err := dialer.DialContext(hsCtx, url.String(), d.md.header)
+ 	if err != nil {
++		if resp != nil && resp.Body != nil {
++			resp.Body.Close()
++		}
+ 		conn.Close()
+ 		if d.tlsEnabled {
+ 			serverName := ""
+@@ -163,36 +198,72 @@ func (d *wsDialer) Handshake(ctx context.Context, conn net.Conn, options ...dial
+ 		}
+ 		return nil, err
+ 	}
+-	resp.Body.Close()
++	if resp != nil && resp.Body != nil {
++		resp.Body.Close()
++	}
+ 
+ 	conn.SetDeadline(time.Time{})
+ 	deadlineCleared = true
+ 
+ 	cc := ws_util.Conn(c)
+ 
+-	if d.md.keepaliveInterval > 0 {
+-		d.options.Logger.Debugf("keepalive is enabled, ttl: %v", d.md.keepaliveInterval)
+-		c.SetReadDeadline(time.Now().Add(d.md.keepaliveInterval * 2))
++	if interval := d.md.keepaliveInterval; interval > 0 {
++		log := d.logger()
++		log.Debugf("keepalive is enabled, ttl: %v", interval)
++		c.SetReadDeadline(time.Now().Add(interval * 2))
+ 		c.SetPongHandler(func(string) error {
+-			c.SetReadDeadline(time.Now().Add(d.md.keepaliveInterval * 2))
+-			d.options.Logger.Debugf("pong: set read deadline: %v", d.md.keepaliveInterval*2)
++			c.SetReadDeadline(time.Now().Add(interval * 2))
++			log.Debugf("pong: set read deadline: %v", interval*2)
+ 			return nil
+ 		})
+-		go d.keepalive(cc)
++		kc := &keepaliveConn{
++			WebsocketConn: cc,
++			done:          make(chan struct{}),
++		}
++		go d.keepalive(kc, interval, kc.done)
++		return kc, nil
+ 	}
+ 
+ 	return cc, nil
+ }
+ 
+-func (d *wsDialer) keepalive(conn ws_util.WebsocketConn) {
+-	ticker := time.NewTicker(d.md.keepaliveInterval)
++type keepaliveConn struct {
++	ws_util.WebsocketConn
++	done      chan struct{}
++	closeOnce sync.Once
++}
++
++func (c *keepaliveConn) Close() error {
++	c.closeOnce.Do(func() {
++		close(c.done)
++	})
++	return c.WebsocketConn.Close()
++}
++
++func (c *keepaliveConn) Context() context.Context {
++	if cc, ok := c.WebsocketConn.(xctx.Context); ok {
++		return cc.Context()
++	}
++	return context.Background()
++}
++
++func (d *wsDialer) keepalive(conn ws_util.WebsocketConn, interval time.Duration, done <-chan struct{}) {
++	if conn == nil || interval <= 0 {
++		return
++	}
++	ticker := time.NewTicker(interval)
+ 	defer ticker.Stop()
+ 
+-	for range ticker.C {
+-		d.options.Logger.Debug("send ping")
++	log := d.logger()
++	for {
++		select {
++		case <-done:
++			return
++		case <-ticker.C:
++		}
++		log.Debug("send ping")
+ 		conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+ 		if err := conn.WriteMessage(websocket.PingMessage, nil); err != nil {
+-			// d.options.Logger.Error(err)
+ 			return
+ 		}
+ 		conn.SetWriteDeadline(time.Time{})
+diff --git a/dialer/ws/metadata.go b/dialer/ws/metadata.go
+index d441934..ccd5e80 100644
+--- a/dialer/ws/metadata.go
++++ b/dialer/ws/metadata.go
+@@ -62,6 +62,7 @@ func (d *wsDialer) parseMetadata(md mdata.Metadata) (err error) {
+ 		d.md.header = h
+ 	}
+ 
++	d.md.keepaliveInterval = 0
+ 	if mdutil.GetBool(md, "ws.keepalive", "keepalive") {
+ 		d.md.keepaliveInterval = mdutil.GetDuration(md, "ttl", "keepalive.interval")
+ 		if d.md.keepaliveInterval <= 0 {

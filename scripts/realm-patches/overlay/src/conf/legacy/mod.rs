@@ -14,6 +14,8 @@ pub struct LegacyConf {
     pub remote_ports: Vec<String>,
 }
 
+const MAX_LEGACY_PORTS: usize = 65_536;
+
 fn flatten_ports(ports: Vec<String>) -> Result<Vec<u16>, String> {
     if ports.is_empty() {
         return Err("legacy config ports list cannot be empty".to_string());
@@ -35,6 +37,13 @@ fn flatten_ports(ports: Vec<String>) -> Result<Vec<u16>, String> {
                 if start > end {
                     return Err(format!("invalid legacy port range (start > end): {}", range));
                 }
+                let range_len = usize::from(end - start) + 1;
+                if out.len().saturating_add(range_len) > MAX_LEGACY_PORTS {
+                    return Err(format!(
+                        "legacy config port expansion exceeds maximum ({})",
+                        MAX_LEGACY_PORTS
+                    ));
+                }
                 out.extend(start..=end);
             }
             (Some(single_s), None, None) => {
@@ -42,6 +51,12 @@ fn flatten_ports(ports: Vec<String>) -> Result<Vec<u16>, String> {
                     .trim()
                     .parse::<u16>()
                     .map_err(|_| format!("invalid legacy port: {}", range))?;
+                if out.len() >= MAX_LEGACY_PORTS {
+                    return Err(format!(
+                        "legacy config port expansion exceeds maximum ({})",
+                        MAX_LEGACY_PORTS
+                    ));
+                }
                 out.push(port);
             }
             _ => return Err(format!("invalid legacy port range syntax: {}", range)),
@@ -150,6 +165,7 @@ mod tests {
             r#"{"listening_addresses":["127.0.0.1"],"listening_ports":["9000-8000"],"remote_addresses":["127.0.0.1"],"remote_ports":["80"]}"#,
             r#"{"listening_addresses":["127.0.0.1"],"listening_ports":["notaport"],"remote_addresses":["127.0.0.1"],"remote_ports":["80"]}"#,
             r#"{"listening_addresses":["127.0.0.1"],"listening_ports":["1-2-3"],"remote_addresses":["127.0.0.1"],"remote_ports":["80"]}"#,
+            r#"{"listening_addresses":["127.0.0.1"],"listening_ports":["0-65535","0"],"remote_addresses":["127.0.0.1"],"remote_ports":["80"]}"#,
         ] {
             let legacy: LegacyConf = serde_json::from_str(bad).unwrap();
             assert!(FullConf::try_from(legacy).is_err(), "must reject bad legacy config: {}", bad);

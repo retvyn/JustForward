@@ -110,8 +110,8 @@ pub async fn run_tcp_managed(
 
         let accept_res = tokio::select! {
             biased;
-            _ = shutdown_rx.changed() => {
-                if *shutdown_rx.borrow() {
+            res = shutdown_rx.changed() => {
+                if res.is_err() || *shutdown_rx.borrow() {
                     drop(lis);
                     return Ok(());
                 }
@@ -130,8 +130,8 @@ pub async fn run_tcp_managed(
                 log::warn!("[tcp]accept resource pressure: {}; backing off", e);
                 tokio::select! {
                     biased;
-                    _ = shutdown_rx.changed() => {
-                        if *shutdown_rx.borrow() {
+                    res = shutdown_rx.changed() => {
+                        if res.is_err() || *shutdown_rx.borrow() {
                             drop(lis);
                             return Ok(());
                         }
@@ -187,4 +187,56 @@ pub async fn run_tcp(endpoint: Endpoint) -> Result<()> {
     let (_target_tx, target_rx) = watch::channel(target);
     let (_shutdown_tx, shutdown_rx) = watch::channel(false);
     run_tcp_managed(lis, target_rx, shutdown_rx).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_accept_retry_and_resource_pressure_errors() {
+        // EMFILE (24), ENFILE (23), ENOMEM (12) MUST trigger backoff instead of fatal exit or tight spin.
+        assert!(is_transient_resource_accept_error(&Error::from_raw_os_error(24)));
+        assert!(is_transient_resource_accept_error(&Error::from_raw_os_error(23)));
+        assert!(is_transient_resource_accept_error(&Error::from_raw_os_error(12)));
+        assert!(!is_immediate_retry_accept_error(&Error::from_raw_os_error(24)));
+
+        assert!(is_immediate_retry_accept_error(&Error::new(
+            ErrorKind::ConnectionAborted,
+            "aborted"
+        )));
+        assert!(is_immediate_retry_accept_error(&Error::new(
+            ErrorKind::ConnectionReset,
+            "reset"
+        )));
+        // EBADF / PermissionDenied are fatal, neither immediate retry nor backoff.
+        assert!(!is_immediate_retry_accept_error(&Error::new(
+            ErrorKind::PermissionDenied,
+            "denied"
+        )));
+        assert!(!is_transient_resource_accept_error(&Error::new(
+            ErrorKind::PermissionDenied,
+            "denied"
+        )));
+    }
+
+    #[tokio::test]
+    async fn run_tcp_managed_exits_cleanly_when_shutdown_sender_drops() {
+        let lis = bind_tcp(&"127.0.0.1:0".parse().unwrap(), BindOpts::default()).unwrap();
+        let target = Arc::new(TcpEndpointTarget {
+            raddr: RemoteAddr::SocketAddr("127.0.0.1:9".parse().unwrap()),
+            conn_opts: ConnectOpts::default(),
+            extra_raddrs: Vec::new(),
+        });
+        let (_target_tx, target_rx) = watch::channel(target);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let handle = tokio::spawn(run_tcp_managed(lis, target_rx, shutdown_rx));
+        drop(shutdown_tx);
+        let res = tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("run_tcp_managed must exit instead of busy-spinning when shutdown_tx drops")
+            .unwrap();
+        assert!(res.is_ok());
+    }
 }

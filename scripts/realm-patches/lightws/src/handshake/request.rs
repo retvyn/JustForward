@@ -110,11 +110,14 @@ impl<'h, 'b: 'h, const N: usize> Request<'h, 'b, N> {
             httparse::Status::Partial => return Err(HandshakeError::NotEnoughData),
         };
 
-        if request.method.unwrap().as_bytes() != HTTP_METHOD {
+        let Some(method) = request.method else {
+            return Err(HandshakeError::HttpMethod);
+        };
+        if method.as_bytes() != HTTP_METHOD {
             return Err(HandshakeError::HttpMethod);
         }
 
-        if request.version.unwrap() != 1_u8 {
+        if request.version != Some(1_u8) {
             return Err(HandshakeError::HttpVersion);
         }
 
@@ -128,7 +131,7 @@ impl<'h, 'b: 'h, const N: usize> Request<'h, 'b, N> {
             HEADER_SEC_WEBSOCKET_VERSION,
         ];
 
-        filter_header(headers, &mut required_headers, self.other_headers);
+        let other_header_len = filter_header(headers, &mut required_headers, self.other_headers);
 
         let [host_hdr, upgrade_hdr, connection_hdr, sec_key_hdr, sec_version_hdr] = required_headers;
 
@@ -156,14 +159,15 @@ impl<'h, 'b: 'h, const N: usize> Request<'h, 'b, N> {
             HandshakeError::SecWebSocketVersion
         );
 
-        self.path = request.path.unwrap().as_bytes();
+        let Some(path) = request.path else {
+            return Err(HandshakeError::NotEnoughData);
+        };
+        self.path = path.as_bytes();
         self.host = host_hdr.value;
         self.sec_key = sec_key_hdr.value;
 
-        let other_header_len = headers.len() - required_headers.len();
-
         let other_headers: &'h mut [HttpHeader<'b>] = unsafe { &mut *(self.other_headers as *mut _) };
-        self.other_headers = unsafe { other_headers.get_unchecked_mut(0..other_header_len) };
+        self.other_headers = &mut other_headers[..other_header_len];
 
         Ok(decode_n)
     }
@@ -226,5 +230,14 @@ mod test {
         let req2 = Request::new(&long_path, b"example.com", b"dGhlIHNhbXBsZSBub25jZQ==");
         let mut tiny = [0u8; 32];
         assert_eq!(req2.encode(&mut tiny), Err(HandshakeError::NotEnoughCapacity));
+
+        // Duplicate empty required header before valid one must not miscount other_headers or panic.
+        let dup_empty = b"GET /ws HTTP/1.1\r\nHost: \r\nHost: real.example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+        let mut other3 = HttpHeader::new_storage();
+        let mut req3 = Request::new_storage(&mut other3);
+        let n3 = req3.decode(dup_empty).unwrap();
+        assert_eq!(n3, dup_empty.len());
+        assert_eq!(req3.host, b"real.example.com");
+        assert_eq!(req3.other_headers.len(), 0);
     }
 }

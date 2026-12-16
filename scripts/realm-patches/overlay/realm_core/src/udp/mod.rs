@@ -83,8 +83,8 @@ pub async fn run_udp_managed(
                 log::error!("[udp]error: {}; backing off", e);
                 tokio::select! {
                     biased;
-                    _ = shutdown_rx.changed() => {
-                        if *shutdown_rx.borrow() {
+                    res = shutdown_rx.changed() => {
+                        if res.is_err() || *shutdown_rx.borrow() {
                             drain_send_back_tasks(&sockmap, &mut send_back_tasks).await;
                             return Ok(());
                         }
@@ -115,4 +115,42 @@ pub async fn run_udp(endpoint: Endpoint) -> Result<()> {
     let (_target_tx, target_rx) = watch::channel(target);
     let (_shutdown_tx, shutdown_rx) = watch::channel(false);
     run_udp_managed(lis, target_rx, shutdown_rx).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn run_udp_managed_exits_cleanly_when_watch_senders_drop() {
+        let sock = bind_udp(&"127.0.0.1:0".parse().unwrap(), BindOpts::default()).unwrap();
+        let target = Arc::new(UdpEndpointTarget {
+            raddr: RemoteAddr::SocketAddr("127.0.0.1:9".parse().unwrap()),
+            conn_opts: ConnectOpts::default(),
+            extra_raddrs: Vec::new(),
+        });
+        let (target_tx, target_rx) = watch::channel(target.clone());
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let handle = tokio::spawn(run_udp_managed(sock, target_rx, shutdown_rx));
+        drop(shutdown_tx);
+        let res = tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("run_udp_managed must not busy-spin when shutdown_tx drops")
+            .unwrap();
+        assert!(res.is_ok());
+        drop(target_tx);
+
+        // Dropping target_tx alone must also exit cleanly instead of busy-spinning.
+        let sock2 = bind_udp(&"127.0.0.1:0".parse().unwrap(), BindOpts::default()).unwrap();
+        let (target_tx2, target_rx2) = watch::channel(target);
+        let (_shutdown_tx2, shutdown_rx2) = watch::channel(false);
+        let handle2 = tokio::spawn(run_udp_managed(sock2, target_rx2, shutdown_rx2));
+        drop(target_tx2);
+        let res2 = tokio::time::timeout(Duration::from_secs(2), handle2)
+            .await
+            .expect("run_udp_managed must not busy-spin when target_tx drops")
+            .unwrap();
+        assert!(res2.is_ok());
+    }
 }

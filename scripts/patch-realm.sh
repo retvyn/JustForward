@@ -8,6 +8,18 @@ KAMINARI_TARBALL="${2:?kaminari crate tarball required}"
 LIGHTWS_TARBALL="${3:?lightws crate tarball required}"
 REALM_VERSION="${4:?realm version required}"
 
+resolve_abs_file() {
+  local p="$1"
+  [ -f "$p" ] || { echo "[realm] archive not found: $p" >&2; exit 1; }
+  printf '%s/%s\n' "$(cd "$(dirname "$p")" && pwd)" "$(basename "$p")"
+}
+KAMINARI_TARBALL="$(resolve_abs_file "$KAMINARI_TARBALL")"
+LIGHTWS_TARBALL="$(resolve_abs_file "$LIGHTWS_TARBALL")"
+[[ "$REALM_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+-justforward\.[0-9]+$ ]] || {
+  echo "[realm] invalid REALM_VERSION: $REALM_VERSION" >&2
+  exit 1
+}
+
 cd "$SOURCE_DIR"
 
 # 1. Remove upstream nightly toolchain pin so stable Rust (1.75+) works everywhere.
@@ -18,11 +30,25 @@ rm -f "$SOURCE_DIR/rust-toolchain.toml"
 rm -rf "$SOURCE_DIR/vendor/kaminari" "$SOURCE_DIR/vendor/lightws"
 mkdir -p "$SOURCE_DIR/vendor"
 VENDOR_TMP="$(mktemp -d)"
-trap 'rm -rf -- "$VENDOR_TMP"' EXIT
+cleanup() {
+  rm -rf -- "$VENDOR_TMP"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+first_subdir() {
+  local dir="$1" found=""
+  while IFS= read -r sub; do
+    found="$sub"
+    break
+  done < <(find "$dir" -mindepth 1 -maxdepth 1 -type d)
+  printf '%s\n' "$found"
+}
 
 mkdir -p "$VENDOR_TMP/kaminari" "$VENDOR_TMP/lightws"
 tar -xzf "$KAMINARI_TARBALL" -C "$VENDOR_TMP/kaminari"
-KAMINARI_EXTRACTED="$(find "$VENDOR_TMP/kaminari" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+KAMINARI_EXTRACTED="$(first_subdir "$VENDOR_TMP/kaminari")"
 [ -n "$KAMINARI_EXTRACTED" ] && [ -d "$KAMINARI_EXTRACTED" ]
 mv "$KAMINARI_EXTRACTED" "$SOURCE_DIR/vendor/kaminari"
 cp -R "$ROOT_DIR/scripts/realm-patches/kaminari/." "$SOURCE_DIR/vendor/kaminari/"
@@ -35,7 +61,7 @@ lightws = { path = "../lightws" }
 EOF
 
 tar -xzf "$LIGHTWS_TARBALL" -C "$VENDOR_TMP/lightws"
-LIGHTWS_EXTRACTED="$(find "$VENDOR_TMP/lightws" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+LIGHTWS_EXTRACTED="$(first_subdir "$VENDOR_TMP/lightws")"
 [ -n "$LIGHTWS_EXTRACTED" ] && [ -d "$LIGHTWS_EXTRACTED" ]
 mv "$LIGHTWS_EXTRACTED" "$SOURCE_DIR/vendor/lightws"
 cp -R "$ROOT_DIR/scripts/realm-patches/lightws/." "$SOURCE_DIR/vendor/lightws/"

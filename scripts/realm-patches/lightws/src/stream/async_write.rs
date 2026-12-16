@@ -56,7 +56,10 @@ where
         if this.has_pending_pong() {
             ready!(this.poll_flush_pong(cx))?;
         }
-        Pin::new(&mut this.io).poll_shutdown(cx)
+        let res = ready!(Pin::new(&mut this.io).poll_shutdown(cx));
+        this.write_shutdown = true;
+        this.heartbeat.pong_pending = false;
+        Poll::Ready(res)
     }
 }
 
@@ -118,6 +121,9 @@ where
         if this.has_pending_pong() {
             ready!(this.poll_flush_pong(cx))?;
         }
-        Pin::new(&mut this.io).poll_shutdown(cx)
+        let res = ready!(Pin::new(&mut this.io).poll_shutdown(cx));
+        this.write_shutdown = true;
+        this.heartbeat.pong_pending = false;
+        Poll::Ready(res)
     }
 }

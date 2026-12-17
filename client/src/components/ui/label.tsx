@@ -1,5 +1,7 @@
-import { labelVariants as kumoLabelVariants } from "@cloudflare/kumo/components/label"
-import { cn } from "@/lib/utils"
 import { slot } from "./overlay-root"
 
-export const Label = slot("label", cn(kumoLabelVariants().replace(/(?:^|\s)m-0(?=\s|$)/g, " ").trim(), "block text-sm font-medium leading-5 text-kumo-default peer-disabled:cursor-not-allowed peer-disabled:opacity-70"), { "data-kumo-component": "Label" })
+export const Label = slot(
+  "label",
+  "block text-[13px] font-normal leading-5 text-[var(--ink-secondary)] peer-disabled:cursor-not-allowed peer-disabled:opacity-60",
+  { "data-kumo-component": "Label", "data-slot": "label" },
+)

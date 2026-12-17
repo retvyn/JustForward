@@ -80,13 +80,24 @@ function DialogPanel({ className, children, onScroll, ref, ...props }: DialogCon
   return (
     <div className="dialog-positioner pointer-events-none fixed inset-0 z-50 flex flex-col items-center justify-center p-3 sm:p-6">
       <DialogPrimitive.Popup
-        data-theme-part="dialog" ref={setRefs} data-justforward-dialog-content="" {...props}
-        className={cn("dialog-panel pointer-events-auto grid min-h-0 grid-cols-1 relative auto-rows-max max-h-[min(92svh,calc(100svh-1.5rem))] w-[calc(100vw-1.5rem)] max-w-lg gap-4 overflow-x-hidden overflow-y-auto overscroll-contain rounded-xl border border-kumo-line bg-kumo-base p-4 sm:max-h-[min(92svh,calc(100svh-3rem))] sm:w-full sm:p-6", className)}
+        data-theme-part="dialog"
+        data-slot="dialog-content"
+        ref={setRefs}
+        data-justforward-dialog-content=""
+        {...props}
+        className={cn(
+          "dialog-panel pointer-events-auto grid min-h-0 grid-cols-1 relative auto-rows-max max-h-[min(92svh,calc(100svh-1.5rem))] w-[calc(100vw-1.5rem)] max-w-lg gap-4 overflow-x-hidden overflow-y-auto overscroll-contain rounded-[8px] border-0 bg-popover bg-clip-padding p-4 text-sm text-popover-foreground [box-shadow:var(--geist-shadow-elevated)] sm:max-h-[min(92svh,calc(100svh-3rem))] sm:w-full sm:p-6",
+          className,
+        )}
         onScroll={(event) => { closeButtonRef.current?.style.setProperty("--justforward-dialog-scroll-top", `${event.currentTarget.scrollTop}px`); onScroll?.(event) }}
       >
         {children}
-        <DialogPrimitive.Close ref={closeButtonRef} className="absolute right-4 top-[calc(1rem+var(--justforward-dialog-scroll-top,0px))] z-10 inline-flex h-8 w-8 items-center justify-center rounded-lg bg-kumo-base text-kumo-subtle ring-offset-background transition-colors hover:bg-kumo-tint hover:text-kumo-strong focus-visible:bg-kumo-tint focus-visible:text-kumo-strong focus:outline-none focus-visible:ring-2 focus-visible:ring-kumo-brand/40 focus-visible:ring-offset-2">
-          <XIcon className="h-4 w-4" /><span className="sr-only">{t("关闭")}</span>
+        <DialogPrimitive.Close
+          ref={closeButtonRef}
+          data-slot="dialog-close"
+          className="pearl-button absolute right-3 top-[calc(0.75rem+var(--justforward-dialog-scroll-top,0px))] z-10 inline-flex h-8 w-8 items-center justify-center rounded-[6px] bg-popover text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:bg-muted focus-visible:text-foreground focus:outline-none focus-visible:ring-2 focus-visible:ring-ring/30"
+        >
+          <XIcon className="h-3.5 w-3.5" /><span className="sr-only">{t("关闭")}</span>
         </DialogPrimitive.Close>
       </DialogPrimitive.Popup>
     </div>
@@ -94,7 +105,7 @@ function DialogPanel({ className, children, onScroll, ref, ...props }: DialogCon
 }
 
 export const DialogContent = (props: DialogContentProps) => <DialogPortal><DialogOverlay /><DialogPanel {...props} /></DialogPortal>
-export const DialogHeader = slot("div", "min-w-0 shrink-0 flex flex-col space-y-1.5 text-left")
-export const DialogFooter = slot("div", "responsive-actions shrink-0 flex flex-col-reverse gap-2 pt-2 sm:flex-row sm:flex-wrap sm:justify-end")
-export const DialogTitle = slot(DialogPrimitive.Title, "min-w-0 break-words pr-8 text-lg font-semibold leading-snug tracking-tight")
-export const DialogDescription = asChildSlot(DialogPrimitive.Description, "min-w-0 pr-8 text-sm leading-relaxed [overflow-wrap:anywhere] text-muted-foreground")
+export const DialogHeader = slot("div", "min-w-0 shrink-0 flex flex-col space-y-1 text-left", { "data-slot": "dialog-header" })
+export const DialogFooter = slot("div", "responsive-actions shrink-0 flex flex-col-reverse gap-2 pt-2 sm:flex-row sm:flex-wrap sm:justify-end", { "data-slot": "dialog-footer" })
+export const DialogTitle = slot(DialogPrimitive.Title, "min-w-0 break-words pr-8 font-heading text-[17px] font-[450] leading-snug tracking-[-0.03em] text-foreground", { "data-slot": "dialog-title" })
+export const DialogDescription = asChildSlot(DialogPrimitive.Description, "min-w-0 pr-8 text-[13px] leading-[1.54] [overflow-wrap:anywhere] text-muted-foreground", { "data-slot": "dialog-description" })

@@ -9,7 +9,7 @@ export function ContentTransition({ transitionKey, className, children }: { tran
     prevKeyRef.current = transitionKey;
     const el = elementRef.current;
     if (!changed || !enabled || !el || typeof el.animate !== "function") return;
-    const anim = el.animate([{ transform: "translateY(4px)" }, { transform: "none" }], { duration: 180, easing: "cubic-bezier(0.22, 1, 0.36, 1)" });
+    const anim = el.animate([{ transform: "translateY(4px)" }, { transform: "none" }], { duration: 180, easing: "cubic-bezier(0.2, 0, 0, 1)" });
     anim.onfinish = () => anim.cancel();
     return () => anim.cancel();
   }, [enabled, transitionKey]);

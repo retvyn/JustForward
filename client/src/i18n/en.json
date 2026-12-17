@@ -1883,6 +1883,8 @@
   "首次登录必须修改初始密码后才能进入面板，账号名可保持默认或按需修改。": "You must change the initial default password on first login before accessing the panel. Keeping the default username is optional.",
   "香港": "Hong Kong",
   "验证中...": "Verifying...",
+  "验证未通过，请重试": "Verification failed, please try again",
+  "验证通过": "Verified",
   "验证码刷新过于频繁，请 {0} 秒后重试": "Captcha refreshed too often. Try again in {0} seconds",
   "验证码加载失败": "Failed to load captcha",
   "验证码方式已更改，请刷新页面": "The verification method has changed. Refresh this page.",

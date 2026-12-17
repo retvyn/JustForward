@@ -64,9 +64,9 @@ export function ResizableTableHeader<T extends string>({
 
 export function QueryErrorCard({ message, onRetry }: { message: string; onRetry: () => void }) {
   return (
-    <Card role="alert" className="border-destructive/40 bg-destructive/5">
-      <CardContent className="flex flex-col items-center justify-center gap-2 py-10 text-center">
-        <p className="text-sm font-medium text-destructive">{message}</p>
+    <Card role="alert" className="shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--destructive)_35%,transparent)]">
+      <CardContent className="flex flex-col items-center justify-center gap-3 py-10 text-center">
+        <p className="text-sm font-[450] text-destructive">{message}</p>
         <Button variant="outline" size="sm" onClick={onRetry}>{translateText("重试")}</Button>
       </CardContent>
     </Card>
@@ -75,11 +75,11 @@ export function QueryErrorCard({ message, onRetry }: { message: string; onRetry:
 
 export function EmptyStateCard({ icon, title, description, action }: { icon: ReactNode; title: string; description: string; action?: ReactNode }) {
   return (
-    <Card className="border-dashed border-kumo-line bg-kumo-recessed/60">
+    <Card className="border border-dashed border-border bg-background shadow-none">
       <CardContent className="flex flex-col items-center justify-center gap-3 py-14 text-center">
-        {icon}
+        <div className="text-muted-foreground">{icon}</div>
         <div className="space-y-1">
-          <p className="text-sm font-medium">{title}</p>
+          <p className="text-sm font-[450] text-foreground">{title}</p>
           <p className="text-xs text-muted-foreground">{description}</p>
         </div>
         {action}

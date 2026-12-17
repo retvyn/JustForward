@@ -7,10 +7,10 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 export type HistoryDayOption = { date: string; health: "good" | "warning" | "bad" | "none"; label: string; partial?: boolean; tooltip: ReactNode; trend?: ReactNode };
 
 const healthClasses = {
-  good: "bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/30",
-  warning: "bg-amber-500/20 text-amber-700 dark:text-amber-300 hover:bg-amber-500/30",
-  bad: "bg-red-500/20 text-red-700 dark:text-red-300 hover:bg-red-500/30",
-  none: "bg-muted/60 text-muted-foreground hover:bg-muted",
+  good: "bg-[#297a3a]/20 text-[var(--ink-terminal)] hover:bg-[#297a3a]/30 dark:bg-[#3dd68c]/20 dark:hover:bg-[#3dd68c]/30",
+  warning: "bg-foreground/15 text-foreground hover:bg-foreground/25",
+  bad: "bg-destructive/20 text-destructive hover:bg-destructive/30",
+  none: "bg-secondary text-muted-foreground hover:bg-secondary/80",
 };
 const partialStyle = { backgroundImage: "repeating-linear-gradient(135deg, transparent, transparent 5px, var(--color-border) 5px, var(--color-border) 6px)" };
 
@@ -24,7 +24,7 @@ export function HistoryDaySelector({ items, selectedDay, onSelect, ariaLabel }: 
         <SelectContent className="max-h-[min(24rem,var(--available-height))]">{items.map((item) => <SelectItem key={item.date} value={item.date} textValue={item.date} className="min-h-10">{renderLabel(item)}</SelectItem>)}</SelectContent>
       </Select>
     </div>
-    <div role="group" aria-label={ariaLabel} data-history-day-strip="true" className="hidden w-full min-w-0 gap-1 rounded-xl border border-border/60 bg-muted/20 p-1.5 sm:flex">
+    <div role="group" aria-label={ariaLabel} data-history-day-strip="true" className="hidden w-full min-w-0 gap-1 rounded-[6px] border border-border bg-secondary/45 p-1.5 sm:flex">
       {items.map((item) => <Tooltip key={item.date}><TooltipTrigger asChild>
         <button type="button" data-history-day={item.date} data-health={item.health} data-partial={item.partial || false} aria-label={`${item.date} ${item.label}`} aria-pressed={selectedDay === item.date} onClick={() => onSelect(item.date)} className={cn("group/day relative h-7 min-w-0 flex-1 rounded-[4px] hover:basis-12 focus-visible:basis-12 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset", motionEnabled ? "transition-colors duration-150 ease-[cubic-bezier(0.22,1,0.36,1)]" : "transition-none", healthClasses[item.health], selectedDay === item.date && "ring-2 ring-primary ring-inset")} style={item.partial ? partialStyle : undefined}>
           {item.trend && <span aria-hidden="true" data-history-trend-preview="true" className={cn("pointer-events-none absolute inset-0 overflow-hidden rounded-[4px] opacity-0 group-hover/day:opacity-100 group-focus-visible/day:opacity-100", fadeCls)}>{item.trend}{item.partial && <span className="absolute inset-0" style={partialStyle} />}</span>}

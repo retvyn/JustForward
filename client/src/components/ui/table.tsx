@@ -8,17 +8,17 @@ export function Table({ className, floatingScrollbar = false, ...props }: React.
   return (
     <>
       <div ref={scroller} id={scrollerId} className="pearl-table-scroll relative w-full overflow-auto">
-        <table data-theme-part="table" className={cn("pearl-table w-full caption-bottom text-sm", className)} {...props} />
+        <table data-theme-part="table" data-slot="table" className={cn("pearl-table w-full caption-bottom text-sm", className)} {...props} />
       </div>
       {floatingScrollbar && <FloatingTableScrollbar target={scroller} enabled={floatingScrollbar} />}
     </>
   )
 }
 
-export const TableHeader = slot("thead", "[&_tr]:border-b")
+export const TableHeader = slot("thead", "[&_tr]:border-b [&_tr]:border-border")
 export const TableBody = slot("tbody", "[&_tr:last-child]:border-0")
-export const TableFooter = slot("tfoot", "border-t bg-muted/50 font-medium [&>tr]:last:border-b-0")
-export const TableRow = slot("tr", "border-b border-kumo-hairline transition-colors hover:bg-kumo-tint/60 data-[state=selected]:bg-kumo-tint")
-export const TableHead = slot("th", "h-10 px-3.5 text-center align-middle text-xs font-medium text-kumo-subtle [&:has([role=checkbox])]:pr-0")
-export const TableCell = slot("td", "px-3.5 py-3 text-center align-middle [&:has([role=checkbox])]:pr-0")
-export const TableCaption = slot("caption", "mt-4 text-sm text-muted-foreground")
+export const TableFooter = slot("tfoot", "border-t border-border bg-background/60 font-medium [&>tr]:last:border-b-0")
+export const TableRow = slot("tr", "border-b border-border transition-[background-color] duration-150 hover:bg-card data-[state=selected]:bg-muted/70")
+export const TableHead = slot("th", "h-9 px-3 text-center align-middle font-mono text-[11px] font-normal tracking-[0.071em] uppercase text-muted-foreground [&:has([role=checkbox])]:pr-0")
+export const TableCell = slot("td", "px-3 py-2 text-center align-middle tabular-nums text-foreground [&:has([role=checkbox])]:pr-0")
+export const TableCaption = slot("caption", "mt-3 font-mono text-[11px] text-muted-foreground")

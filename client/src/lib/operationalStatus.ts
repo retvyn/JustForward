@@ -9,9 +9,10 @@ export type PortForwardOperationalStatus = { state: "disabled" | "offline" | "er
 const status = <S extends string>(state: S, label: string, tone: OperationalStatusTone, title: string) => ({ state, label, tone, title });
 
 export function operationalBadgeClass(tone: OperationalStatusTone): string {
-  if (tone === "danger") return "border-destructive/35 bg-kumo-recessed text-destructive";
-  if (tone === "muted") return "border-kumo-hairline bg-kumo-recessed text-muted-foreground";
-  return "border-kumo-line bg-kumo-recessed text-kumo-default";
+  if (tone === "danger") return "border-destructive/25 bg-destructive/10 text-destructive";
+  if (tone === "success") return "border-border bg-card text-[var(--ink-terminal)]";
+  if (tone === "muted") return "border-border bg-secondary text-muted-foreground";
+  return "border-border bg-card text-foreground";
 }
 
 export function resolveTunnelOperationalStatus(input: {

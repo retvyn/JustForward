@@ -60,24 +60,24 @@ export function ResultOutput({ result, liveOutput, state }: { result: LookingGla
   const output = result?.output || liveOutput || translateText("选择主机、测试类型和目标后开始执行。");
   const statusLabel = isRunning ? translateText("执行中") : result ? (ok ? translateText("完成") : result.timedOut ? translateText("超时") : translateText("异常")) : translateText("等待");
   return (
-    <Card className="flex h-[480px] min-w-0 flex-col overflow-hidden border-kumo-hairline bg-kumo-base sm:h-[520px] xl:h-[560px]">
-      <CardHeader className="shrink-0 border-b border-kumo-hairline bg-kumo-recessed px-4 py-3">
+    <Card className="flex h-[480px] min-w-0 flex-col overflow-hidden sm:h-[520px] xl:h-[560px]">
+      <CardHeader className="shrink-0 border-b border-border bg-secondary/45 px-4 py-3">
         <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-          <CardTitle className="flex min-w-0 flex-wrap items-center gap-2 text-sm">
-            {isRunning ? <SpinnerGapIcon className="justforward-icon-spin h-4 w-4 shrink-0 text-primary" /> : result ? (ok ? <CheckCircleIcon className="h-4 w-4 shrink-0 text-emerald-500" /> : <WarningIcon className="h-4 w-4 shrink-0 text-amber-500" />) : <TerminalWindowIcon className="h-4 w-4 shrink-0 text-primary" />}
-            <span className="truncate">{result ? methodMeta(result.method).label : translateText("网络测试结果")}</span>
+          <CardTitle className="flex min-w-0 flex-wrap items-center gap-2 font-mono text-xs font-normal">
+            {isRunning ? <SpinnerGapIcon className="justforward-icon-spin h-4 w-4 shrink-0 text-foreground" /> : result ? (ok ? <CheckCircleIcon className="h-4 w-4 shrink-0 text-[var(--ink-terminal)]" /> : <WarningIcon className="h-4 w-4 shrink-0 text-destructive" />) : <span aria-hidden="true" className="text-foreground">▲</span>}
+            <span className="truncate font-sans text-sm font-[450] text-foreground">{result ? methodMeta(result.method).label : translateText("网络测试结果")}</span>
             <Badge variant={ok && !isRunning ? "success" : "outline"} className="shrink-0">{statusLabel}</Badge>
             {summary?.avgMs !== undefined && ok && !isRunning && result && <Badge variant="outline" className={cn("shrink-0 border-current/25 bg-current/5 font-mono tabular-nums", getLatencyRating(summary.avgMs).className)}>{result.method === "tcp" ? translateText("延迟 {0} ms", [fmtPrimaryMs(summary.avgMs, result.method)]) : translateText("平均 {0} ms", [fmtPrimaryMs(summary.avgMs, result.method)])}</Badge>}
           </CardTitle>
-          <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-            {result && <><span className="flex items-center gap-1 tabular-nums text-muted-foreground" title={translateText("测试命令总运行耗时（非网络延迟）")}><ClockIcon className="h-3.5 w-3.5" />{translateText("耗时 {0}", [formatExecutionDuration(result.durationMs)])}</span><span className="max-w-32 truncate">{result.sourceHostName || translateText("Agent 主机")}</span><span className="max-w-40 truncate font-mono">{result.resolvedAddress}</span></>}
-            <Button variant="outline" size="sm" className="h-8 gap-1.5" disabled={!output.trim()} onClick={async () => { if (await copyTextToClipboard(output)) toast.success(translateText("输出已复制")); else toast.error(translateText("复制失败")); }}><CopyIcon className="h-3.5 w-3.5" />{translateText("复制")}</Button>
+          <div className="flex flex-wrap items-center gap-2 font-mono text-[11px] tabular-nums text-muted-foreground">
+            {result && <><span className="flex items-center gap-1 tabular-nums text-muted-foreground" title={translateText("测试命令总运行耗时（非网络延迟）")}><ClockIcon className="h-3.5 w-3.5 shrink-0" />{translateText("耗时 {0}", [formatExecutionDuration(result.durationMs)])}</span><span className="max-w-32 truncate">{result.sourceHostName || translateText("Agent 主机")}</span><span className="max-w-40 truncate">{result.resolvedAddress}</span></>}
+            <Button variant="outline" size="sm" className="h-8 gap-1.5 text-xs" disabled={!output.trim()} onClick={async () => { if (await copyTextToClipboard(output)) toast.success(translateText("输出已复制")); else toast.error(translateText("复制失败")); }}><CopyIcon className="h-3.5 w-3.5 shrink-0" />{translateText("复制")}</Button>
           </div>
         </div>
       </CardHeader>
       {summary && (summary.lossPercent !== undefined || summary.avgMs !== undefined || summary.hops.length > 0) && (
-        <div className="max-h-40 shrink-0 overflow-auto border-b px-4 py-2 text-xs">
-          <div className="flex flex-wrap gap-x-4 gap-y-1">
+        <div className="max-h-40 shrink-0 overflow-auto border-b border-border bg-secondary/25 px-4 py-2 text-xs">
+          <div className="flex flex-wrap gap-x-4 gap-y-1 font-mono text-[11px] tabular-nums">
             {summary.lossPercent !== undefined && <span>{translateText("丢包率")} {summary.lossPercent}%</span>}
             {summary.avgMs !== undefined && <span>{translateText("平均延迟")} {summary.avgMs.toFixed(2)} ms</span>}
             {summary.maxMs !== undefined && <span>{translateText("最大延迟")} {summary.maxMs.toFixed(2)} ms</span>}
@@ -85,7 +85,7 @@ export function ResultOutput({ result, liveOutput, state }: { result: LookingGla
           </div>
           {summary.hops.length > 0 && (
             <>
-              <ol className="mt-2 flex flex-wrap gap-2">{summary.hops.map((h) => <li key={h.hop} className="rounded-md border border-kumo-hairline bg-kumo-recessed px-2.5 py-1"><span className="font-medium">#{h.hop}</span> <span className="font-mono">{h.address}</span> · {h.timedOut ? translateText("超时") : h.avgMs !== undefined ? `${h.avgMs.toFixed(1)} ms` : "—"}{h.lossPercent !== undefined && ` · ${h.lossPercent}%`}</li>)}</ol>
+              <ol className="mt-2 flex flex-wrap gap-1.5">{summary.hops.map((h) => <li key={h.hop} className="rounded-[4px] border border-border bg-card px-2 py-1 font-mono text-[11px] tabular-nums"><span className="text-muted-foreground">#{h.hop}</span> <span>{h.address}</span> · {h.timedOut ? translateText("超时") : h.avgMs !== undefined ? `${h.avgMs.toFixed(1)} ms` : "—"}{h.lossPercent !== undefined && ` · ${h.lossPercent}%`}</li>)}</ol>
               <p className="mt-1 text-muted-foreground">{translateText("中间跳超时或不回应不代表目标业务丢包，请结合末跳和 TCP 测试判断。")}</p>
             </>
           )}
@@ -100,34 +100,34 @@ export function Iperf3Output({ status, loading, onCopy }: { status?: Iperf3Statu
   const state = status?.state || "idle", busy = state === "queued" || state === "starting" || state === "stopping", running = state === "running";
   const output = status?.output || translateText("选择测试主机后点击开始测试，Agent 会启动 iperf3 服务端。");
   return (
-    <Card className="flex h-[560px] min-w-0 flex-col overflow-hidden border-kumo-hairline bg-kumo-base sm:h-[600px] xl:h-[640px]">
-      <CardHeader className="shrink-0 border-b border-kumo-hairline bg-kumo-recessed px-4 py-3">
+    <Card className="flex h-[560px] min-w-0 flex-col overflow-hidden sm:h-[600px] xl:h-[640px]">
+      <CardHeader className="shrink-0 border-b border-border bg-secondary/45 px-4 py-3">
         <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-          <CardTitle className="flex min-w-0 items-center gap-2 text-sm">
-            {loading || busy ? <SpinnerGapIcon className="justforward-icon-spin h-4 w-4 text-primary" /> : running ? <CheckCircleIcon className="h-4 w-4 text-emerald-500" /> : state === "error" ? <WarningIcon className="h-4 w-4 text-amber-500" /> : <GaugeIcon className="h-4 w-4 text-primary" />}
+          <CardTitle className="flex min-w-0 items-center gap-2 text-sm font-[450]">
+            {loading || busy ? <SpinnerGapIcon className="justforward-icon-spin h-4 w-4 shrink-0 text-foreground" /> : running ? <CheckCircleIcon className="h-4 w-4 shrink-0 text-[var(--ink-terminal)]" /> : state === "error" ? <WarningIcon className="h-4 w-4 shrink-0 text-destructive" /> : <GaugeIcon className="h-4 w-4 shrink-0 text-foreground" />}
             <span className="truncate">{translateText("iperf3 服务端")}</span>
             <Badge variant={running ? "success" : "outline"}>{translateText(IPERF3_LABELS[state])}</Badge>
           </CardTitle>
-          <Button variant="outline" size="sm" className="h-8 gap-1.5" disabled={!output.trim()} onClick={() => onCopy(output)}><CopyIcon className="h-3.5 w-3.5" />{translateText("复制状态")}</Button>
+          <Button variant="outline" size="sm" className="h-8 gap-1.5 text-xs" disabled={!output.trim()} onClick={() => onCopy(output)}><CopyIcon className="h-3.5 w-3.5 shrink-0" />{translateText("复制状态")}</Button>
         </div>
       </CardHeader>
       <CardContent className="flex min-h-0 flex-1 flex-col gap-4 overflow-hidden p-4">
         <div className="grid shrink-0 gap-3 md:grid-cols-3">
-          {([[translateText("测试主机"), status?.hostName || "-", "truncate font-medium"], [translateText("监听地址"), status?.hostAddress || "-", "break-all font-mono"], [translateText("监听端口"), status?.port ? status.port : translateText("启动后自动分配"), "font-mono"]] as const).map(([l, v, c]) => (
-            <div key={l} className="rounded-lg border border-kumo-hairline bg-kumo-recessed p-3"><p className="text-xs text-kumo-subtle">{l}</p><p className={cn("mt-1 text-sm", c)}>{v}</p></div>
+          {([[translateText("测试主机"), status?.hostName || "-", "truncate font-[450]"], [translateText("监听地址"), status?.hostAddress || "-", "break-all font-mono tabular-nums"], [translateText("监听端口"), status?.port ? status.port : translateText("启动后自动分配"), "font-mono tabular-nums"]] as const).map(([l, v, c]) => (
+            <div key={l} className="rounded-[6px] border border-border bg-secondary/45 p-3"><p className="geist-eyebrow">{l}</p><p className={cn("mt-1 text-sm text-foreground", c)}>{v}</p></div>
           ))}
         </div>
-        <div className="shrink-0 rounded-lg border border-kumo-hairline bg-kumo-recessed p-3">
-          <p className="text-sm font-medium">{translateText("客户端运行指令")}</p>
-          <p className="mt-1 text-xs text-kumo-subtle">{translateText("服务端无人使用 3 分钟后会自动停止；客户端测试产生输出时会刷新空闲计时。")}</p>
+        <div className="shrink-0 rounded-[6px] border border-border bg-secondary/45 p-3">
+          <p className="text-[13px] font-[450] text-foreground">{translateText("客户端运行指令")}</p>
+          <p className="mt-1 text-xs text-muted-foreground">{translateText("服务端无人使用 3 分钟后会自动停止；客户端测试产生输出时会刷新空闲计时。")}</p>
           <div className="mt-3 space-y-2">
             {([[status?.commands?.upload, translateText("启动后显示上传测试命令")], [status?.commands?.download, translateText("启动后显示下载测试命令")]] as const).map(([cmd, fb], i) => (
-              <div key={i} className="flex flex-col gap-2 rounded-lg border border-kumo-hairline bg-kumo-base p-3 sm:flex-row sm:items-center sm:justify-between"><code className="break-all font-mono text-xs">{cmd || fb}</code><Button size="sm" variant="outline" className="h-8 shrink-0 gap-1.5" disabled={!cmd} onClick={() => cmd && onCopy(cmd)}><CopyIcon className="h-3.5 w-3.5" />{translateText("复制")}</Button></div>
+              <div key={i} className="flex flex-col gap-2 rounded-[4px] border border-border bg-card p-3 sm:flex-row sm:items-center sm:justify-between"><code className="break-all font-mono text-xs">{cmd ? `▲ ${cmd}` : fb}</code><Button size="sm" variant="outline" className="h-8 shrink-0 gap-1.5 text-xs" disabled={!cmd} onClick={() => cmd && onCopy(cmd)}><CopyIcon className="h-3.5 w-3.5 shrink-0" />{translateText("复制")}</Button></div>
             ))}
           </div>
         </div>
         {status?.error && <p className="shrink-0 text-xs text-destructive">{status.error}</p>}
-        <pre className="pearl-console min-h-0 flex-1 overflow-auto rounded-lg border border-kumo-hairline px-4 py-3 font-mono text-xs leading-6">{output}</pre>
+        <pre className="pearl-console min-h-0 flex-1 overflow-auto rounded-[6px] border border-border px-4 py-3 font-mono text-xs leading-6">{output}</pre>
       </CardContent>
     </Card>
   );
@@ -206,67 +206,65 @@ export default function LookingGlass() {
   return (
     <DashboardLayout>
       <div className="space-y-5">
-        <div className="pearl-page-header flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between"><h1 className="min-w-0 text-xl font-bold tracking-tight sm:text-2xl">{translateText("网络测试")}</h1></div>
-        <HelpDetails><p>{translateText("从已添加的 Agent 主机发起 Ping、Traceroute、MTR、TCPing，或临时启动 iperf3 服务端进行直连测试。")}</p><p>{translateText("同一时间只允许执行一个测试。普通网络测试会拒绝内网、环回、链路本地或保留地址；iperf3 服务端空闲 3 分钟后会自动停止。")}</p></HelpDetails>
+        <div className="pearl-page-header flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between"><h1 className="min-w-0 font-heading text-[22px] font-[450] tracking-[-0.035em] text-foreground sm:text-2xl">{translateText("网络测试")}</h1></div>
+        <HelpDetails><p>{translateText("同一时间只允许执行一个测试。普通网络测试会拒绝内网、环回、链路本地或保留地址；iperf3 服务端空闲 3 分钟后会自动停止。")}</p></HelpDetails>
         <div className="grid items-start gap-5 xl:grid-cols-[minmax(0,420px)_1fr]">
-          <Card className="border-kumo-hairline bg-kumo-base">
-            <CardHeader className="pb-3"><CardTitle className="flex items-center gap-2 text-base"><Icon className="h-5 w-5 text-primary" />{translateText("测试配置")}</CardTitle></CardHeader>
+          <Card>
+            <CardHeader className="pb-3"><CardTitle className="flex items-center gap-2 font-heading text-[15px] font-[450] tracking-[-0.02em]"><Icon className="h-4 w-4 shrink-0 text-foreground" />{translateText("测试配置")}</CardTitle></CardHeader>
             <CardContent className="space-y-4">
               <div className="space-y-2">
                 <Label htmlFor="looking-glass-host">{translateText("测试主机")}</Label>
                 <Select value={hostId} onValueChange={setHostId}><SelectTrigger id="looking-glass-host"><SelectValue placeholder={translateText("选择 Agent 主机")} /></SelectTrigger><SelectContent>{availableHosts.map((h: any) => <SelectItem key={h.id} value={String(h.id)} showIndicator={false}><HostStatusLabel host={h} label={<>{h.name}{h.isOnline === false ? translateText(" / 离线") : ""}</>} /></SelectItem>)}</SelectContent></Select>
-                {!availableHosts.length && <p className="text-xs text-kumo-subtle">{translateText("暂无可用主机，请先添加并连接 Agent。")}</p>}
-                {offline && <div role="alert" className="flex items-start gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300"><WarningIcon className="mt-0.5 h-4 w-4 shrink-0" /><span>{translateText("所选主机当前离线，无法执行网络测试，请等待 Agent 恢复上线或切换在线主机。")}</span></div>}
+                {!availableHosts.length && <p className="text-xs text-muted-foreground">{translateText("暂无可用主机，请先添加并连接 Agent。")}</p>}
+                {offline && <div role="alert" className="flex items-start gap-2 rounded-[6px] border border-border bg-secondary/70 px-3 py-2 text-xs text-foreground"><WarningIcon className="mt-0.5 h-4 w-4 shrink-0 text-foreground" /><span>{translateText("所选主机当前离线，无法执行网络测试，请等待 Agent 恢复上线或切换在线主机。")}</span></div>}
               </div>
               <div className="space-y-2">
                 <Label htmlFor="looking-glass-method">{translateText("测试类型")}</Label>
-                <Select value={method} onValueChange={(v) => setMethod(v as Method)}><SelectTrigger id="looking-glass-method"><SelectValue /></SelectTrigger><SelectContent>{getMethods().map((item) => { const I = item.icon; return <SelectItem key={item.value} value={item.value} showIndicator={false}><span className="flex items-center gap-2"><I className="h-4 w-4 text-primary" />{item.label}</span></SelectItem>; })}</SelectContent></Select>
-                <p className="text-xs text-kumo-subtle">{selected.description}</p>
+                <Select value={method} onValueChange={(v) => setMethod(v as Method)}><SelectTrigger id="looking-glass-method"><SelectValue /></SelectTrigger><SelectContent>{getMethods().map((item) => { const I = item.icon; return <SelectItem key={item.value} value={item.value} showIndicator={false}><span className="flex items-center gap-2"><I className="h-4 w-4 shrink-0 text-foreground" />{item.label}</span></SelectItem>; })}</SelectContent></Select>
               </div>
               {!isIp && (
                 <div className="space-y-2">
                   <Label htmlFor="looking-glass-target">{translateText("目标地址")}</Label>
                   <Input id="looking-glass-target" value={target} onChange={(e) => setTarget(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") runTest(); }} placeholder={translateText("example.com 或 1.1.1.1")} spellCheck={false} className="font-mono" />
-                  <div className="flex flex-wrap gap-2">{EXAMPLES.map((ex) => <button key={ex} type="button" onClick={() => setTarget(ex)} className="rounded-full border border-kumo-hairline bg-kumo-recessed px-2.5 py-1 text-xs text-kumo-subtle transition-colors hover:border-primary/40 hover:bg-kumo-tint hover:text-primary">{ex}</button>)}</div>
+                  <div className="flex flex-wrap gap-1" data-hit-gap-row="sm">{EXAMPLES.map((ex) => <button key={ex} type="button" onClick={() => setTarget(ex)} className="relative rounded-[4px] border border-border bg-secondary/50 px-2 py-0.5 font-mono text-[11px] tabular-nums text-muted-foreground transition-[background-color,color] duration-150 hover:bg-secondary hover:text-foreground">{ex}</button>)}</div>
                 </div>
               )}
               {method === "tcp" && (
                 <div className="space-y-2">
                   <Label htmlFor="looking-glass-port">{translateText("目标端口")}</Label>
                   <Input id="looking-glass-port" value={port} onChange={(e) => setPort(e.target.value.replace(/\D/g, "").slice(0, 5))} onKeyDown={(e) => { if (e.key === "Enter") runTest(); }} inputMode="numeric" placeholder="443" className="h-9 font-mono tabular-nums" />
-                  <div className="flex flex-wrap gap-1.5">{[["443", "443 HTTPS"], ["80", "80 HTTP"], ["22", "22 SSH"], ["53", "53 DNS"], ["8443", "8443"]].map(([v, l]) => <button key={v} type="button" onClick={() => setPort(v)} className={cn("rounded-md border px-2 py-1 font-mono text-xs tabular-nums transition-colors", port === v ? "border-primary/40 bg-primary/10 text-primary" : "border-kumo-hairline bg-kumo-recessed text-kumo-subtle hover:border-kumo-line hover:text-kumo-strong")}>{l}</button>)}</div>
+                  <div className="flex flex-wrap gap-1" data-hit-gap-row="sm">{[["443", "443 HTTPS"], ["80", "80 HTTP"], ["22", "22 SSH"], ["53", "53 DNS"], ["8443", "8443"]].map(([v, l]) => <button key={v} type="button" onClick={() => setPort(v)} className={cn("relative rounded-[4px] border px-2 py-0.5 font-mono text-[11px] tabular-nums transition-[background-color,color,border-color] duration-150", port === v ? "border-foreground bg-primary text-primary-foreground" : "border-border bg-secondary/50 text-muted-foreground hover:text-foreground")}>{l}</button>)}</div>
                 </div>
               )}
               {isIp && (
                 <div className="space-y-2">
                   <div className="flex min-h-5 items-center justify-between gap-2"><Label htmlFor="looking-glass-iperf3-port">{translateText("监听端口")}</Label>{portPolicy.rangeText && <span className="font-mono text-xs tabular-nums text-muted-foreground">{translateText("允许端口范围: {0}", [portPolicy.rangeText])}</span>}</div>
-                  <Input id="looking-glass-iperf3-port" value={iperf3Port} onChange={(e) => setIperf3Port(e.target.value.replace(/\D/g, "").slice(0, 5))} onKeyDown={(e) => { if (e.key === "Enter") runTest(); }} inputMode="numeric" placeholder={portPolicy.rangeText ? translateText("留空自动分配（{0}）", [portPolicy.rangeText]) : translateText("留空自动分配")} />
-                  <p className="text-xs text-muted-foreground">{portPolicy.rangeText ? translateText("留空时将在允许端口范围 {0} 内自动分配；也可填写该范围内的固定监听端口。", [portPolicy.rangeText]) : translateText("留空时 Agent 会自动选择可用端口；如需匹配防火墙放行规则，可填写固定监听端口。")}</p>
+                  <Input id="looking-glass-iperf3-port" className="font-mono tabular-nums" value={iperf3Port} onChange={(e) => setIperf3Port(e.target.value.replace(/\D/g, "").slice(0, 5))} onKeyDown={(e) => { if (e.key === "Enter") runTest(); }} inputMode="numeric" placeholder={portPolicy.rangeText ? translateText("留空自动分配（{0}）", [portPolicy.rangeText]) : translateText("留空自动分配")} />
                 </div>
               )}
-              <Button className="w-full gap-2" onClick={runTest} disabled={submitDisabled}>{startMut.isPending || netBusy || ipStart.isPending || ipStop.isPending || ipBusy ? <SpinnerGapIcon className="justforward-icon-spin h-4 w-4" /> : isIp ? <GaugeIcon className="h-4 w-4" /> : <TerminalWindowIcon className="h-4 w-4" />}{submitLabel}</Button>
-              {!isIp && ipRunning && <p className="text-xs text-amber-600 dark:text-amber-300">{translateText("当前 iperf3 服务端正在运行，请先切换到 iperf3 服务端并停止后再执行其他测试。")}</p>}
-              <div className="rounded-lg border border-kumo-hairline bg-kumo-recessed p-3"><p className="text-xs font-medium text-kumo-subtle">{translateText("当前访问 IP")}</p><p className="mt-1 break-all font-mono text-sm">{clientInfo.data?.ip || translateText("正在获取...")}</p></div>
-              {latestResult && !isIp && <div className="rounded-lg border border-kumo-hairline bg-kumo-recessed p-3"><p className="text-xs font-medium text-kumo-subtle">{translateText("最近解析")}</p><p className="mt-1 font-mono text-sm">{latestResult.resolvedAddress}</p>{resolvedAddrs.length > 1 && <p className="mt-1 break-all font-mono text-[11px] text-kumo-subtle">{resolvedAddrs.join(", ")}</p>}</div>}
+              <Button className="w-full gap-2" onClick={runTest} disabled={submitDisabled}>{startMut.isPending || netBusy || ipStart.isPending || ipStop.isPending || ipBusy ? <SpinnerGapIcon className="justforward-icon-spin h-4 w-4 shrink-0" /> : isIp ? <GaugeIcon className="h-4 w-4 shrink-0" /> : <TerminalWindowIcon className="h-4 w-4 shrink-0" />}{submitLabel}</Button>
+              {!isIp && ipRunning && <p className="text-xs text-muted-foreground">{translateText("当前 iperf3 服务端正在运行，请先切换到 iperf3 服务端并停止后再执行其他测试。")}</p>}
+              <div className="rounded-[6px] border border-border bg-secondary/45 p-3"><p className="geist-eyebrow">{translateText("当前访问 IP")}</p><p className="mt-1 break-all font-mono text-sm tabular-nums text-foreground">{clientInfo.data?.ip || translateText("正在获取...")}</p></div>
+              {latestResult && !isIp && <div className="rounded-[6px] border border-border bg-secondary/45 p-3"><p className="geist-eyebrow">{translateText("最近解析")}</p><p className="mt-1 font-mono text-sm tabular-nums text-foreground">{latestResult.resolvedAddress}</p>{resolvedAddrs.length > 1 && <p className="mt-1 break-all font-mono text-[11px] tabular-nums text-muted-foreground">{resolvedAddrs.join(", ")}</p>}</div>}
             </CardContent>
           </Card>
           {isIp ? <Iperf3Output status={curIperf3} loading={iperf3StatusQ.isFetching || ipStart.isPending || ipStop.isPending} onCopy={copyText} /> : <ResultOutput result={latestResult} liveOutput={runningOutput} state={runState} />}
         </div>
         {history.length > 0 && (
-          <Card className="border-kumo-hairline bg-kumo-base">
-            <CardHeader className="pb-2"><CardTitle className="text-base">{translateText("最近测试")}</CardTitle></CardHeader>
-            <CardContent className="grid gap-2 md:grid-cols-2 xl:grid-cols-4">
+          <Card>
+            <CardHeader className="pb-2"><CardTitle className="font-heading text-[15px] font-[450] tracking-[-0.02em]">{translateText("最近测试")}</CardTitle></CardHeader>
+            <CardContent className="stagger-children grid gap-3 md:grid-cols-2 xl:grid-cols-4">
               {history.map((item, idx) => {
                 const I = methodMeta(item.method).icon, ok = resultOk(item), s = networkTestSummary(item.method, item.output), ms = getNetworkTestHeadlineLatencyMs(item.method, item.output);
                 return (
-                  <button key={`${item.startedAt}-${idx}`} type="button" disabled={netBusy || startMut.isPending} onClick={() => { if (!netBusy && !startMut.isPending) { setLatestResult(item); setMethod(item.method); setRunState(ok ? "success" : "warning"); } }} className="rounded-lg border border-kumo-hairline bg-kumo-recessed p-3 text-left transition-colors hover:border-kumo-line hover:bg-kumo-tint disabled:pointer-events-none disabled:opacity-50">
+                  <button key={`${item.startedAt}-${idx}`} type="button" disabled={netBusy || startMut.isPending} onClick={() => { if (!netBusy && !startMut.isPending) { setLatestResult(item); setMethod(item.method); setRunState(ok ? "success" : "warning"); } }} className="rounded-[6px] border border-border bg-secondary/45 p-3 text-left transition-[background-color,opacity] duration-150 hover:bg-secondary disabled:pointer-events-none disabled:opacity-50">
                     <div className="flex items-center justify-between gap-2">
-                      <span className="flex min-w-0 items-center gap-2 text-sm font-medium"><I className="h-4 w-4 shrink-0 text-primary" /><span className="truncate">{item.target}{item.port ? `:${item.port}` : ""}</span></span>
+                      <span className="flex min-w-0 items-center gap-2 text-[13px] font-[450]"><I className="h-3.5 w-3.5 shrink-0 text-foreground" /><span className="truncate tabular-nums">{item.target}{item.port ? `:${item.port}` : ""}</span></span>
                       {ms !== null && ok ? <LatencyRating latencyMs={Math.round(ms * 10) / 10} icon="none" className="shrink-0" /> : !ok ? <Badge variant="outline" className="shrink-0">{item.timedOut ? translateText("超时") : translateText("异常")}</Badge> : s.hops.length > 0 ? <Badge variant="secondary" className="shrink-0 tabular-nums">{translateText("{0} 跳", [s.hops.length])}</Badge> : <Badge variant="secondary" className="shrink-0">{translateText("完成")}</Badge>}
                     </div>
-                    <p className="mt-2 truncate font-mono text-xs text-muted-foreground">{item.resolvedAddress}</p>
-                    <p className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs text-muted-foreground"><span className="truncate">{item.sourceHostName || translateText("Agent 主机")}</span><span aria-hidden="true">/</span><span>{fmtTime(item.startedAt)}</span><span aria-hidden="true">·</span><span className="tabular-nums" title={translateText("测试命令总运行耗时（非网络延迟）")}>{translateText("耗时 {0}", [formatExecutionDuration(item.durationMs)])}</span></p>
-                    <p className="mt-1 break-all font-mono text-[11px] text-muted-foreground">{translateText("访问 IP: ")}{item.clientIp || clientInfo.data?.ip || "-"}</p>
+                    <p className="mt-2 truncate font-mono text-xs tabular-nums text-muted-foreground">{item.resolvedAddress}</p>
+                    <p className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs tabular-nums text-muted-foreground"><span className="truncate">{item.sourceHostName || translateText("Agent 主机")}</span><span aria-hidden="true">/</span><span>{fmtTime(item.startedAt)}</span><span aria-hidden="true">·</span><span className="tabular-nums" title={translateText("测试命令总运行耗时（非网络延迟）")}>{translateText("耗时 {0}", [formatExecutionDuration(item.durationMs)])}</span></p>
+                    <p className="mt-1 break-all font-mono text-[11px] tabular-nums text-muted-foreground">{translateText("访问 IP: ")}{item.clientIp || clientInfo.data?.ip || "-"}</p>
                   </button>
                 );
               })}

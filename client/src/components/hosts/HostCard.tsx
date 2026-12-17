@@ -1,33 +1,59 @@
 import { t as translateText, useLanguage } from "@/i18n";
+import { BraunTickMeter } from "@/components/geist/BraunTickMeter";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader } from "@/components/ui/card";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
-import { Progress } from "@/components/ui/progress";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { adaptivePollingInterval } from "@/lib/queryPolicy";
 import { trpc } from "@/lib/trpc";
-import { PulseIcon, ArrowDownIcon, ArrowsLeftRightIcon, ArrowUpIcon, ClockIcon, CpuIcon, DownloadSimpleIcon, MemoryIcon, MonitorIcon, DotsThreeIcon, GraphIcon, PencilSimpleIcon, TerminalWindowIcon, TrashIcon } from "@phosphor-icons/react";
-import { memo, useEffect, useMemo, type ReactNode } from "react";
+import { ClockIcon, DownloadSimpleIcon, DotsThreeIcon, GraphIcon, PencilSimpleIcon, TerminalWindowIcon, TrashIcon } from "@phosphor-icons/react";
+import { memo, useEffect, useMemo, useState, type ReactNode } from "react";
 import { cn } from "@/lib/utils";
 import { hostNetworkSpeed, stampHostNetworkMetrics } from "@shared/hostNetworkSpeed";
 import { hostTrafficExcluded, hostTrafficUsageBytes, normalizeHostTrafficResetDay } from "@shared/hostTrafficPolicy";
 import { formatVersionLabel } from "@shared/versions";
-import { formatBytes, formatHostPortRange, formatNetworkSpeed, formatUptime, hostPrimaryAddressText, isAgentUpgradeTimedOut, isAgentVersionBehind, metricBytesOrNull, metricUsageIndicatorClass, readCachedHostMetrics, writeCachedHostMetrics } from "./hostDisplay";
+import { formatBytes, formatHostPortRange, formatNetworkSpeed, formatUptime, hostPrimaryAddressText, isAgentUpgradeTimedOut, isAgentVersionBehind, metricBytesOrNull, readCachedHostMetrics, writeCachedHostMetrics } from "./hostDisplay";
 
-const formatOptionalBytes = (v: number | null) => v === null ? "--" : formatBytes(v), compactOs = (v: unknown) => String(v || "").replace(/\s*\([^)]*\)\s*/g, " ").replace(/\s+/g, " ").trim() || "-";
+const formatOptionalBytes = (v: number | null) => v === null ? "--" : formatBytes(v), compactOs = (v: unknown) => String(v || "").replace(/\s*\([^)]*\)\s*/g, " ").replace(/\s+/g, " ").trim() || "";
 type HostCardProps = { host: any; traffic?: { bytesIn?: number; bytesOut?: number } | null; onSelect?: (host: any) => void; onInstallCommand?: (host: any) => void; onEdit: (host: any) => void; onDelete: (id: number) => void; onUpgrade: (host: any) => void; metrics?: any[] | null; canUpgrade: boolean; isAdmin?: boolean; latestAgentVersion?: string; refreshInterval: number | false; compact?: boolean; dragHandle?: ReactNode; sortableClassName?: string };
 type HostActionButtonsProps = Pick<HostCardProps, "host" | "onInstallCommand" | "onEdit" | "onDelete" | "onUpgrade" | "canUpgrade" | "isAdmin"> & { className?: string; buttonClassName?: string };
 
-export function HostActionButtons({ host, onInstallCommand, onEdit, onDelete, onUpgrade, canUpgrade, isAdmin = true, className = "flex shrink-0 items-center justify-end gap-1", buttonClassName = "h-7 w-7" }: HostActionButtonsProps) {
+export function HostActionButtons({ host, onInstallCommand, onEdit, onDelete, onUpgrade, canUpgrade, isAdmin = true, className = "flex shrink-0 items-center justify-end gap-0.5", buttonClassName = "h-8 w-8" }: HostActionButtonsProps) {
+  const [menuOpen, setMenuOpen] = useState(false);
   if (!isAdmin) return null;
   const isOnline = !!host.isOnline, stop = (e: { stopPropagation: () => void }) => e.stopPropagation();
   const upgradeTitle = !isOnline ? translateText("主机离线，无法下发升级任务") : isAgentUpgradeTimedOut(host) ? translateText("升级超时，可重新下发") : translateText("升级 Agent");
   return (
-    <div data-theme-part="host-actions" className={className} onClick={stop} onKeyDown={stop}>
-      {onInstallCommand && <Button type="button" variant="ghost" size="icon" className={buttonClassName} title={translateText("安装命令")} aria-label={translateText("安装命令")} onClick={(e) => { stop(e); onInstallCommand(host); }}><TerminalWindowIcon className="h-3.5 w-3.5" /></Button>}
-      <Button type="button" variant="ghost" size="icon" className={buttonClassName} title={translateText("编辑主机")} aria-label={translateText("编辑主机")} onClick={(e) => { stop(e); onEdit(host); }}><PencilSimpleIcon className="h-3.5 w-3.5" /></Button>
-      <DropdownMenu>
-        <DropdownMenuTrigger asChild><Button type="button" variant="ghost" size="icon" className={buttonClassName} title={translateText("更多操作")} aria-label={translateText("更多操作")} onClick={stop}><DotsThreeIcon className="h-4 w-4" /></Button></DropdownMenuTrigger>
+    <div data-theme-part="host-actions" data-hit-gap-row="xs" className={className} onClick={stop} onKeyDown={stop}>
+      {onInstallCommand && (
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Button type="button" variant="ghost" size="icon" className={buttonClassName} aria-label={translateText("安装命令")} onClick={(e) => { stop(e); onInstallCommand(host); }}>
+              <TerminalWindowIcon className="h-3.5 w-3.5" />
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent side="top">{translateText("安装命令")}</TooltipContent>
+        </Tooltip>
+      )}
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <Button type="button" variant="ghost" size="icon" className={buttonClassName} aria-label={translateText("编辑主机")} onClick={(e) => { stop(e); onEdit(host); }}>
+            <PencilSimpleIcon className="h-3.5 w-3.5" />
+          </Button>
+        </TooltipTrigger>
+        <TooltipContent side="top">{translateText("编辑主机")}</TooltipContent>
+      </Tooltip>
+      <DropdownMenu open={menuOpen} onOpenChange={setMenuOpen}>
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <DropdownMenuTrigger asChild>
+              <Button type="button" variant="ghost" size="icon" className={buttonClassName} aria-label={translateText("更多操作")} onClick={stop}>
+                <DotsThreeIcon className="h-4 w-4" />
+              </Button>
+            </DropdownMenuTrigger>
+          </TooltipTrigger>
+          <TooltipContent side="top" hidden={menuOpen}>{translateText("更多操作")}</TooltipContent>
+        </Tooltip>
         <DropdownMenuContent align="end" className="w-40 min-w-40" onClick={stop}>
           <DropdownMenuItem disabled={!canUpgrade || !isOnline} title={upgradeTitle} onSelect={() => onUpgrade(host)}><DownloadSimpleIcon /><span>{translateText("升级 Agent")}</span></DropdownMenuItem>
           <DropdownMenuSeparator />
@@ -45,83 +71,161 @@ const HostCard = memo(function HostCard({ host, traffic, onSelect, onInstallComm
   const queriedMetrics = useMemo(() => queriedRes ? stampHostNetworkMetrics(queriedRes, dataUpdatedAt) : undefined, [queriedRes, dataUpdatedAt]);
   const metrics = hasExternal ? externalMetrics : queriedMetrics, cached = useMemo(() => readCachedHostMetrics(host.id), [host.id]), displayMetrics = !metrics?.length ? cached : metrics;
   const [latest, prev] = [displayMetrics?.[0], displayMetrics?.[1]], memUsed = latest?.memoryUsed == null ? null : Number(latest.memoryUsed), memTotal = host.memoryTotal == null ? null : Number(host.memoryTotal);
-  const cpuUsage = Number(latest?.cpuUsage ?? 0), memUsage = Number(latest?.memoryUsage ?? 0), isOnline = !!host.isOnline;
+  const cpuUsage = latest ? Number(latest.cpuUsage ?? 0) : null, memUsage = latest ? Number(latest.memoryUsage ?? 0) : null, isOnline = !!host.isOnline;
   const speed = hostNetworkSpeed(latest, prev, { isOnline }), hostName = String(host.name || "-").trim() || "-", osInfoText = compactOs(host.osInfo);
-  const needsUpdate = isAgentVersionBehind(host.agentVersion, latestAgentVersion), upgradeTimedOut = isAgentUpgradeTimedOut(host), trafficPanelCls = isOnline ? "border-kumo-hairline bg-kumo-recessed" : "border-kumo-hairline bg-kumo-recessed/70";
+  const needsUpdate = isAgentVersionBehind(host.agentVersion, latestAgentVersion), upgradeTimedOut = isAgentUpgradeTimedOut(host);
   const monthlyLimit = Math.max(0, Number(host.trafficLimit || 0));
   const monthlyUsed = monthlyLimit > 0 ? hostTrafficUsageBytes(traffic, host.trafficMeasureMode) : 0;
   const monthlyPct = monthlyLimit > 0 ? Math.min(100, Math.round((monthlyUsed / monthlyLimit) * 100)) : 0;
   const trafficExcluded = hostTrafficExcluded(host);
   useEffect(() => { if (metrics?.length) writeCachedHostMetrics(host.id, metrics); }, [host.id, metrics]);
-  const renderTrafficRow = (dir: "in" | "out", val: string) => { const isIn = dir === "in", Icon = isIn ? ArrowDownIcon : ArrowUpIcon; return <div className="flex min-w-0 flex-wrap items-baseline justify-between gap-x-1.5 gap-y-0.5 text-xs"><span className="inline-flex shrink-0 items-center gap-1 text-[11px] text-muted-foreground"><Icon aria-hidden="true" className={cn("h-3 w-3 shrink-0", isIn ? "text-chart-1" : "text-chart-2")} weight="bold" /><span>{isIn ? translateText("入向") : translateText("出向")}</span></span><span className="ml-auto min-w-0 max-w-full truncate text-right font-medium tabular-nums" title={val}>{val}</span></div>; };
   const handleCardClick = () => onSelect?.(host);
 
+  const memDetail = memUsed !== null && memTotal ? `${formatBytes(memUsed)} / ${formatBytes(memTotal)}` : undefined;
+  const totalIn = formatOptionalBytes(metricBytesOrNull(latest?.networkIn));
+  const totalOut = formatOptionalBytes(metricBytesOrNull(latest?.networkOut));
+
   return (
-    <Card interactive={!!onSelect || isOnline} onClick={onSelect ? handleCardClick : undefined} data-theme-host-card="true" data-theme-host-status={isOnline ? "online" : "offline"} data-theme-card-mode={compact ? "compact" : "standard"}
-      className={cn("host-card-shell transition-[border-color,background-color,box-shadow,opacity] duration-200", compact ? "min-h-[210px]" : "min-h-[296px]", onSelect && "cursor-pointer", dragHandle && "group/sortable", sortableClassName, isOnline ? "border-kumo-hairline bg-kumo-base hover:border-kumo-line" : "border-kumo-hairline bg-kumo-recessed/45 opacity-90 shadow-none hover:border-kumo-line")}>
-      <CardHeader className={compact ? "px-3.5 pb-2.5 pt-3.5" : "pb-3"}>
-        <div className="flex min-w-0 items-start justify-between gap-2">
-          <div className="flex min-w-0 flex-1 items-start gap-2.5">
-            <span className={cn("pearl-icon-badge mt-0.5 h-8 w-8 shrink-0", isOnline ? "text-primary" : "text-muted-foreground opacity-60")}><MonitorIcon className="h-4 w-4" /></span>
-            {dragHandle && <span className="mt-0.5" onClick={(e) => e.stopPropagation()} onKeyDown={(e) => e.stopPropagation()}>{dragHandle}</span>}
-            <div className="min-w-0 flex-1">
-              <div className="flex min-w-0 items-center gap-1.5">
-                <span className={cn("h-2 w-2 shrink-0 rounded-full", isOnline ? "bg-emerald-500" : "bg-destructive/80")} title={isOnline ? translateText("在线") : translateText("离线")} />
-                {onSelect ? <button type="button" onClick={(e) => { e.stopPropagation(); handleCardClick(); }} className="min-w-0 truncate rounded-sm text-left text-sm font-semibold leading-5 text-kumo-strong outline-none focus-visible:ring-2 focus-visible:ring-kumo-brand/45" title={hostName}>{hostName}</button> : <span className="min-w-0 truncate text-sm font-semibold leading-5 text-kumo-strong" title={hostName}>{hostName}</span>}
-              </div>
-              <div className="mt-1 flex min-w-0 flex-wrap items-center gap-1.5 text-xs text-kumo-subtle">
-                <span className="shrink-0 rounded-md border border-kumo-hairline bg-kumo-recessed px-1.5 py-0.5 font-mono text-[11px] font-normal leading-none text-kumo-subtle">{formatVersionLabel(host.agentVersion) || translateText("未上报")}</span>
-                {needsUpdate && <Badge variant="outline" className="shrink-0 border-kumo-line bg-kumo-recessed px-1.5 py-0 text-[11px] text-kumo-default">{translateText("新版")}</Badge>}
-                {!compact && osInfoText && osInfoText !== "-" && <span className="min-w-0 truncate" title={host.osInfo || ""}>{osInfoText}</span>}
-              </div>
-              {(host.agentUpgradeRequested || trafficExcluded) && (
-                <div className="mt-1.5 flex flex-wrap gap-1.5">
-                  {host.agentUpgradeRequested && <Badge variant="outline" className={`shrink-0 px-1.5 py-0 text-[11px] ${upgradeTimedOut ? "border-destructive/30 text-destructive" : "border-primary/25 text-primary"}`}>{upgradeTimedOut ? translateText("升级失败") : translateText("升级中")}</Badge>}
-                  {trafficExcluded && <Badge variant="outline" className="shrink-0 border-destructive/35 px-1.5 py-0 text-[11px] text-destructive">{translateText("月流量达限 · 隧道禁用")}</Badge>}
-                </div>
-              )}
-            </div>
+    <article
+      onClick={onSelect ? handleCardClick : undefined}
+      data-theme-part="host-card"
+      data-theme-host-card="true"
+      data-theme-host-status={isOnline ? "online" : "offline"}
+      data-theme-card-mode={compact ? "compact" : "standard"}
+      className={cn(
+        "geist-card host-card-shell group relative flex h-full flex-col justify-between p-5 text-left transition-[box-shadow,opacity] duration-150",
+        "hover:[box-shadow:var(--geist-shadow-hover)]",
+        onSelect && "cursor-pointer",
+        !isOnline && "opacity-75 focus-within:opacity-100 hover:opacity-100",
+        dragHandle && "group/sortable",
+        sortableClassName,
+      )}
+    >
+      {/* Zone 1: Quiet Header (Vitals NodeSpecimenCard pattern) */}
+      <div className="space-y-2">
+        <div className="flex min-w-0 items-center justify-between gap-2">
+          <div className="flex min-w-0 flex-1 items-center gap-2">
+            <span
+              aria-label={isOnline ? translateText("在线") : translateText("离线")}
+              title={isOnline ? translateText("在线") : translateText("离线")}
+              className={cn("size-[6px] shrink-0 rounded-full", isOnline ? "bg-[#297a3a] dark:bg-[#3dd68c]" : "bg-[#a8a8a8] dark:bg-[#525252]")}
+            />
+            {onSelect ? (
+              <button
+                type="button"
+                onClick={(e) => { e.stopPropagation(); handleCardClick(); }}
+                className="min-w-0 truncate rounded-[2px] text-left text-[15px] font-medium leading-snug tracking-[-0.02em] text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring/30"
+                title={hostName}
+              >
+                {hostName}
+              </button>
+            ) : (
+              <h3 className="min-w-0 truncate text-[15px] font-medium leading-snug tracking-[-0.02em] text-foreground" title={hostName}>
+                {hostName}
+              </h3>
+            )}
           </div>
-          <HostActionButtons host={host} onInstallCommand={onInstallCommand} onEdit={onEdit} onDelete={onDelete} onUpgrade={onUpgrade} canUpgrade={canUpgrade} isAdmin={isAdmin} />
-        </div>
-      </CardHeader>
-      <CardContent data-theme-part="host-card" className={cn("host-card-mode-content", compact ? "host-card-mode-content-compact space-y-2.5 px-3.5 pb-3.5" : "host-card-mode-content-standard space-y-3", !isOnline && "text-muted-foreground")}>
-        <div className="flex min-w-0 items-center justify-between gap-2 rounded-lg border border-kumo-hairline bg-kumo-recessed px-3 py-2 text-xs">
-          <p className="min-w-0 truncate font-mono text-xs leading-5" title={hostPrimaryAddressText(host)}><span className="mr-1.5 font-sans text-kumo-subtle">{translateText("入口")}</span><span className="text-kumo-default">{hostPrimaryAddressText(host)}</span></p>
-          <span className="inline-flex shrink-0 items-center gap-1 font-mono text-[11px] text-kumo-subtle" title={translateText("端口范围")}><GraphIcon className="h-3 w-3 shrink-0" />{formatHostPortRange(host)}</span>
-        </div>
-        {latest ? (
-          <div className="space-y-2.5">
-            {compact ? (
-              <div className={`rounded-lg border px-3 py-2 ${trafficPanelCls} space-y-1.5 text-xs`}>{[{ key: "cpu", Icon: CpuIcon, value: cpuUsage }, { key: "mem", Icon: MemoryIcon, value: memUsage }].map(({ key, Icon, value }) => <div key={key} className="grid min-w-0 grid-cols-[18px_minmax(0,1fr)_42px] items-center gap-2"><Icon className="h-3.5 w-3.5 shrink-0 text-kumo-subtle" /><Progress value={value} aria-label={key === "cpu" ? "CPU" : translateText("内存")} className="h-2" indicatorClassName={metricUsageIndicatorClass(isOnline)} /><span className="shrink-0 text-right font-semibold leading-none tabular-nums">{value}%</span></div>)}</div>
-            ) : [{ key: "cpu", Icon: CpuIcon, label: "CPU", value: cpuUsage, text: `${cpuUsage}%`, textClass: "" }, { key: "mem", Icon: MemoryIcon, label: translateText("内存"), value: memUsage, text: memUsed !== null && memTotal ? `${formatBytes(memUsed)} / ${formatBytes(memTotal)} (${memUsage}%)` : `${memUsage}%`, textClass: "max-w-[70%] truncate text-right" }].map(({ key, Icon, label, value, text, textClass }) => (
-              <div key={key} className="space-y-1.5"><div className="flex items-center justify-between text-xs"><span className="inline-flex items-center gap-1.5 text-kumo-subtle"><Icon className="h-3.5 w-3.5" /> {label}</span><span className={cn("font-medium text-kumo-default tabular-nums", textClass)}>{text}</span></div><Progress value={value} aria-label={label} className="h-2" indicatorClassName={metricUsageIndicatorClass(isOnline)} /></div>
-            ))}
-            <div className={`pearl-readout rounded-lg border p-2.5 ${trafficPanelCls}`}>
-              <div className="grid min-w-0 grid-cols-[minmax(0,1fr)_minmax(0,1fr)] divide-x divide-kumo-hairline">
-                {[{ key: "speed", cls: "pr-2.5", Icon: PulseIcon, title: translateText("实时速率"), inVal: formatNetworkSpeed(speed.in), outVal: formatNetworkSpeed(speed.out) }, { key: "total", cls: "pl-2.5", Icon: ArrowsLeftRightIcon, title: translateText("累计流量"), inVal: formatOptionalBytes(metricBytesOrNull(latest?.networkIn)), outVal: formatOptionalBytes(metricBytesOrNull(latest?.networkOut)) }].map(({ key, cls, Icon, title, inVal, outVal }) => (
-                  <div key={key} className={`min-w-0 ${cls}`}><div className="flex min-w-0 items-center gap-1.5 text-[11px] font-medium text-muted-foreground"><Icon className="h-3 w-3 shrink-0" /><span className="min-w-0 truncate">{title}</span></div><div className={compact ? "mt-1.5 space-y-1" : "mt-2 space-y-1.5"}>{renderTrafficRow("in", inVal)}{renderTrafficRow("out", outVal)}</div></div>
-                ))}
-              </div>
-            </div>
-            <div className={cn("flex items-center justify-between text-xs text-kumo-subtle", !compact && "pt-0.5")}><span className="inline-flex items-center gap-1.5"><ClockIcon className={compact ? "h-3 w-3" : "h-3.5 w-3.5"} />{compact ? translateText("运行") : translateText("开机时间")}</span><span className="font-medium text-kumo-default tabular-nums">{formatUptime(latest.uptime)}</span></div>
+          <div className="flex shrink-0 items-center gap-0.5">
+            {dragHandle && <span onClick={(e) => e.stopPropagation()} onKeyDown={(e) => e.stopPropagation()}>{dragHandle}</span>}
+            <HostActionButtons host={host} onInstallCommand={onInstallCommand} onEdit={onEdit} onDelete={onDelete} onUpgrade={onUpgrade} canUpgrade={canUpgrade} isAdmin={isAdmin} />
           </div>
-        ) : <div className={cn("rounded-lg border border-dashed border-kumo-hairline bg-kumo-recessed/50 text-center text-kumo-subtle", compact ? "py-3" : "py-5")}><p className="text-xs">{translateText("暂无监控数据，点击查看 Agent 安装命令")}</p></div>}
-        {monthlyLimit > 0 && (
-          <div className={cn("space-y-1.5 rounded-lg border px-3 py-2 text-xs", trafficExcluded ? "border-destructive/35 bg-destructive/5" : trafficPanelCls)}>
-            <div className="flex items-center justify-between gap-2">
-              <span className={cn("text-[11px]", trafficExcluded ? "font-medium text-destructive" : "text-kumo-subtle")}>
-                {translateText("本月流量")}{host.trafficAutoReset ? ` · ${translateText("每月 {0} 日重置", [normalizeHostTrafficResetDay(host.trafficResetDay)])}` : ""}
-              </span>
-              <span className={cn("font-mono text-[11px] font-medium tabular-nums", trafficExcluded ? "text-destructive" : "text-kumo-default")}>
-                {formatBytes(monthlyUsed)} / {formatBytes(monthlyLimit)} ({monthlyPct}%)
-              </span>
-            </div>
-            <Progress value={monthlyPct} aria-label={translateText("本月流量")} className="h-1.5" indicatorClassName={trafficExcluded || monthlyPct >= 100 ? "bg-destructive" : monthlyPct >= 85 ? "bg-amber-500" : metricUsageIndicatorClass(isOnline)} />
+        </div>
+
+        <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-2 gap-y-1 font-mono text-[11px] tabular-nums text-muted-foreground">
+          <span className="min-w-0 truncate" title={hostPrimaryAddressText(host)}>{hostPrimaryAddressText(host)}</span>
+          <span className="inline-flex shrink-0 items-center gap-1.5">
+            <span>{formatVersionLabel(host.agentVersion) || translateText("未上报")}</span>
+            {!compact && osInfoText && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="max-w-[110px] truncate" title={host.osInfo || ""}>{osInfoText}</span>
+              </>
+            )}
+          </span>
+        </div>
+
+        {(needsUpdate || host.agentUpgradeRequested || trafficExcluded) && (
+          <div className="flex flex-wrap gap-1.5 pt-0.5">
+            {needsUpdate && !host.agentUpgradeRequested && <Badge variant="outline">{translateText("新版")}</Badge>}
+            {host.agentUpgradeRequested && <Badge variant={upgradeTimedOut ? "destructive" : "secondary"}>{upgradeTimedOut ? translateText("升级失败") : translateText("升级中")}</Badge>}
+            {trafficExcluded && <Badge variant="destructive">{translateText("月流量达限 · 隧道禁用")}</Badge>}
           </div>
         )}
-      </CardContent>
-    </Card>
+      </div>
+
+      {/* Zone 2: Precision BraunTickMeter Metrics Band */}
+      <div className="my-3 border-y border-border/80 py-3">
+        {latest ? (
+          <div className="grid grid-cols-2 gap-4">
+            {[
+              { key: "cpu", label: "CPU", value: isOnline ? cpuUsage : null, detail: undefined as string | undefined },
+              { key: "mem", label: translateText("内存"), value: isOnline ? memUsage : null, detail: memDetail },
+            ].map((m) => {
+              const isValid = m.value !== null && Number.isFinite(m.value);
+              const pct = isValid ? Math.min(100, Math.max(0, m.value as number)) : null;
+              const isHigh = pct !== null && pct >= 90;
+              return (
+                <div key={m.key} className="flex min-w-0 flex-col gap-1.5" title={m.detail}>
+                  <span className="font-mono text-[10px] tracking-[0.071em] text-muted-foreground uppercase">{m.label}</span>
+                  <div className="flex items-baseline justify-between gap-2">
+                    <span className={cn("font-heading text-[20px] leading-none font-[450] tracking-[-0.03em] tabular-nums", !isValid ? "text-muted-foreground" : isHigh ? "text-destructive" : "text-foreground")}>
+                      {pct !== null ? `${Math.round(pct)}%` : "—"}
+                    </span>
+                    {!compact && m.detail && <span className="truncate font-mono text-[10px] text-muted-foreground tabular-nums">{m.detail}</span>}
+                  </div>
+                  <BraunTickMeter value={pct} ticks={18} compact label={m.label} />
+                </div>
+              );
+            })}
+          </div>
+        ) : (
+          <div className="py-2 text-center font-mono text-[11px] text-muted-foreground">
+            {translateText("暂无监控数据，点击查看 Agent 安装命令")}
+          </div>
+        )}
+
+        {monthlyLimit > 0 && (
+          <div className="mt-3 border-t border-border/70 pt-3">
+            <BraunTickMeter
+              ticks={24}
+              value={monthlyPct}
+              highLoadAt={90}
+              tone={trafficExcluded ? "critical" : "auto"}
+              label={`${translateText("本月流量")}${host.trafficAutoReset ? ` · ${translateText("每月 {0} 日重置", [normalizeHostTrafficResetDay(host.trafficResetDay)])}` : ""}`}
+              valueText={`${formatBytes(monthlyUsed)} / ${formatBytes(monthlyLimit)} (${monthlyPct}%)`}
+            />
+          </div>
+        )}
+      </div>
+
+      {/* Zone 3: Quiet Telemetry Footer */}
+      <div className="space-y-1 font-mono text-[11px] text-muted-foreground tabular-nums">
+        <div className="flex items-center justify-between gap-2">
+          <span className="min-w-0 truncate" title={`${translateText("实时速率")}: ↓ ${formatNetworkSpeed(speed.in)} / ↑ ${formatNetworkSpeed(speed.out)}`}>
+            ↓ {formatNetworkSpeed(speed.in)} · ↑ {formatNetworkSpeed(speed.out)}
+          </span>
+          <span className="inline-flex shrink-0 items-center gap-1" title={translateText("端口范围")}>
+            <GraphIcon className="h-3 w-3 shrink-0" />
+            {formatHostPortRange(host)}
+          </span>
+        </div>
+        <div className="flex items-center justify-between gap-2 text-[10px] text-[var(--ink-subtle)]">
+          <span className="min-w-0 truncate" title={`${translateText("累计流量")}: ↓ ${totalIn} / ↑ ${totalOut}`}>
+            Σ ↓ {totalIn} · ↑ {totalOut}
+          </span>
+          {!isOnline ? (
+            <span className="rounded-[2px] bg-primary px-1.5 py-0.5 text-[10px] leading-none text-primary-foreground">
+              {translateText("离线")}
+            </span>
+          ) : (
+            <span className="inline-flex shrink-0 items-center gap-1">
+              <ClockIcon className="h-3 w-3 shrink-0" />
+              {latest ? formatUptime(latest.uptime) : "—"}
+            </span>
+          )}
+        </div>
+      </div>
+    </article>
   );
 });
 

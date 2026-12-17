@@ -2,7 +2,7 @@ import * as React from "react"
 import { SidebarSimpleIcon } from "@phosphor-icons/react"
 import { cn } from "@/lib/utils"
 import { Button } from "./button"
-import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "./tooltip"
+import { Tooltip, TooltipContent, TooltipTrigger } from "./tooltip"
 import { useIsMobile } from "@/hooks/useMobile"
 import { bindSidebarSwipe } from "@/lib/sidebarSwipe"
 import { cloneAsChild, slot } from "./overlay-root"
@@ -42,9 +42,7 @@ export function SidebarProvider({ defaultOpen = true, open: openProp, onOpenChan
   const contextValue = React.useMemo<SidebarContext>(() => ({ state, open, setOpen, isMobile, openMobile, setOpenMobile, toggleSidebar }), [state, open, setOpen, isMobile, openMobile, setOpenMobile, toggleSidebar])
   return (
     <SidebarContext.Provider value={contextValue}>
-      <TooltipProvider delayDuration={0}>
-        <div data-sidebar-wrapper="" className={cn("group/sidebar-wrapper flex min-h-svh w-full", className)} style={style} {...props}>{children}</div>
-      </TooltipProvider>
+      <div data-sidebar-wrapper="" className={cn("group/sidebar-wrapper flex min-h-svh w-full", className)} style={style} {...props}>{children}</div>
     </SidebarContext.Provider>
   )
 }
@@ -60,7 +58,7 @@ export function Sidebar({ side = "left", variant = "sidebar", collapsible = "off
     return (
       <>
         {openMobile && <div className="fixed inset-0 z-50 bg-black/55" onClick={() => setOpenMobile(false)} />}
-        <div data-mobile-sidebar="true" data-state={openMobile ? "open" : "closed"} style={{ width: SIDEBAR_WIDTH_MOBILE }} ref={ref} {...props} className={cn("fixed inset-y-0 z-50 flex h-dvh max-h-dvh flex-col overflow-hidden bg-sidebar text-sidebar-foreground transition-transform duration-200 ease-[cubic-bezier(0.32,0.72,0,1)] motion-reduce:transition-none", side === "left" ? "left-0" : "right-0", openMobile ? "translate-x-0" : side === "left" ? "-translate-x-full" : "translate-x-full", className)}>{children}</div>
+        <div data-mobile-sidebar="true" data-state={openMobile ? "open" : "closed"} style={{ width: SIDEBAR_WIDTH_MOBILE }} ref={ref} {...props} className={cn("fixed inset-y-0 z-50 flex h-dvh max-h-dvh flex-col overflow-hidden bg-sidebar text-sidebar-foreground transition-transform duration-200 ease-[cubic-bezier(0.2,0,0,1)] motion-reduce:transition-none", side === "left" ? "left-0" : "right-0", openMobile ? "translate-x-0" : side === "left" ? "-translate-x-full" : "translate-x-full", className)}>{children}</div>
       </>
     )
   }
@@ -70,8 +68,8 @@ export function Sidebar({ side = "left", variant = "sidebar", collapsible = "off
   return (
     <div ref={ref} className="group peer hidden md:block text-sidebar-foreground" data-state={state} data-collapsible={isCollapsed ? collapsible : ""} data-variant={variant} data-side={side}>
       <div data-sidebar="spacer" className={cn("relative h-svh bg-transparent", side === "right" && "rotate-180")} style={{ width: spacerWidth }} />
-      <div {...props} data-sidebar="container" className={cn("fixed inset-y-0 z-10 hidden h-svh md:flex", collapsible === "offcanvas" && "transition-transform duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none", side === "left" ? "left-0" : "right-0", isBoxed ? "p-2" : "border-r border-kumo-hairline", className)} style={{ width: fixedWidth, transform: isOffcanvas ? (side === "left" ? "translate3d(-100%, 0, 0)" : "translate3d(100%, 0, 0)") : "translate3d(0, 0, 0)" }}>
-        <div data-sidebar="sidebar" className={cn("flex h-full w-full flex-col bg-sidebar", isBoxed && "rounded-lg border border-kumo-hairline shadow-xs")}>{children}</div>
+      <div {...props} data-sidebar="container" className={cn("fixed inset-y-0 z-10 hidden h-svh md:flex", collapsible === "offcanvas" && "transition-transform duration-200 ease-[cubic-bezier(0.2,0,0,1)] motion-reduce:transition-none", side === "left" ? "left-0" : "right-0", isBoxed ? "p-2" : "border-r border-border", className)} style={{ width: fixedWidth, transform: isOffcanvas ? (side === "left" ? "translate3d(-100%, 0, 0)" : "translate3d(100%, 0, 0)") : "translate3d(0, 0, 0)" }}>
+        <div data-sidebar="sidebar" className={cn("flex h-full w-full flex-col bg-sidebar", isBoxed && "rounded-[6px] bg-clip-padding [box-shadow:var(--geist-shadow-subtle)]")}>{children}</div>
       </div>
     </div>
   )
@@ -79,7 +77,7 @@ export function Sidebar({ side = "left", variant = "sidebar", collapsible = "off
 
 export function SidebarTrigger({ className, onClick, ...props }: React.ComponentProps<typeof Button>) {
   const { toggleSidebar } = useSidebar()
-  return <Button data-sidebar="trigger" variant="ghost" size="icon" aria-label="Toggle Sidebar" className={cn("h-7 w-7", className)} onClick={(e) => { onClick?.(e); toggleSidebar() }} {...props}><SidebarSimpleIcon className="h-4 w-4" /><span className="sr-only">Toggle Sidebar</span></Button>
+  return <Button data-sidebar="trigger" variant="ghost" size="icon" aria-label="Toggle Sidebar" className={cn("h-8 w-8", className)} onClick={(e) => { onClick?.(e); toggleSidebar() }} {...props}><SidebarSimpleIcon className="h-4 w-4" /><span className="sr-only">Toggle Sidebar</span></Button>
 }
 
 export const SidebarInset = slot("div", "relative flex min-h-svh flex-1 flex-col bg-transparent")
@@ -91,13 +89,13 @@ export const SidebarMenu = slot("ul", "flex w-full min-w-0 flex-col gap-1", { "d
 export const SidebarMenuItem = slot("li", "group/menu-item relative", { "data-sidebar": "menu-item" })
 
 export function SidebarGroupLabel({ className, asChild = false, children, ref, ...props }: React.ComponentProps<"div"> & { asChild?: boolean }) {
-  const cls = cn("duration-200 flex h-8 shrink-0 items-center rounded-md px-2 text-xs font-medium text-sidebar-foreground/70 outline-none ring-sidebar-ring transition-opacity ease-linear focus-visible:ring-2 [&>svg]:size-4 [&>svg]:shrink-0 group-data-[collapsible=icon]:-mt-8 group-data-[collapsible=icon]:opacity-0", className)
+  const cls = cn("duration-150 flex h-8 shrink-0 items-center rounded-[6px] px-2 text-xs font-normal text-sidebar-foreground/70 outline-none ring-sidebar-ring transition-opacity ease-[cubic-bezier(0.2,0,0,1)] focus-visible:ring-2 [&>svg]:size-4 [&>svg]:shrink-0 group-data-[collapsible=icon]:-mt-8 group-data-[collapsible=icon]:opacity-0", className)
   return asChild && React.isValidElement(children) ? cloneAsChild(children, cls, ref, props, { "data-sidebar": "group-label" }) : <div ref={ref} data-sidebar="group-label" className={cls} {...props}>{children}</div>
 }
 
 const sidebarMenuButtonVariants = (variant: "default" | "outline" = "default", size: "default" | "sm" | "lg" = "default") => cn(
-  "peer/menu-button relative flex w-full items-center gap-2 rounded-md p-2 text-left text-sm outline-none ring-sidebar-ring transition-colors duration-200 hover:bg-sidebar-accent/70 hover:text-sidebar-accent-foreground focus-visible:ring-2 active:bg-sidebar-accent active:text-sidebar-accent-foreground disabled:pointer-events-none disabled:opacity-50 group-has-[[data-sidebar=menu-action]]/menu-item:pr-8 aria-disabled:pointer-events-none aria-disabled:opacity-50 data-[active=true]:bg-sidebar-accent/70 data-[active=true]:text-sidebar-accent-foreground data-[active=true]:shadow-none data-[state=open]:hover:bg-sidebar-accent/70 data-[state=open]:hover:text-sidebar-accent-foreground group-data-[collapsible=icon]:!size-9 group-data-[collapsible=icon]:!justify-center group-data-[collapsible=icon]:!p-0 [&>span:last-child]:min-w-0 [&>span:last-child]:truncate [&>svg]:size-4 [&>svg]:shrink-0",
-  variant === "outline" && "bg-background shadow-[0_0_0_1px_var(--sidebar-border)] hover:bg-sidebar-accent hover:text-sidebar-accent-foreground",
+  "peer/menu-button relative flex w-full items-center gap-2 rounded-[6px] p-2 text-left text-[13px] outline-none ring-sidebar-ring transition-[background-color,color,box-shadow] duration-150 hover:bg-muted/70 hover:text-foreground focus-visible:ring-2 active:bg-muted active:text-foreground disabled:pointer-events-none disabled:opacity-50 group-has-[[data-sidebar=menu-action]]/menu-item:pr-8 aria-disabled:pointer-events-none aria-disabled:opacity-50 data-[active=true]:bg-card data-[active=true]:text-foreground data-[state=open]:hover:bg-muted/70 data-[state=open]:hover:text-foreground group-data-[collapsible=icon]:!size-8 group-data-[collapsible=icon]:!justify-center group-data-[collapsible=icon]:!p-0 [&>span:last-child]:min-w-0 [&>span:last-child]:truncate [&>svg]:size-4 [&>svg]:shrink-0",
+  variant === "outline" && "bg-background [box-shadow:var(--geist-shadow-subtle-2)] hover:bg-muted hover:text-foreground",
   size === "sm" && "text-xs", size === "lg" && "text-sm group-data-[collapsible=icon]:!p-0",
 )
 

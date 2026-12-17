@@ -2,8 +2,8 @@ import type { ElementType, ReactNode } from "react";
 
 export function MetricReadout({ title, value, hint, icon: Icon, compact = false, direction }: { title: string; value: ReactNode; hint?: ReactNode; icon?: ElementType; compact?: boolean; direction?: "inbound" | "outbound" }) {
   return <div className="pearl-metric" data-compact={compact || undefined} data-direction={direction}>
-    <div className="pearl-metric-heading"><p className="pearl-metric-label">{title}</p>{Icon && <span aria-hidden="true" className="pearl-metric-icon"><Icon className="h-4 w-4" /></span>}</div>
-    <div className="pearl-metric-value">{value}</div>
-    {hint && <div className="pearl-metric-hint">{hint}</div>}
+    <div className="pearl-metric-heading"><p className="pearl-metric-label">{title}</p>{Icon && <span aria-hidden="true" className="pearl-metric-icon"><Icon className="h-4 w-4 shrink-0" /></span>}</div>
+    <div className="pearl-metric-value tabular-nums">{value}</div>
+    {hint && <div className="pearl-metric-hint tabular-nums">{hint}</div>}
   </div>;
 }

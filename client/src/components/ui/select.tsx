@@ -32,9 +32,19 @@ export const SelectValue = SelectPrimitive.Value
 export const SelectPortal = portalSlot(SelectPrimitive.Portal)
 
 export const SelectTrigger = ({ className, children, ...props }: React.ComponentProps<typeof SelectPrimitive.Trigger>) => (
-  <SelectPrimitive.Trigger data-kumo-component="Select" className={cn("pearl-select-trigger flex h-9 min-w-0 w-full items-center justify-between gap-2 rounded-lg bg-kumo-control px-3 py-1.5 text-sm text-kumo-default ring-1 ring-kumo-line transition-shadow duration-150 placeholder:text-kumo-placeholder hover:ring-kumo-interact focus:outline-none focus-visible:ring-2 focus-visible:ring-kumo-brand/45 data-[popup-open]:ring-2 data-[popup-open]:ring-kumo-brand/45 disabled:cursor-not-allowed disabled:opacity-50 [&>span:not([data-select-caret])]:min-w-0 [&>span:not([data-select-caret])]:truncate [&_svg]:shrink-0", className)} {...props}>
+  <SelectPrimitive.Trigger
+    data-kumo-component="Select"
+    data-slot="select-trigger"
+    className={cn(
+      "pearl-select-trigger flex h-8 min-w-0 w-full items-center justify-between gap-2 rounded-[6px] border border-input bg-card bg-clip-padding px-3 py-1 text-sm font-normal text-foreground shadow-none transition-[border-color,background-color,color,box-shadow] duration-150 outline-none select-none placeholder:text-[var(--ink-subtle)] hover:border-foreground/20 focus-visible:border-foreground focus-visible:ring-2 focus-visible:ring-ring/20 data-[popup-open]:border-foreground data-[popup-open]:ring-2 data-[popup-open]:ring-ring/20 disabled:cursor-not-allowed disabled:opacity-50 [&>span:not([data-select-caret])]:min-w-0 [&>span:not([data-select-caret])]:truncate [&_svg]:shrink-0",
+      className,
+    )}
+    {...props}
+  >
     {children}
-    <SelectPrimitive.Icon data-select-caret="" className="inline-flex shrink-0 items-center justify-center text-kumo-subtle"><CaretUpDownIcon className="h-4 w-4 opacity-70" /></SelectPrimitive.Icon>
+    <SelectPrimitive.Icon data-select-caret="" className="inline-flex shrink-0 items-center justify-center text-muted-foreground">
+      <CaretUpDownIcon className="h-3.5 w-3.5 opacity-75" />
+    </SelectPrimitive.Icon>
   </SelectPrimitive.Trigger>
 )
 
@@ -43,7 +53,14 @@ type SelectContentProps = React.ComponentProps<typeof SelectPrimitive.Popup> & {
 export const SelectContent = ({ className, children, position: _p, side = "bottom", align = "start", sideOffset = 4, collisionPadding = 12, ...props }: SelectContentProps) => (
   <SelectPortal>
     <SelectPrimitive.Positioner alignItemWithTrigger={false} side={side} align={align} sideOffset={sideOffset} collisionPadding={collisionPadding} className="z-50">
-      <SelectPrimitive.Popup className={cn("pearl-select-content relative z-50 max-h-[min(24rem,var(--available-height))] min-w-[max(8rem,var(--anchor-width))] overflow-y-auto overflow-x-hidden rounded-lg border border-kumo-line bg-kumo-base p-1 text-kumo-default shadow-lg outline-none", className)} {...props}>
+      <SelectPrimitive.Popup
+        data-slot="select-content"
+        className={cn(
+          "pearl-select-content relative z-50 max-h-[min(22rem,var(--available-height))] min-w-[max(8rem,var(--anchor-width))] overflow-y-auto overflow-x-hidden rounded-[8px] border-0 bg-popover bg-clip-padding p-1 text-popover-foreground [box-shadow:var(--geist-shadow-elevated)] outline-none",
+          className,
+        )}
+        {...props}
+      >
         <SelectPrimitive.List className="pearl-select-list flex flex-col gap-0.5">{children}</SelectPrimitive.List>
       </SelectPrimitive.Popup>
     </SelectPrimitive.Positioner>
@@ -52,8 +69,21 @@ export const SelectContent = ({ className, children, position: _p, side = "botto
 
 export function SelectItem({ className, children, showIndicator = true, textValue, label, ...props }: React.ComponentProps<typeof SelectPrimitive.Item> & { showIndicator?: boolean; textValue?: string }) {
   return (
-    <SelectPrimitive.Item label={label ?? textValue} className={cn("pearl-select-item relative flex min-h-8 w-full cursor-pointer select-none items-center rounded-md py-1.5 text-sm text-kumo-default outline-none transition-colors data-[selected]:bg-kumo-tint data-[selected]:font-medium data-[selected]:text-kumo-strong data-[highlighted]:bg-kumo-tint data-[disabled]:pointer-events-none data-[disabled]:opacity-50", showIndicator ? "pl-8 pr-2.5" : "px-2.5", className)} {...props}>
-      {showIndicator && <span className="absolute left-2 flex h-3.5 w-3.5 items-center justify-center"><SelectPrimitive.ItemIndicator><CheckIcon className="h-4 w-4" /></SelectPrimitive.ItemIndicator></span>}
+    <SelectPrimitive.Item
+      label={label ?? textValue}
+      data-slot="select-item"
+      className={cn(
+        "pearl-select-item relative flex min-h-8 w-full cursor-pointer select-none items-center rounded-[4px] py-1 text-sm font-normal text-foreground outline-none transition-colors duration-150 data-[selected]:bg-accent data-[highlighted]:bg-accent data-[disabled]:pointer-events-none data-[disabled]:opacity-50",
+        showIndicator ? "pl-7 pr-2.5" : "px-2.5",
+        className,
+      )}
+      {...props}
+    >
+      {showIndicator && (
+        <span className="absolute left-2 flex h-3.5 w-3.5 items-center justify-center text-foreground">
+          <SelectPrimitive.ItemIndicator><CheckIcon className="h-3.5 w-3.5" /></SelectPrimitive.ItemIndicator>
+        </span>
+      )}
       <SelectPrimitive.ItemText>{children}</SelectPrimitive.ItemText>
     </SelectPrimitive.Item>
   )

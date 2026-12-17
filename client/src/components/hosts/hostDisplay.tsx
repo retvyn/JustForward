@@ -22,7 +22,7 @@ export const writeCachedHostMetrics = (hostId: number | string, metrics: any[]) 
   writeJsonCache(key, top);
 };
 export const resetHostMetricsCacheDedupForTests = () => { HOST_METRICS_CACHE_SIGNATURES.clear(); };
-export const metricUsageIndicatorClass = (isOnline: boolean) => (isOnline ? "bg-kumo-brand" : "bg-kumo-interact");
+export const metricUsageIndicatorClass = (isOnline: boolean) => (isOnline ? "bg-primary" : "bg-[var(--ink-faint)]");
 export const formatNetworkSpeed = (v: number | null) => v === null ? "--/s" : `${formatBytes(v).replace(" ", "\u00a0")}/s`;
 export const metricBytesOrNull = (v: unknown) => { const n = v == null ? Number.NaN : Number(v); return Number.isFinite(n) ? Math.max(0, n) : null; };
 export function formatUptime(seconds: number | null | undefined): string {

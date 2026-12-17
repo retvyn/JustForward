@@ -18,7 +18,15 @@ export function PopoverContent({ className, side = "bottom", align = "center", s
   return (
     <KumoPopover.Portal container={container ?? overlayContainer}>
       <KumoPopover.Positioner side={side} align={align} sideOffset={sideOffset} alignOffset={alignOffset} collisionPadding={collisionPadding} className="z-50">
-        <KumoPopover.Popup className={cn("z-50 rounded-xl border border-kumo-line bg-kumo-base p-4 text-kumo-default shadow-lg outline-none", className)} {...props}>{children}</KumoPopover.Popup>
+        <KumoPopover.Popup
+          className={cn(
+            "pearl-popover-content z-50 rounded-[8px] border-0 ring-0 bg-popover bg-clip-padding p-4 text-popover-foreground [box-shadow:var(--geist-shadow-elevated)] outline-none data-starting-style:scale-[0.97] data-ending-style:scale-[0.97]",
+            className,
+          )}
+          {...props}
+        >
+          {children}
+        </KumoPopover.Popup>
       </KumoPopover.Positioner>
     </KumoPopover.Portal>
   )

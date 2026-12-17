@@ -8,8 +8,27 @@ type OptimisticSwitchProps = Omit<SwitchProps, "checked" | "defaultChecked" | "o
 }
 
 export const Switch = ({ className, instant = false, onCheckedChange, ref, ...props }: SwitchProps) => (
-  <SwitchPrimitive.Root nativeButton render={<button type="button" />} data-kumo-component="Switch" onCheckedChange={onCheckedChange ? (c) => onCheckedChange(c) : undefined} {...props} ref={ref as any} className={cn("pearl-switch peer inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-[6px] supports-[corner-shape:squircle]:rounded-[10px] [corner-shape:squircle] p-0.5 ring-1 ring-inset focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-kumo-brand focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50 data-[checked]:bg-kumo-brand data-[checked]:ring-kumo-brand data-[unchecked]:bg-kumo-fill data-[unchecked]:ring-kumo-line", !instant && "transition-colors duration-150 ease-out motion-reduce:transition-none", className)}>
-    <SwitchPrimitive.Thumb className={cn("pointer-events-none block size-4 rounded-[4.5px] supports-[corner-shape:squircle]:rounded-[8px] [corner-shape:squircle] bg-white shadow-[0_0_1px_0.5px_var(--color-kumo-shadow-edge),0_1px_2px_var(--color-kumo-shadow-drop)] ring-0 data-[checked]:translate-x-4 data-[unchecked]:translate-x-0", !instant && "transition-transform duration-150 ease-out motion-reduce:transition-none")} />
+  <SwitchPrimitive.Root
+    nativeButton
+    render={<button type="button" />}
+    data-kumo-component="Switch"
+    data-slot="switch"
+    onCheckedChange={onCheckedChange ? (c) => onCheckedChange(c) : undefined}
+    {...props}
+    ref={ref as any}
+    className={cn(
+      "pearl-switch peer relative inline-flex h-[18px] w-[32px] shrink-0 cursor-pointer items-center rounded-full border border-transparent p-0 outline-none focus-visible:ring-2 focus-visible:ring-ring/30 disabled:cursor-not-allowed disabled:opacity-50 data-[checked]:bg-primary data-[unchecked]:bg-[var(--ink-faint)]",
+      !instant && "transition-colors duration-150 ease-[cubic-bezier(0.2,0,0,1)] motion-reduce:transition-none",
+      className,
+    )}
+  >
+    <SwitchPrimitive.Thumb
+      data-slot="switch-thumb"
+      className={cn(
+        "pointer-events-none block size-3.5 rounded-full bg-card ring-0 data-[checked]:translate-x-[15px] data-[unchecked]:translate-x-[1px] dark:data-[checked]:bg-primary-foreground",
+        !instant && "transition-transform duration-150 ease-[cubic-bezier(0.2,0,0,1)] motion-reduce:transition-none",
+      )}
+    />
   </SwitchPrimitive.Root>
 )
 

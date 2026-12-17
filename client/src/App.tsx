@@ -66,7 +66,7 @@ export default function App() {
   return (
     <ErrorBoundary>
       <MotionPolicy>
-        <ThemeProvider defaultTheme="dark">
+        <ThemeProvider defaultTheme="light">
           <KumoLocaleProvider translations={{ label: { optional: t("可选"), tooltip: t("更多信息") }, layerDialog: { close: t("关闭"), cancel: t("取消") } }}>
             <KumoPortalProvider container={overlayContainer ?? null}>
               <Toasty toastManager={kumoToastManager}>

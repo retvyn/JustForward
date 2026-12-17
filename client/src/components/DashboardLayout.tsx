@@ -15,6 +15,7 @@ import { Alert, AlertDescription, AlertTitle } from "./ui/alert";
 import { Button } from "./ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "./ui/dialog";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "./ui/dropdown-menu";
+import { Tooltip, TooltipContent, TooltipTrigger } from "./ui/tooltip";
 import { Input } from "./ui/input";
 import { Label } from "./ui/label";
 import { trpc } from "@/lib/trpc";
@@ -91,9 +92,9 @@ function DashboardLayoutContent({ children }: { children: React.ReactNode }) {
   const siteTitle = publicInfo ? String((publicInfo as any)?.siteName || (publicInfo as any)?.siteTitle || "").trim() || "JustForward" : cachedBranding.siteTitle;
   const logoSrc = publicInfo?.siteLogoDataUrl || (publicInfo ? (resolvedTheme === "dark" ? "/logo-dark.png" : "/logo-light.png") : cachedBranding.siteLogoDataUrl);
   const [displayLogoSrc, setDisplayLogoSrc] = useState(logoSrc), [logoLoadFailed, setLogoLoadFailed] = useState(false);
-  const logoMark = logoLoadFailed ? <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-primary text-primary-foreground"><LightningIcon className="h-4 w-4" /></div>
-    : displayLogoSrc && displayLogoSrc !== "/logo-dark.png" && displayLogoSrc !== "/logo-light.png" ? <img src={displayLogoSrc} alt={siteTitle} className="h-7 w-7 shrink-0 object-contain" onError={() => setLogoLoadFailed(true)} />
-    : <JustForwardLogo size={28} alt={siteTitle} />;
+  const logoMark = logoLoadFailed ? <div className="flex h-6 w-6 shrink-0 items-center justify-center rounded-[5px] bg-primary text-primary-foreground"><LightningIcon className="h-3.5 w-3.5" /></div>
+    : displayLogoSrc && displayLogoSrc !== "/logo-dark.png" && displayLogoSrc !== "/logo-light.png" ? <img src={displayLogoSrc} alt={siteTitle} className="h-6 w-6 shrink-0 rounded-[4px] object-contain" onError={() => setLogoLoadFailed(true)} />
+    : <JustForwardLogo size={22} alt={siteTitle} />;
 
   const [showUpgradeDialog, setShowUpgradeDialog] = useState(false), [upgradeCountdown, setUpgradeCountdown] = useState<number | null>(null);
   const [upgradeRefresh, setUpgradeRefresh] = useState<PanelUpgradeRefresh | null>(() => { try { const s = readPanelUpgradeRefresh(window.sessionStorage); return s?.completed ? null : s; } catch { return null; } });
@@ -174,7 +175,7 @@ function DashboardLayoutContent({ children }: { children: React.ReactNode }) {
   const allMenuItems = [...primaryMenuItems, ...managementMenuItems];
   const [cachedSidebar] = useState(() => readSidebarPresentation(`${user?.id}:${user?.role}`));
   const sidebarReady = publicInfoFetched && systemSettingsFetched, pendingSidebar = !sidebarReady && cachedSidebar.length > 0 ? cachedSidebar : null;
-  const sidebarGroups = [{ label: translateText("主菜单"), items: primaryMenuItems, cls: "pb-2 mobile-sidebar-group" }, { label: translateText("管理"), items: managementMenuItems, cls: "mt-1 shrink-0 border-t border-kumo-hairline pt-2 mobile-sidebar-group mobile-sidebar-admin-group" }];
+  const sidebarGroups = [{ label: translateText("主菜单"), items: primaryMenuItems, cls: "pb-2 mobile-sidebar-group" }, { label: translateText("管理"), items: managementMenuItems, cls: "mt-1 shrink-0 border-t border-border pt-2 mobile-sidebar-group mobile-sidebar-admin-group" }];
   const sidebarPresJson = JSON.stringify(sidebarGroups.map((g) => ({ label: g.label, items: g.items.map((i) => ({ path: i.path, label: i.label })) })));
   useEffect(() => { if (sidebarReady && publicInfo && user) saveSidebarPresentation(`${user.id}:${user.role}`, JSON.parse(sidebarPresJson)); }, [sidebarReady, !!publicInfo, user?.id, user?.role, sidebarPresJson]);
 
@@ -216,48 +217,48 @@ function DashboardLayoutContent({ children }: { children: React.ReactNode }) {
     : upgradeJobStatus === "waiting_assets" ? { key: "waiting_assets", heading: translateText("发布资产构建中"), subtitle: displayUpgradeJob?.error || translateText("请稍后重新检查更新"), title: translateText("发布资产构建中") }
     : upgradeJobStatus === "error" ? { key: "error", heading: translateText("升级失败"), subtitle: displayUpgradeJob?.error || translateText("点击查看详情"), title: translateText("升级失败") }
     : { key: "available", heading: translateText("发现新版本"), subtitle: translateText("可升级到 {0}", [formattedTarget]), title: translateText("发现新版本 {0}", [formattedTarget]) };
-  const renderStepIcon = (step: { done: boolean; active: boolean }, compact: boolean) => step.done ? <CheckCircleIcon className={cn(compact ? "h-3 w-3" : "h-3.5 w-3.5", "shrink-0 text-emerald-500")} /> : step.active ? <SpinnerGapIcon className={cn("justforward-icon-spin shrink-0", compact ? "h-3 w-3" : "h-3.5 w-3.5 text-primary")} /> : <span className={cn("shrink-0 rounded-full border", compact ? "h-3 w-3 border-primary/25" : "h-3.5 w-3.5 border-border")} />;
+  const renderStepIcon = (step: { done: boolean; active: boolean }, compact: boolean) => step.done ? <CheckCircleIcon className={cn(compact ? "h-3 w-3" : "h-3.5 w-3.5", "shrink-0 text-[var(--ink-terminal)]")} /> : step.active ? <SpinnerGapIcon className={cn("justforward-icon-spin shrink-0", compact ? "h-3 w-3" : "h-3.5 w-3.5 text-foreground")} /> : <span className={cn("shrink-0 rounded-full border", compact ? "h-3 w-3 border-current/25" : "h-3.5 w-3.5 border-border")} />;
 
   return (
     <>
-      <Sidebar data-theme-part="sidebar" side="left" collapsible="icon" className="pearl-sidebar border-r border-kumo-hairline">
-        <SidebarHeader className="h-16 md:h-[var(--pearl-header-height)] justify-center mobile-sidebar-header">
-          <div className={cn("flex w-full items-center gap-3", isDesktopCollapsed ? "justify-center px-0" : "px-2")}>
-            {!isDesktopCollapsed ? <div className="flex items-center justify-between flex-1 min-w-0"><div className="flex items-center gap-2 min-w-0">{logoMark}<span className="font-bold tracking-tight truncate text-base">{siteTitle}</span></div><div className="flex items-center gap-1"><button type="button" onClick={toggleSidebar} className="h-8 w-8 flex items-center justify-center hover:bg-accent rounded-lg transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-ring shrink-0" aria-label={translateText("收起侧边栏")}><SidebarSimpleIcon className="h-4 w-4 text-muted-foreground" /></button></div></div>
-              : <button type="button" onClick={toggleSidebar} className="collapsed-sidebar-logo-button flex h-9 w-9 items-center justify-center rounded-lg transition-colors hover:bg-accent focus:outline-none focus-visible:ring-2 focus-visible:ring-ring" aria-label={translateText("展开侧边栏")} title={siteTitle}>{logoMark}</button>}
+      <Sidebar data-theme-part="sidebar" side="left" collapsible="icon" className="pearl-sidebar border-r border-border">
+        <SidebarHeader className="h-14 justify-center mobile-sidebar-header">
+          <div className={cn("flex w-full items-center gap-2.5", isDesktopCollapsed ? "justify-center px-0" : "px-2")}>
+            {!isDesktopCollapsed ? <div className="flex items-center justify-between flex-1 min-w-0"><div className="flex items-center gap-2 min-w-0">{logoMark}<span className="truncate text-[14px] font-medium tracking-[-0.02em] text-foreground">{siteTitle}</span></div><div className="flex items-center gap-1"><Tooltip><TooltipTrigger asChild><button type="button" onClick={toggleSidebar} className="h-8 w-8 flex items-center justify-center rounded-[6px] text-muted-foreground transition-[background-color,color] duration-150 hover:bg-muted/70 hover:text-foreground focus:outline-none focus-visible:ring-2 focus-visible:ring-ring/30 shrink-0" aria-label={translateText("收起侧边栏")}><SidebarSimpleIcon className="h-4 w-4 shrink-0" /></button></TooltipTrigger><TooltipContent side="right">{translateText("收起侧边栏")}</TooltipContent></Tooltip></div></div>
+              : <Tooltip><TooltipTrigger asChild><button type="button" onClick={toggleSidebar} className="collapsed-sidebar-logo-button flex h-8 w-8 items-center justify-center rounded-[6px] transition-[background-color,color] duration-150 hover:bg-muted/70 focus:outline-none focus-visible:ring-2 focus-visible:ring-ring/30" aria-label={translateText("展开侧边栏")}>{logoMark}</button></TooltipTrigger><TooltipContent side="right">{translateText("展开侧边栏")}</TooltipContent></Tooltip>}
           </div>
         </SidebarHeader>
         <PearlSidebarContent activeKey={currentPath} scrollKey={`${user?.id}:${user?.role}`} className="gap-1 pb-2 mobile-sidebar-content">
           {pendingSidebar ? <SidebarPresentation groups={pendingSidebar} path={currentPath} /> : sidebarGroups.map((g) => g.items.length > 0 && (
             <SidebarGroup key={g.label} className={g.cls}>
-              <SidebarGroupLabel className="px-2 text-[11px] font-medium text-kumo-subtle">{g.label}</SidebarGroupLabel>
+              <SidebarGroupLabel className="geist-eyebrow px-2 text-[var(--ink-subtle)]">{g.label}</SidebarGroupLabel>
               <SidebarMenu className={cn("py-1 mobile-sidebar-menu", isDesktopCollapsed ? "items-center px-0" : "px-2")}>
-                {g.items.map((item) => { const active = currentPath === item.path; return <SidebarMenuItem key={item.path}><SidebarMenuButton isActive={active} aria-current={active ? "page" : undefined} onClick={() => navigate(item.path)} onPointerEnter={() => warmRoute(item.path, true)} onPointerLeave={cancelPrefetch} onFocus={() => warmRoute(item.path)} onBlur={cancelPrefetch} onPointerDown={() => warmRoute(item.path)} tooltip={item.label} className={cn("h-10 font-normal mobile-sidebar-menu-button", isDesktopCollapsed && "justify-center")}><item.icon className={cn("sidebar-nav-icon h-4 w-4", isDesktopCollapsed && "h-[18px] w-[18px]")} /><span className={cn(isDesktopCollapsed && "sr-only")}>{item.label}</span></SidebarMenuButton></SidebarMenuItem>; })}
+                {g.items.map((item) => { const active = currentPath === item.path; return <SidebarMenuItem key={item.path}><SidebarMenuButton isActive={active} aria-current={active ? "page" : undefined} onClick={() => navigate(item.path)} onPointerEnter={() => warmRoute(item.path, true)} onPointerLeave={cancelPrefetch} onFocus={() => warmRoute(item.path)} onBlur={cancelPrefetch} onPointerDown={() => warmRoute(item.path)} tooltip={item.label} className={cn("h-9 font-normal mobile-sidebar-menu-button", isDesktopCollapsed && "justify-center")}><item.icon className={cn("sidebar-nav-icon h-4 w-4", isDesktopCollapsed && "h-[17px] w-[17px]")} /><span className={cn(isDesktopCollapsed && "sr-only")}>{item.label}</span></SidebarMenuButton></SidebarMenuItem>; })}
               </SidebarMenu>
             </SidebarGroup>
           ))}
         </PearlSidebarContent>
-        <SidebarFooter className={cn("mobile-sidebar-footer", isDesktopCollapsed ? "items-center p-1.5" : "p-3")}>
+        <SidebarFooter className={cn("mobile-sidebar-footer", isDesktopCollapsed ? "items-center p-2" : "p-2")}>
           {showUpgradeNotice && (
-            <button type="button" onClick={() => { setShowUpgradeDialog(true); refetchUpgradeStatus(); }} className="w-full rounded-lg border border-primary/20 bg-primary/10 px-3 py-2.5 text-left text-primary transition-colors hover:bg-primary/15 focus:outline-none focus-visible:ring-2 focus-visible:ring-ring group-data-[collapsible=icon]:flex group-data-[collapsible=icon]:h-9 group-data-[collapsible=icon]:items-center group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:px-0 group-data-[collapsible=icon]:py-0" title={upgradeNotice.title}>
+            <button type="button" onClick={() => { setShowUpgradeDialog(true); refetchUpgradeStatus(); }} className="geist-card-inverted w-full px-3 py-2.5 text-left transition-[opacity,transform] duration-150 hover:opacity-90 active:scale-[0.98] focus:outline-none focus-visible:ring-2 focus-visible:ring-ring/40 group-data-[collapsible=icon]:flex group-data-[collapsible=icon]:h-8 group-data-[collapsible=icon]:w-8 group-data-[collapsible=icon]:items-center group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:px-0 group-data-[collapsible=icon]:py-0" title={upgradeNotice.title}>
               <div className="flex items-center gap-2">
-                <IconMorph className="shrink-0" activeKey={upgradeNotice.key} items={[{ key: "running", icon: <SpinnerGapIcon className={cn("h-4 w-4", displayUpgradeJob?.status === "running" && "justforward-icon-spin")} /> }, { key: "success", icon: <CheckCircleIcon className="h-4 w-4 text-emerald-600 dark:text-emerald-400" /> }, { key: "waiting_assets", icon: <ArrowsClockwiseIcon className="h-4 w-4 text-amber-500" /> }, { key: "error", icon: <WarningIcon className="h-4 w-4 text-destructive" /> }, { key: "available", icon: <RocketLaunchIcon className="h-4 w-4" /> }]} />
+                <IconMorph className="shrink-0" activeKey={upgradeNotice.key} items={[{ key: "running", icon: <SpinnerGapIcon className={cn("h-3.5 w-3.5 shrink-0", displayUpgradeJob?.status === "running" && "justforward-icon-spin")} /> }, { key: "success", icon: <CheckCircleIcon className="h-3.5 w-3.5 shrink-0 text-[#3dd68c] dark:text-[#297a3a]" /> }, { key: "waiting_assets", icon: <ArrowsClockwiseIcon className="h-3.5 w-3.5 shrink-0 opacity-75" /> }, { key: "error", icon: <WarningIcon className="h-3.5 w-3.5 shrink-0 text-[#ff4d6a] dark:text-[#d91b38]" /> }, { key: "available", icon: <RocketLaunchIcon className="h-3.5 w-3.5 shrink-0" /> }]} />
                 <div className="min-w-0 flex-1 group-data-[collapsible=icon]:hidden">
-                  <p className="truncate text-xs font-semibold">{upgradeNotice.heading}</p><p className="mt-1 truncate text-[11px] text-primary/75">{upgradeNotice.subtitle}</p>
-                  {(upgradeJobStatus === "running" || upgradeJobStatus === "waiting_assets") && <div className="mt-2 space-y-2"><Progress value={upgradeProgress.percent} className="h-1" /><div className="space-y-1">{upgradeProgress.steps.map((s) => <div key={s.label} className="flex min-w-0 items-center gap-1.5 text-[11px] leading-4 text-primary/75">{renderStepIcon(s, true)}<span className="truncate">{s.label}</span></div>)}</div></div>}
+                  <p className="truncate text-xs font-medium">{upgradeNotice.heading}</p><p className="mt-0.5 truncate font-mono text-[11px] tabular-nums opacity-65">{upgradeNotice.subtitle}</p>
+                  {(upgradeJobStatus === "running" || upgradeJobStatus === "waiting_assets") && <div className="mt-2 space-y-2"><Progress value={upgradeProgress.percent} className="h-1 bg-white/15 dark:bg-black/15" indicatorClassName="bg-white dark:bg-[#0a0a0a]" /><div className="space-y-1">{upgradeProgress.steps.map((s) => <div key={s.label} className="flex min-w-0 items-center gap-1.5 font-mono text-[10px] leading-4 opacity-75">{renderStepIcon(s, true)}<span className="truncate">{s.label}</span></div>)}</div></div>}
                 </div>
               </div>
             </button>
           )}
           <DropdownMenu modal={false}>
             <DropdownMenuTrigger asChild>
-              <button type="button" data-user-menu-trigger="" className="flex w-full items-center gap-2.5 rounded-lg border border-kumo-hairline bg-kumo-base px-2.5 py-2 text-left transition-colors hover:border-kumo-line hover:bg-kumo-tint focus:outline-none focus-visible:ring-2 focus-visible:ring-ring group-data-[collapsible=icon]:h-10 group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:border-0 group-data-[collapsible=icon]:bg-transparent group-data-[collapsible=icon]:px-0" title={accountDisplayName}>
-                <UserAvatar user={user as any} decorative className="h-8 w-8 shrink-0" />
-                <div className="min-w-0 flex-1 group-data-[collapsible=icon]:hidden"><p className="truncate text-sm font-medium leading-tight text-kumo-strong">{accountDisplayName}</p><p className="mt-0.5 truncate text-[11px] leading-4 text-kumo-subtle">{isAdmin ? translateText("管理员") : translateText("用户")}</p></div>
-                <CaretUpDownIcon className="h-3.5 w-3.5 shrink-0 text-kumo-subtle group-data-[collapsible=icon]:hidden" aria-hidden="true" />
+              <button type="button" data-user-menu-trigger="" className="flex w-full items-center gap-2 rounded-[6px] bg-card px-2 py-2 text-left [box-shadow:var(--geist-shadow-subtle-2)] transition-[background-color,color,box-shadow] duration-150 hover:bg-muted/60 focus:outline-none focus-visible:ring-2 focus-visible:ring-ring/30 group-data-[collapsible=icon]:h-9 group-data-[collapsible=icon]:w-9 group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:bg-transparent group-data-[collapsible=icon]:px-0 group-data-[collapsible=icon]:[box-shadow:none]" title={accountDisplayName}>
+                <UserAvatar user={user as any} decorative className="h-7 w-7 shrink-0" />
+                <div className="min-w-0 flex-1 group-data-[collapsible=icon]:hidden"><p className="truncate text-[13px] font-medium leading-tight text-foreground">{accountDisplayName}</p><p className="mt-0.5 truncate font-mono text-[10px] uppercase tracking-[0.04em] leading-4 text-muted-foreground">{isAdmin ? translateText("管理员") : translateText("用户")}</p></div>
+                <CaretUpDownIcon className="h-3.5 w-3.5 shrink-0 text-muted-foreground group-data-[collapsible=icon]:hidden" aria-hidden="true" />
               </button>
             </DropdownMenuTrigger>
-            <DropdownMenuContent side={isDesktopCollapsed ? "right" : "top"} align="start" sideOffset={8} className="min-w-52">
+            <DropdownMenuContent side={isDesktopCollapsed ? "right" : "top"} align="start" sideOffset={8} className="min-w-48">
               <DropdownMenuItem onSelect={openAccountDialog}><UserCircleIcon className="h-4 w-4" /><span>{translateText("账号信息")}</span></DropdownMenuItem>
               <DropdownMenuItem onSelect={openChangePasswordDialog}><KeyIcon className="h-4 w-4" /><span>{translateText("修改密码")}</span></DropdownMenuItem>
               <DropdownMenuSeparator />
@@ -269,71 +270,71 @@ function DashboardLayoutContent({ children }: { children: React.ReactNode }) {
       <SidebarInset data-theme-part="workspace" className="pearl-workspace">
         {!isMobile ? (
           <header data-theme-part="header" className="pearl-topbar">
-            <div className="pearl-topbar-crumb"><span className="text-muted-foreground">{siteTitle}</span><span className="text-muted-foreground/50" aria-hidden="true">/</span><span className="font-medium">{pendingSidebar ? pendingPageTitle(currentPath, pendingSidebar) : activeMenuItem?.label ?? pendingPageTitle(currentPath)}</span></div>
-            <div className="pearl-topbar-actions"><LanguageSelector /><ThemeSwitcher /></div>
+            <div className="pearl-topbar-crumb"><span className="text-muted-foreground">{siteTitle}</span><span className="text-muted-foreground/45" aria-hidden="true">/</span><span className="font-medium text-foreground">{pendingSidebar ? pendingPageTitle(currentPath, pendingSidebar) : activeMenuItem?.label ?? pendingPageTitle(currentPath)}</span></div>
+            <div className="pearl-topbar-actions" data-hit-gap-row="sm"><LanguageSelector /><ThemeSwitcher /></div>
           </header>
         ) : (
-          <div ref={mobileHeaderRef} data-mobile-header="true" className="fixed inset-x-0 top-0 z-40 flex min-h-14 items-center justify-between border-b border-kumo-hairline bg-kumo-base px-3 text-kumo-default md:sticky">
-            <div className="flex items-center gap-2"><SidebarTrigger className="h-9 w-9 rounded-lg bg-kumo-base" /><span className="tracking-tight text-foreground">{activeMenuItem?.label ?? siteTitle}</span></div>
-            <div className="flex items-center gap-1.5"><LanguageSelector /><ThemeSwitcher /></div>
+          <div ref={mobileHeaderRef} data-mobile-header="true" className="fixed inset-x-0 top-0 z-40 flex min-h-14 items-center justify-between border-b border-border bg-background/90 px-3 text-foreground backdrop-blur-[20px] md:sticky">
+            <div className="flex items-center gap-2"><SidebarTrigger className="h-8 w-8 rounded-[6px]" /><span className="text-[14px] font-medium tracking-[-0.02em] text-foreground">{activeMenuItem?.label ?? siteTitle}</span></div>
+            <div className="flex items-center gap-1" data-hit-gap-row="sm"><LanguageSelector /><ThemeSwitcher /></div>
           </div>
         )}
-        <main data-theme-part="content" data-mobile-main="true" className="min-w-0 flex-1 px-3.5 pb-6 pt-4 sm:px-6 sm:py-6 lg:px-8">
-          <div className="mx-auto w-full max-w-[1600px] min-w-0">
+        <main data-theme-part="content" data-mobile-main="true" className="min-w-0 flex-1 px-4 pb-8 pt-5 sm:px-6 sm:py-6 lg:px-8">
+          <div className="mx-auto w-full max-w-[1360px] min-w-0">
             {showRolloutAlert && panelUrlRollout && (
-              <Alert variant="destructive" className="mb-4"><WarningIcon className="h-4 w-4" /><div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-                <div className="min-w-0 space-y-1"><AlertTitle>{translateText("Agent 连接地址通信告警")}</AlertTitle><AlertDescription className="break-words text-xs sm:text-sm">{failedRolloutHosts.length > 3 ? translateText("{0} 等 {1} 台主机的 Agent 无法连通新的 Agent 连接地址（{2}），请检查网络或面板地址配置。", [failedRolloutNames, failedRolloutHosts.length, panelUrlRollout.targetPanelUrl]) : failedRolloutHosts.length > 0 ? translateText("{0}（共 {1} 台主机）的 Agent 无法连通新的 Agent 连接地址（{2}），请检查网络或面板地址配置。", [failedRolloutNames, failedRolloutHosts.length, panelUrlRollout.targetPanelUrl]) : translateText("部分主机的 Agent 无法连通新的 Agent 连接地址（{0}），请检查网络或面板地址配置。", [panelUrlRollout.targetPanelUrl])}</AlertDescription></div>
-                <div className="flex shrink-0 flex-wrap items-center gap-2"><Button type="button" size="sm" variant="outline" onClick={() => navigate("/settings")}>{translateText("前往设置")}</Button><Button type="button" size="sm" variant="ghost" disabled={dismissRolloutAlert.isPending} onClick={() => dismissRolloutAlert.mutate({ rolloutId: panelUrlRollout.rolloutId || undefined })}>{translateText("忽略告警")}</Button></div>
+              <Alert variant="destructive" className="mb-5"><WarningIcon className="h-4 w-4 shrink-0" /><div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                <div className="min-w-0 space-y-1"><AlertTitle>{translateText("Agent 连接地址通信告警")}</AlertTitle><AlertDescription className="break-words text-xs sm:text-[13px]">{failedRolloutHosts.length > 3 ? translateText("{0} 等 {1} 台主机的 Agent 无法连通新的 Agent 连接地址（{2}），请检查网络或面板地址配置。", [failedRolloutNames, failedRolloutHosts.length, panelUrlRollout.targetPanelUrl]) : failedRolloutHosts.length > 0 ? translateText("{0}（共 {1} 台主机）的 Agent 无法连通新的 Agent 连接地址（{2}），请检查网络或面板地址配置。", [failedRolloutNames, failedRolloutHosts.length, panelUrlRollout.targetPanelUrl]) : translateText("部分主机的 Agent 无法连通新的 Agent 连接地址（{0}），请检查网络或面板地址配置。", [panelUrlRollout.targetPanelUrl])}</AlertDescription></div>
+                <div className="flex shrink-0 flex-wrap items-center gap-2" data-hit-gap-row="md"><Button type="button" size="sm" variant="outline" onClick={() => navigate("/settings")}>{translateText("前往设置")}</Button><Button type="button" size="sm" variant="ghost" disabled={dismissRolloutAlert.isPending} onClick={() => dismissRolloutAlert.mutate({ rolloutId: panelUrlRollout.rolloutId || undefined })}>{translateText("忽略告警")}</Button></div>
               </div></Alert>
             )}
           </div>
-          <div key={location} className="route-content-enter mx-auto w-full max-w-[1600px] min-w-0">{children}</div>
+          <div key={location} className="route-content-enter mx-auto w-full max-w-[1360px] min-w-0">{children}</div>
         </main>
       </SidebarInset>
       <Dialog open={showUpgradeDialog} onOpenChange={setShowUpgradeDialog}>
         <DialogContent className="w-[calc(100vw-2rem)] max-w-[560px] overflow-x-hidden sm:max-w-xl">
-          <DialogHeader><DialogTitle className="flex items-center gap-2"><RocketLaunchIcon className="h-5 w-5 text-primary" />{translateText("发现新版本")}</DialogTitle><DialogDescription>{translateText("后台升级，完成后自动重启。")}</DialogDescription></DialogHeader>
-          <div className="min-w-0 space-y-4 overflow-x-hidden py-2">
-            <div className="grid gap-3 rounded-lg border border-kumo-hairline bg-kumo-recessed p-3 text-sm sm:grid-cols-2">
-              <div className="min-w-0"><p className="text-xs text-muted-foreground">{translateText("当前版本")}</p><p className="mt-1 break-all font-mono">{formatVersionLabel(upgradeStatus?.currentVersion || effectiveUpdateInfo?.currentVersion) || "-"}</p></div>
-              <div className="min-w-0"><p className="text-xs text-muted-foreground">{translateText("目标版本")}</p><p className="mt-1 break-all font-mono">{formatVersionLabel(upgradeTargetVersion) || "-"}</p></div>
+          <DialogHeader><DialogTitle className="flex items-center gap-2"><RocketLaunchIcon className="h-4 w-4 shrink-0 text-foreground" />{translateText("发现新版本")}</DialogTitle><DialogDescription>{translateText("后台升级，完成后自动重启。")}</DialogDescription></DialogHeader>
+          <div className="min-w-0 space-y-4 overflow-x-hidden py-1">
+            <div className="grid gap-3 rounded-[6px] border border-border bg-background p-3 text-sm sm:grid-cols-2">
+              <div className="min-w-0"><p className="geist-eyebrow text-muted-foreground">{translateText("当前版本")}</p><p className="mt-1 break-all font-mono text-xs tabular-nums">{formatVersionLabel(upgradeStatus?.currentVersion || effectiveUpdateInfo?.currentVersion) || "-"}</p></div>
+              <div className="min-w-0"><p className="geist-eyebrow text-muted-foreground">{translateText("目标版本")}</p><p className="mt-1 break-all font-mono text-xs tabular-nums">{formatVersionLabel(upgradeTargetVersion) || "-"}</p></div>
             </div>
             {["running", "success", "waiting_assets", "error"].includes(String(upgradeJobStatus || "")) && (
-              <div className="space-y-3 rounded-lg border border-kumo-hairline bg-kumo-recessed p-3">
-                <div className="flex items-center justify-between gap-3 text-sm"><span className="font-medium">{upgradeProgress.label}</span><span className="text-xs text-muted-foreground">{upgradeProgress.percent}%</span></div>
-                <Progress value={upgradeProgress.percent} className="h-2" />
+              <div className="space-y-3 rounded-[6px] border border-border bg-background p-3">
+                <div className="flex items-center justify-between gap-3 text-sm"><span className="font-medium">{upgradeProgress.label}</span><span className="font-mono text-xs text-muted-foreground tabular-nums">{upgradeProgress.percent}%</span></div>
+                <Progress value={upgradeProgress.percent} className="h-1.5" />
                 <div className="grid min-w-0 gap-2 sm:grid-cols-2">{upgradeProgress.steps.map((s) => <div key={s.label} className="flex min-w-0 items-center gap-2 text-xs">{renderStepIcon(s, false)}<span className={s.done || s.active ? "truncate text-foreground" : "truncate text-muted-foreground"}>{s.label}</span></div>)}</div>
               </div>
             )}
-            {(upgradeJobStatus === "waiting_assets" || (!isTaskVisible && Boolean(effectiveUpdateInfo?.pendingReason))) && <div className="rounded-lg border border-kumo-line bg-kumo-recessed p-3 text-sm text-kumo-default"><div className="flex items-center gap-2 font-semibold"><ArrowsClockwiseIcon className="h-4 w-4 shrink-0 text-muted-foreground" />{translateText("发布资产构建中")}</div><p className="mt-2 break-words text-xs leading-5 text-muted-foreground">{(upgradeJobStatus === "waiting_assets" ? displayUpgradeJob?.error : effectiveUpdateInfo?.pendingReason) || translateText("GitHub Actions 正在生成 Docker 镜像，请稍后重新检查更新。")}</p></div>}
-            {upgradeJobStatus === "error" && <div className="rounded-lg border border-destructive/35 bg-kumo-recessed p-3 text-sm text-destructive"><div className="flex items-center gap-2 font-semibold"><WarningIcon className="h-4 w-4 shrink-0" />{translateText("升级失败")}</div><p className="mt-1 text-xs">{displayUpgradeJob?.error || translateText("升级任务执行失败，请到系统设置查看日志。")}</p></div>}
-            {upgradeJobStatus === "success" && <div className="flex items-start gap-2 rounded-lg border border-kumo-line bg-kumo-recessed p-3 text-sm text-kumo-default"><CheckCircleIcon className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" /><span className="font-medium">{translateText("升级任务已完成，面板正在重启。{0}。", [upgradeRefreshText])}</span></div>}
+            {(upgradeJobStatus === "waiting_assets" || (!isTaskVisible && Boolean(effectiveUpdateInfo?.pendingReason))) && <div className="rounded-[6px] border border-border bg-background p-3 text-sm text-foreground"><div className="flex items-center gap-2 font-medium"><ArrowsClockwiseIcon className="h-4 w-4 shrink-0 text-muted-foreground" />{translateText("发布资产构建中")}</div><p className="mt-1.5 break-words text-xs leading-5 text-muted-foreground">{(upgradeJobStatus === "waiting_assets" ? displayUpgradeJob?.error : effectiveUpdateInfo?.pendingReason) || translateText("GitHub Actions 正在生成 Docker 镜像，请稍后重新检查更新。")}</p></div>}
+            {upgradeJobStatus === "error" && <div className="rounded-[6px] border border-destructive/35 bg-card p-3 text-sm text-destructive"><div className="flex items-center gap-2 font-medium"><WarningIcon className="h-4 w-4 shrink-0" />{translateText("升级失败")}</div><p className="mt-1 text-xs">{displayUpgradeJob?.error || translateText("升级任务执行失败，请到系统设置查看日志。")}</p></div>}
+            {upgradeJobStatus === "success" && <div className="flex items-start gap-2 rounded-[6px] border border-border bg-background p-3 text-sm text-foreground"><CheckCircleIcon className="mt-0.5 h-4 w-4 shrink-0 text-[var(--ink-terminal)]" /><span className="font-medium">{translateText("升级任务已完成，面板正在重启。{0}。", [upgradeRefreshText])}</span></div>}
           </div>
           <DialogFooter className="gap-2">
-            {canDismissNotice && <Button className="w-full gap-2 sm:w-auto" variant="outline" onClick={dismissNotice}><BellSlashIcon className="h-4 w-4" />{translateText("不再提醒")}</Button>}
+            {canDismissNotice && <Button className="w-full gap-2 sm:w-auto" variant="outline" onClick={dismissNotice}><BellSlashIcon className="h-4 w-4 shrink-0" />{translateText("不再提醒")}</Button>}
             <Button className="w-full sm:w-auto" variant="outline" onClick={() => setShowUpgradeDialog(false)}>{upgradeJobStatus === "running" ? translateText("后台执行") : translateText("取消")}</Button>
-            <Button className="w-full gap-2 sm:w-auto" disabled={!upgradeTargetVersion || !upgradeEnabled || (!isTaskVisible && Boolean(effectiveUpdateInfo?.pendingReason)) || upgradeJobStatus === "running" || upgradeJobStatus === "success" || startUpgradeMutation.isPending} onClick={() => upgradeTargetVersion && startUpgradeMutation.mutate({ targetVersion: upgradeTargetVersion })}>{startUpgradeMutation.isPending || upgradeJobStatus === "running" ? <SpinnerGapIcon className="justforward-icon-spin h-4 w-4" /> : <RocketLaunchIcon className="h-4 w-4" />}{upgradeJobStatus === "running" ? translateText("升级中...") : translateText("升级")}</Button>
+            <Button className="w-full gap-2 sm:w-auto" disabled={!upgradeTargetVersion || !upgradeEnabled || (!isTaskVisible && Boolean(effectiveUpdateInfo?.pendingReason)) || upgradeJobStatus === "running" || upgradeJobStatus === "success" || startUpgradeMutation.isPending} onClick={() => upgradeTargetVersion && startUpgradeMutation.mutate({ targetVersion: upgradeTargetVersion })}>{startUpgradeMutation.isPending || upgradeJobStatus === "running" ? <SpinnerGapIcon className="justforward-icon-spin h-4 w-4 shrink-0" /> : <RocketLaunchIcon className="h-4 w-4 shrink-0" />}{upgradeJobStatus === "running" ? translateText("升级中...") : translateText("升级")}</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
       <Dialog open={showChangePassword} onOpenChange={setShowChangePassword}>
         <DialogContent className="w-[calc(100vw-1.5rem)] sm:max-w-md">
-          <DialogHeader><DialogTitle className="flex items-center gap-2"><KeyIcon className="h-4 w-4 text-primary" />{translateText("修改密码")}</DialogTitle></DialogHeader>
+          <DialogHeader><DialogTitle className="flex items-center gap-2"><KeyIcon className="h-4 w-4 text-foreground" />{translateText("修改密码")}</DialogTitle></DialogHeader>
           <div className="space-y-4 py-1">{([{ id: "old-password", key: "old", label: translateText("当前密码"), ph: translateText("请输入当前密码") }, { id: "new-password", key: "next", label: translateText("新密码"), ph: translateText("至少 8 个字符") }, { id: "confirm-password", key: "confirm", label: translateText("确认新密码"), ph: translateText("再次输入新密码") }] as const).map((f) => <div key={f.id} className="space-y-2"><Label htmlFor={f.id}>{f.label}</Label><Input id={f.id} type="password" value={passwordForm[f.key]} onChange={(e) => setPasswordForm((p) => ({ ...p, [f.key]: e.target.value }))} placeholder={f.ph} /></div>)}</div>
           <DialogFooter><Button variant="outline" onClick={() => setShowChangePassword(false)}>{translateText("取消")}</Button><Button onClick={handleChangePassword} disabled={changePasswordMutation.isPending}>{changePasswordMutation.isPending ? translateText("修改中...") : translateText("确认修改")}</Button></DialogFooter>
         </DialogContent>
       </Dialog>
       <Dialog open={showAccountDialog} onOpenChange={setShowAccountDialog}>
         <DialogContent className="grid max-h-[min(90svh,calc(100svh-1.5rem))] w-[calc(100vw-1.5rem)] grid-rows-[auto_minmax(0,1fr)_auto] gap-4 overflow-hidden p-4 sm:max-h-[min(90svh,calc(100svh-3rem))] sm:w-full sm:max-w-xl sm:p-6">
-          <DialogHeader><DialogTitle className="flex items-center gap-2"><UserCircleIcon className="h-4 w-4 text-primary" />{translateText("账号信息")}</DialogTitle></DialogHeader>
+          <DialogHeader><DialogTitle className="flex items-center gap-2"><UserCircleIcon className="h-4 w-4 text-foreground" />{translateText("账号信息")}</DialogTitle></DialogHeader>
           <div className="-mx-4 min-h-0 space-y-4 overflow-y-auto overscroll-contain px-4 py-1 sm:-mx-6 sm:px-6">
-            <div className={`grid gap-3 rounded-lg border border-kumo-hairline bg-kumo-recessed p-3 text-sm ${avatarQuotaUnlimited ? "sm:grid-cols-[minmax(0,0.8fr)_minmax(0,1.2fr)]" : "sm:grid-cols-[minmax(0,0.7fr)_minmax(0,1.15fr)_minmax(96px,0.45fr)]"}`}>
-              <div className="flex min-w-0 flex-col justify-center"><p className="text-xs text-muted-foreground">{translateText("账号")}</p><p className="mt-2 truncate text-sm font-medium">{user?.username || "-"}</p></div>
-              <div className="min-w-0 space-y-2"><Label htmlFor="account-display-name" className="text-xs text-muted-foreground">{translateText("显示名称")}</Label><div className="flex items-center gap-2"><Input id="account-display-name" value={displayNameDraft} onChange={(e) => setDisplayNameDraft(e.target.value)} maxLength={DISPLAY_NAME_MAX_LENGTH} placeholder={user?.username || translateText("请输入显示名称")} className="h-9 min-w-0 flex-1" /><Button type="button" size="sm" className="h-9 shrink-0" onClick={handleSaveDisplayName} disabled={updateProfileMutation.isPending}>{updateProfileMutation.isPending ? translateText("保存中...") : translateText("保存")}</Button></div></div>
-              {!avatarQuotaUnlimited && <div className="flex min-w-0 flex-col justify-center"><p className="text-xs text-muted-foreground">{translateText("今日剩余")}</p><p className="mt-1.5 truncate text-sm font-medium">{avatarQuotaRemaining} / {avatarQuota?.limit ?? 3}{translateText(" 次")}</p></div>}
+            <div className={`grid gap-3 rounded-[6px] border border-border bg-background p-3 text-sm ${avatarQuotaUnlimited ? "sm:grid-cols-[minmax(0,0.8fr)_minmax(0,1.2fr)]" : "sm:grid-cols-[minmax(0,0.7fr)_minmax(0,1.15fr)_minmax(96px,0.45fr)]"}`}>
+              <div className="flex min-w-0 flex-col justify-center"><p className="geist-eyebrow text-muted-foreground">{translateText("账号")}</p><p className="mt-1.5 truncate font-mono text-xs font-medium">{user?.username || "-"}</p></div>
+              <div className="min-w-0 space-y-2"><Label htmlFor="account-display-name" className="text-xs text-muted-foreground">{translateText("显示名称")}</Label><div className="flex items-center gap-2"><Input id="account-display-name" value={displayNameDraft} onChange={(e) => setDisplayNameDraft(e.target.value)} maxLength={DISPLAY_NAME_MAX_LENGTH} placeholder={user?.username || translateText("请输入显示名称")} className="h-8 min-w-0 flex-1" /><Button type="button" size="sm" className="h-8 shrink-0" onClick={handleSaveDisplayName} disabled={updateProfileMutation.isPending}>{updateProfileMutation.isPending ? translateText("保存中...") : translateText("保存")}</Button></div></div>
+              {!avatarQuotaUnlimited && <div className="flex min-w-0 flex-col justify-center"><p className="geist-eyebrow text-muted-foreground">{translateText("今日剩余")}</p><p className="mt-1.5 truncate font-mono text-xs font-medium tabular-nums">{avatarQuotaRemaining} / {avatarQuota?.limit ?? 3}{translateText(" 次")}</p></div>}
             </div>
-            <div className="rounded-lg border border-kumo-hairline bg-kumo-recessed p-3"><AvatarPicker value={avatarDraft} onChange={setAvatarDraft} fallback={user?.id || user?.username} disabled={avatarBusy || avatarQuotaExhausted} randomDisabled={avatarQuotaExhausted} randomLoading={randomAvatarMutation.isPending} onRandom={() => randomAvatarMutation.mutate()} onError={(msg) => toast.error(msg)} controlsClassName="items-center" previewClassName="h-14 w-14" gridClassName="grid-cols-5 sm:grid-cols-6" /></div>
-            {avatarQuotaExhausted && <div className="rounded-lg border border-primary/20 bg-primary/5 p-3 text-sm text-primary">{translateText("今日头像修改次数已用完，明天可继续修改。")}</div>}
+            <div className="rounded-[6px] border border-border bg-background p-3"><AvatarPicker value={avatarDraft} onChange={setAvatarDraft} fallback={user?.id || user?.username} disabled={avatarBusy || avatarQuotaExhausted} randomDisabled={avatarQuotaExhausted} randomLoading={randomAvatarMutation.isPending} onRandom={() => randomAvatarMutation.mutate()} onError={(msg) => toast.error(msg)} controlsClassName="items-center" previewClassName="h-14 w-14" gridClassName="grid-cols-5 sm:grid-cols-6" /></div>
+            {avatarQuotaExhausted && <div className="rounded-[6px] border border-border bg-background p-3 text-xs text-muted-foreground">{translateText("今日头像修改次数已用完，明天可继续修改。")}</div>}
           </div>
           <DialogFooter><Button variant="outline" onClick={() => setShowAccountDialog(false)} disabled={avatarBusy}>{translateText("关闭")}</Button><Button onClick={handleSaveAvatar} disabled={avatarBusy || avatarQuotaExhausted}>{updateAvatarMutation.isPending ? translateText("保存中...") : translateText("保存头像")}</Button></DialogFooter>
         </DialogContent>

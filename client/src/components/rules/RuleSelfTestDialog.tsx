@@ -79,7 +79,7 @@ export function SelfTestDialog({ ruleId, ruleName, isUdpOnly, sourceLabel, targe
       <LinkTestProbeView parsed={parsedMessage} fallbackLatencyMs={!awaitingNew && typeof latest?.latencyMs === "number" && latest.latencyMs > 0 ? latest.latencyMs : null} isSuccess={isSuccess} isTesting={isTesting} sourceLabel={(chained.isChained && linkTopology?.sourceLabel) || testSource?.label || sourceLabel} targetLabel={(chained.isChained && linkTopology?.targetLabel) || targetLabel} nodeMeta={chained.nodeMeta} nodeTooltips={chained.nodeTooltips} plannedSegments={testSegments} ignorePlannedResultsWhenDetailsPresent compactFrom={3} roomyNodes mobileStacked wrapDesktopRows />
       <DialogFooter className="gap-2">
         <Button className="w-full min-w-0 gap-2 sm:w-auto sm:min-w-[112px]" disabled={isTesting} onClick={() => { manualTestRef.current = true; setOptimisticTesting(true); setActiveTestId(null); startMutation.mutate({ ruleId }); }}>
-          <span aria-hidden="true" className="pointer-events-none inline-flex h-4 w-4 shrink-0 items-center justify-center">{isTesting ? <SpinnerGapIcon className="h-4 w-4 animate-spin" /> : <PulseIcon className="h-4 w-4" />}</span>{isTesting ? translateText("探测中...") : translateText("检测链路延迟")}
+          <span aria-hidden="true" className="pointer-events-none inline-flex h-4 w-4 shrink-0 items-center justify-center">{isTesting ? <SpinnerGapIcon className="justforward-icon-spin h-4 w-4 shrink-0" /> : <PulseIcon className="h-4 w-4 shrink-0" />}</span>{isTesting ? translateText("探测中...") : translateText("检测链路延迟")}
         </Button>
       </DialogFooter>
     </DialogContent>

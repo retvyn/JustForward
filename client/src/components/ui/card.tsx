@@ -1,10 +1,9 @@
 import * as React from "react"
-import { LayerCard } from "@cloudflare/kumo/components/layer-card"
 import { cn } from "@/lib/utils"
 import { slot } from "./overlay-root"
 
 type CardProps = React.ComponentProps<"div"> & {
-  enterIndex?: number; disableEnterAnimation?: boolean; variant?: "default" | "featured"; interactive?: boolean; hoverable?: boolean
+  disableEnterAnimation?: boolean; variant?: "default" | "featured" | "inverted"; interactive?: boolean; hoverable?: boolean
 }
 
 const isDialogMotionLocked = () => typeof document !== "undefined" && (
@@ -12,29 +11,41 @@ const isDialogMotionLocked = () => typeof document !== "undefined" && (
   document.body.hasAttribute("data-scroll-locked") || Date.now() < Number(document.body.dataset.dialogMotionLockUntil || "0")
 )
 
-export function Card({ className, style, enterIndex, disableEnterAnimation, variant = "default", interactive = false, hoverable = false, ref, ...props }: CardProps) {
+export function Card({ className, style, disableEnterAnimation, variant = "default", interactive = false, hoverable = false, ref, ...props }: CardProps) {
   const [animateEnter, setAnimateEnter] = React.useState(() => !disableEnterAnimation && !isDialogMotionLocked())
-  const delay = Math.min(Math.max(enterIndex ?? 0, 0), 12) * 45
   React.useEffect(() => {
     if (!animateEnter) return
-    const timer = window.setTimeout(() => setAnimateEnter(false), (enterIndex === undefined ? 360 : delay) + 420)
+    const timer = window.setTimeout(() => setAnimateEnter(false), 520)
     return () => window.clearTimeout(timer)
-  }, [animateEnter, delay, enterIndex])
+  }, [animateEnter])
 
   return (
-    <LayerCard
-      data-theme-part="card" data-kumo-component="LayerCard" ref={ref as any} {...(props as any)}
-      style={enterIndex === undefined ? style : ({ ...style, "--card-enter-delay": `${delay}ms` } as React.CSSProperties)}
+    <div
+      data-theme-part="card"
+      data-slot="card"
+      ref={ref}
+      {...props}
+      style={style}
       className={cn(
-        "pearl-card rounded-xl border border-kumo-hairline bg-kumo-base text-kumo-default shadow-none ring-0 overflow-visible transition-[border-color,box-shadow,transform] duration-200",
-        variant === "featured" && "pearl-card-featured", interactive && "pearl-card-interactive", hoverable && "pearl-hover-card", animateEnter && "stagger-card", className,
+        variant === "inverted"
+          ? "geist-card-inverted overflow-visible"
+          : cn(
+              "pearl-card rounded-[6px] bg-card bg-clip-padding text-card-foreground border-0 overflow-visible transition-[box-shadow,background-color,opacity] duration-150",
+              variant === "featured"
+                ? "pearl-card-featured [box-shadow:var(--geist-shadow-elevated)]"
+                : "[box-shadow:var(--geist-shadow-subtle)]",
+            ),
+        interactive && "pearl-card-interactive",
+        hoverable && "pearl-hover-card",
+        animateEnter && "stagger-card",
+        className,
       )}
     />
   )
 }
 
-export const CardHeader = slot("div", "pearl-card-header flex min-w-0 flex-col space-y-1.5")
-export const CardTitle = slot("div", "min-w-0 break-words [&>svg]:shrink-0 text-lg font-semibold leading-snug tracking-tight")
-export const CardDescription = slot("div", "min-w-0 [overflow-wrap:anywhere] text-sm leading-relaxed text-muted-foreground")
-export const CardContent = slot("div", "pearl-card-content min-w-0")
-export const CardFooter = slot("div", "pearl-card-footer flex min-w-0 items-center")
+export const CardHeader = slot("div", "pearl-card-header flex min-w-0 flex-col space-y-1", { "data-slot": "card-header" })
+export const CardTitle = slot("div", "min-w-0 break-words [&>svg]:shrink-0 font-heading text-[15px] font-[450] leading-snug tracking-[-0.02em] text-foreground", { "data-slot": "card-title" })
+export const CardDescription = slot("div", "min-w-0 [overflow-wrap:anywhere] text-[13px] leading-[1.54] text-muted-foreground", { "data-slot": "card-description" })
+export const CardContent = slot("div", "pearl-card-content min-w-0", { "data-slot": "card-content" })
+export const CardFooter = slot("div", "pearl-card-footer flex min-w-0 items-center", { "data-slot": "card-footer" })

@@ -27,10 +27,10 @@ export type LinkSpeedHostOption = { id: number; name: string; isOnline?: boolean
 const DIRECTION_COLOR: Record<LinkSpeedDirection, string> = { upload: LINK_SPEED_UPLOAD_COLOR, download: LINK_SPEED_DOWNLOAD_COLOR };
 const UNITS = ["B", "KB", "MB", "GB", "TB"];
 const SPEED_CHART_MARGIN = { top: 8, right: 12, left: 0, bottom: 0 } as const;
-const SPEED_AXIS_TICK = { fontSize: 11, fill: "var(--text-color-kumo-subtle)" } as const;
-const SPEED_AXIS_LINE = { stroke: "var(--color-kumo-hairline)" } as const;
-const SPEED_TOOLTIP_CONTENT_STYLE = { backgroundColor: "var(--color-kumo-overlay)", borderColor: "var(--color-kumo-line)", borderRadius: "0.5rem", color: "var(--text-color-kumo-default)" } as const;
-const SPEED_TOOLTIP_LABEL_STYLE = { color: "var(--text-color-kumo-subtle)" } as const;
+const SPEED_AXIS_TICK = { fontSize: 10, fill: "var(--muted-foreground)", fontFamily: "var(--font-mono)" } as const;
+const SPEED_AXIS_LINE = { stroke: "var(--border)" } as const;
+const SPEED_TOOLTIP_CONTENT_STYLE = { backgroundColor: "var(--popover)", border: "none", borderRadius: "6px", boxShadow: "var(--geist-shadow-subtle-2)", color: "var(--popover-foreground)", fontFamily: "var(--font-mono)", fontSize: "12px" } as const;
+const SPEED_TOOLTIP_LABEL_STYLE = { color: "var(--muted-foreground)" } as const;
 const formatSpeedSecond = (v: unknown) => `${v}s`;
 const bytes = (v: number) => { let u = 0; while (v >= 1024 && u < 4) { v /= 1024; u++; } return `${v.toFixed(u ? 2 : 0)} ${UNITS[u]}`; };
 const rate = (v?: number) => `${(v || 0).toFixed(2)} Mbps`;
@@ -46,7 +46,7 @@ function Measurement({ direction, title, result, udp }: { direction: LinkSpeedDi
     [t("峰值速度"), rate(result.peakMbps)], [t("接收数据量"), bytes(result.bytes)], [t("实际时长"), `${(result.durationMs / 1000).toFixed(2)} s`],
     ...(udp ? [[t("接收 / 发送包数"), `${result.packets || 0} / ${result.sentPackets || 0}`], [t("丢包"), `${result.lostPackets || 0} (${(result.lossPercent || 0).toFixed(2)}%)`], [t("抖动"), `${(result.jitterMs || 0).toFixed(2)} ms`]] as Array<[string, string]> : []),
   ] : [];
-  return <div className="rounded-xl border border-border/60 p-4">
+  return <div className="rounded-[6px] border border-border bg-secondary/45 p-4">
     <p className="flex items-center gap-1.5 text-sm text-muted-foreground"><DirectionIcon direction={direction} />{title}</p>
     <p className="mt-1.5 text-2xl font-semibold tabular-nums">{result ? result.mbps.toFixed(2) : "—"}<span className="ml-1.5 text-sm font-normal text-muted-foreground">Mbps</span></p>
     {rows.length > 0 && <dl className="mt-3 grid grid-cols-2 gap-x-3 gap-y-2 border-t border-border/40 pt-3 text-xs">{rows.map(([k, v]) => <div key={k} className="contents"><dt className="text-muted-foreground">{k}</dt><dd className="text-right tabular-nums">{v}</dd></div>)}</dl>}
@@ -154,7 +154,7 @@ export function LinkSpeedTestButton({ resourceType, resourceId, name, entryHosts
           {status?.error && <p role="alert" className="text-sm text-destructive">{t(status.error)}</p>}
           {query.error && <p role="alert" className="text-sm text-destructive">{t(query.error.message)}</p>}
           {showHostSelectors && (
-            <div className="space-y-2 rounded-xl border border-kumo-hairline bg-muted/30 p-3">
+            <div className="space-y-2 rounded-[6px] border border-border bg-secondary/45 p-3">
               <div className="grid gap-3 sm:grid-cols-2">
                 <div className="min-w-0 space-y-1.5">
                   <Label className="text-xs text-muted-foreground">{t("测速入口主机")}</Label>
@@ -164,7 +164,7 @@ export function LinkSpeedTestButton({ resourceType, resourceId, name, entryHosts
                       {entryList.map((h) => {
                         const excl = hostTrafficExcluded(h);
                         return <SelectItem key={h.id} value={String(h.id)}>
-                          <span className="inline-flex items-center gap-1.5"><span className={cn("h-1.5 w-1.5 shrink-0 rounded-full", excl ? "bg-amber-500" : h.isOnline ? "bg-emerald-500" : "bg-destructive")} /><span>{formatHostOptLabel(h)}</span></span>
+                          <span className="inline-flex items-center gap-1.5"><span className={cn("size-1.5 shrink-0 rounded-full", excl ? "bg-foreground/60" : h.isOnline ? "bg-[#297a3a] dark:bg-[#3dd68c]" : "bg-destructive")} /><span>{formatHostOptLabel(h)}</span></span>
                         </SelectItem>;
                       })}
                     </SelectContent>
@@ -179,7 +179,7 @@ export function LinkSpeedTestButton({ resourceType, resourceId, name, entryHosts
                         const excl = hostTrafficExcluded(h);
                         const roleTag = isFallback && exitList.length > 1 ? (idx === 0 ? t("主") : t("备 {0}", [idx])) : undefined;
                         return <SelectItem key={h.id} value={String(h.id)}>
-                          <span className="inline-flex items-center gap-1.5"><span className={cn("h-1.5 w-1.5 shrink-0 rounded-full", excl ? "bg-amber-500" : h.isOnline ? "bg-emerald-500" : "bg-destructive")} /><span>{formatHostOptLabel(h, roleTag)}</span></span>
+                          <span className="inline-flex items-center gap-1.5"><span className={cn("size-1.5 shrink-0 rounded-full", excl ? "bg-foreground/60" : h.isOnline ? "bg-[#297a3a] dark:bg-[#3dd68c]" : "bg-destructive")} /><span>{formatHostOptLabel(h, roleTag)}</span></span>
                         </SelectItem>;
                       })}
                     </SelectContent>
@@ -189,7 +189,7 @@ export function LinkSpeedTestButton({ resourceType, resourceId, name, entryHosts
               {hostPairIssue && <p className="text-xs text-destructive">{hostPairIssue}</p>}
             </div>
           )}
-          <div className="flex flex-wrap items-end gap-3 rounded-xl bg-muted/30 p-3">
+          <div className="flex flex-wrap items-end gap-3 rounded-[6px] border border-border bg-secondary/45 p-3">
             <div className="space-y-2"><Label className="flex h-8 items-start">{t("协议")}</Label><div role="radiogroup" aria-label={t("协议")} className={cn(segmentedControlClassName, "grid h-10 grid-cols-2 gap-1")}>{([ "tcp", "udp" ] as const).map((v) => <button key={v} type="button" role="radio" aria-checked={protocol === v} disabled={locked} onClick={() => setProtocol(v)} className={segmentedOptionClassName(protocol === v, locked, "h-[30px] px-4")}>{v.toUpperCase()}</button>)}</div></div>
             <div className="min-w-32 flex-1 space-y-2"><Label className="flex h-8 items-start" htmlFor={durId}>{t("每方向时长")}</Label><div className="relative"><Input id={durId} className="pr-10" type="number" min={3} max={30} value={duration} onChange={(e) => setDuration(e.target.value)} disabled={locked} /><span className="pointer-events-none absolute inset-y-0 right-3 flex items-center text-xs text-muted-foreground" aria-hidden="true">{t("秒")}</span></div></div>
             {protocol === "udp" && <div className="min-w-32 flex-1 space-y-2"><Label className="flex h-8 items-start" htmlFor={rateId}>{t("UDP 发送速率")}</Label><div className="relative"><Input id={rateId} className="pr-14" type="number" min={1} max={1000} value={offeredRate} onChange={(e) => setOfferedRate(e.target.value)} disabled={locked} /><span className="pointer-events-none absolute inset-y-0 right-3 flex items-center text-xs text-muted-foreground" aria-hidden="true">Mbps</span></div></div>}

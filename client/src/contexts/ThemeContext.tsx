@@ -2,11 +2,11 @@ import { createContext, useCallback, useContext, useEffect, useLayoutEffect, use
 
 export type Theme = "dark" | "light" | "system";
 interface ThemeState { theme: Theme; resolvedTheme: "dark" | "light"; setTheme: (t: Theme) => void }
-const ThemeCtx = createContext<ThemeState>({ theme: "dark", resolvedTheme: "dark", setTheme: () => null });
+const ThemeCtx = createContext<ThemeState>({ theme: "light", resolvedTheme: "light", setTheme: () => null });
 const normTheme = (v: string | null | undefined, fb: Theme): Theme => (v === "dark" || v === "light" || v === "system" ? v : fb);
-const resolveTheme = (t: Theme): "dark" | "light" => t !== "system" ? t : (typeof window !== "undefined" && !window.matchMedia("(prefers-color-scheme: dark)").matches ? "light" : "dark");
+const resolveTheme = (t: Theme): "dark" | "light" => t !== "system" ? t : (typeof window !== "undefined" && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
 
-export function ThemeProvider({ children, defaultTheme = "dark", storageKey = "justforward-theme" }: { children: ReactNode; defaultTheme?: Theme; storageKey?: string }) {
+export function ThemeProvider({ children, defaultTheme = "light", storageKey = "justforward-theme" }: { children: ReactNode; defaultTheme?: Theme; storageKey?: string }) {
   const [theme, setThemeState] = useState<Theme>(() => {
     if (typeof window === "undefined") return defaultTheme;
     try { return normTheme(localStorage.getItem(storageKey), defaultTheme); } catch { return defaultTheme; }
@@ -24,6 +24,8 @@ export function ThemeProvider({ children, defaultTheme = "dark", storageKey = "j
     const root = window.document.documentElement;
     root.classList.remove("light", "dark"); root.classList.add(resolvedTheme);
     root.dataset.mode = resolvedTheme; root.setAttribute("data-theme", resolvedTheme); root.style.colorScheme = resolvedTheme;
+    const tc = document.querySelector('meta[name="theme-color"]');
+    if (tc) tc.setAttribute("content", resolvedTheme === "dark" ? "#0a0a0a" : "#fafafa");
   }, [resolvedTheme]);
   const setTheme = useCallback((next: Theme) => {
     if (next === theme) return;

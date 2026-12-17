@@ -8,7 +8,7 @@ import { SpinnerGapIcon } from "@phosphor-icons/react";
 import type { AuthCaptchaProvider } from "@shared/authCaptcha";
 
 const LOCAL_CAPTCHA_PROVIDERS: Array<[AuthCaptchaProvider, string]> = [["random", "随机类型"], ["slider", "滑块验证码"], ["word_click", "文字点选验证码"], ["rotate", "旋转验证码"], ["concat", "拼图验证码"]];
-const ROW_BOX = "rounded-lg border border-kumo-hairline bg-kumo-recessed p-3";
+const ROW_BOX = "rounded-[6px] border border-border bg-secondary/45 p-3";
 
 export default function AuthCaptchaSettingsFields(props: {
   enabled: boolean; provider: AuthCaptchaProvider; turnstileSiteKey: string; turnstileSecretKey: string;

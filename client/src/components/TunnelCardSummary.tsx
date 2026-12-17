@@ -4,22 +4,22 @@ import { t } from "@/i18n";
 import { LatencyRating } from "./LatencyRating";
 import { Badge } from "./ui/badge";
 import { Dialog, DialogTrigger, DialogContent, DialogHeader, DialogTitle, DialogDescription } from "./ui/dialog";
-import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { Popover, PopoverContent, PopoverTrigger } from "./ui/popover";
 
 export type TunnelLatencyItem = { key: string; label: string; latencyMs: number | null; isTimeout: boolean };
 
 function SummaryDetails({ label, trigger, children }: { label: string; trigger: ReactNode; children: ReactNode }) {
   return <Popover>
     <PopoverTrigger asChild>{trigger}</PopoverTrigger>
-    <PopoverContent align="end" sideOffset={6} collisionPadding={12} aria-label={label} className="action-menu-content z-50 w-80 max-w-[calc(100vw-1.5rem)] max-h-[min(24rem,var(--available-height))] overflow-y-auto rounded-lg border border-kumo-line bg-kumo-base p-3 text-kumo-default shadow-lg">
-      <p className="mb-2 text-xs font-medium">{label}</p>{children}
+    <PopoverContent align="end" sideOffset={6} collisionPadding={12} aria-label={label} className="action-menu-content z-50 w-80 max-w-[calc(100vw-1.5rem)] max-h-[min(24rem,var(--available-height))] overflow-y-auto p-3 text-popover-foreground">
+      <p className="geist-eyebrow mb-2 text-muted-foreground">{label}</p>{children}
     </PopoverContent>
   </Popover>;
 }
 
 export function TunnelCardRoute({ summary, name, mode, children }: { summary: string; name: string; mode: string; children: ReactNode }) {
   return <Dialog>
-    <DialogTrigger asChild><button type="button" aria-label={t("链路详情")} className="flex h-10 w-full min-w-0 items-center gap-2 rounded-md border border-kumo-hairline bg-kumo-recessed px-3 text-left text-xs hover:bg-kumo-tint focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"><span className="min-w-0 flex-1 truncate">{summary}</span><Badge variant="outline" className="shrink-0 text-[11px]">{mode}</Badge><CaretRightIcon className="h-3 w-3 shrink-0 text-muted-foreground" aria-hidden="true" /></button></DialogTrigger>
+    <DialogTrigger asChild><button type="button" aria-label={t("链路详情")} className="flex h-9 w-full min-w-0 items-center gap-2 rounded-[6px] border border-border bg-background px-3 text-left font-mono text-xs transition-colors hover:bg-muted/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/30"><span className="min-w-0 flex-1 truncate text-foreground">{summary}</span><Badge variant="outline" className="shrink-0">{mode}</Badge><CaretRightIcon className="h-3 w-3 shrink-0 text-muted-foreground" aria-hidden="true" /></button></DialogTrigger>
     <DialogContent><DialogHeader><DialogTitle>{t("链路详情")}</DialogTitle><DialogDescription>{name} · {mode}</DialogDescription></DialogHeader>{children}</DialogContent>
   </Dialog>;
 }
@@ -32,9 +32,9 @@ export function TunnelCardLatency({ items }: { items: TunnelLatencyItem[] }) {
     <span className="shrink-0 text-muted-foreground">{t("延迟")}</span>
     <div className="flex min-w-0 items-center gap-2">
       {!summary && values.length > 0
-        ? <span className="shrink-0 tabular-nums">{Math.min(...values)}{Math.min(...values) !== Math.max(...values) ? `–${Math.max(...values)}` : ""}ms</span>
+        ? <span className="shrink-0 font-mono tabular-nums">{Math.min(...values)}{Math.min(...values) !== Math.max(...values) ? `–${Math.max(...values)}` : ""}ms</span>
         : <LatencyRating latencyMs={summary?.latencyMs} isTimeout={summary?.isTimeout || (!summary && details.length > 0 && timeouts === details.length)} emptyText={t("未测试")} timeoutText={t("超时")} icon="none" className="shrink-0" />}
-      {details.length > 0 && <SummaryDetails label={t("延迟明细")} trigger={<button type="button" aria-label={t("延迟明细")} className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-kumo-hairline bg-kumo-base px-2.5 text-[11px] text-muted-foreground hover:bg-kumo-tint hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">{timeouts > 0 && <span role="img" aria-label={t("{0} 项超时", [timeouts])} className="h-1.5 w-1.5 rounded-full bg-destructive" />}{t("{0} 条明细", [details.length])}<CaretRightIcon className="h-3 w-3" aria-hidden="true" /></button>}><TunnelLatencyDetails items={items} /></SummaryDetails>}
+      {details.length > 0 && <SummaryDetails label={t("延迟明细")} trigger={<button type="button" aria-label={t("延迟明细")} className="inline-flex h-6 shrink-0 items-center gap-1 rounded-[6px] bg-card px-2 font-mono text-[11px] text-muted-foreground [box-shadow:var(--geist-shadow-subtle-2)] transition-colors hover:bg-muted/70 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/30">{timeouts > 0 && <span role="img" aria-label={t("{0} 项超时", [timeouts])} className="h-1.5 w-1.5 rounded-full bg-destructive" />}{t("{0} 条明细", [details.length])}<CaretRightIcon className="h-3 w-3" aria-hidden="true" /></button>}><TunnelLatencyDetails items={items} /></SummaryDetails>}
     </div>
   </div>;
 }

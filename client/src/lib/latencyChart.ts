@@ -103,9 +103,9 @@ function applyStabilityCaps(score: number, lossRate: number, p50: number | null,
 }
 
 const RATINGS: ReadonlyArray<[number, string, string]> = [
-  [90, "优秀", "text-emerald-600 dark:text-emerald-400"], [80, "良好", "text-lime-600 dark:text-lime-400"],
-  [65, "一般", "text-yellow-600 dark:text-yellow-400"], [45, "较差", "text-orange-600 dark:text-orange-400"],
-  [25, "不稳定", "text-rose-600 dark:text-rose-400"],
+  [90, "优秀", "text-[var(--ink-terminal)]"], [80, "良好", "text-[var(--ink-terminal)]"],
+  [65, "一般", "text-foreground"], [45, "较差", "text-muted-foreground"],
+  [25, "不稳定", "text-destructive"],
 ];
 export function getLatencyStabilityRating(score: number | null): LatencyStabilityRating {
   if (score === null) return { label: translateText("暂无"), className: "text-muted-foreground" };

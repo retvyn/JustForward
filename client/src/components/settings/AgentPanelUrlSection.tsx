@@ -51,23 +51,23 @@ export default function AgentPanelUrlSection({ panelUrlInput, configuredPanelUrl
         <Label htmlFor="settings-panel-public-url">{translateText("Agent 连接地址")}</Label>
         <div className="flex flex-col gap-2 sm:flex-row">
           <Input id="settings-panel-public-url" placeholder={translateText("例如：https://agent.example.com 或 http://1.2.3.4:54322")} value={panelUrlInput} onChange={(e) => onPanelUrlInputChange(e.target.value)} className="flex-1" />
-          <div className="flex shrink-0 flex-wrap items-center gap-2">
+          <div className="flex shrink-0 flex-wrap items-center gap-2" data-hit-gap-row="md">
             <Button onClick={onSave} disabled={saving}>{translateText("保存")}</Button>
-            {configuredPanelUrl.trim().length > 0 && <Button type="button" variant="outline" onClick={() => triggerRolloutMutation.mutate()} disabled={saving || testing} className="gap-1.5">{testing ? <SpinnerGapIcon className="justforward-icon-spin h-4 w-4" /> : <ArrowsClockwiseIcon className="h-4 w-4" />}{testing ? translateText("测试中...") : translateText("重新下发并测试")}</Button>}
+            {configuredPanelUrl.trim().length > 0 && <Button type="button" variant="outline" onClick={() => triggerRolloutMutation.mutate()} disabled={saving || testing} className="gap-1.5">{testing ? <SpinnerGapIcon className="justforward-icon-spin h-4 w-4 shrink-0" /> : <ArrowsClockwiseIcon className="h-4 w-4 shrink-0" />}{testing ? translateText("测试中...") : translateText("重新下发并测试")}</Button>}
           </div>
         </div>
-        {loopback.level === "loopback" && <div role="alert" className="flex items-start gap-2 rounded-lg border border-kumo-line bg-kumo-recessed p-2.5 text-xs text-kumo-default"><WarningIcon className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" /><p className="font-medium">{translateText("当前检测到回环地址，远程 Linux 节点无法通过 localhost/127.0.0.1 连接面板，请填写公网 IP 或域名。")}</p></div>}
+        {loopback.level === "loopback" && <div role="alert" className="flex items-start gap-2 rounded-[6px] border border-border bg-secondary/70 p-3 text-xs text-foreground"><WarningIcon className="mt-0.5 h-3.5 w-3.5 shrink-0 text-foreground" /><p className="font-[450]">{translateText("当前检测到回环地址，远程 Linux 节点无法通过 localhost/127.0.0.1 连接面板，请填写公网 IP 或域名。")}</p></div>}
       </div>
       {rolloutStatus && rolloutStatus.status !== "idle" && rolloutStatus.rolloutId && (
-        <div className="space-y-3 rounded-lg border border-kumo-hairline bg-kumo-recessed p-3">
-          {failedCount > 0 && <Alert variant="destructive"><WarningIcon className="h-4 w-4" /><AlertTitle>{translateText("Agent 连接地址通信测试告警")}</AlertTitle><AlertDescription>{translateText("有 {0} 台主机的 Agent 无法连通 {1}，已自动保留原连接地址以防失联。请检查域名解析、防火墙或反向代理配置后重试。", [failedCount, rolloutStatus.targetPanelUrl])}</AlertDescription></Alert>}
+        <div className="space-y-3 rounded-[6px] border border-border bg-secondary/45 p-3">
+          {failedCount > 0 && <Alert variant="destructive"><WarningIcon className="h-4 w-4 shrink-0" /><AlertTitle>{translateText("Agent 连接地址通信测试告警")}</AlertTitle><AlertDescription>{translateText("有 {0} 台主机的 Agent 无法连通 {1}，已自动保留原连接地址以防失联。请检查域名解析、防火墙或反向代理配置后重试。", [failedCount, rolloutStatus.targetPanelUrl])}</AlertDescription></Alert>}
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="min-w-0 space-y-0.5">
-              <div className="flex items-center gap-1.5 text-xs font-medium text-kumo-strong">
-                {isRunning ? <SpinnerGapIcon className="justforward-icon-spin h-3.5 w-3.5 text-primary" /> : failedCount > 0 ? <WarningIcon className="h-3.5 w-3.5 text-destructive" /> : <CheckCircleIcon className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />}
+              <div className="flex items-center gap-1.5 text-xs font-[450] text-foreground">
+                {isRunning ? <SpinnerGapIcon className="justforward-icon-spin h-3.5 w-3.5 shrink-0 text-foreground" /> : failedCount > 0 ? <WarningIcon className="h-3.5 w-3.5 shrink-0 text-destructive" /> : <CheckCircleIcon className="h-3.5 w-3.5 shrink-0 text-[var(--ink-terminal)]" />}
                 <span>{translateText("Agent 地址下发与通信测试")}</span>
               </div>
-              <p className="break-all font-mono text-[11px] text-kumo-subtle">{translateText("目标地址：{0}", [rolloutStatus.targetPanelUrl])}</p>
+              <p className="break-all font-mono text-[11px] tabular-nums text-muted-foreground">{translateText("目标地址：{0}", [rolloutStatus.targetPanelUrl])}</p>
             </div>
             <div className="flex flex-wrap items-center gap-1.5 text-xs tabular-nums">
               {onlineCount > 0 && <Badge variant={appliedCount === onlineCount && failedCount === 0 ? "success" : "secondary"}>{translateText("已更新 {0}/{1}", [appliedCount, onlineCount])}</Badge>}
@@ -75,17 +75,17 @@ export default function AgentPanelUrlSection({ panelUrlInput, configuredPanelUrl
               {offlineCount > 0 && <Badge variant="outline">{translateText("离线 {0}", [offlineCount])}</Badge>}
             </div>
           </div>
-          {rolloutStatus.hosts.length === 0 ? <p className="text-xs text-kumo-subtle">{translateText("当前没有需要同步的主机（已跳过独立配置连接地址的主机）")}</p> : (
-            <div className="max-h-60 divide-y divide-kumo-hairline overflow-y-auto rounded-md border border-kumo-hairline bg-kumo-base">
+          {rolloutStatus.hosts.length === 0 ? <p className="text-xs text-muted-foreground">{translateText("当前没有需要同步的主机（已跳过独立配置连接地址的主机）")}</p> : (
+            <div className="max-h-60 divide-y divide-border overflow-y-auto rounded-[4px] border border-border bg-card">
               {rolloutStatus.hosts.map((host) => {
                 const badge = HOST_BADGES[host.status as HostRolloutStatus] ?? HOST_BADGES.offline, fail = host.status === "failed" || host.status === "timeout";
                 return (
                   <div key={host.hostId} className="space-y-1 px-3 py-2 text-xs">
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="min-w-0 flex items-center gap-2"><span className="truncate font-medium text-kumo-strong">{host.hostName}</span>{host.ip && <span className="truncate font-mono text-[11px] text-kumo-subtle">{host.ip}</span>}</div>
-                      <Badge variant={badge.variant} className="shrink-0 gap-1">{badge.spinning && <SpinnerGapIcon className="justforward-icon-spin h-3 w-3" />}{translateText(badge.label)}</Badge>
+                      <div className="min-w-0 flex items-center gap-2"><span className="truncate font-medium text-foreground">{host.hostName}</span>{host.ip && <span className="truncate font-mono text-[11px] tabular-nums text-muted-foreground">{host.ip}</span>}</div>
+                      <Badge variant={badge.variant} className="shrink-0 gap-1">{badge.spinning && <SpinnerGapIcon className="justforward-icon-spin h-3 w-3 shrink-0" />}{translateText(badge.label)}</Badge>
                     </div>
-                    {host.error && <p className={`break-words text-[11px] ${fail ? "text-destructive" : "text-kumo-subtle"}`}>{translateText(host.error)}</p>}
+                    {host.error && <p className={`break-words text-[11px] ${fail ? "text-destructive" : "text-muted-foreground"}`}>{translateText(host.error)}</p>}
                   </div>
                 );
               })}

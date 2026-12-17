@@ -1,17 +1,17 @@
-import { Empty } from "@cloudflare/kumo/components/empty";
 import { t as translateText } from "@/i18n";
 import { useAuth } from "@/_core/hooks/useAuth";
 import AnimatedStatValue from "@/components/AnimatedStatValue";
 import AutoAnimateContainer from "@/components/AutoAnimateContainer";
 import DashboardLayout from "@/components/DashboardLayout";
 import DataSectionLoading from "@/components/DataSectionLoading";
+import { BraunTickMeter } from "@/components/geist/BraunTickMeter";
 import HostAddressSelectors from "@/components/hosts/HostAddressSelectors";
 import HostAgentInfoDialog from "@/components/hosts/HostAgentInfoDialog";
 import HostCard, { HostActionButtons } from "@/components/hosts/HostCard";
 import HostDeleteDialog from "@/components/hosts/HostDeleteDialog";
 import HostInstallCommandDialog from "@/components/hosts/HostInstallCommandDialog";
 import HostViewSelect, { type HostViewMode } from "@/components/hosts/HostViewSelect";
-import { compareVersions, formatBytes, formatUptime, hostPrimaryAddressText, isAgentUpgradeTimedOut, isAgentVersionBehind, metricUsageIndicatorClass } from "@/components/hosts/hostDisplay";
+import { compareVersions, formatBytes, formatUptime, hostPrimaryAddressText, isAgentUpgradeTimedOut, isAgentVersionBehind } from "@/components/hosts/hostDisplay";
 import ListSettings from "@/components/ListSettings";
 import { MetricReadout } from "@/components/MetricReadout";
 import { MobileFilterToggle, mobileFilterPanelClass } from "@/components/MobileFilterToggle";
@@ -23,7 +23,6 @@ import { Card, CardContent } from "@/components/ui/card";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { Progress } from "@/components/ui/progress";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { Table, TableBody, TableCell, TableRow } from "@/components/ui/table";
@@ -31,7 +30,7 @@ import { useAutoFitTableColumns } from "@/hooks/useAutoFitTableColumns";
 import { useHostTableLayout } from "@/hooks/useHostTableLayout";
 import { usePageVisible } from "@/hooks/usePageVisible";
 import { toast } from "@/lib/localizedToast";
-import { applyOptimisticOrder, lsGet, lsSet, QueryErrorCard, readStoredViewMode, ResizableColGroup, ResizableTableHeader, tableLayoutStyle } from "@/lib/pagePrimitives";
+import { applyOptimisticOrder, EmptyStateCard, lsGet, lsSet, QueryErrorCard, readStoredViewMode, ResizableColGroup, ResizableTableHeader, tableLayoutStyle } from "@/lib/pagePrimitives";
 import { visiblePollingInterval } from "@/lib/polling";
 import { adaptivePollingInterval } from "@/lib/queryPolicy";
 import { trpc } from "@/lib/trpc";
@@ -42,7 +41,7 @@ import { hostNetworkSpeed, stampHostNetworkMetrics } from "@shared/hostNetworkSp
 import { hostTrafficExcluded, hostTrafficUsageBytes, normalizeHostTrafficMeasureMode, normalizeHostTrafficResetDay, type HostTrafficMeasureMode } from "@shared/hostTrafficPolicy";
 import type { HostTableColumnId } from "@shared/hostTableLayout";
 import { formatVersionLabel } from "@shared/versions";
-import { ArrowDownIcon, ArrowsClockwiseIcon, ArrowsLeftRightIcon, ArrowUpIcon, CheckCircleIcon, CpuIcon, DatabaseIcon, DownloadSimpleIcon, HardDrivesIcon, MagnifyingGlassIcon, MemoryIcon, PlusIcon, PulseIcon, SpinnerGapIcon, WarningIcon, XCircleIcon, type Icon as PhosphorIcon } from "@phosphor-icons/react";
+import { ArrowDownIcon, ArrowsClockwiseIcon, ArrowsLeftRightIcon, ArrowUpIcon, CpuIcon, DatabaseIcon, DownloadSimpleIcon, HardDrivesIcon, MagnifyingGlassIcon, MemoryIcon, PlusIcon, PulseIcon, SpinnerGapIcon, WarningIcon, type Icon as PhosphorIcon } from "@phosphor-icons/react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 type HostPageSize = 12 | 24 | 36 | 48;
@@ -80,33 +79,33 @@ export function HostTableNameCell({ host }: { host: any }) {
   const online = !!host?.isOnline, name = String(host?.name || "").trim() || "-";
   return (
     <div className="flex w-full min-w-0 items-center justify-start gap-2.5 text-left">
-      <span className={cn("pearl-icon-badge h-7 w-7 shrink-0 rounded-lg", online ? "text-primary" : "text-kumo-subtle opacity-60")}><HardDrivesIcon className="h-3.5 w-3.5" /></span>
-      <span className="min-w-0 flex-1 truncate text-left text-sm font-semibold leading-5 text-kumo-strong" title={name}>{name}</span>
+      <span aria-hidden="true" className={cn("size-1.5 shrink-0 rounded-full", online ? "bg-[#297a3a] dark:bg-[#3dd68c]" : "bg-muted-foreground/45")} />
+      <span className="min-w-0 flex-1 truncate text-left text-[13px] font-[450] leading-5 text-foreground" title={name}>{name}</span>
     </div>
   );
 }
 export function HostListFlowPair({ inValue, outValue, inTitle, outTitle }: { inValue: string; outValue: string; inTitle?: string; outTitle?: string }) {
   return (
-    <div className="mx-auto flex w-[7.25rem] max-w-full flex-col gap-1 text-xs tabular-nums">
-      {([{ key: "in", Icon: ArrowDownIcon, color: "text-chart-1", value: inValue, title: inTitle }, { key: "out", Icon: ArrowUpIcon, color: "text-chart-2", value: outValue, title: outTitle }]).map(({ key, Icon, color, value, title }) => (
+    <div className="mx-auto flex w-[7.25rem] max-w-full flex-col gap-0.5 font-mono text-[11px] tabular-nums">
+      {([{ key: "in", Icon: ArrowDownIcon, color: "text-[var(--ink-terminal)]", value: inValue, title: inTitle }, { key: "out", Icon: ArrowUpIcon, color: "text-muted-foreground", value: outValue, title: outTitle }]).map(({ key, Icon, color, value, title }) => (
         <div key={key} className="flex min-w-0 items-center justify-between gap-1.5" title={title}>
-          <span className="inline-flex shrink-0 items-center gap-1 text-[11px] text-muted-foreground"><Icon className={`h-3 w-3 shrink-0 ${color}`} weight="bold" aria-hidden="true" /></span>
-          <span className="min-w-0 truncate text-right font-medium tabular-nums" title={title}>{value}</span>
+          <span className="inline-flex shrink-0 items-center text-[11px] text-muted-foreground"><Icon className={`h-3 w-3 shrink-0 ${color}`} weight="bold" aria-hidden="true" /></span>
+          <span className="min-w-0 truncate text-right text-foreground tabular-nums" title={title}>{value}</span>
         </div>
       ))}
     </div>
   );
 }
 export function HostTrafficSummaryCard({ title, inValue, outValue, icon: Icon, loading, cacheKey, animated = true }: { title: string; inValue: string; outValue: string; icon: PhosphorIcon; loading?: boolean; cacheKey: string; animated?: boolean }) {
-  const cls = "mt-1.5 block truncate text-lg font-semibold leading-tight tracking-tight tabular-nums sm:text-xl";
+  const cls = "mt-1 block truncate font-heading text-lg font-[450] leading-tight tracking-[-0.03em] text-foreground tabular-nums sm:text-[21px]";
   return (
-    <Card hoverable disableEnterAnimation className="h-full border-kumo-hairline">
+    <Card hoverable disableEnterAnimation className="h-full">
       <CardContent className="h-full p-4">
-        <div className="pearl-metric-heading"><p className="pearl-metric-label">{title}</p><span aria-hidden="true" className="pearl-metric-icon"><Icon className="h-4 w-4" /></span></div>
-        <div className="mt-2.5 grid grid-cols-2 gap-3 divide-x divide-kumo-hairline">
-          {([{ key: "in", label: translateText("入向"), value: inValue, Icon: ArrowDownIcon, badge: "bg-chart-1/12 text-chart-1", col: "" }, { key: "out", label: translateText("出向"), value: outValue, Icon: ArrowUpIcon, badge: "bg-chart-2/12 text-chart-2", col: "pl-3" }]).map(({ key, label, value, Icon: Dir, badge, col }) => (
+        <div className="pearl-metric-heading"><p className="pearl-metric-label">{title}</p><span aria-hidden="true" className="pearl-metric-icon"><Icon className="h-3.5 w-3.5" /></span></div>
+        <div className="mt-3 grid grid-cols-2 gap-3 divide-x divide-border">
+          {([{ key: "in", label: translateText("入向"), value: inValue, Icon: ArrowDownIcon, tone: "text-[var(--ink-terminal)]", col: "" }, { key: "out", label: translateText("出向"), value: outValue, Icon: ArrowUpIcon, tone: "text-muted-foreground", col: "pl-3" }]).map(({ key, label, value, Icon: Dir, tone, col }) => (
             <div key={key} className={cn("min-w-0", col)}>
-              <div className="inline-flex items-center gap-1.5 text-xs font-medium text-muted-foreground"><span className={cn("inline-flex h-4 w-4 shrink-0 items-center justify-center rounded", badge)}><Dir aria-hidden="true" className="h-3 w-3" weight="bold" /></span><span>{label}</span></div>
+              <div className="inline-flex items-center gap-1 font-mono text-[11px] uppercase tracking-[0.06em] text-muted-foreground"><Dir aria-hidden="true" className={cn("h-3 w-3 shrink-0", tone)} weight="bold" /><span>{label}</span></div>
               {animated ? <AnimatedStatValue as="p" value={value} loading={loading} cacheKey={`${cacheKey}.${key}`} fallbackValue="0 B" className={cls} title={value} /> : <p className={cls} title={value}>{value}</p>}
             </div>
           ))}
@@ -120,8 +119,8 @@ function ResourceBar({ icon: Icon, label, value, detail, online }: { icon: Phosp
   const pct = value == null ? null : Math.min(100, Math.max(0, Number(value) || 0));
   return (
     <div className="mx-auto w-full max-w-[8.25rem] min-w-0 space-y-1 text-left" title={detail ? `${label}: ${detail}` : undefined}>
-      <div className="flex items-center justify-between gap-1 text-[11px] tabular-nums"><span className="inline-flex items-center gap-1 text-muted-foreground"><Icon className="h-3 w-3 shrink-0" /></span><span className="font-medium">{pct === null ? "--" : `${pct}%`}</span></div>
-      <Progress value={pct ?? 0} aria-label={label} className="h-2" indicatorClassName={metricUsageIndicatorClass(online)} />
+      <div className="flex items-center justify-between gap-1 font-mono text-[11px] tabular-nums"><span className="inline-flex items-center gap-1 text-muted-foreground"><Icon className="h-3 w-3 shrink-0" /></span><span className={cn("font-normal", online ? "text-foreground" : "text-muted-foreground")}>{pct === null ? "--" : `${pct}%`}</span></div>
+      <BraunTickMeter value={online ? pct : null} ticks={18} compact label={label} showPip={false} />
     </div>
   );
 }
@@ -302,15 +301,15 @@ function HostsContent() {
         const excluded = hostTrafficExcluded(h);
         return (
           <div className="mx-auto flex flex-col items-center gap-1">
-            <span className={cn("inline-flex items-center justify-center gap-1.5 whitespace-nowrap text-xs font-medium", h.isOnline ? "text-emerald-500" : "text-destructive")}><span className={cn("h-1.5 w-1.5 shrink-0 rounded-full", h.isOnline ? "bg-emerald-500" : "bg-destructive")} />{h.isOnline ? translateText("在线") : translateText("离线")}</span>
+            <span className={cn("inline-flex items-center justify-center gap-1.5 whitespace-nowrap font-mono text-[11px] font-normal", h.isOnline ? "text-[var(--ink-terminal)]" : "text-destructive")}><span className={cn("size-1.5 shrink-0 rounded-full", h.isOnline ? "bg-[#297a3a] dark:bg-[#3dd68c]" : "bg-destructive")} />{h.isOnline ? translateText("在线") : translateText("离线")}</span>
             {excluded && <Badge variant="outline" className="h-4 border-destructive/35 px-1 text-[10px] font-normal text-destructive">{translateText("月流量达限")}</Badge>}
           </div>
         );
       }
-      case "address": return <span className="block truncate font-mono text-xs text-muted-foreground" title={hostPrimaryAddressText(h)}>{hostPrimaryAddressText(h)}</span>;
+      case "address": return <span className="block truncate font-mono text-xs tabular-nums text-muted-foreground" title={hostPrimaryAddressText(h)}>{hostPrimaryAddressText(h)}</span>;
       case "version": {
         const to = isAgentUpgradeTimedOut(h);
-        return <div className="flex min-w-0 items-center justify-center gap-1 whitespace-nowrap"><span className="truncate font-mono text-xs text-muted-foreground">{formatVersionLabel(h.agentVersion) || "—"}</span>{h.agentUpgradeRequested ? <Badge variant="outline" className={cn("shrink-0 whitespace-nowrap px-1 py-0 text-[11px]", to ? "border-destructive/30 text-destructive" : "border-primary/25 text-primary")}>{to ? translateText("升级失败") : translateText("升级中")}</Badge> : isAgentVersionBehind(h.agentVersion, latestAgentVer) ? <Badge variant="outline" className="shrink-0 whitespace-nowrap border-amber-500/30 px-1 py-0 text-[11px] text-amber-500">{translateText("新版本")}</Badge> : null}</div>;
+        return <div className="flex min-w-0 items-center justify-center gap-1 whitespace-nowrap"><span className="truncate font-mono text-xs tabular-nums text-muted-foreground">{formatVersionLabel(h.agentVersion) || "—"}</span>{h.agentUpgradeRequested ? <Badge variant="outline" className={cn("shrink-0 whitespace-nowrap px-1.5 py-0 text-[10px]", to ? "border-destructive/35 text-destructive" : "border-border text-foreground")}>{to ? translateText("升级失败") : translateText("升级中")}</Badge> : isAgentVersionBehind(h.agentVersion, latestAgentVer) ? <Badge variant="secondary" className="shrink-0 whitespace-nowrap px-1.5 py-0 text-[10px]">{translateText("新版本")}</Badge> : null}</div>;
       }
       case "uptime": return <span className="block truncate text-xs tabular-nums text-muted-foreground">{m?.uptime == null ? "--" : formatUptime(m.uptime)}</span>;
       case "cpu": return <ResourceBar icon={CpuIcon} label="CPU" value={m?.cpuUsage} detail={h.cpuInfo ? String(h.cpuInfo) : undefined} online={!!h.isOnline} />;
@@ -329,14 +328,14 @@ function HostsContent() {
       case "actions": return <HostActionButtons host={h} onInstallCommand={isAdmin ? (x) => setInstallCmdHost({ id: x.id, name: x.name }) : undefined} onEdit={openEdit} onDelete={setDeletingHostId} onUpgrade={reqUpgrade} canUpgrade={isAdmin} isAdmin={isAdmin} className="flex items-center justify-center gap-0.5" buttonClassName="h-8 w-8" />;
     }
   };
-  const renderUpgradeDlg = (o: { open: boolean; onOpenChange: (v: boolean) => void; title: string; desc: string; rows: Array<{ label: string; value: string; mono?: boolean }>; pending: boolean; disabled: boolean; cancelDisabled?: boolean; onConfirm: () => void }) => (
+  const renderUpgradeDlg = (o: { open: boolean; onOpenChange: (v: boolean) => void; title: string; desc?: string; rows: Array<{ label: string; value: string; mono?: boolean }>; pending: boolean; disabled: boolean; cancelDisabled?: boolean; onConfirm: () => void }) => (
     <Dialog open={o.open} onOpenChange={o.onOpenChange}>
       <DialogContent className="sm:max-w-md">
-        <DialogHeader><DialogTitle className="flex items-center gap-2"><DownloadSimpleIcon className="h-5 w-5 text-primary" />{o.title}</DialogTitle><DialogDescription>{o.desc}</DialogDescription></DialogHeader>
-        {o.rows.length > 0 && <div className="space-y-3 rounded-lg border border-kumo-hairline bg-kumo-recessed p-3 text-sm">{o.rows.map((r) => <div key={r.label} className="flex items-center justify-between gap-3"><span className="text-muted-foreground">{r.label}</span><span className={r.mono ? "font-mono" : "font-medium"}>{r.value}</span></div>)}</div>}
+        <DialogHeader><DialogTitle className="flex items-center gap-2"><DownloadSimpleIcon className="h-5 w-5 shrink-0 text-primary" />{o.title}</DialogTitle>{o.desc && <DialogDescription>{o.desc}</DialogDescription>}</DialogHeader>
+        {o.rows.length > 0 && <div className="space-y-3 rounded-[6px] border border-border bg-secondary/45 p-3 text-sm">{o.rows.map((r) => <div key={r.label} className="flex items-center justify-between gap-3"><span className="text-muted-foreground">{r.label}</span><span className={r.mono ? "font-mono tabular-nums" : "font-medium tabular-nums"}>{r.value}</span></div>)}</div>}
         <DialogFooter>
           <Button variant="outline" onClick={() => o.onOpenChange(false)} disabled={o.cancelDisabled}>{translateText("取消")}</Button>
-          <Button className="gap-2" disabled={o.disabled} onClick={o.onConfirm}>{o.pending ? <SpinnerGapIcon className="h-4 w-4 animate-spin" /> : <DownloadSimpleIcon className="h-4 w-4" />}{o.pending ? translateText("下发中...") : translateText("确认升级")}</Button>
+          <Button className="gap-2" disabled={o.disabled} onClick={o.onConfirm}>{o.pending ? <SpinnerGapIcon className="justforward-icon-spin h-4 w-4 shrink-0" /> : <DownloadSimpleIcon className="h-4 w-4 shrink-0" />}{o.pending ? translateText("下发中...") : translateText("确认升级")}</Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>
@@ -344,46 +343,51 @@ function HostsContent() {
 
   return (
     <div data-theme-part="hosts" className="space-y-4">
-      <div data-theme-part="hosts-toolbar" className="pearl-page-header flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+      <div data-theme-part="hosts-toolbar" className="pearl-page-header flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
         <div className="min-w-0">
-          <h1 className="text-xl font-semibold sm:text-2xl">{translateText("主机监控")}</h1>
-          <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
-            <span className="inline-flex items-center gap-1.5"><HardDrivesIcon className="h-3 w-3 text-chart-2" /><AnimatedStatValue value={translateText("{0} / {1} 在线", [onlineCount, totalCount])} loading={initialLoading} cacheKey="hosts.header.online" fallbackValue={translateText("0 / 0 在线")} /></span>
-            {updateCount > 0 && <span className="inline-flex items-center gap-1.5 text-amber-500"><WarningIcon className="h-3 w-3" />{updateCount}{translateText(" 台发现新版本")}</span>}
+          <h1 className="font-heading text-[22px] font-[450] tracking-[-0.035em] text-foreground sm:text-2xl">{translateText("主机监控")}</h1>
+          <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[11px] tabular-nums text-muted-foreground">
+            <span className="inline-flex items-center gap-1.5"><span aria-hidden="true" className="size-1.5 rounded-full bg-[#297a3a] dark:bg-[#3dd68c]" /><AnimatedStatValue value={translateText("{0} / {1} 在线", [onlineCount, totalCount])} loading={initialLoading} cacheKey="hosts.header.online" fallbackValue={translateText("0 / 0 在线")} /></span>
+            {updateCount > 0 && <span className="inline-flex items-center gap-1 text-foreground tabular-nums"><WarningIcon className="h-3 w-3 shrink-0" />{updateCount}{translateText(" 台发现新版本")}</span>}
           </div>
         </div>
-        <div className="responsive-actions pearl-toolbar flex flex-wrap items-center gap-2 sm:justify-end">
-          {isAdmin && onlineOutdated > 0 && <Button variant="outline" size="sm" className="gap-1.5 border-amber-500/35 text-amber-500 hover:bg-amber-500/10" onClick={() => setBulkUpgradeOpen(true)}><DownloadSimpleIcon className="h-3.5 w-3.5" /><span>{translateText("一键升级")} ({onlineOutdated})</span></Button>}
-          {isAdmin && <Button variant="outline" size="sm" className="gap-1.5" disabled={checkingUpdate} onClick={() => void checkUpdate()}><ArrowsClockwiseIcon className={cn("h-3.5 w-3.5", checkingUpdate && "animate-spin")} /><span>{translateText("检查更新")}</span></Button>}
-          <Button variant="outline" size="sm" className="gap-1.5" onClick={() => void activeQ.refetch()}><ArrowsClockwiseIcon className="h-3.5 w-3.5" /><span>{translateText("刷新")}</span></Button>
-          {isAdmin && <Button size="sm" className="gap-1.5" onClick={openCreate}><PlusIcon className="h-4 w-4" /><span>{translateText("添加主机")}</span></Button>}
+        <div className="responsive-actions pearl-toolbar flex flex-wrap items-center gap-2 sm:justify-end" data-hit-gap-row="md">
+          {isAdmin && onlineOutdated > 0 && <Button variant="outline" size="sm" className="gap-1.5 tabular-nums" onClick={() => setBulkUpgradeOpen(true)}><DownloadSimpleIcon className="h-3.5 w-3.5 shrink-0" /><span>{translateText("一键升级")} ({onlineOutdated})</span></Button>}
+          {isAdmin && <Button variant="outline" size="sm" className="gap-1.5" disabled={checkingUpdate} onClick={() => void checkUpdate()}><ArrowsClockwiseIcon className={cn("h-3.5 w-3.5 shrink-0", checkingUpdate && "justforward-icon-spin")} /><span>{translateText("检查更新")}</span></Button>}
+          <Button variant="outline" size="sm" className="gap-1.5" onClick={() => void activeQ.refetch()}><ArrowsClockwiseIcon className="h-3.5 w-3.5 shrink-0" /><span>{translateText("刷新")}</span></Button>
+          {isAdmin && <Button size="sm" className="gap-1.5" onClick={openCreate}><PlusIcon className="h-4 w-4 shrink-0" /><span>{translateText("添加主机")}</span></Button>}
         </div>
       </div>
 
-      <div className="grid gap-3 md:grid-cols-3">
-        <Card hoverable disableEnterAnimation className="h-full border-kumo-hairline"><CardContent className="h-full p-4"><MetricReadout title={translateText("节点在线状态")} icon={HardDrivesIcon} value={<AnimatedStatValue as="span" value={`${onlineCount} / ${totalCount}`} loading={initialLoading} cacheKey="hosts.summary.online" fallbackValue="0 / 0" className="block truncate" />} hint={translateText("离线 {0} 台", [offlineCount])} /></CardContent></Card>
+      <div className="stagger-children grid gap-4 md:grid-cols-3">
+        <Card hoverable disableEnterAnimation className="h-full"><CardContent className="h-full p-4"><MetricReadout title={translateText("节点在线状态")} icon={HardDrivesIcon} value={<AnimatedStatValue as="span" value={`${onlineCount} / ${totalCount}`} loading={initialLoading} cacheKey="hosts.summary.online" fallbackValue="0 / 0" className="block truncate" />} hint={translateText("离线 {0} 台", [offlineCount])} /></CardContent></Card>
         <HostTrafficSummaryCard title={translateText("全网实时速率")} icon={PulseIcon} inValue={fmtBps(hostSummary?.currentTrafficIn ?? 0)} outValue={fmtBps(hostSummary?.currentTrafficOut ?? 0)} loading={initialLoading} cacheKey="hosts.summary.speed" />
         <HostTrafficSummaryCard title={translateText("全网累计流量")} icon={ArrowsLeftRightIcon} inValue={formatBytes(hostSummary?.totalTrafficIn ?? 0)} outValue={formatBytes(hostSummary?.totalTrafficOut ?? 0)} loading={initialLoading} cacheKey="hosts.summary.total" animated={false} />
       </div>
 
-      <div className="flex flex-wrap items-center justify-between gap-2.5">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-2">
-          <div className="flex flex-wrap items-center gap-1.5">
-            {([{ id: "all" as const, Icon: HardDrivesIcon, cls: "", label: translateText("全部"), count: totalCount }, { id: "online" as const, Icon: CheckCircleIcon, cls: "text-emerald-500", label: translateText("在线"), count: onlineCount }, { id: "offline" as const, Icon: XCircleIcon, cls: "text-destructive", label: translateText("离线"), count: offlineCount }]).map(({ id, Icon: Chip, cls, label, count }) => (
-              <button key={id} type="button" aria-pressed={statusFilter === id} className={cn("inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition-colors", statusFilter === id ? "border-primary/35 bg-primary/10 text-primary" : "border-kumo-hairline bg-kumo-base text-kumo-subtle hover:border-kumo-line hover:bg-kumo-tint hover:text-kumo-default")} onClick={() => setStatusFilter(id)}>
-                <Chip className={cn("h-3.5 w-3.5", cls)} /><span>{label}</span><span className="rounded bg-background/70 px-1.5 py-0.5 text-[11px] tabular-nums">{count}</span>
-              </button>
-            ))}
+          <div data-hit-gap-row="xs" className="pearl-segmented inline-flex h-8 items-center gap-0.5 rounded-[7px] bg-secondary p-[3px] [box-shadow:var(--geist-shadow-subtle-2)]">
+            {([{ id: "all" as const, dot: "", label: translateText("全部"), count: totalCount }, { id: "online" as const, dot: "bg-[#297a3a] dark:bg-[#3dd68c]", label: translateText("在线"), count: onlineCount }, { id: "offline" as const, dot: "bg-destructive", label: translateText("离线"), count: offlineCount }]).map(({ id, dot, label, count }) => {
+              const active = statusFilter === id;
+              return (
+                <button key={id} type="button" aria-pressed={active} className={cn("relative inline-flex h-[26px] shrink-0 items-center gap-1.5 rounded-[4px] px-2.5 text-xs font-[450] transition-[background-color,color] duration-150", active ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground")} onClick={() => setStatusFilter(id)}>
+                  {dot ? <span aria-hidden="true" className={cn("size-1.5 shrink-0 rounded-full", dot)} /> : null}
+                  <span>{label}</span>
+                  <span className={cn("font-mono text-[10px] tabular-nums", active ? "text-primary-foreground/75" : "text-muted-foreground")}>{count}</span>
+                </button>
+              );
+            })}
           </div>
-          <div className="relative min-w-[210px] flex-1 sm:w-[260px] sm:flex-none"><MagnifyingGlassIcon className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" /><Input value={searchQuery} onChange={(e) => setSearchQuery(e.target.value)} placeholder={translateText("搜索主机名称 / IP / 系统 / Agent 版本")} className="h-9 pl-9 text-sm" /></div>
+          <div className="relative min-w-[210px] flex-1 sm:w-[260px] sm:flex-none"><MagnifyingGlassIcon className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" /><Input value={searchQuery} onChange={(e) => setSearchQuery(e.target.value)} placeholder={translateText("搜索主机名称 / IP / 系统 / Agent 版本")} className="h-8 pl-8 text-[13px]" /></div>
           <div className={mobileFilterPanelClass(mobileFiltersOpen)}>
             <Select value={String(pageSize)} onValueChange={(v) => { const n = Number(v) as HostPageSize; if (PAGE_SIZES.includes(n) && n !== pageSize) { pageReq.setPage(1); setPageSize(n); lsSet(SIZE_KEY, String(n)); } }}>
-              <SelectTrigger aria-label={translateText("每页数量")} className="h-9 w-full shrink-0 whitespace-nowrap text-xs sm:w-[116px]"><SelectValue /></SelectTrigger>
+              <SelectTrigger aria-label={translateText("每页数量")} className="h-8 w-full shrink-0 whitespace-nowrap text-xs sm:w-[112px]"><SelectValue /></SelectTrigger>
               <SelectContent>{PAGE_SIZES.map((s) => <SelectItem key={s} value={String(s)}>{translateText("{0} 台/页", [s])}</SelectItem>)}</SelectContent>
             </Select>
           </div>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2" data-hit-gap-row="md">
           <MobileFilterToggle open={mobileFiltersOpen} onOpenChange={setMobileFiltersOpen} activeCount={isFiltered ? 1 : 0} />
           <HostViewSelect value={viewMode} onChange={(m) => { setViewMode(m); lsSet(VIEW_KEY, m); }} />
           {viewMode === "table" && <ListSettings variant="toolbar" columns={tableLayout.allColumns} layout={tableLayout.layout} onChange={tableLayout.setLayout} onReset={tableLayout.reset} />}
@@ -393,7 +397,7 @@ function HostsContent() {
       {activeQ.isError ? <QueryErrorCard message={activeQ.error?.message || translateText("加载主机列表失败")} onRetry={() => void activeQ.refetch()} /> : initialLoading ? (
         <DataSectionLoading label={translateText("正在加载节点监控数据...")} />
       ) : displayHosts.length === 0 ? (
-        <Card className="border-dashed border-kumo-line bg-kumo-recessed/50"><CardContent className="py-10"><Empty icon={<HardDrivesIcon className="h-10 w-10 text-kumo-subtle/70" />} title={isFiltered || statusFilter !== "all" ? translateText("没有匹配的主机节点") : translateText("暂无主机节点")} description={isFiltered || statusFilter !== "all" ? translateText("请调整筛选条件或清空搜索关键字") : translateText("点击右上角“添加主机”，创建后即可获取专属一键安装命令")} contents={isAdmin && !isFiltered && statusFilter === "all" ? <Button size="sm" className="gap-1.5" onClick={openCreate}><PlusIcon className="h-4 w-4" />{translateText("添加主机")}</Button> : undefined} /></CardContent></Card>
+        <EmptyStateCard icon={<HardDrivesIcon className="h-9 w-9 text-muted-foreground/50" />} title={isFiltered || statusFilter !== "all" ? translateText("没有匹配的主机节点") : translateText("暂无主机节点")} description={isFiltered || statusFilter !== "all" ? translateText("请调整筛选条件或清空搜索关键字") : translateText("点击右上角“添加主机”，创建后即可获取专属一键安装命令")} action={isAdmin && !isFiltered && statusFilter === "all" ? <Button size="sm" className="mt-1 gap-1.5" onClick={openCreate}><PlusIcon className="h-4 w-4" />{translateText("添加主机")}</Button> : undefined} />
       ) : viewMode === "table" ? (
         <Table floatingScrollbar ref={tableRef} className="table-fixed" style={tableLayoutStyle(effCols, sortingOn ? "40px" : undefined)}>
           <ResizableColGroup columns={effCols} prefixClass={sortingOn ? "w-[40px]" : undefined} />
@@ -415,11 +419,11 @@ function HostsContent() {
         </Table>
       ) : (
         <SortableReorderContext sortable={sortable}>
-          <AutoAnimateContainer key={[viewMode, normSearch || "all", statusFilter, pagination.currentPage, pageSize].join(":")} className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-3">
+          <AutoAnimateContainer key={[viewMode, normSearch || "all", statusFilter, pagination.currentPage, pageSize].join(":")} className="stagger-children grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-3">
             {displayHosts.map((h: any) => (
               <SortableItem key={h.id} id={Number(h.id)} disabled={!sortingOn}>
                 {({ itemProps, handleProps, isDragging }) => (
-                  <div {...itemProps}>
+                  <div {...itemProps} className="h-full">
                     <HostCard host={h} traffic={trafficById.get(h.id) ?? null} onSelect={handleSelectHost} onInstallCommand={isAdmin ? handleInstallCommand : undefined} onEdit={openEdit} onDelete={setDeletingHostId} onUpgrade={reqUpgrade} canUpgrade={isAdmin} isAdmin={isAdmin} metrics={metricSeriesById.get(h.id) ?? null} latestAgentVersion={latestAgentVer} refreshInterval={liveInterval} compact={false} dragHandle={sortingOn ? <SortableDragHandle dragHandleProps={handleProps} /> : undefined} sortableClassName={isDragging ? "opacity-60 ring-2 ring-primary/40" : undefined} />
                   </div>
                 )}
@@ -434,52 +438,51 @@ function HostsContent() {
       <HostInstallCommandDialog open={!!installCmdHost} hostId={installCmdHost?.id ?? null} hostName={installCmdHost?.name ?? null} onOpenChange={(o) => { if (!o) setInstallCmdHost(null); }} />
       {deletingHostId !== null && <HostDeleteDialog hostId={deletingHostId} onClose={() => setDeletingHostId(null)} onDelete={({ id, confirmOfflineCleanup, uninstallAgent }) => deleteMut.mutate({ id, confirmOfflineCleanup, uninstallAgent })} pending={deleteMut.isPending} />}
 
-      {renderUpgradeDlg({ open: !!upgradeHost, onOpenChange: (o) => !o && setUpgradeHost(null), title: translateText("升级 Agent"), desc: translateText("通过 Agent 下发升级任务。"), rows: upgradeHost ? [{ label: translateText("主机"), value: upgradeHost.name }, { label: translateText("当前 Agent"), value: formatVersionLabel(upgradeHost.agentVersion) || translateText("未上报"), mono: true }, { label: translateText("目标版本"), value: formatVersionLabel(latestAgentVer) || "-", mono: true }] : [], pending: upgradeMut.isPending, disabled: !upgradeHost || upgradeMut.isPending, onConfirm: () => { if (!upgradeHost) return; if (isLatest(upgradeHost)) { toast.info(translateText("该 Agent 已经是最新版本")); setUpgradeHost(null); return; } upgradeMut.mutate({ hostId: upgradeHost.id, targetVersion: latestAgentVer || null }); } })}
-      {renderUpgradeDlg({ open: bulkUpgradeOpen, onOpenChange: setBulkUpgradeOpen, title: translateText("一键升级 Agent"), desc: translateText("点击确认后将向所有在线且可升级的 Agent 下发升级任务。"), rows: [{ label: translateText("升级数量"), value: `${bulkIds.length}${translateText(" 台")}` }, ...(bulkOffline > 0 ? [{ label: translateText("已跳过离线主机"), value: `${bulkOffline}${translateText(" 台")}` }] : []), { label: translateText("目标版本"), value: formatVersionLabel(latestAgentVer) || "-", mono: true }], pending: bulkUpgradeMut.isPending, disabled: bulkCandQ.isLoading || !bulkIds.length || bulkUpgradeMut.isPending, cancelDisabled: bulkUpgradeMut.isPending, onConfirm: () => { if (!bulkIds.length) { toast.info(translateText("暂无需要升级的 Agent")); setBulkUpgradeOpen(false); return; } bulkUpgradeMut.mutate({ hostIds: bulkIds, targetVersion: latestAgentVer || null }); } })}
+      {renderUpgradeDlg({ open: !!upgradeHost, onOpenChange: (o) => !o && setUpgradeHost(null), title: translateText("升级 Agent"), rows: upgradeHost ? [{ label: translateText("主机"), value: upgradeHost.name }, { label: translateText("当前 Agent"), value: formatVersionLabel(upgradeHost.agentVersion) || translateText("未上报"), mono: true }, { label: translateText("目标版本"), value: formatVersionLabel(latestAgentVer) || "-", mono: true }] : [], pending: upgradeMut.isPending, disabled: !upgradeHost || upgradeMut.isPending, onConfirm: () => { if (!upgradeHost) return; if (isLatest(upgradeHost)) { toast.info(translateText("该 Agent 已经是最新版本")); setUpgradeHost(null); return; } upgradeMut.mutate({ hostId: upgradeHost.id, targetVersion: latestAgentVer || null }); } })}
+      {renderUpgradeDlg({ open: bulkUpgradeOpen, onOpenChange: setBulkUpgradeOpen, title: translateText("一键升级 Agent"), rows: [{ label: translateText("升级数量"), value: `${bulkIds.length}${translateText(" 台")}` }, ...(bulkOffline > 0 ? [{ label: translateText("已跳过离线主机"), value: `${bulkOffline}${translateText(" 台")}` }] : []), { label: translateText("目标版本"), value: formatVersionLabel(latestAgentVer) || "-", mono: true }], pending: bulkUpgradeMut.isPending, disabled: bulkCandQ.isLoading || !bulkIds.length || bulkUpgradeMut.isPending, cancelDisabled: bulkUpgradeMut.isPending, onConfirm: () => { if (!bulkIds.length) { toast.info(translateText("暂无需要升级的 Agent")); setBulkUpgradeOpen(false); return; } bulkUpgradeMut.mutate({ hostIds: bulkIds, targetVersion: latestAgentVer || null }); } })}
 
       <Dialog open={showDialog} onOpenChange={(o) => { setShowDialog(o); if (!o) resetForm(); }}>
         <DialogContent className="max-h-[88svh] overflow-y-auto sm:max-w-[40rem]">
-          <DialogHeader><DialogTitle>{editingId ? translateText("编辑主机") : translateText("添加主机")}</DialogTitle><DialogDescription>{editingId ? translateText("配置转发节点的基础连接、端口范围和协议屏蔽策略。") : translateText("创建节点后将自动生成专属 Agent 一键安装命令。")}</DialogDescription></DialogHeader>
+          <DialogHeader><DialogTitle>{editingId ? translateText("编辑主机") : translateText("添加主机")}</DialogTitle></DialogHeader>
           <div className="space-y-4 py-1">
-            <section className="space-y-3.5">
-              <div className="grid min-w-0 gap-3.5 sm:grid-cols-2">
+            <section className="space-y-4">
+              <div className="grid min-w-0 gap-4 sm:grid-cols-2">
                 <div className="min-w-0 space-y-2"><Label className="text-sm">{translateText("主机名称")}</Label><Input placeholder={translateText("例如: 香港节点-01")} value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} /></div>
                 <div className="min-w-0 space-y-2"><Label className="text-sm">{translateText("入口 IP / 域名")}</Label><Input placeholder={translateText("例如: example.com 或 1.2.3.4")} value={form.entryIp} onChange={(e) => setForm({ ...form, entryIp: e.target.value })} /></div>
               </div>
               {editingId && <HostAddressSelectors host={displayHostById.get(editingId)} preferredIpv4={form.preferredIpv4} preferredIpv6={form.preferredIpv6} onChange={(f, v) => setForm((p) => ({ ...p, [f]: v }))} />}
-              <div className="grid min-w-0 gap-3.5 sm:grid-cols-2">
+              <div className="grid min-w-0 gap-4 sm:grid-cols-2">
                 <div className="min-w-0 space-y-2"><Label className="text-sm">{translateText("内网地址 ")}<span className="text-xs text-muted-foreground">{translateText("可选")}</span></Label><Input placeholder={translateText("10.0.0.8 或 node-a.internal")} value={form.tunnelEntryIp} onChange={(e) => setForm({ ...form, tunnelEntryIp: e.target.value })} /></div>
                 <div className="min-w-0 space-y-2"><Label className="text-sm">{translateText("网卡名称 ")}<span className="text-xs text-muted-foreground">{translateText("可选")}</span></Label><Input placeholder="eth0, ens33, bond0" value={form.networkInterface} onChange={(e) => setForm({ ...form, networkInterface: e.target.value })} /></div>
               </div>
             </section>
-            <section className="space-y-3.5 border-t border-kumo-hairline pt-3.5">
-              <div className="flex items-center justify-between gap-3"><Label className="text-sm font-semibold">{translateText("端口限制")}</Label><span className="text-xs text-muted-foreground">{translateText("留空不限")}</span></div>
-              <div className="grid grid-cols-2 gap-3.5">
+            <section className="space-y-3 border-t border-border pt-4">
+              <div className="flex items-center justify-between gap-3"><Label className="text-sm font-medium">{translateText("端口限制")}</Label><span className="text-xs text-muted-foreground">{translateText("留空不限")}</span></div>
+              <div className="grid grid-cols-2 gap-4">
                 {([["portRangeStart", translateText("起始端口"), translateText("例如: 10000")], ["portRangeEnd", translateText("结束端口"), translateText("例如: 20000")]] as const).map(([f, lbl, ph]) => (
-                  <div key={f} className="space-y-2"><Label className="text-xs text-muted-foreground">{lbl}</Label><Input type="number" min={1} max={65535} step={1} placeholder={ph} value={form[f] ?? ""} onChange={(e) => { const v = e.target.value ? parseInt(e.target.value, 10) : null; setForm({ ...form, [f]: Number.isFinite(v) ? v : null }); }} /></div>
+                  <div key={f} className="space-y-2"><Label className="text-xs text-muted-foreground">{lbl}</Label><Input type="number" min={1} max={65535} step={1} placeholder={ph} className="font-mono tabular-nums" value={form[f] ?? ""} onChange={(e) => { const v = e.target.value ? parseInt(e.target.value, 10) : null; setForm({ ...form, [f]: Number.isFinite(v) ? v : null }); }} /></div>
                 ))}
               </div>
               <div className="space-y-2">
-                <div className="flex items-center justify-between gap-3"><Label className="text-xs text-muted-foreground">{translateText("自定义端口白名单")}</Label>{!customPortState.invalid.length && customPortState.ports.length > 0 && <span className="text-xs text-muted-foreground">{customPortState.ports.length}{translateText(" 个")}</span>}</div>
-                <Input placeholder={translateText("例如: 80,443,8443")} value={form.portAllowlist} onChange={(e) => setForm({ ...form, portAllowlist: e.target.value })} className={cn(customPortState.invalid.length > 0 && "border-destructive focus-visible:ring-destructive")} />
+                <div className="flex items-center justify-between gap-3"><Label className="text-xs text-muted-foreground">{translateText("自定义端口白名单")}</Label>{!customPortState.invalid.length && customPortState.ports.length > 0 && <span className="font-mono text-xs tabular-nums text-muted-foreground">{customPortState.ports.length}{translateText(" 个")}</span>}</div>
+                <Input placeholder={translateText("例如: 80,443,8443")} value={form.portAllowlist} onChange={(e) => setForm({ ...form, portAllowlist: e.target.value })} className={cn("font-mono tabular-nums", customPortState.invalid.length > 0 && "border-destructive focus-visible:ring-destructive")} />
                 {customPortState.invalid.length > 0 && <p className="text-xs text-destructive">{translateText("自定义端口只能填写 1-65535 的整数，多个端口请使用英文逗号分隔")}</p>}
               </div>
               {form.portRangeStart != null && form.portRangeEnd != null && form.portRangeStart > form.portRangeEnd && <p className="text-xs text-destructive">{translateText("起始端口不能大于结束端口")}</p>}
             </section>
             {isAdmin && (
-              <section className="space-y-3 border-t border-kumo-hairline pt-3.5">
-                <div className="flex items-center justify-between gap-3"><Label className="flex items-center gap-1.5 text-sm font-semibold"><DatabaseIcon className="h-3.5 w-3.5" />{translateText("月流量限制")}</Label><span className="text-xs text-kumo-subtle">{translateText("仅作用于隧道转发")}</span></div>
-                <p className="rounded-md border border-kumo-hairline bg-kumo-recessed px-3 py-2 text-xs leading-relaxed text-kumo-subtle">{translateText("当主机月流量达到限制时，将自动在隧道转发（入口与出口）中禁用该主机，不影响端口转发。")}</p>
+              <section className="space-y-3 border-t border-border pt-4">
+                <div className="flex items-center justify-between gap-3"><Label className="flex items-center gap-1.5 text-sm font-medium"><DatabaseIcon className="h-3.5 w-3.5 shrink-0" />{translateText("月流量限制")}</Label><span className="text-xs text-muted-foreground">{translateText("仅作用于隧道转发")}</span></div>
+                <p className="rounded-[6px] border border-border bg-secondary/45 px-3 py-2 text-xs leading-relaxed text-muted-foreground">{translateText("当主机月流量达到限制时，将自动在隧道转发（入口与出口）中禁用该主机，不影响端口转发。")}</p>
                 <div className="grid gap-3 sm:grid-cols-2">
-                  <div className="space-y-1.5">
+                  <div className="space-y-2">
                     <Label className="text-xs text-muted-foreground">{translateText("月流量限额")}</Label>
                     <div className="relative">
-                      <Input type="number" inputMode="decimal" min={0} step="0.01" placeholder="0" className="pr-10" value={form.trafficLimitInput} onChange={(e) => setForm((p) => ({ ...p, trafficLimitInput: e.target.value }))} />
+                      <Input type="number" inputMode="decimal" min={0} step="0.01" placeholder="0" className="pr-10 font-mono tabular-nums" value={form.trafficLimitInput} onChange={(e) => setForm((p) => ({ ...p, trafficLimitInput: e.target.value }))} />
                       <span className="pointer-events-none absolute inset-y-0 right-3 flex items-center text-xs text-muted-foreground">GB</span>
                     </div>
-                    <p className="text-[11px] text-muted-foreground">{translateText("单位 GB，0 或留空表示不限")}</p>
                   </div>
-                  <div className="space-y-1.5">
+                  <div className="space-y-2">
                     <Label className="text-xs text-muted-foreground">{translateText("流量统计方式")}</Label>
                     <Select value={form.trafficMeasureMode} onValueChange={(v) => setForm((p) => ({ ...p, trafficMeasureMode: normalizeHostTrafficMeasureMode(v) }))}>
                       <SelectTrigger><SelectValue /></SelectTrigger>
@@ -492,16 +495,16 @@ function HostsContent() {
                   </div>
                 </div>
                 {Number(form.trafficLimitInput) > 0 && (
-                  <div className="grid gap-3 rounded-md border border-kumo-hairline bg-kumo-recessed p-3 sm:grid-cols-2">
+                  <div className="grid gap-3 rounded-[6px] border border-border bg-secondary/45 p-3 sm:grid-cols-2">
                     <label className="flex items-center justify-between gap-3 text-xs">
-                      <span className="font-medium text-kumo-strong">{translateText("每月自动重置流量")}</span>
+                      <span className="font-medium text-foreground">{translateText("每月自动重置流量")}</span>
                       <Switch checked={form.trafficAutoReset} onCheckedChange={(c) => setForm((p) => ({ ...p, trafficAutoReset: c }))} />
                     </label>
                     {form.trafficAutoReset && (
                       <div className="flex items-center justify-between gap-2 text-xs">
                         <Label className="shrink-0 text-xs text-muted-foreground">{translateText("每月重置日")}</Label>
                         <div className="flex items-center gap-1.5">
-                          <Input type="number" min={1} max={28} step={1} className="h-8 w-20 text-center" value={form.trafficResetDay} onChange={(e) => setForm((p) => ({ ...p, trafficResetDay: Number(e.target.value) || 1 }))} />
+                          <Input type="number" min={1} max={28} step={1} className="h-8 w-20 text-center font-mono tabular-nums" value={form.trafficResetDay} onChange={(e) => setForm((p) => ({ ...p, trafficResetDay: Number(e.target.value) || 1 }))} />
                           <span className="text-muted-foreground">{translateText("日")}</span>
                         </div>
                       </div>
@@ -516,14 +519,14 @@ function HostsContent() {
                   const excluded = hostTrafficExcluded(curHost);
                   if (curLim <= 0 && used <= 0) return null;
                   return (
-                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-kumo-hairline bg-kumo-recessed px-3 py-2 text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-[6px] border border-border bg-secondary/45 px-3 py-2 text-xs">
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="text-muted-foreground">{translateText("本月已用：")}</span>
                         <span className="font-mono font-medium tabular-nums">{formatBytes(used)}{curLim > 0 ? ` / ${formatBytes(curLim)}` : ""}</span>
                         {excluded && <Badge variant="outline" className="h-4 border-destructive/35 px-1.5 text-[10px] font-normal text-destructive">{translateText("月流量达限 · 隧道已禁用")}</Badge>}
                       </div>
                       <Button type="button" variant="outline" size="sm" className="h-7 px-2.5 text-xs" disabled={resetTrafficMut.isPending} onClick={() => resetTrafficMut.mutate({ hostId: editingId })}>
-                        {resetTrafficMut.isPending && <SpinnerGapIcon className="h-3 w-3 animate-spin" />}{translateText("重置本月流量")}
+                        {resetTrafficMut.isPending && <SpinnerGapIcon className="justforward-icon-spin h-3 w-3 shrink-0" />}{translateText("重置本月流量")}
                       </Button>
                     </div>
                   );
@@ -531,18 +534,18 @@ function HostsContent() {
               </section>
             )}
             {isAdmin && (
-              <section className="space-y-3 border-t border-kumo-hairline pt-3.5">
-                <div className="flex items-center justify-between gap-3"><Label className="text-sm font-semibold">{translateText("协议屏蔽")}</Label><span className="text-xs text-kumo-subtle">{translateText("访问策略")}</span></div>
-                <p className="rounded-md border border-kumo-hairline bg-kumo-recessed px-3 py-2 text-xs leading-relaxed text-kumo-subtle">{translateText("命中的连接会被拒绝，规则仍保持运行。支持 Realm、GOST 和 Socat；不支持 iptables/nftables。")}</p>
+              <section className="space-y-3 border-t border-border pt-4">
+                <div className="flex items-center justify-between gap-3"><Label className="text-sm font-medium">{translateText("协议屏蔽")}</Label></div>
+                <p className="rounded-[6px] border border-border bg-secondary/45 px-3 py-2 text-xs leading-relaxed text-muted-foreground">{translateText("命中的连接会被拒绝，规则仍保持运行。支持 Realm、GOST 和 Socat；不支持 iptables/nftables。")}</p>
                 <div className="grid gap-2 sm:grid-cols-3">
-                  {([["blockHttp", "HTTP"], ["blockSocks", "SOCKS"], ["blockTls", "TLS"]] as const).map(([f, l]) => <label key={f} className="flex min-w-0 items-center justify-between gap-3 rounded-md border border-kumo-hairline bg-kumo-recessed px-2.5 py-2"><span className="min-w-0 truncate text-sm font-medium">{l}</span><Switch className="shrink-0" checked={form[f]} onCheckedChange={(c) => setForm({ ...form, [f]: c })} /></label>)}
+                  {([["blockHttp", "HTTP"], ["blockSocks", "SOCKS"], ["blockTls", "TLS"]] as const).map(([f, l]) => <label key={f} className="flex min-w-0 items-center justify-between gap-3 rounded-[6px] border border-border bg-secondary/45 px-3 py-2"><span className="min-w-0 truncate text-sm font-medium">{l}</span><Switch className="shrink-0" checked={form[f]} onCheckedChange={(c) => setForm({ ...form, [f]: c })} /></label>)}
                 </div>
               </section>
             )}
           </div>
           <DialogFooter>
             <Button variant="outline" onClick={() => { setShowDialog(false); resetForm(); }} disabled={isPending}>{translateText("取消")}</Button>
-            <Button onClick={handleSubmit} disabled={isPending}>{isPending && <SpinnerGapIcon className="h-4 w-4 animate-spin" />}{editingId ? translateText("保存") : translateText("创建并获取安装命令")}</Button>
+            <Button onClick={handleSubmit} disabled={isPending}>{isPending && <SpinnerGapIcon className="justforward-icon-spin h-4 w-4 shrink-0" />}{editingId ? translateText("保存") : translateText("创建并获取安装命令")}</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>

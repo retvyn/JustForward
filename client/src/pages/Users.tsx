@@ -71,12 +71,12 @@ function UserStatCard({ title, value, subtitle, icon: Icon, loading, cacheKey, f
   title: string; value: string | number; subtitle?: string; icon: ElementType; loading?: boolean; cacheKey: string; fallbackValue?: string | number; className?: string;
 }) {
   return (
-    <Card hoverable className={`group relative overflow-hidden border-kumo-hairline bg-kumo-base ${className || ""}`}>
+    <Card hoverable disableEnterAnimation className={`group relative overflow-hidden ${className || ""}`}>
       <CardContent className="relative p-3 sm:p-4">
-        <div className="min-w-0 space-y-1.5">
-          <div className="flex items-center justify-between gap-2"><p className="text-xs font-medium text-muted-foreground">{title}</p><Icon className="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden="true" /></div>
-          <AnimatedStatValue as="p" value={value} loading={loading} cacheKey={cacheKey} fallbackValue={fallbackValue} className="break-words text-xl font-bold leading-tight tracking-tight tabular-nums sm:text-2xl" />
-          {subtitle && <AnimatedStatValue as="p" value={subtitle} loading={loading} cacheKey={`${cacheKey}.subtitle`} fallbackValue="" className="break-words text-xs text-muted-foreground/80" />}
+        <div className="min-w-0 space-y-2">
+          <div className="flex items-center justify-between gap-2"><p className="geist-eyebrow">{title}</p><Icon className="h-3.5 w-3.5 shrink-0 text-muted-foreground" aria-hidden="true" /></div>
+          <AnimatedStatValue as="p" value={value} loading={loading} cacheKey={cacheKey} fallbackValue={fallbackValue} className="break-words font-heading text-xl font-[450] leading-tight tracking-[-0.035em] text-foreground tabular-nums sm:text-[26px]" />
+          {subtitle && <AnimatedStatValue as="p" value={subtitle} loading={loading} cacheKey={`${cacheKey}.subtitle`} fallbackValue="" className="break-words font-mono text-[11px] tabular-nums text-muted-foreground" />}
         </div>
       </CardContent>
     </Card>
@@ -219,27 +219,27 @@ function UsersContent() {
 
   return (
     <div className="space-y-6">
-      <div className="pearl-page-header flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-        <div className="min-w-0"><h1 className="text-xl sm:text-2xl font-bold tracking-tight">{translateText("用户管理")}</h1></div>
+      <div className="pearl-page-header flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
+        <div className="min-w-0"><h1 className="font-heading text-[22px] font-[450] tracking-[-0.035em] text-foreground sm:text-2xl">{translateText("用户管理")}</h1></div>
         <Button size="sm" onClick={() => setShowCreateUser(true)}><PlusIcon className="h-4 w-4" />{translateText("添加用户")}</Button>
       </div>
-      <div className="grid grid-cols-2 gap-3 sm:gap-4 lg:grid-cols-4">
+      <div className="stagger-children grid grid-cols-2 gap-3 sm:gap-4 lg:grid-cols-4">
         {[
           { title: translateText("用户总数"), value: userSummary?.totalUsers ?? userPageQuery.data?.totalItems ?? 0, subtitle: translateText("{0} 个管理员", [adminCount]), icon: UsersIcon, loading: summaryLoading || isLoading, cacheKey: "users.summary.totalUsers", fallbackValue: 0 },
           { title: translateText("转发规则"), value: userSummary?.totalRules ?? 0, subtitle: translateText("{0} 条已启用", [userSummary?.activeRules ?? 0]), icon: ArrowsLeftRightIcon, loading: summaryLoading, cacheKey: "users.summary.totalRules", fallbackValue: 0 },
-          { title: translateText("入向流量"), value: formatBytes(userSummary?.totalTrafficIn ?? 0), subtitle: translateText("所有用户累计入向"), icon: ArrowLineDownIcon, loading: summaryLoading, cacheKey: "users.summary.totalTrafficIn", fallbackValue: "0 B", className: "col-span-2 sm:col-span-1" },
-          { title: translateText("出向流量"), value: formatBytes(userSummary?.totalTrafficOut ?? 0), subtitle: translateText("所有用户累计出向"), icon: ArrowLineUpIcon, loading: summaryLoading, cacheKey: "users.summary.totalTrafficOut", fallbackValue: "0 B", className: "col-span-2 sm:col-span-1" },
+          { title: translateText("入向流量"), value: formatBytes(userSummary?.totalTrafficIn ?? 0), icon: ArrowLineDownIcon, loading: summaryLoading, cacheKey: "users.summary.totalTrafficIn", fallbackValue: "0 B", className: "col-span-2 sm:col-span-1" },
+          { title: translateText("出向流量"), value: formatBytes(userSummary?.totalTrafficOut ?? 0), icon: ArrowLineUpIcon, loading: summaryLoading, cacheKey: "users.summary.totalTrafficOut", fallbackValue: "0 B", className: "col-span-2 sm:col-span-1" },
         ].map((card) => <UserStatCard key={card.cacheKey} {...card} />)}
       </div>
 
       {isLoading && <DataSectionLoading className="sm:hidden" label={translateText("正在加载用户数据")} minHeight="min-h-[220px]" />}
-      <div className="flex flex-col gap-2 rounded-lg border border-kumo-hairline bg-kumo-base p-3 sm:flex-row sm:items-center sm:justify-between">
+      <div className="geist-card flex flex-col gap-2 p-3 sm:flex-row sm:items-center sm:justify-between">
         <div className="relative w-full sm:max-w-sm">
           <MagnifyingGlassIcon className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
-          <Input value={userSearch} onChange={(e) => { setUserSearch(e.target.value); userPageRequest.setPage(1); }} placeholder={translateText("搜索用户名 / 姓名 / 备注 / ID")} aria-label={translateText("搜索用户")} className="h-9 pl-8 pr-8 text-sm" />
+          <Input value={userSearch} onChange={(e) => { setUserSearch(e.target.value); userPageRequest.setPage(1); }} placeholder={translateText("搜索用户名 / 姓名 / 备注 / ID")} aria-label={translateText("搜索用户")} className="h-8 pl-8 pr-8 text-[13px]" />
           {userSearch && <button type="button" aria-label={translateText("清空搜索")} className="absolute right-2 top-1/2 inline-flex h-5 w-5 -translate-y-1/2 items-center justify-center rounded-full text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring" onClick={() => { setUserSearch(""); userPageRequest.setPage(1); }}><XCircleIcon className="h-3.5 w-3.5" /></button>}
         </div>
-        <span className="shrink-0 text-xs tabular-nums text-muted-foreground">{Number(userPageQuery.data?.totalItems || 0)} / {Number(userSummary?.totalUsers ?? userPageQuery.data?.totalItems ?? 0)} {translateText("个用户")}</span>
+        <span className="shrink-0 font-mono text-[11px] tabular-nums text-muted-foreground">{Number(userPageQuery.data?.totalItems || 0)} / {Number(userSummary?.totalUsers ?? userPageQuery.data?.totalItems ?? 0)} {translateText("个用户")}</span>
       </div>
 
       {userPageQuery.isError ? <QueryErrorCard message={translateErrorNotificationText(userPageQuery.error?.message || "加载用户列表失败")} onRetry={() => void userPageQuery.refetch()} /> : (
@@ -249,31 +249,31 @@ function UsersContent() {
               {pagedUsers.map((u: any) => {
                 const { limit, used, pct, isExpired, isOverLimit, ruleLimitBadges } = getRowMetrics(u);
                 return (
-                  <div key={u.id} className="rounded-lg border border-kumo-hairline bg-kumo-base p-3">
+                  <div key={u.id} className="rounded-[6px] border border-border bg-card p-3">
                     <div className="flex items-start gap-3">
                       <UserAvatar user={u} className="h-10 w-10 shrink-0" />
                       <div className="min-w-0 flex-1">
                         <div className="flex flex-wrap items-center gap-1.5">
-                          <p className="min-w-0 max-w-full truncate text-sm font-semibold">{u.username || translateText("未命名")}</p>
+                          <p className="min-w-0 max-w-full truncate text-sm font-medium">{u.username || translateText("未命名")}</p>
                           <Badge variant={u.role === "admin" ? "default" : "outline"} className="h-5 px-1.5 text-[11px]">{u.role === "admin" ? translateText("管理员") : translateText("普通用户")}</Badge>
                           {u.id === currentUser?.id && <Badge variant="outline" className="h-5 px-1.5 text-[11px] text-primary">{translateText("当前")}</Badge>}
                           {u.accountEnabled === false && <Badge variant="destructive" className="h-5 px-1.5 text-[11px]">{translateText("账户禁用")}</Badge>}
                         </div>
-                        <p className="mt-1 truncate text-xs text-muted-foreground">#{u.id}{u.displayRemark ? ` · ${u.displayRemark}` : ""}</p>
+                        <p className="mt-1 truncate font-mono text-xs tabular-nums text-muted-foreground">#{u.id}{u.displayRemark ? ` · ${u.displayRemark}` : ""}</p>
                       </div>
                     </div>
                     <div className="mt-3 grid gap-2">
-                      <div className="rounded-md border border-kumo-hairline bg-kumo-recessed p-3">
-                        <div className="flex items-center justify-between gap-2 text-xs"><span className="shrink-0 text-muted-foreground">{translateText("流量额度")}</span><span className="min-w-0 truncate text-right tabular-nums">{formatBytes(used)} / {limit > 0 ? formatBytes(limit) : translateText("不限")}</span></div>
+                      <div className="rounded-[6px] border border-border bg-secondary/45 p-3">
+                        <div className="flex items-center justify-between gap-2 text-xs"><span className="shrink-0 text-muted-foreground">{translateText("流量额度")}</span><span className="min-w-0 truncate text-right font-mono tabular-nums">{formatBytes(used)} / {limit > 0 ? formatBytes(limit) : translateText("不限")}</span></div>
                         {limit > 0 && <Progress value={pct} aria-label={translateText("流量额度")} className="mt-2 h-1.5" indicatorClassName={isOverLimit ? "bg-kumo-danger" : undefined} />}
-                        <div className="mt-2 flex flex-wrap gap-1.5">{isOverLimit && <Badge variant="destructive" className="h-5 px-1.5 text-[11px]">{translateText("超额")}</Badge>}{u.trafficAutoReset && <Badge variant="outline" className="h-5 px-1.5 text-[11px]">{translateText("每月")}{u.trafficResetDay || 1}{translateText("日重置")}</Badge>}</div>
+                        <div className="mt-2 flex flex-wrap gap-1.5">{isOverLimit && <Badge variant="destructive" className="h-5 px-1.5 text-[11px]">{translateText("超额")}</Badge>}{u.trafficAutoReset && <Badge variant="outline" className="h-5 px-1.5 text-[11px] tabular-nums">{translateText("每月")}{u.trafficResetDay || 1}{translateText("日重置")}</Badge>}</div>
                       </div>
-                      <div className="min-w-0 rounded-md border border-kumo-hairline bg-kumo-recessed p-3 text-xs">
+                      <div className="min-w-0 rounded-[6px] border border-border bg-secondary/45 p-3 text-xs">
                         <div className="flex items-center justify-between gap-2"><p className="text-muted-foreground">{translateText("到期时间")}</p>{isExpired && <Badge variant="destructive" className="h-5 shrink-0 px-1.5 text-[11px]">{translateText("已到期")}</Badge>}</div>
-                        <p className={`mt-1 truncate font-medium ${isExpired ? "text-destructive" : ""}`}>{u.expiresAt ? new Date(u.expiresAt).toLocaleDateString(getFormatLocale()) : translateText("永久")}</p>
+                        <p className={`mt-1 truncate font-mono font-medium tabular-nums ${isExpired ? "text-destructive" : ""}`}>{u.expiresAt ? new Date(u.expiresAt).toLocaleDateString(getFormatLocale()) : translateText("永久")}</p>
                       </div>
-                      {ruleLimitBadges.length === 0 ? <div className="text-xs text-muted-foreground">{translateText("规则限制: ")}{translateText("无限制")}</div> : <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">{ruleLimitBadges.map((l) => <span key={l} className="inline-flex h-6 items-center whitespace-nowrap rounded-md border border-kumo-hairline bg-kumo-recessed px-2">{l}</span>)}</div>}
-                      <div className="flex h-10 items-center justify-between rounded-md border border-kumo-hairline bg-kumo-recessed px-3"><span className="text-xs text-muted-foreground">{translateText("转发总开关")}</span><OptimisticSwitch checked={u.role === "admin" || !!u.canAddRules} disabled={u.role === "admin"} onCheckedChangeAsync={(c) => updateForwardAccess.mutateAsync({ userId: u.id, enabled: c })} aria-label={translateText("转发总开关")} /></div>
+                      {ruleLimitBadges.length === 0 ? <div className="text-xs text-muted-foreground">{translateText("规则限制: ")}{translateText("无限制")}</div> : <div className="flex flex-wrap items-center gap-1.5 text-xs tabular-nums text-muted-foreground">{ruleLimitBadges.map((l) => <span key={l} className="inline-flex h-6 items-center whitespace-nowrap rounded-[4px] border border-border bg-secondary/45 px-2">{l}</span>)}</div>}
+                      <div className="flex h-10 items-center justify-between rounded-[6px] border border-border bg-secondary/45 px-3"><span className="text-xs text-muted-foreground">{translateText("转发总开关")}</span><OptimisticSwitch checked={u.role === "admin" || !!u.canAddRules} disabled={u.role === "admin"} onCheckedChangeAsync={(c) => updateForwardAccess.mutateAsync({ userId: u.id, enabled: c })} aria-label={translateText("转发总开关")} /></div>
                       <div className="grid grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-2 pt-1">
                         {renderAcctSwitch(u, true)}
                         <Button variant="outline" size="sm" className="h-9 px-2 text-xs" onClick={() => openTraffic(u)}><PencilSimpleIcon className="h-3.5 w-3.5" />{translateText("编辑")}</Button>
@@ -296,7 +296,7 @@ function UsersContent() {
                       const { limit, used, pct, isExpired, isOverLimit, ruleLimitBadges } = getRowMetrics(u);
                       return (
                         <TableRow key={u.id}>
-                          <TableCell className="overflow-hidden text-center whitespace-nowrap"><span className="text-xs text-muted-foreground font-mono">#{u.id}</span></TableCell>
+                          <TableCell className="overflow-hidden text-center whitespace-nowrap"><span className="text-xs text-muted-foreground font-mono tabular-nums">#{u.id}</span></TableCell>
                           <TableCell className="overflow-hidden py-3">
                             <div className="mx-auto inline-flex max-w-full min-w-0 items-center gap-2.5 text-left">
                               <UserAvatar user={u} className="h-8 w-8 shrink-0" />
@@ -318,20 +318,20 @@ function UsersContent() {
                             </div>
                           </TableCell>
                           <TableCell className="overflow-hidden">
-                            <div className="flex min-w-0 flex-col items-center gap-1">{u.expiresAt ? <><div className="flex min-w-0 items-center gap-1.5 whitespace-nowrap"><CalendarDotsIcon className="h-3 w-3 shrink-0 text-muted-foreground" /><span className={`truncate text-xs ${isExpired ? "text-destructive" : "text-muted-foreground"}`}>{new Date(u.expiresAt).toLocaleDateString(getFormatLocale())}</span></div>{isExpired && <Badge variant="destructive" className="h-4 px-1.5 py-0 text-[11px]">{translateText("已到期")}</Badge>}</> : <span className="whitespace-nowrap text-xs text-muted-foreground">{translateText("不限")}</span>}</div>
+                            <div className="flex min-w-0 flex-col items-center gap-1">{u.expiresAt ? <><div className="flex min-w-0 items-center gap-1.5 whitespace-nowrap"><CalendarDotsIcon className="h-3 w-3 shrink-0 text-muted-foreground" /><span className={`truncate font-mono text-xs tabular-nums ${isExpired ? "text-destructive" : "text-muted-foreground"}`}>{new Date(u.expiresAt).toLocaleDateString(getFormatLocale())}</span></div>{isExpired && <Badge variant="destructive" className="h-4 px-1.5 py-0 text-[11px]">{translateText("已到期")}</Badge>}</> : <span className="whitespace-nowrap text-xs text-muted-foreground">{translateText("不限")}</span>}</div>
                           </TableCell>
                           <TableCell className="overflow-hidden text-center">
                             <div className="mx-auto flex min-w-0 max-w-full flex-col items-center gap-1">
                               <div className="flex items-center justify-center gap-2 whitespace-nowrap">
                                 <OptimisticSwitch checked={u.role === "admin" || !!u.canAddRules} disabled={u.role === "admin"} onCheckedChangeAsync={(c) => updateForwardAccess.mutateAsync({ userId: u.id, enabled: c })} className="shrink-0" aria-label={translateText("转发总开关")} />
-                                <Badge variant="outline" className={u.canAddRules || u.role === "admin" ? "h-5 w-fit shrink-0 whitespace-nowrap border-chart-2/30 px-2 py-0 text-[11px] text-chart-2" : "h-5 w-fit shrink-0 whitespace-nowrap border-muted-foreground/30 px-2 py-0 text-[11px] text-muted-foreground"}>{u.canAddRules || u.role === "admin" ? translateText("转发启用") : translateText("转发停用")}</Badge>
+                                <Badge variant="outline" className={u.canAddRules || u.role === "admin" ? "h-5 w-fit shrink-0 whitespace-nowrap border-[#297a3a]/30 bg-[#297a3a]/8 px-2 py-0 text-[10px] text-[var(--ink-terminal)] dark:border-[#3dd68c]/30 dark:bg-[#3dd68c]/10" : "h-5 w-fit shrink-0 whitespace-nowrap border-border px-2 py-0 text-[10px] text-muted-foreground"}>{u.canAddRules || u.role === "admin" ? translateText("转发启用") : translateText("转发停用")}</Badge>
                               </div>
-                              {u.trafficAutoReset && <span className="whitespace-nowrap text-center text-[11px] text-muted-foreground">{translateText("每月")}{u.trafficResetDay || 1}{translateText("日重置")}</span>}
+                              {u.trafficAutoReset && <span className="whitespace-nowrap text-center text-[11px] tabular-nums text-muted-foreground">{translateText("每月")}{u.trafficResetDay || 1}{translateText("日重置")}</span>}
                             </div>
                           </TableCell>
-                          <TableCell className="overflow-hidden">{ruleLimitBadges.length === 0 ? <span className="whitespace-nowrap text-xs text-muted-foreground">{translateText("无限制")}</span> : <div className="flex min-w-0 flex-wrap items-center justify-center gap-1.5 text-[11px] leading-none text-muted-foreground">{ruleLimitBadges.map((l) => <span key={l} className="inline-flex h-6 items-center whitespace-nowrap rounded-md border border-kumo-hairline bg-kumo-recessed px-2.5">{l}</span>)}</div>}</TableCell>
+                          <TableCell className="overflow-hidden">{ruleLimitBadges.length === 0 ? <span className="whitespace-nowrap text-xs text-muted-foreground">{translateText("无限制")}</span> : <div className="flex min-w-0 flex-wrap items-center justify-center gap-1.5 text-[11px] leading-none tabular-nums text-muted-foreground">{ruleLimitBadges.map((l) => <span key={l} className="inline-flex h-6 items-center whitespace-nowrap rounded-[4px] border border-border bg-secondary/45 px-2.5">{l}</span>)}</div>}</TableCell>
                           <TableCell className="overflow-hidden text-center"><div className="flex justify-center">{renderAcctSwitch(u)}</div></TableCell>
-                          <TableCell className="overflow-hidden whitespace-nowrap"><div className="flex items-center justify-center gap-2"><Button variant="outline" size="sm" className="h-8 gap-1 px-2 text-xs" title={translateText("流量与权限")} onClick={() => openTraffic(u)}><PencilSimpleIcon className="h-3.5 w-3.5" />{translateText("编辑")}</Button>{renderMoreMenu(u, "h-8 gap-1 rounded-md border border-kumo-hairline px-2 text-xs")}</div></TableCell>
+                          <TableCell className="overflow-hidden whitespace-nowrap"><div className="flex items-center justify-center gap-2" data-hit-gap-row="md"><Button variant="outline" size="sm" className="h-8 gap-1 px-2 text-xs" title={translateText("流量与权限")} onClick={() => openTraffic(u)}><PencilSimpleIcon className="h-3.5 w-3.5 shrink-0" />{translateText("编辑")}</Button>{renderMoreMenu(u, "h-8 gap-1 rounded-[6px] border border-border px-2 text-xs")}</div></TableCell>
                         </TableRow>
                       );
                     })}
@@ -339,9 +339,9 @@ function UsersContent() {
                 </Table>
               ) : (
                 <div className="flex flex-col items-center justify-center py-20 text-muted-foreground">
-                  <div className="h-16 w-16 rounded-2xl bg-muted/30 flex items-center justify-center mb-4"><UsersIcon className="h-8 w-8 opacity-40" /></div>
-                  <p className="text-lg font-medium">{userSearch.trim() ? translateText("没有匹配用户") : translateText("暂无其他用户")}</p>
-                  <p className="text-sm mt-1 text-muted-foreground/80">{userSearch.trim() ? translateText("请调整搜索条件") : translateText("点击\"添加用户\"按钮创建新用户")}</p>
+                  <div className="mb-4 flex h-12 w-12 items-center justify-center rounded-[6px] border border-border bg-secondary/60"><UsersIcon className="h-6 w-6 opacity-50" /></div>
+                  <p className="font-heading text-base font-[450] text-foreground">{userSearch.trim() ? translateText("没有匹配用户") : translateText("暂无其他用户")}</p>
+                  <p className="mt-1 text-xs text-muted-foreground">{userSearch.trim() ? translateText("请调整搜索条件") : translateText("点击\"添加用户\"按钮创建新用户")}</p>
                 </div>
               )}
             </CardContent>
@@ -352,12 +352,12 @@ function UsersContent() {
 
       <Dialog open={showCreateUser} onOpenChange={setShowCreateUser}>
         <DialogContent className="sm:max-w-md">
-          <DialogHeader><DialogTitle>{translateText("添加用户")}</DialogTitle><DialogDescription>{translateText("创建新的普通用户账号，创建后可在权限设置中分配流量与资源。")}</DialogDescription></DialogHeader>
+          <DialogHeader><DialogTitle>{translateText("添加用户")}</DialogTitle></DialogHeader>
           <div className="space-y-4 py-2">
             {([["create-username", translateText("用户名"), "username", "text", translateText("请输入登录用户名"), undefined, true], ["create-password", translateText("密码"), "password", "password", translateText("至少 8 个字符"), undefined, false], ["create-name", translateText("显示名称（可选）"), "name", "text", translateText("留空默认使用用户名"), 24, false]] as const).map(([id, label, key, type, ph, maxLength, autoFocus]) => (
               <div key={id} className="space-y-2"><Label htmlFor={id}>{label}</Label><Input id={id} type={type} value={createForm[key]} maxLength={maxLength} autoFocus={autoFocus} onChange={(e) => setCreateForm((p) => ({ ...p, [key]: e.target.value }))} placeholder={ph} /></div>
             ))}
-            <div className="space-y-2"><Label>{translateText("转发总开关")}</Label><div className="flex items-center justify-between rounded-lg border border-border/40 p-3"><p className="min-w-0 pr-3 text-xs text-muted-foreground">{translateText("关闭后不能创建或启用规则。")}</p><Switch checked={createForm.canAddRules} onCheckedChange={(v) => setCreateForm((p) => ({ ...p, canAddRules: v }))} /></div></div>
+            <div className="space-y-2"><Label>{translateText("转发总开关")}</Label><div className="flex items-center justify-between rounded-[6px] border border-border bg-secondary/45 p-3"><p className="min-w-0 pr-3 text-xs text-muted-foreground">{translateText("关闭后不能创建或启用规则。")}</p><Switch checked={createForm.canAddRules} onCheckedChange={(v) => setCreateForm((p) => ({ ...p, canAddRules: v }))} /></div></div>
           </div>
           <DialogFooter><Button variant="outline" onClick={() => setShowCreateUser(false)}>{translateText("取消")}</Button><Button onClick={handleCreate} disabled={createUserMutation.isPending}>{createUserMutation.isPending ? translateText("创建中...") : translateText("创建用户")}</Button></DialogFooter>
         </DialogContent>
@@ -365,8 +365,7 @@ function UsersContent() {
 
       <Dialog open={!!accountEdit} onOpenChange={(o) => { if (!o) setAccountEdit(null); }}>
         <DialogContent className="sm:max-w-md">
-          <DialogTitle>{translateText("账户信息")}</DialogTitle>
-          <DialogDescription>{translateText("修改 \"")}{accountEdit?.label}{translateText("\" 的账号信息。")}</DialogDescription>
+          <DialogHeader><DialogTitle>{translateText("账户信息")}{accountEdit?.label ? ` · ${accountEdit.label}` : ""}</DialogTitle></DialogHeader>
           <div className="space-y-4 py-2">
             {([["reset-username", translateText("账号"), "username", "text", translateText("请输入账号"), undefined, true], ["reset-display-name", translateText("显示名称"), "displayName", "text", translateText("请输入显示名称"), 24, false], ["reset-password", translateText("新密码"), "password", "password", translateText("留空不修改密码"), undefined, false]] as const).map(([id, label, key, type, ph, maxLength, autoFocus]) => (
               <div key={id} className="space-y-2"><Label htmlFor={id}>{label}</Label><Input id={id} type={type} value={accountEdit?.[key] || ""} maxLength={maxLength} autoFocus={autoFocus} onChange={(e) => setAccountEdit((p) => p && { ...p, [key]: e.target.value })} placeholder={ph} /></div>
@@ -392,9 +391,9 @@ function UsersContent() {
 
       <Dialog open={showTraffic} onOpenChange={(o) => { if (o) setShowTraffic(true); else if (!savingTraffic) closeTraffic(); }}>
         <DialogContent className="sm:max-w-lg max-h-[90svh] flex flex-col">
-          <DialogHeader><DialogTitle>{translateText("流量与权限设置")}</DialogTitle><DialogDescription>{translateText("配置 \"")}{trafficUserName}{translateText("\" 的配额、限速与转发资源授权。")}</DialogDescription></DialogHeader>
+          <DialogHeader><DialogTitle>{translateText("流量与权限设置")}{trafficUserName ? ` · ${trafficUserName}` : ""}</DialogTitle></DialogHeader>
           {permError && (
-            <div className="flex shrink-0 items-start justify-between gap-3 rounded-lg border border-destructive/35 bg-destructive/5 px-3 py-2.5 text-xs text-destructive">
+            <div className="flex shrink-0 items-start justify-between gap-3 rounded-[6px] border border-destructive/35 bg-destructive/5 px-3 py-2.5 text-xs text-destructive">
               <div className="flex items-start gap-2"><XCircleIcon className="mt-0.5 h-4 w-4 shrink-0" /><span>{translateText("读取用户授权配置失败，为避免覆盖现有授权已禁止保存，请重试。")}</span></div>
               <Button type="button" variant="outline" size="sm" className="h-7 shrink-0 px-2.5 text-xs" onClick={() => { if (hostPerms.isError) void hostPerms.refetch(); if (fgPerms.isError) void fgPerms.refetch(); if (tunPerms.isError) void tunPerms.refetch(); }}>{translateText("重试")}</Button>
             </div>
@@ -402,59 +401,53 @@ function UsersContent() {
           <Tabs defaultValue="permission" className="flex-1 min-h-0 flex flex-col">
             <div className="shrink-0 min-w-0 overflow-x-auto pb-1">
               <TabsList className="w-max min-w-full flex-nowrap [&>[role=tab]]:shrink-0 [&>[role=tab]]:whitespace-nowrap">
-                <TabsTrigger value="permission" className="gap-1.5"><ShieldIcon className="h-3.5 w-3.5" /><span>{translateText("权限")}</span></TabsTrigger>
-                <TabsTrigger value="traffic" className="gap-1.5"><DatabaseIcon className="h-3.5 w-3.5" /><span>{translateText("流量")}</span></TabsTrigger>
-                <TabsTrigger value="hosts" className="gap-1.5"><HardDrivesIcon className="h-3.5 w-3.5" /><span>{translateText("授权")}</span></TabsTrigger>
+                <TabsTrigger value="permission" className="gap-1.5"><ShieldIcon className="h-3.5 w-3.5 shrink-0" /><span>{translateText("权限")}</span></TabsTrigger>
+                <TabsTrigger value="traffic" className="gap-1.5"><DatabaseIcon className="h-3.5 w-3.5 shrink-0" /><span>{translateText("流量")}</span></TabsTrigger>
+                <TabsTrigger value="hosts" className="gap-1.5"><HardDrivesIcon className="h-3.5 w-3.5 shrink-0" /><span>{translateText("授权")}</span></TabsTrigger>
               </TabsList>
             </div>
-            <TabsContent value="permission" className="-mx-1 mt-3 min-h-0 flex-1 space-y-3 overflow-y-auto px-1 py-0.5">
+            <TabsContent value="permission" className="-mx-1 mt-3 min-h-0 flex-1 space-y-4 overflow-y-auto px-1 py-0.5">
               <div className="grid grid-cols-2 gap-3">
-                <div className="col-span-2 space-y-2"><div className="flex items-center justify-between gap-3"><Label>{translateText("用户备注")}</Label><span className="text-xs text-muted-foreground">{tf.displayRemark.trim().length}/24</span></div><Input value={tf.displayRemark} maxLength={24} onChange={(e) => setTf((p) => ({ ...p, displayRemark: e.target.value.slice(0, 24) }))} placeholder={translateText("可选，留空则不显示")} /></div>
+                <div className="col-span-2 space-y-2"><div className="flex items-center justify-between gap-3"><Label>{translateText("用户备注")}</Label><span className="font-mono text-xs tabular-nums text-muted-foreground">{tf.displayRemark.trim().length}/24</span></div><Input value={tf.displayRemark} maxLength={24} onChange={(e) => setTf((p) => ({ ...p, displayRemark: e.target.value.slice(0, 24) }))} placeholder={translateText("可选，留空则不显示")} /></div>
                 {([
-                  { key: "maxRules", label: translateText("最大规则数"), help: translateText("0 或留空表示不限制") },
-                  { key: "maxPorts", label: translateText("最大端口数"), help: translateText("0 或留空表示不限制") },
+                  { key: "maxRules", label: translateText("最大规则数") },
+                  { key: "maxPorts", label: translateText("最大端口数") },
                   { key: "maxConnections", label: translateText("最大连接数"), help: translateText("按主机或隧道聚合。"), min: 0 },
                   { key: "maxIPs", label: translateText("IP 限制"), help: translateText("同时在线来源 IP 数，0 为不限。"), min: 0, extra: <HelpDetails title={translateText("限制范围")}><p>{translateText("持续至少 5 秒且双向累计流量达到 512 字节后计入，短时扫描不占名额。")}</p></HelpDetails> },
                 ] as const).map((f) => (
-                  <div key={f.key} className="space-y-2"><Label>{f.label}</Label><Input type="number" min={"min" in f ? f.min : undefined} value={tf[f.key] || ""} onChange={(e) => setTf((p) => ({ ...p, [f.key]: parseInt(e.target.value) || 0 }))} placeholder={translateText("0=不限制")} /><p className="text-xs text-muted-foreground">{f.help}</p>{"extra" in f && f.extra}</div>
+                  <div key={f.key} className="space-y-2"><Label>{f.label}</Label><Input type="number" className="font-mono tabular-nums" min={"min" in f ? f.min : undefined} value={tf[f.key] || ""} onChange={(e) => setTf((p) => ({ ...p, [f.key]: parseInt(e.target.value) || 0 }))} placeholder={translateText("0=不限制")} />{"help" in f && <p className="text-xs text-muted-foreground">{f.help}</p>}{"extra" in f && f.extra}</div>
                 ))}
               </div>
               <Separator />
               <div className="space-y-2">
                 <Label className="text-sm font-medium">{translateText("允许使用的转发方式")}</Label><p className="text-xs text-muted-foreground">{translateText("全部关闭则禁止转发。")}</p>
-                <div className="grid grid-cols-[repeat(auto-fit,minmax(132px,1fr))] gap-2">{FORWARD_TYPES.map((type) => <div key={type} className="flex min-w-0 items-center justify-between gap-3 rounded-lg border border-kumo-hairline bg-kumo-recessed px-3 py-2.5"><span className="min-w-0 truncate text-xs font-medium">{type}</span><Switch className="shrink-0" checked={allowedTypeSet.has(type)} onCheckedChange={(c) => setAllowedTypeSet((p) => { const n = new Set(p); if (c) n.add(type); else n.delete(type); return n; })} /></div>)}</div>
+                <div className="grid grid-cols-[repeat(auto-fit,minmax(132px,1fr))] gap-2">{FORWARD_TYPES.map((type) => <div key={type} className="flex min-w-0 items-center justify-between gap-3 rounded-[6px] border border-border bg-secondary/45 px-3 py-2"><span className="min-w-0 truncate text-xs font-medium">{type}</span><Switch className="shrink-0" checked={allowedTypeSet.has(type)} onCheckedChange={(c) => setAllowedTypeSet((p) => { const n = new Set(p); if (c) n.add(type); else n.delete(type); return n; })} /></div>)}</div>
               </div>
             </TabsContent>
             <TabsContent value="traffic" className="-mx-1 mt-3 min-h-0 flex-1 space-y-4 overflow-y-auto px-1 py-0.5">
-              <div className="space-y-2"><Label className="flex items-center gap-1.5 text-sm"><DatabaseIcon className="h-3.5 w-3.5" />{translateText("流量限额")}</Label><div className="flex items-center gap-2"><Input type="number" inputMode="decimal" min={0} step="0.01" value={tf.trafficLimitInput} onChange={(e) => setTf((p) => ({ ...p, trafficLimitInput: e.target.value }))} placeholder="0" className="flex-1" /><span className="text-sm text-muted-foreground select-none">GB</span></div><p className="text-xs text-muted-foreground">{translateText("单位 GB，0 表示不限。")}</p></div>
-              <Separator />
-              <div className="space-y-3 rounded-lg border border-kumo-hairline bg-kumo-recessed p-3">
-                <div className="space-y-1"><Label className="flex items-center gap-1.5 text-sm"><GaugeIcon className="h-3.5 w-3.5" />{translateText("转发限速")}</Label><p className="text-xs text-muted-foreground">{translateText("对端口转发和隧道入口的上下行同时生效。")}</p></div>
-                <div className="space-y-2"><Label className="text-xs">{translateText("最大速度")}</Label><div className="flex items-center gap-2"><Input type="number" inputMode="decimal" min={0} max={1000000} step="1" value={tf.gostRateLimitInInput} onChange={(e) => setTf((p) => ({ ...p, gostRateLimitInInput: e.target.value }))} placeholder="0" /><span translate="no" className="notranslate text-xs text-muted-foreground select-none whitespace-nowrap">Mbps</span></div></div>
-                <p className="text-xs text-muted-foreground">{translateText("填 0 表示不限速。保存后会同时限制入站和出站。")}</p>
+              <div className="space-y-2"><Label className="flex items-center gap-1.5 text-sm"><DatabaseIcon className="h-3.5 w-3.5 shrink-0" />{translateText("流量限额")}</Label><div className="flex items-center gap-2"><Input type="number" inputMode="decimal" min={0} step="0.01" value={tf.trafficLimitInput} onChange={(e) => setTf((p) => ({ ...p, trafficLimitInput: e.target.value }))} placeholder="0" className="flex-1 font-mono tabular-nums" /><span className="text-sm text-muted-foreground select-none">GB</span></div></div>
+              <div className="space-y-3 rounded-[6px] border border-border bg-secondary/45 p-3">
+                <div className="space-y-1"><Label className="flex items-center gap-1.5 text-sm"><GaugeIcon className="h-3.5 w-3.5 shrink-0" />{translateText("转发限速")}</Label><p className="text-xs text-muted-foreground">{translateText("对端口转发和隧道入口的上下行同时生效。")}</p></div>
+                <div className="space-y-2"><Label className="text-xs">{translateText("最大速度")}</Label><div className="flex items-center gap-2"><Input type="number" inputMode="decimal" min={0} max={1000000} step="1" className="font-mono tabular-nums" value={tf.gostRateLimitInInput} onChange={(e) => setTf((p) => ({ ...p, gostRateLimitInInput: e.target.value }))} placeholder="0" /><span translate="no" className="notranslate text-xs text-muted-foreground select-none whitespace-nowrap">Mbps</span></div></div>
               </div>
-              <Separator />
-              <div className="space-y-2"><Label className="flex items-center gap-1.5 text-sm"><CalendarDotsIcon className="h-3.5 w-3.5" />{translateText("到期日期")}</Label><DatePickerInput value={tf.expiresAtInput} onChange={(v) => setTf((p) => ({ ...p, expiresAtInput: v }))} placeholder={translateText("永久有效")} /><p className="text-xs text-muted-foreground">{translateText("留空表示永久有效。")}</p></div>
-              <Separator />
+              <div className="space-y-2"><Label className="flex items-center gap-1.5 text-sm"><CalendarDotsIcon className="h-3.5 w-3.5 shrink-0" />{translateText("到期日期")}</Label><DatePickerInput value={tf.expiresAtInput} onChange={(v) => setTf((p) => ({ ...p, expiresAtInput: v }))} placeholder={translateText("永久有效")} /></div>
               <div className="space-y-2">
-                <div className="flex items-center justify-between rounded-lg border border-kumo-hairline bg-kumo-recessed p-3"><div className="min-w-0 pr-3"><p className="text-sm font-medium flex items-center gap-1.5"><ArrowCounterClockwiseIcon className="h-3.5 w-3.5" />{translateText("启用月度自动重置")}</p><p className="text-xs text-muted-foreground">{translateText("每月自动清零已用流量。")}</p></div><Switch checked={tf.trafficAutoReset} onCheckedChange={(c) => setTf((p) => ({ ...p, trafficAutoReset: c, trafficResetDay: c ? resetDayToday() : p.trafficResetDay }))} /></div>
+                <div className="flex items-center justify-between rounded-[6px] border border-border bg-secondary/45 p-3"><p className="min-w-0 pr-3 text-sm font-medium flex items-center gap-1.5"><ArrowCounterClockwiseIcon className="h-3.5 w-3.5 shrink-0" />{translateText("启用月度自动重置")}</p><Switch checked={tf.trafficAutoReset} onCheckedChange={(c) => setTf((p) => ({ ...p, trafficAutoReset: c, trafficResetDay: c ? resetDayToday() : p.trafficResetDay }))} /></div>
                 {tf.trafficAutoReset && <div className="space-y-2 pt-1"><Label>{translateText("重置日期（每月第几天）")}</Label><Select value={String(tf.trafficResetDay)} onValueChange={(v) => setTf((p) => ({ ...p, trafficResetDay: parseInt(v) }))}><SelectTrigger><SelectValue /></SelectTrigger><SelectContent>{Array.from({ length: 28 }, (_, i) => i + 1).map((d) => <SelectItem key={d} value={String(d)}>{translateText("每月 ")}{d}{translateText(" 日")}{d === resetDayToday() ? translateText("（今日）") : ""}</SelectItem>)}</SelectContent></Select></div>}
               </div>
             </TabsContent>
             <TabsContent value="hosts" className="-mx-1 mt-3 min-h-0 flex-1 space-y-4 overflow-y-auto px-1 py-0.5">
-              <p className="text-xs text-muted-foreground">{translateText("按需为用户授权可用的端口转发、隧道转发与直连主机。")}</p>
               {([
                 { key: "ports", title: translateText("端口转发授权"), badge: `${selPorts.length}${translateText(" 条")}`, value: permSelects.port, onAdd: (v: string) => addPerm(v, setAllowedForwardGroupIds, "port"), onRemove: (id: number) => setAllowedForwardGroupIds((p) => p.filter((x) => x !== id)), available: availPorts, selected: selPorts, placeholder: availPorts.length ? translateText("选择要授权的端口转发") : translateText("暂无可添加端口转发"), emptyText: translateText("暂未授权端口转发，可从上方选择添加。"), optionLabel: (g: any) => `${g.name} · ${String(g.forwardType || "-")}`, renderItem: (g: any) => <div className="flex items-center gap-2 min-w-0"><span className="text-sm font-medium truncate">{g.name}</span><span className="text-[11px] text-muted-foreground font-mono truncate">{String(g.forwardType || "-")}</span></div> },
                 { key: "tunnels", title: translateText("隧道转发授权"), badge: `${allowedTunnelIds.length}${translateText(" 条")}`, value: permSelects.tunnel, onAdd: (v: string) => addPerm(v, setAllowedTunnelIds, "tunnel"), onRemove: (id: number) => setAllowedTunnelIds((p) => p.filter((x) => x !== id)), available: availTunnels, selected: selTunnels, placeholder: availTunnels.length ? translateText("选择要授权的隧道") : translateText("暂无可添加隧道"), emptyText: translateText("暂未授权隧道，可从上方选择添加。"), optionLabel: (t: any) => `${t.name} · ${getTunnelRouteText(t, hostById)}`, renderItem: (t: any) => <div className="min-w-0"><div className="flex items-center gap-2"><span className="text-sm font-medium truncate">{t.name}</span><Badge variant="outline" className="text-[11px] px-1.5 py-0">{String(t.mode || "tls")}</Badge></div><p className="text-[11px] text-muted-foreground truncate">{getTunnelRouteText(t, hostById)}</p></div> },
-                { key: "hosts", title: translateText("主机授权"), description: translateText("授权后该用户可在转发规则中使用所选主机创建直连转发。"), badge: `${allowedHostIds.length}${translateText(" 台")}`, value: permSelects.host, onAdd: (v: string) => addPerm(v, setAllowedHostIds, "host"), onRemove: (id: number) => setAllowedHostIds((p) => p.filter((x) => x !== id)), available: availHosts, selected: selHosts, placeholder: availHosts.length ? translateText("选择要授权的主机") : translateText("暂无可添加主机"), emptyText: translateText("暂未额外授权主机。"), optionLabel: (h: any) => String(h.name || h.ip || translateText("主机 #{0}", [h.id])), renderItem: (h: any) => <span className="min-w-0 truncate text-sm font-medium">{String(h.name || h.ip || translateText("主机 #{0}", [h.id]))}</span> },
+                { key: "hosts", title: translateText("主机授权"), badge: `${allowedHostIds.length}${translateText(" 台")}`, value: permSelects.host, onAdd: (v: string) => addPerm(v, setAllowedHostIds, "host"), onRemove: (id: number) => setAllowedHostIds((p) => p.filter((x) => x !== id)), available: availHosts, selected: selHosts, placeholder: availHosts.length ? translateText("选择要授权的主机") : translateText("暂无可添加主机"), emptyText: translateText("暂未额外授权主机。"), optionLabel: (h: any) => String(h.name || h.ip || translateText("主机 #{0}", [h.id])), renderItem: (h: any) => <span className="min-w-0 truncate text-sm font-medium">{String(h.name || h.ip || translateText("主机 #{0}", [h.id]))}</span> },
               ]).map((s, idx) => (
                 <div key={s.key} className="space-y-4">
                   {idx > 0 && <Separator />}
                   <div className="space-y-2">
-                    <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between"><Label className="text-sm font-medium">{s.title}</Label><Badge variant="outline" className="text-[11px]">{s.badge}</Badge></div>
-                    {s.description && <p className="text-xs text-muted-foreground">{s.description}</p>}
+                    <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between"><Label className="text-sm font-medium">{s.title}</Label><Badge variant="outline" className="text-[11px] tabular-nums">{s.badge}</Badge></div>
                     <Select value={s.value} onValueChange={s.onAdd} disabled={!s.available.length}><SelectTrigger className="h-9 w-full"><SelectValue placeholder={s.placeholder} /></SelectTrigger><SelectContent>{s.available.map((item: any) => { const lbl = s.optionLabel(item); return <SelectItem key={item.id} value={String(item.id)} textValue={lbl}>{lbl}</SelectItem>; })}</SelectContent></Select>
-                    {s.selected.length > 0 ? <AutoAnimateContainer className="space-y-2">{s.selected.map((item: any) => <div key={item.id} className="flex items-center justify-between gap-3 rounded-lg border border-kumo-hairline bg-kumo-recessed p-3">{s.renderItem(item)}<Button type="button" variant="ghost" size="icon" className="h-8 w-8 shrink-0" title={translateText("移除授权")} onClick={() => s.onRemove(Number(item.id))}><TrashIcon className="h-3.5 w-3.5" /></Button></div>)}</AutoAnimateContainer> : <p className="rounded-lg border border-dashed border-kumo-line px-3 py-2 text-xs text-muted-foreground">{s.emptyText}</p>}
+                    {s.selected.length > 0 ? <AutoAnimateContainer className="space-y-2">{s.selected.map((item: any) => <div key={item.id} className="flex items-center justify-between gap-3 rounded-[6px] border border-border bg-secondary/45 p-3">{s.renderItem(item)}<Button type="button" variant="ghost" size="icon" className="h-8 w-8 shrink-0" title={translateText("移除授权")} onClick={() => s.onRemove(Number(item.id))}><TrashIcon className="h-3.5 w-3.5 shrink-0" /></Button></div>)}</AutoAnimateContainer> : <p className="rounded-[6px] border border-dashed border-border px-3 py-2 text-xs text-muted-foreground">{s.emptyText}</p>}
                   </div>
                 </div>
               ))}

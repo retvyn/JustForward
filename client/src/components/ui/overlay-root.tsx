@@ -27,9 +27,9 @@ export function cloneAsChild(children: React.ReactNode, className: string, ref: 
 export type AsChildProps<T> = T & { asChild?: boolean }
 export const slot = <E extends React.ElementType, P = React.ComponentProps<E>>(Comp: E, base: string, extra?: Record<string, unknown>): React.FC<P> =>
   ({ className, ...props }: any) => React.createElement(Comp, { ...extra, ...props, className: typeof className === "function" ? (s: unknown) => cn(base, className(s)) : cn(base, className) })
-export const asChildSlot = <E extends React.ElementType>(Comp: E, base?: string): React.FC<AsChildProps<React.ComponentProps<E>>> =>
+export const asChildSlot = <E extends React.ElementType>(Comp: E, base?: string, extra?: Record<string, unknown>): React.FC<AsChildProps<React.ComponentProps<E>>> =>
   ({ asChild, children, render, className, ...props }: any) => {
-    const p = base ? { ...props, className: cn(base, className) } : { ...props, ...(className !== undefined && { className }) }
+    const p = base ? { ...extra, ...props, className: cn(base, className) } : { ...extra, ...props, ...(className !== undefined && { className }) }
     return asChild && React.isValidElement(children) ? React.createElement(Comp, { ...p, render: children }) : React.createElement(Comp, { ...p, render }, children)
   }
 export const portalSlot = <E extends React.ElementType>(Comp: E): React.FC<React.ComponentProps<E>> =>

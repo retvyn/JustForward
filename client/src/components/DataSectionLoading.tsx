@@ -1,9 +1,16 @@
-import { Loader } from "@cloudflare/kumo/components/loader";
+import { SpinnerGapIcon } from "@phosphor-icons/react";
 import { t as translateText } from "@/i18n";
 import { cn } from "@/lib/utils";
 
 type DataSectionLoadingProps = { label?: string; className?: string; minHeight?: string };
 
 export default function DataSectionLoading({ label = translateText("数据加载中"), className, minHeight = "min-h-[180px]" }: DataSectionLoadingProps) {
-  return <div className={cn("flex w-full items-center justify-center rounded-lg border border-kumo-hairline bg-kumo-base text-kumo-subtle", minHeight, className)}><div className="flex items-center gap-2 text-sm"><Loader size="sm" aria-label={label} className="text-kumo-brand" /><span>{label}</span></div></div>;
+  return (
+    <div className={cn("geist-card flex w-full items-center justify-center text-muted-foreground", minHeight, className)}>
+      <div className="flex items-center gap-2 font-mono text-xs">
+        <SpinnerGapIcon aria-hidden="true" className="justforward-icon-spin h-4 w-4 text-foreground" />
+        <span>{label}</span>
+      </div>
+    </div>
+  );
 }

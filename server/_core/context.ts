@@ -11,7 +11,7 @@ import {
   encodeSessionLease, getSessionKindField, hasOtherUserSessionLease,
   normalizeSessionKind, parseSessionLease, shouldRefreshSessionLease, type SessionKind,
 } from "../session";
-import { DEV_ADMIN_USERNAME, isDevPanelMode } from "../devPanel";
+import { DEV_ADMIN_USERNAME, isDevPanelLoggedOut, isDevPanelMode } from "../devPanel";
 import { getAuthSessionIdentity, revokeAuthSession, touchAuthSession } from "../repositories/sessionRepository";
 import { withKeyedTaskLock } from "../keyedTaskLock";
 import { databaseHealth, describeDatabaseError, isDatabaseBusyError } from "../databaseHealthState";
@@ -125,14 +125,17 @@ async function resolveSessionFromToken(
 
 export async function createContext({ req, res }: CreateExpressContextOptions): Promise<TrpcContext> {
   if (databaseHealth.snapshot().state === "unavailable") throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: DATABASE_UNAVAILABLE_MESSAGE });
-  if (isDevPanelMode()) {
+  const s = getRequestToken(req);
+  if (s.token) {
+    const r = await resolveSessionFromToken(req, res, s.token, s.source || "cookie", s.cookieName, s.isLegacyCookie);
+    if (r.user) return { req, res, user: r.user, authSession: r.authSession, authFailureReason: null, authFailureCookieName: null };
+    if (r.failureReason || !isDevPanelMode() || isDevPanelLoggedOut(req)) {
+      return { req, res, user: null, authSession: null, authFailureReason: r.failureReason ?? null, authFailureCookieName: r.failureCookieName ?? null };
+    }
+  }
+  if (isDevPanelMode() && !isDevPanelLoggedOut(req)) {
     const devUser = await db.getUserByUsername(DEV_ADMIN_USERNAME).catch(() => null);
     if (devUser) return { req, res, user: devUser, authFailureReason: null, authFailureCookieName: null, authSession: { kind: "browser", sid: "dev-panel", token: "dev-panel", legacy: false, source: "cookie", cookieName: getSessionCookieName(req) } };
   }
-  const s = getRequestToken(req);
-  if (!s.token) return { req, res, user: null, authSession: null, authFailureReason: null, authFailureCookieName: null };
-  const r = await resolveSessionFromToken(req, res, s.token, s.source || "cookie", s.cookieName, s.isLegacyCookie);
-  return r.user
-    ? { req, res, user: r.user, authSession: r.authSession, authFailureReason: null, authFailureCookieName: null }
-    : { req, res, user: null, authSession: null, authFailureReason: r.failureReason ?? null, authFailureCookieName: r.failureCookieName ?? null };
+  return { req, res, user: null, authSession: null, authFailureReason: null, authFailureCookieName: null };
 }

@@ -23,9 +23,9 @@ export type CaptchaVerifyInput = { turnstileToken?: string; captchaId?: string; 
 
 type TurnstileFetcher = (url: string, init: RequestInit) => Promise<{ ok: boolean; json(): Promise<unknown> }>;
 type StoredChallenge =
-  | { kind: "slider" | "concat"; targetX: number; expiresAt: number; ip: string; purpose: CaptchaPurpose }
-  | { kind: "word_click"; targets: Array<{ char: string; x: number; y: number }>; expiresAt: number; ip: string; purpose: CaptchaPurpose }
-  | { kind: "rotate"; targetAngle: number; expiresAt: number; ip: string; purpose: CaptchaPurpose };
+  | { kind: "slider" | "concat"; targetX: number; expiresAt: number; ip: string; purpose: CaptchaPurpose; verified?: boolean }
+  | { kind: "word_click"; targets: Array<{ char: string; x: number; y: number }>; expiresAt: number; ip: string; purpose: CaptchaPurpose; verified?: boolean }
+  | { kind: "rotate"; targetAngle: number; expiresAt: number; ip: string; purpose: CaptchaPurpose; verified?: boolean };
 
 export class CaptchaRefreshRateLimitError extends Error {
   constructor(public readonly retryAfterSeconds: number) { super("CAPTCHA_REFRESH_RATE_LIMITED"); this.name = "CaptchaRefreshRateLimitError"; }
@@ -92,12 +92,7 @@ export class AuthCaptchaService {
     const { targetX, ...pub } = generateConcatCaptcha(); this.challenges.set(captchaId, { kind: "concat", targetX, ...meta }); return { kind: "concat" as const, captchaId, ...pub, expiresInSeconds };
   }
 
-  verifyLocalChallenge(provider: AuthCaptchaProvider, input: CaptchaVerifyInput, ip: string, purpose: CaptchaPurpose, now = Date.now()): boolean {
-    const id = String(input.captchaId || "").trim(), ch = id ? this.challenges.get(id) : undefined;
-    if (!ch) return false;
-    this.challenges.delete(id);
-    if (ch.expiresAt <= now || ch.ip !== normalizeClientIp(ip) || ch.purpose !== purpose) return false;
-    if ((provider !== "random" && ch.kind !== provider) || (input.captchaType && input.captchaType !== ch.kind)) return false;
+  private matchesLocalChallenge(ch: StoredChallenge, input: CaptchaVerifyInput): boolean {
     if (ch.kind !== "word_click") {
       if (typeof input.sliderValue !== "number" || !Number.isFinite(input.sliderValue)) return false;
       if (ch.kind === "rotate") return angularDelta(input.sliderValue, ch.targetAngle) <= LOCAL_ROTATE_TOLERANCE_DEG;
@@ -107,6 +102,32 @@ export class AuthCaptchaService {
     return Array.isArray(pts) && pts.length === ch.targets.length && ch.targets.every((t, i) => {
       const p = pts[i]; return p && typeof p.x === "number" && typeof p.y === "number" && Number.isFinite(p.x) && Number.isFinite(p.y) && Math.hypot(p.x - t.x, p.y - t.y) <= LOCAL_WORD_CLICK_TOLERANCE_PX;
     });
+  }
+
+  preverifyLocalChallenge(provider: AuthCaptchaProvider, input: CaptchaVerifyInput, ip: string, purpose: CaptchaPurpose, now = Date.now()): boolean {
+    const id = String(input.captchaId || "").trim(), ch = id ? this.challenges.get(id) : undefined;
+    if (!ch) return false;
+    if (ch.expiresAt <= now || ch.ip !== normalizeClientIp(ip) || ch.purpose !== purpose || (provider !== "random" && ch.kind !== provider) || (input.captchaType && input.captchaType !== ch.kind)) {
+      this.challenges.delete(id);
+      return false;
+    }
+    if (ch.verified) return true;
+    if (!this.matchesLocalChallenge(ch, input)) {
+      this.challenges.delete(id);
+      return false;
+    }
+    ch.verified = true;
+    return true;
+  }
+
+  verifyLocalChallenge(provider: AuthCaptchaProvider, input: CaptchaVerifyInput, ip: string, purpose: CaptchaPurpose, now = Date.now()): boolean {
+    const id = String(input.captchaId || "").trim(), ch = id ? this.challenges.get(id) : undefined;
+    if (!ch) return false;
+    this.challenges.delete(id);
+    if (ch.expiresAt <= now || ch.ip !== normalizeClientIp(ip) || ch.purpose !== purpose) return false;
+    if ((provider !== "random" && ch.kind !== provider) || (input.captchaType && input.captchaType !== ch.kind)) return false;
+    if (ch.verified) return true;
+    return this.matchesLocalChallenge(ch, input);
   }
 
   async verifyTurnstileToken(secretKey: string, token: string, now = Date.now()): Promise<boolean> {

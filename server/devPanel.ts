@@ -11,9 +11,17 @@ import { AGENT_VERSION } from "../shared/versions";
 export const DEV_PANEL_FLAG = "JUSTFORWARD_DEV_PANEL";
 export const DEV_ADMIN_USERNAME = "dev.admin@justforward.local";
 export const DEV_ADMIN_PASSWORD = "justforward-dev";
+export const DEV_PANEL_LOGGED_OUT_COOKIE = "justforward_dev_logged_out";
 const DEV_SEED_VERSION_KEY = "devPanelSeedVersion", DEV_SEED_VERSION = "justforward-v1";
 
 export const isDevPanelMode = () => process.env.NODE_ENV !== "production" && (process.env[DEV_PANEL_FLAG] === "1" || process.env[DEV_PANEL_FLAG] === "true");
+export const isDevPanelLoggedOut = (req?: { cookies?: Record<string, unknown> }) => req?.cookies?.[DEV_PANEL_LOGGED_OUT_COOKIE] === "1";
+export const getDevPanelLogoutCookieOptions = (req?: { secure?: boolean; protocol?: string }) => ({
+  httpOnly: true,
+  secure: req?.secure === true || req?.protocol === "https",
+  sameSite: "lax" as const,
+  path: "/",
+});
 
 export async function seedDevPanelData() {
   if (!isDevPanelMode() || (await getSetting(DEV_SEED_VERSION_KEY)) === DEV_SEED_VERSION) return;

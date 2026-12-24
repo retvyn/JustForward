@@ -40,15 +40,15 @@ export default function DatePickerInput({ id, value, onChange, align = "start", 
   return <div className={cn("relative", className)}>
     <Popover open={open} onOpenChange={(next) => { setOpen(next); if (next) setViewDate(selected || new Date()); }}>
       <PopoverTrigger asChild>
-        <button id={id} type="button" data-date-picker-trigger="" aria-expanded={open} className="flex h-9 w-full items-center justify-between gap-2 rounded-lg bg-kumo-control px-3 py-1.5 text-left text-sm text-kumo-default ring-1 ring-kumo-line transition-shadow duration-150 hover:ring-kumo-interact focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-kumo-brand/45">
-          <span className={label ? "truncate text-foreground" : "truncate text-muted-foreground"}>{label || placeholder}</span><CalendarBlankIcon className="h-4 w-4 shrink-0 text-muted-foreground" />
+        <button id={id} type="button" data-date-picker-trigger="" aria-expanded={open} className="pearl-field flex h-8 w-full items-center justify-between gap-2 rounded-[8px] border border-input bg-card bg-clip-padding px-3 py-1 text-left text-sm text-foreground transition-[border-color,background-color,color,box-shadow] duration-150 hover:border-foreground/20 focus-visible:border-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/20">
+          <span className={label ? "truncate tabular-nums text-foreground" : "truncate text-muted-foreground"}>{label || placeholder}</span><CalendarBlankIcon className="h-4 w-4 shrink-0 text-muted-foreground" />
         </button>
       </PopoverTrigger>
-      <PopoverContent align={align} sideOffset={6} collisionPadding={12} className="w-fit p-3">
+      <PopoverContent align={align} sideOffset={8} collisionPadding={12} className="w-fit rounded-[12px] p-2">
         <DatePicker mode="single" selected={selected ?? undefined} month={viewDate} onMonthChange={setViewDate} onChange={(d) => { if (d) commitDate(d); }} disabled={disabledMatchers} startMonth={minDate ?? undefined} endMonth={maxDate ?? undefined} weekStartsOn={1} formatters={{ formatCaption: (d) => d.toLocaleDateString(formatLocale, { year: "numeric", month: "long" }), formatWeekdayName: (d) => d.toLocaleDateString(formatLocale, { weekday: "short" }) }} />
-        <div className={`mt-3 grid gap-2 border-t border-kumo-hairline pt-2.5 ${allowClear ? "grid-cols-2" : "grid-cols-1"}`}>
-          <Button type="button" size="sm" variant="outline" disabled={!inRange(new Date())} className="h-8" onClick={() => commitDate(new Date())}>{translateText("今天")}</Button>
-          {allowClear && <Button type="button" size="sm" variant="outline" className="h-8 text-muted-foreground" onClick={() => { onChange(""); setOpen(false); }}>{translateText("清除")}</Button>}
+        <div data-hit-gap-row="md" className={`mt-2 grid gap-2 border-t border-border pt-2 ${allowClear ? "grid-cols-2" : "grid-cols-1"}`}>
+          <Button type="button" size="sm" variant="outline" disabled={!inRange(new Date())} className="h-8 rounded-[4px]" onClick={() => commitDate(new Date())}>{translateText("今天")}</Button>
+          {allowClear && <Button type="button" size="sm" variant="outline" className="h-8 rounded-[4px] text-muted-foreground" onClick={() => { onChange(""); setOpen(false); }}>{translateText("清除")}</Button>}
         </div>
       </PopoverContent>
     </Popover>

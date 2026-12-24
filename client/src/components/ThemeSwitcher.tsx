@@ -27,7 +27,7 @@ export function ThemeSwitcher({ align = "end", side = "bottom", className }: { a
               data-theme-switcher
               aria-label={t("主题模式")}
               className={cn(
-                "pearl-button relative inline-flex size-8 shrink-0 items-center justify-center rounded-[6px] text-[var(--ink-secondary)] hover:bg-muted/70 hover:text-foreground focus:outline-none focus-visible:ring-2 focus-visible:ring-ring/30",
+                "pearl-button relative inline-flex size-8 shrink-0 items-center justify-center rounded-[8px] text-[var(--ink-secondary)] hover:bg-muted/70 hover:text-foreground focus:outline-none focus-visible:ring-2 focus-visible:ring-ring/30",
                 className,
               )}
             >
@@ -37,7 +37,7 @@ export function ThemeSwitcher({ align = "end", side = "bottom", className }: { a
         </TooltipTrigger>
         <TooltipContent side={side} hidden={menuOpen}>{triggerTitle}</TooltipContent>
       </Tooltip>
-      <DropdownMenuContent align={align} side={side} sideOffset={6} className="w-auto min-w-[8.5rem]">
+      <DropdownMenuContent align={align} side={side} sideOffset={8} className="w-auto min-w-[8.5rem]">
         <DropdownMenuRadioGroup value={theme} onValueChange={(v) => { if (v === "system" || v === "light" || v === "dark") setTheme(v); }}>
           {THEME_OPTIONS.map((item) => (
             <DropdownMenuRadioItem

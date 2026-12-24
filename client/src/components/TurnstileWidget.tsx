@@ -48,9 +48,17 @@ export default function TurnstileWidget(props: { siteKey: string; theme?: "light
   }, [props.siteKey, props.theme, props.resetKey]);
   return <div className="space-y-2">
     <Label>{t("人机验证")}</Label>
-    <div className="relative flex min-h-[68px] items-center justify-center rounded-md border border-border/50 bg-muted/20 p-2" style={props.disabled ? { pointerEvents: "none", opacity: 0.65 } : undefined}>
-      {loading && <div className="flex items-center gap-2 text-xs text-muted-foreground"><SpinnerGapIcon className="h-4 w-4 animate-spin" /><span>{t("正在加载 Cloudflare Turnstile...")}</span></div>}
-      {loadFailed && <span className="text-xs text-destructive">{t("Cloudflare Turnstile 加载失败，请刷新页面重试")}</span>}
+    <div
+      className="relative flex min-h-[84px] items-center justify-center rounded-[4px] border-0 bg-secondary/45 bg-clip-padding p-2 transition-opacity duration-150 ease-[cubic-bezier(0.2,0,0,1)] [box-shadow:var(--geist-shadow-subtle-2)] motion-reduce:transition-none"
+      style={props.disabled ? { pointerEvents: "none", opacity: 0.65 } : undefined}
+    >
+      {loading && (
+        <div role="status" aria-live="polite" className="flex items-center gap-2 text-xs text-muted-foreground">
+          <SpinnerGapIcon className="justforward-icon-spin h-4 w-4 shrink-0" aria-hidden="true" />
+          <span className="[text-box:trim-both_cap_alphabetic]">{t("正在加载 Cloudflare Turnstile...")}</span>
+        </div>
+      )}
+      {loadFailed && <span className="text-xs [text-wrap:pretty] text-destructive">{t("Cloudflare Turnstile 加载失败，请刷新页面重试")}</span>}
       <div ref={containerRef} className={loading || loadFailed ? "hidden" : "flex justify-center"} />
     </div>
   </div>;

@@ -1,13 +1,14 @@
 import { getFormatLocale, t as translateText } from "@/i18n";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { IconSwitch } from "@/components/ui/icon-switch";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import DataSectionLoading from "@/components/DataSectionLoading";
 import { pollingInterval } from "@/lib/polling";
 import { adaptivePollingInterval } from "@/lib/queryPolicy";
 import { trpc } from "@/lib/trpc";
 import { downloadTextFile } from "@/lib/fileDownload";
-import { DownloadSimpleIcon, FileTextIcon } from "@phosphor-icons/react";
+import { ArrowsClockwiseIcon, DownloadSimpleIcon, FileTextIcon, SpinnerGapIcon, TrashIcon } from "@phosphor-icons/react";
 import { useRef, useState } from "react";
 import { toast } from "@/lib/localizedToast";
 
@@ -38,22 +39,44 @@ export default function PanelLogsSection() {
           <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
             <CardTitle className="flex items-center gap-2 font-heading text-[15px] font-[450] tracking-[-0.02em]"><FileTextIcon className="h-4 w-4 shrink-0 text-foreground" />{translateText("面板日志")}</CardTitle>
             <div className="flex flex-wrap items-center gap-2" data-hit-gap-row="md">
-              <Button variant="outline" size="sm" onClick={() => exportMut.mutate({ level })} disabled={exportMut.isPending}><DownloadSimpleIcon className="h-3.5 w-3.5 shrink-0" />{translateText("导出日志")}</Button>
-              <Button variant="outline" size="sm" onClick={() => refetch()} disabled={isFetching}>{translateText("刷新")}</Button>
-              <Button variant="destructive" size="sm" onClick={() => clearMut.mutate()} disabled={clearMut.isPending}>{translateText("清空日志")}</Button>
+              <Button variant="outline" size="sm" className="gap-2" onClick={() => exportMut.mutate({ level })} disabled={exportMut.isPending}>
+                <IconSwitch active={exportMut.isPending} className="h-4 w-4" activeIcon={<SpinnerGapIcon className="justforward-icon-spin h-4 w-4 shrink-0" />} inactiveIcon={<DownloadSimpleIcon className="h-4 w-4 shrink-0" />} />
+                <span>{translateText("导出日志")}</span>
+              </Button>
+              <Button variant="outline" size="sm" className="gap-2" onClick={() => refetch()} disabled={isFetching}>
+                <IconSwitch active={isFetching && !isLoading} className="h-4 w-4" activeIcon={<SpinnerGapIcon className="justforward-icon-spin h-4 w-4 shrink-0" />} inactiveIcon={<ArrowsClockwiseIcon className="h-4 w-4 shrink-0" />} />
+                <span>{translateText("刷新")}</span>
+              </Button>
+              <Button variant="destructive" size="sm" className="gap-2" onClick={() => clearMut.mutate()} disabled={clearMut.isPending}>
+                <IconSwitch active={clearMut.isPending} className="h-4 w-4" activeIcon={<SpinnerGapIcon className="justforward-icon-spin h-4 w-4 shrink-0" />} inactiveIcon={<TrashIcon className="h-4 w-4 shrink-0" />} />
+                <span>{translateText("清空日志")}</span>
+              </Button>
             </div>
           </div>
         </CardHeader>
         <CardContent className="space-y-4">
           <Tabs value={level} onValueChange={(v) => setLevel(v as PanelLogLevel)}>
-            <TabsList className="grid h-auto w-full grid-cols-2 gap-1 rounded-[7px] bg-secondary p-[3px] sm:grid-cols-5">
-              {tabs.map((tab) => <TabsTrigger key={tab.value} value={tab.value} className="min-w-0 gap-1.5 text-xs">{tab.label}<span className="rounded-[4px] bg-card/80 px-1.5 py-0.5 font-mono text-[10px] tabular-nums text-muted-foreground">{tab.count}</span></TabsTrigger>)}
+            <TabsList className="grid h-auto w-full grid-cols-2 gap-1 rounded-[8px] bg-secondary p-1 sm:grid-cols-5" data-hit-gap-row="sm">
+              {tabs.map((tab) => (
+                <TabsTrigger key={tab.value} value={tab.value} className="min-h-8 min-w-0 gap-2 text-xs [@media(pointer:coarse)]:min-h-11">
+                  <span>{tab.label}</span>
+                  <span className="rounded-[2px] bg-card/80 px-2 py-0 font-mono text-[10px] leading-4 tabular-nums [text-box:trim-both_cap_alphabetic] text-muted-foreground">{tab.count}</span>
+                </TabsTrigger>
+              ))}
             </TabsList>
           </Tabs>
           {isLoading ? <DataSectionLoading label={translateText("正在加载面板日志")} minHeight="h-[28rem] max-h-[65vh]" /> : (
-            <div className="h-[28rem] max-h-[65vh] overflow-y-auto overflow-x-hidden rounded-[6px] border border-border bg-secondary/45 p-3 font-mono text-xs leading-relaxed">
+            <div className="h-[28rem] max-h-[65vh] overflow-y-auto overflow-x-hidden rounded-[4px] border-0 bg-secondary/45 bg-clip-padding p-3 font-mono text-xs leading-relaxed [box-shadow:var(--geist-shadow-subtle-2)]">
               {entries.length === 0 ? <div className="flex h-full items-center justify-center text-muted-foreground">{translateText("暂无日志")}</div> : (
-                <div className="space-y-1">{entries.map((entry: any) => <div key={entry.id} className="grid gap-2 [content-visibility:auto] [contain-intrinsic-size:auto_22px] sm:grid-cols-[150px_56px_1fr]"><span className="tabular-nums text-muted-foreground">{new Date(entry.createdAt).toLocaleString(getFormatLocale())}</span><span className={LEVEL_CLS[entry.level] ?? "text-muted-foreground"}>{String(entry.level).toUpperCase()}</span><span className="whitespace-pre-wrap break-words text-foreground/90">{entry.message}</span></div>)}</div>
+                <div className="space-y-1">
+                  {entries.map((entry: any) => (
+                    <div key={entry.id} className="grid gap-2 [content-visibility:auto] [contain-intrinsic-size:auto_24px] sm:grid-cols-[152px_56px_1fr]">
+                      <time className="tabular-nums text-muted-foreground">{new Date(entry.createdAt).toLocaleString(getFormatLocale())}</time>
+                      <span className={LEVEL_CLS[entry.level] ?? "text-muted-foreground"}>{String(entry.level).toUpperCase()}</span>
+                      <span className="whitespace-pre-wrap break-words text-foreground/90">{entry.message}</span>
+                    </div>
+                  ))}
+                </div>
               )}
             </div>
           )}

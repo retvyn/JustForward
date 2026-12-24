@@ -21,7 +21,7 @@ import { operationsDate } from "@shared/operations";
 import { Area, AreaChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 
 const OPS_AXIS_PROPS = { tick: { fontSize: 10, fill: "var(--muted-foreground)", fontFamily: "var(--font-mono)" }, axisLine: { stroke: "var(--border)" }, tickLine: false } as const;
-const OPS_TOOLTIP_CONTENT_STYLE = { backgroundColor: "var(--popover)", border: "none", borderRadius: "6px", boxShadow: "var(--geist-shadow-subtle-2)", color: "var(--popover-foreground)", fontSize: "12px", fontFamily: "var(--font-mono)" } as const;
+const OPS_TOOLTIP_CONTENT_STYLE = { backgroundColor: "var(--popover)", backgroundClip: "padding-box", border: "none", borderRadius: "8px", boxShadow: "var(--geist-shadow-elevated)", color: "var(--popover-foreground)", fontSize: "12px", fontFamily: "var(--font-mono)", fontVariantNumeric: "tabular-nums" } as const;
 const OPS_TOOLTIP_LABEL_STYLE = { color: "var(--muted-foreground)" } as const;
 const formatOpsTooltip = (v: unknown) => bytes(v);
 
@@ -40,8 +40,8 @@ const OperationsTrafficTrendCard = memo(function OperationsTrafficTrendCard({ tr
                 <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" vertical={false} />
                 <XAxis dataKey="date" {...OPS_AXIS_PROPS} /><YAxis tickFormatter={bytes} width={80} {...OPS_AXIS_PROPS} />
                 <Tooltip formatter={formatOpsTooltip} contentStyle={OPS_TOOLTIP_CONTENT_STYLE} labelStyle={OPS_TOOLTIP_LABEL_STYLE} />
-                <Area isAnimationActive={shouldAnim} onAnimationEnd={() => setAnimated(true)} type="monotone" dataKey="bytesIn" name={t("入向流量")} stroke="var(--traffic-in)" strokeWidth={1.75} fill="var(--traffic-in)" fillOpacity={0.14} />
-                <Area isAnimationActive={shouldAnim} type="monotone" dataKey="bytesOut" name={t("出向流量")} stroke="var(--traffic-out)" strokeWidth={1.5} strokeDasharray="4 3" fill="var(--traffic-out)" fillOpacity={0.07} />
+                <Area isAnimationActive={shouldAnim} animationDuration={shouldAnim ? 220 : 0} onAnimationEnd={() => setAnimated(true)} type="monotone" dataKey="bytesIn" name={t("入向流量")} stroke="var(--traffic-in)" strokeWidth={1.75} fill="var(--traffic-in)" fillOpacity={0.14} />
+                <Area isAnimationActive={shouldAnim} animationDuration={shouldAnim ? 220 : 0} type="monotone" dataKey="bytesOut" name={t("出向流量")} stroke="var(--traffic-out)" strokeWidth={1.5} strokeDasharray="4 3" fill="var(--traffic-out)" fillOpacity={0.07} />
               </AreaChart>
             </ResponsiveContainer>
           ) : <div className="flex h-full items-center justify-center text-sm text-muted-foreground">{t("暂无数据")}</div>}
@@ -79,20 +79,20 @@ export default function OperationsPage() {
     <DashboardLayout>
       <div className="w-full min-w-0 space-y-6">
         <div className="pearl-page-header">
-          <div><h1 className="font-heading text-[22px] font-[450] tracking-[-0.035em] text-foreground sm:text-2xl">{t("运维看板")}</h1><OperationsPeriodSummary {...dates} /></div>
+          <div><h1 className="text-balance font-heading text-[22px] font-[450] tracking-[-0.03em] text-foreground sm:text-2xl">{t("运维看板")}</h1><OperationsPeriodSummary {...dates} /></div>
           <div className="pearl-toolbar flex flex-wrap items-center gap-2" data-hit-gap-row="md">
             <OperationsRefreshSelect seconds={autoRefresh.seconds} onChange={autoRefresh.onChange} />
-            <Button variant="outline" size="sm" onClick={() => { void utils.operations.invalidate(); }} disabled={overview.isFetching}><ArrowsClockwiseIcon className={cn("size-3.5 shrink-0", overview.isFetching && "justforward-icon-spin")} />{t("刷新")}</Button>
+            <Button variant="outline" size="sm" className="gap-2" onClick={() => { void utils.operations.invalidate(); }} disabled={overview.isFetching}><ArrowsClockwiseIcon className={cn("size-4 shrink-0", overview.isFetching && "justforward-icon-spin")} />{t("刷新")}</Button>
           </div>
         </div>
-        {(import.meta as any).env?.VITE_JUSTFORWARD_DEV_PANEL === "1" && <p className="rounded-[6px] border border-border bg-secondary/60 px-3 py-2 font-mono text-xs text-muted-foreground">{t("本地演示数据，不代表真实流量或 IP 位置。")}</p>}
+        {(import.meta as any).env?.VITE_JUSTFORWARD_DEV_PANEL === "1" && <p className="rounded-[8px] border border-border bg-secondary/60 bg-clip-padding px-3 py-2 font-mono text-xs text-pretty text-muted-foreground">{t("本地演示数据，不代表真实流量或 IP 位置。")}</p>}
         <OperationsDateFilter from={from} to={to} minimum={minimum} today={today} onFromChange={setFrom} onToChange={setTo} onApply={() => setDates({ from, to })} onToday={() => { const v = operationsDate(); setFrom(v); setTo(v); setDates({ from: v, to: v }); }} onMonth={() => { setFrom(minimum); setTo(today); setDates({ from: minimum, to: today }); }}>
           <div className="min-w-0 space-y-2 lg:w-56">
             <Label htmlFor="operations-user" className="block leading-5">{t("用户")}</Label>
             <UserSelect id="operations-user" className="h-9" value={userScope} excludeUserId={user?.id} specialOptions={[{ value: "all", label: t("所有用户") }, { value: "self", label: t("管理员") }]} onValueChange={setUserScope} />
           </div>
         </OperationsDateFilter>
-        {overview.error && <div role="alert" className="flex items-center gap-2 rounded-[6px] border border-destructive/30 bg-destructive/10 p-3 text-sm text-destructive"><WarningCircleIcon className="size-4 shrink-0" />{overview.error.message}</div>}
+        {overview.error && <div role="alert" className="flex items-center gap-2 rounded-[8px] border border-destructive/35 bg-destructive/5 bg-clip-padding p-3 text-sm text-destructive"><WarningCircleIcon className="size-4 shrink-0" />{overview.error.message}</div>}
         <div className="stagger-children grid gap-4 sm:grid-cols-2 xl:grid-cols-4">{cards.map((c) => <SummaryMetricCard key={c.title} {...c} value={overview.isLoading ? "—" : c.value} />)}</div>
         <OperationsTrafficTrendCard trend={trend} motionEnabled={motionEnabled} />
         <div className="stagger-children grid items-start gap-4 md:grid-cols-2 xl:grid-cols-4">{rankings.map((r) => <Ranking key={r.title} {...r} />)}</div>

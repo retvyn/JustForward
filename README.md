@@ -1,7 +1,7 @@
 <div align="center">
   <img src="./client/public/logo.svg" width="72" height="72" alt="JustForward" />
   <h1>JustForward</h1>
-  <p>Linux 端口转发与加密隧道管理面板（GOST / Realm / iptables / nftables / socat）</p>
+  <p>Linux 高性能原生内核转发与加密隧道管理面板（JustForward 原生引擎 / GOST / Realm / iptables / nftables / socat）</p>
   <p>
     <a href="https://github.com/retvyn/JustForward/releases"><img src="https://img.shields.io/github/v/release/retvyn/JustForward?include_prereleases&label=Release&color=0ea5e9" alt="Release" /></a>
     <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT" /></a>
@@ -9,6 +9,14 @@
   </p>
   <p><strong>简体中文</strong> · <a href="./README.en.md">English</a> · <a href="./docs/guide/index.md">使用文档</a> · <a href="https://github.com/retvyn/JustForward/releases">Releases</a></p>
 </div>
+
+## 核心特性
+
+- **JustForward 自研原生内核转发引擎**（Linux `5.10+`，支持端口转发与多入口 × 多出口专线隧道）：基于内核 TC FullNAT（5 秒 FIB/MAC 缓存、安全校验和合并、`BPF_F_NO_COMMON_LRU`）、**XDP UDP 高 PPS 直转**（绕过 `sk_buff` 分配）与 **Sockmap 零拷贝 TCP**；按主机协议屏蔽、PROXY Protocol 及跨 IPv4/IPv6 需求全自动无感切换内核直通与智能分段，支持双网卡透明路由、五元组源端口复用（兼容小端口 NAT 机）、Per-CPU 无锁计费、统一 EDT 限速与 `exec` 原地升级不断流。
+- **开箱即用的多核与高 BDP 网络调优**：Agent 安装与运行态自动为多队列网卡保留/配置 `root mq` + 每 TX 队列独立无锁 `fq` 子队列（避免全局单锁瓶颈），并按内核能力自动配置 BBR、32 MiB 高 BDP 缓冲窗口、`tcp_slow_start_after_idle=0` 与 `tcp_mtu_probing=1`；不支持的旧内核或受限容器仅在面板置灰禁用原生引擎，不阻断普通或落地主机安装 Agent。
+- **零外部依赖 Rust 高性能数据面（`justforward-dataplane`）**：支持 Linux `SO_REUSEPORT` 多核 Reactor 与 `recvmmsg`/`sendmmsg` 批量 UDP、O(1) 代际 `ConnSlab` 与零堆分配直写快路径、运行时 SIMD（`AVX2`/`SSE2`、`NEON`）加速首包 HTTP/SOCKS/TLS 协议识别与 PROXY Protocol v1/v2，并内置容器内存分档连接/缓冲上限防 OOM。
+- **多引擎隧道与负载均衡**：除 JustForward 原生引擎外，完整集成加固 GOST、加固 Realm、`iptables`、`nftables` 与 `socat`，支持多入口/多出口隧道、链式多跳、主备/轮询/随机/源 IP 哈希负载均衡、实时延迟/测速与故障自动切换。
+- **双端口隔离与在线运维**：默认严格隔离 Web 管理端口（`54321`）与 Agent 加密通信端口（`54322`），内置 SQLite 并支持在线无缝迁移至 MySQL / PostgreSQL、面板在线热升级、Agent 原地 `exec` 升级、多面板共存管理与中英双语界面。
 
 ## 面板安装（Docker Compose）
 
@@ -76,7 +84,7 @@ docker exec -u justforward:justforward -it justforward-panel node dist/reset-adm
 docker compose down && rm -rf ./data docker-compose.yml
 ```
 
-> 面板镜像发布在 `ghcr.io/retvyn/justforward`（支持 `linux/amd64` 与 `linux/arm64`）；节点 Agent、加固 GOST（`gost-amd64` / `gost-arm64`）与加固 Realm（`realm-amd64` / `realm-arm64`）运行时二进制及 `SHA256SUMS` 校验文件（共 7 项发布资产）发布在 [GitHub Releases](https://github.com/retvyn/JustForward/releases)。如果部分主机访问 GitHub 较慢或受限，可在后台「系统设置 → GitHub 下载加速」配置加速站（或在安装脚本传入 `--github-accelerator`），下载异常时会自动回退直连 GitHub。
+> 面板镜像发布在 `ghcr.io/retvyn/justforward`（支持 `linux/amd64` 与 `linux/arm64`）；节点 Agent（内置 JustForward 原生内核字节码）、Rust 数据面（`justforward-dataplane-linux-amd64` / `arm64`）、加固 GOST（`gost-amd64` / `arm64`）、加固 Realm（`realm-amd64` / `arm64`）、面板热升级包（`justforward-panel-overlay.tar.gz`）及 `SHA256SUMS` 校验文件（共 10 项发布资产）发布在 [GitHub Releases](https://github.com/retvyn/JustForward/releases)。如果部分主机访问 GitHub 较慢或受限，可在后台「系统设置 → GitHub 下载加速」配置加速站（或在安装脚本传入 `--github-accelerator`），下载异常时会自动回退直连 GitHub。
 
 ## 首次登录与节点接入（Agent）
 
@@ -106,7 +114,7 @@ curl -fsSL 'https://mirror.example.com/https://raw.githubusercontent.com/retvyn/
 curl --proxy 'socks5h://127.0.0.1:1080' -fsSL 'https://raw.githubusercontent.com/retvyn/JustForward/main/scripts/install-agent.sh' | \
   sh -s -- --panel 'https://panel.example.com' --token 'YOUR_AGENT_TOKEN' --proxy 'socks5h://127.0.0.1:1080'
 
-# 升级 / 补装转发组件（iptables|nftables|realm|socat|gost）/ 卸载（多面板共存主机可追加 --panel URL 或 --all）
+# 升级 / 补装转发组件（iptables|nftables|realm|socat|gost；JustForward 原生引擎随 Agent 与数据面内置）/ 卸载（多面板共存主机可追加 --panel URL 或 --all）
 curl -fsSL 'https://raw.githubusercontent.com/retvyn/JustForward/main/scripts/install-agent.sh' | sh -s -- --upgrade
 curl -fsSL 'https://raw.githubusercontent.com/retvyn/JustForward/main/scripts/install-agent.sh' | sh -s -- --install-tool gost
 curl -fsSL 'https://raw.githubusercontent.com/retvyn/JustForward/main/scripts/install-agent.sh' | sh -s -- --uninstall

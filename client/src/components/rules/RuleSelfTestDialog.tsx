@@ -5,7 +5,8 @@ import { forwardGroupSelfTestSource } from "@shared/forwardGroup";
 import { extractLinkTestFailureReason, LinkTestProbeView, parseLinkTestMessage, type LinkTestPlannedSegment } from "@/components/LinkTestLatencySummary";
 import { buildChainedTopologyView, ChainedRouteBanner } from "@/components/rules/ChainedRouteBanner";
 import { Button } from "@/components/ui/button";
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { IconSwitch } from "@/components/ui/icon-switch";
 import { toast } from "@/lib/localizedToast";
 import { handoffManualTestResult } from "@/lib/manualTestCache";
 import { pollingInterval } from "@/lib/polling";
@@ -73,13 +74,13 @@ export function SelfTestDialog({ ruleId, ruleName, isUdpOnly, sourceLabel, targe
 
   return <Dialog open={open} onOpenChange={onOpenChange}>
     <DialogContent className={`${sizeCls} min-w-0`}>
-      <DialogHeader><DialogTitle className="flex items-center gap-2"><PulseIcon className="h-5 w-5" />{translateText("链路延迟")}</DialogTitle><DialogDescription>{ruleName}</DialogDescription></DialogHeader>
-      {isUdpOnly && <p className="text-xs leading-5 text-muted-foreground">{translateText("UDP 延迟仅供参考，不代表实际延迟。")}</p>}
+      <DialogHeader><DialogTitle className="flex items-center gap-2"><PulseIcon className="h-5 w-5 shrink-0" /><span className="truncate">{translateText("链路延迟")} — {ruleName}</span></DialogTitle></DialogHeader>
+      {isUdpOnly && <p className="text-xs leading-5 text-pretty text-muted-foreground">{translateText("UDP 延迟仅供参考，不代表实际延迟。")}</p>}
       {chained.isChained && linkTopology && (linkTopology.chainItems?.length ?? 0) >= 2 && <ChainedRouteBanner items={linkTopology.chainItems} finalTarget={linkTopology.finalTarget} />}
       <LinkTestProbeView parsed={parsedMessage} fallbackLatencyMs={!awaitingNew && typeof latest?.latencyMs === "number" && latest.latencyMs > 0 ? latest.latencyMs : null} isSuccess={isSuccess} isTesting={isTesting} sourceLabel={(chained.isChained && linkTopology?.sourceLabel) || testSource?.label || sourceLabel} targetLabel={(chained.isChained && linkTopology?.targetLabel) || targetLabel} nodeMeta={chained.nodeMeta} nodeTooltips={chained.nodeTooltips} plannedSegments={testSegments} ignorePlannedResultsWhenDetailsPresent compactFrom={3} roomyNodes mobileStacked wrapDesktopRows />
-      <DialogFooter className="gap-2">
-        <Button className="w-full min-w-0 gap-2 sm:w-auto sm:min-w-[112px]" disabled={isTesting} onClick={() => { manualTestRef.current = true; setOptimisticTesting(true); setActiveTestId(null); startMutation.mutate({ ruleId }); }}>
-          <span aria-hidden="true" className="pointer-events-none inline-flex h-4 w-4 shrink-0 items-center justify-center">{isTesting ? <SpinnerGapIcon className="justforward-icon-spin h-4 w-4 shrink-0" /> : <PulseIcon className="h-4 w-4 shrink-0" />}</span>{isTesting ? translateText("探测中...") : translateText("检测链路延迟")}
+      <DialogFooter data-hit-gap-row="md" className="gap-2">
+        <Button className="w-full min-w-0 gap-2 sm:w-auto sm:min-w-[128px]" disabled={isTesting} onClick={() => { manualTestRef.current = true; setOptimisticTesting(true); setActiveTestId(null); startMutation.mutate({ ruleId }); }}>
+          <IconSwitch active={isTesting} activeIcon={<SpinnerGapIcon className="justforward-icon-spin h-4 w-4 shrink-0" />} inactiveIcon={<PulseIcon className="h-4 w-4 shrink-0" />} className="h-4 w-4" />{isTesting ? translateText("探测中...") : translateText("检测链路延迟")}
         </Button>
       </DialogFooter>
     </DialogContent>

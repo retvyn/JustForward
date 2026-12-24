@@ -19,7 +19,7 @@ export const Alert = ({ className, variant = "default", ...props }: React.Compon
       data-kumo-component="Banner"
       data-variant={key}
       className={cn(
-        "pearl-alert relative w-full rounded-[6px] border-0 bg-clip-padding px-4 py-3 text-[13px] [&>svg+div]:translate-y-[-2px] [&>svg]:absolute [&>svg]:left-4 [&>svg]:top-3.5 [&>svg]:text-current [&>svg~*]:pl-6",
+        "pearl-alert relative w-full rounded-[8px] border-0 bg-clip-padding px-4 py-3 text-[13px] [&>svg]:absolute [&>svg]:left-4 [&>svg]:top-3.5 [&>svg]:text-current [&>svg~*]:pl-6",
         ALERT_VARIANTS[key],
         className,
       )}
@@ -27,6 +27,6 @@ export const Alert = ({ className, variant = "default", ...props }: React.Compon
     />
   )
 }
-export const AlertTitle = slot("h5", "mb-1 font-medium text-[13px] leading-snug tracking-[-0.01em]", { "data-slot": "alert-title" })
+export const AlertTitle = slot("h5", "mb-1 font-medium text-[13px] leading-5 tracking-[-0.015em]", { "data-slot": "alert-title" })
 export const AlertDescription = slot("div", "text-[12px] leading-[1.54] text-muted-foreground [&_p]:leading-relaxed", { "data-slot": "alert-description" })
 export { Banner, BannerVariant }

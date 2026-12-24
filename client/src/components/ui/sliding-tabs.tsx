@@ -11,7 +11,7 @@ export function tabScrollTarget(scrollLeft: number, viewportWidth: number, scrol
 export const shouldUseCompactTabs = (availableWidth: number, requiredWidth: number) => availableWidth > 0 && availableWidth < 768 && requiredWidth > availableWidth + 1;
 export type SlidingTabItem<T extends string = string> = { value: T; label: string; icon?: ComponentType<{ className?: string }>; badge?: ReactNode; disabled?: boolean };
 
-const TRIGGER_CLASS = "group relative z-10 h-7 min-w-max whitespace-nowrap justify-center gap-1.5 rounded-[4px] border-0 bg-transparent px-3 text-[13px] font-[450] text-muted-foreground shadow-none ring-0 transition-colors duration-150 ease-[cubic-bezier(0.2,0,0,1)] hover:bg-transparent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/30 aria-selected:border-transparent aria-selected:bg-transparent aria-selected:text-foreground aria-selected:shadow-none aria-selected:ring-0 data-[active]:border-transparent data-[active]:bg-transparent data-[active]:text-foreground data-[active]:shadow-none data-[active]:ring-0 [&_svg]:shrink-0";
+const TRIGGER_CLASS = "group relative z-10 h-8 min-h-8 min-w-max whitespace-nowrap justify-center gap-2 rounded-[4px] border-0 bg-transparent px-3 text-[13px] font-[450] text-muted-foreground shadow-none ring-0 transition-[transform,color] duration-150 ease-[cubic-bezier(0.2,0,0,1)] hover:bg-transparent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/30 active:scale-[0.98] [@media(pointer:coarse)]:h-11 motion-reduce:transition-none aria-selected:border-transparent aria-selected:bg-transparent aria-selected:text-foreground aria-selected:shadow-none aria-selected:ring-0 data-[active]:border-transparent data-[active]:bg-transparent data-[active]:text-foreground data-[active]:shadow-none data-[active]:ring-0 [&_svg]:shrink-0";
 type SlidingTabsListProps<T extends string> = { items: readonly SlidingTabItem<T>[]; activeValue: T; onValueChange: (value: T) => void; ariaLabel?: string; className?: string; listClassName?: string; triggerClassName?: string; iconClassName?: string; badgeClassName?: string; minItemWidthRem?: number; fullWidth?: boolean };
 
 export function SlidingTabsList<T extends string>({ items, activeValue, onValueChange, ariaLabel, className, listClassName, triggerClassName, iconClassName, badgeClassName, minItemWidthRem = 5.5, fullWidth = false }: SlidingTabsListProps<T>) {
@@ -62,7 +62,7 @@ export function SlidingTabsList<T extends string>({ items, activeValue, onValueC
     <span className="flex min-w-0 items-center gap-2 text-left">
       {Icon && <Icon className={cn("h-3.5 w-3.5 shrink-0 text-current", iconClassName)} />}
       <span className="min-w-0 whitespace-normal [overflow-wrap:anywhere]">{label}</span>
-      {badge != null && <span className={cn("inline-flex shrink-0 items-center rounded-[3px] bg-secondary px-1.5 py-0.5 font-mono text-[11px] tabular-nums text-muted-foreground", badgeClassName)}>{badge}</span>}
+      {badge != null && <span className={cn("inline-flex shrink-0 items-center rounded-[4px] bg-secondary px-1 py-0 font-mono text-[11px] tabular-nums text-muted-foreground", badgeClassName)}>{badge}</span>}
     </span>
   );
 
@@ -77,13 +77,13 @@ export function SlidingTabsList<T extends string>({ items, activeValue, onValueC
         </Select>
       )}
       <div ref={scrollerRef} aria-hidden={compact || undefined} inert={compact || undefined} className={cn("min-w-0 w-full max-w-full overflow-x-auto overscroll-x-contain pb-1", compact && "pointer-events-none invisible absolute inset-x-0 top-0 h-0 overflow-hidden pb-0")}>
-        <TabsList ref={listRef} data-sliding-tabs="true" aria-label={ariaLabel} className={cn("relative grid h-auto gap-0.5 overflow-hidden rounded-[7px] border-0 bg-secondary bg-clip-padding p-[3px] text-muted-foreground [box-shadow:var(--geist-shadow-subtle-2)]", listClassName)} style={listStyle}>
-          <span ref={indicatorRef} aria-hidden="true" className="pearl-tab-indicator pointer-events-none absolute bottom-[3px] top-[3px] rounded-[4px] bg-card [box-shadow:var(--geist-shadow-subtle-2)] transition-opacity duration-150 motion-reduce:transition-none" style={indicatorStyle} />
+        <TabsList ref={listRef} data-sliding-tabs="true" aria-label={ariaLabel} className={cn("relative grid h-auto gap-1 overflow-hidden rounded-[8px] border-0 bg-secondary p-1 text-muted-foreground", listClassName)} style={listStyle}>
+          <span ref={indicatorRef} aria-hidden="true" className="pearl-tab-indicator pointer-events-none absolute bottom-1 top-1 rounded-[4px] bg-card shadow-[0_1px_2px_rgba(0,0,0,0.06)] dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.06)] transition-opacity duration-150 motion-reduce:transition-none" style={indicatorStyle} />
           {items.map(({ value, label, icon: Icon, badge, disabled }) => (
             <TabsTrigger key={value} value={value} disabled={disabled} style={{ minWidth: `${minItemWidthRem}rem` }} className={cn(TRIGGER_CLASS, triggerClassName)}>
               {Icon && <Icon className={cn("h-3.5 w-3.5 text-current", iconClassName)} />}
               <span className="whitespace-nowrap">{label}</span>
-              {badge != null && <span className={cn("ml-0.5 inline-flex h-4 min-w-4 shrink-0 items-center justify-center rounded-[3px] bg-muted px-1 font-mono text-[10px] font-normal leading-none tabular-nums text-muted-foreground transition-colors group-aria-selected:bg-primary group-aria-selected:text-primary-foreground", badgeClassName)}>{badge}</span>}
+              {badge != null && <span className={cn("ml-1 inline-flex h-4 min-w-4 shrink-0 items-center justify-center rounded-[4px] bg-muted px-1 font-mono text-[10px] font-normal leading-none tabular-nums text-muted-foreground transition-colors group-aria-selected:bg-primary group-aria-selected:text-primary-foreground", badgeClassName)}>{badge}</span>}
             </TabsTrigger>
           ))}
         </TabsList>

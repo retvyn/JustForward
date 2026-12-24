@@ -61,10 +61,10 @@ export const hostPrimaryAddressText = (host: any) => String(host?.entryIp || "")
 export const hostRegionText = (host: any) => [host?.geoCountryName || host?.geoCountryCode, host?.geoRegion].map((v) => String(v || "").trim()).filter(Boolean).join(" / ");
 
 export function HostRegionBadge({ host, compact = false }: { host: any; compact?: boolean }) {
-  const cc = String(host?.geoCountryCode || "").trim().toLowerCase(), flagUrl = /^[a-z]{2}$/.test(cc) ? `https://flagcdn.com/24x18/${cc}.png` : "", code = cc.toUpperCase(), region = hostRegionText(host), hasGeo = !!(flagUrl || region);
+  const cc = String(host?.geoCountryCode || "").trim().toLowerCase(), code = /^[a-z]{2}$/.test(cc) ? cc.toUpperCase() : "", region = hostRegionText(host), hasGeo = !!(code || region);
   return (
     <span className={`inline-flex min-w-0 max-w-full shrink items-center gap-1 text-muted-foreground ${hasGeo ? "" : "opacity-70"} ${compact ? "text-[11px]" : "text-xs"}`} title={hasGeo ? [code, region].filter(Boolean).join(" ") : translateText("地区获取中")}>
-      {flagUrl && (<><img src={flagUrl} alt={code} loading="lazy" referrerPolicy="no-referrer" className={`${compact ? "h-3 w-4" : "h-3.5 w-5"} shrink-0 rounded-[2px] object-cover`} onError={(e) => { e.currentTarget.style.display = "none"; const fb = e.currentTarget.nextElementSibling as HTMLElement | null; if (fb) fb.style.display = "inline"; }} /><span className="hidden shrink-0 font-mono leading-none">{code}</span></>)}
+      {code && <span className="inline-flex shrink-0 items-center justify-center rounded-[2px] border border-border bg-secondary bg-clip-padding px-1 font-mono text-[10px] leading-4 text-foreground tabular-nums [text-box:trim-both_cap_alphabetic]">{code}</span>}
       <span className="min-w-0 truncate">{region || translateText("地区获取中")}</span>
     </span>
   );

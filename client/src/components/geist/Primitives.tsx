@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, type ReactNode } from "react";
+import { CheckIcon } from "@phosphor-icons/react";
 import { useMotionEnabled } from "@/components/MotionPolicy";
 import { cn } from "@/lib/utils";
 
@@ -100,12 +101,12 @@ export function CliOutputPanel({
   return (
     <div
       className={cn(
-        "overflow-hidden rounded-[6px] bg-card bg-clip-padding text-foreground [box-shadow:var(--geist-shadow-subtle-2)]",
+        "overflow-hidden rounded-[8px] bg-card bg-clip-padding text-foreground [box-shadow:var(--geist-shadow-subtle-2)]",
         className,
       )}
     >
       {title || caption || action ? (
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-black/[0.08] px-4 py-2 dark:border-white/[0.08]">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border px-4 py-2">
           <div className="flex min-w-0 items-center gap-2">
             {title ? <span className="geist-eyebrow text-foreground">{title}</span> : null}
             {caption ? (
@@ -115,17 +116,15 @@ export function CliOutputPanel({
           {action ? <div className="shrink-0">{action}</div> : null}
         </div>
       ) : null}
-      <div className="space-y-1.5 p-4 font-mono text-[12px] leading-[1.6] font-normal tabular-nums">
+      <div className="space-y-2 p-4 font-mono text-[12px] leading-[1.6] font-normal tabular-nums">
         {lines.map((line, index) => (
-          <div key={`${line.kind}-${index}`} className="flex items-start gap-2.5">
+          <div key={`${line.kind}-${index}`} className="flex items-start gap-2">
             {line.kind === "cmd" ? (
               <span aria-hidden="true" className="mt-[1px] shrink-0 text-[10px] text-foreground select-none">
                 ▲
               </span>
             ) : line.kind === "ok" ? (
-              <span aria-hidden="true" className="shrink-0 text-[var(--ink-terminal)] select-none">
-                ✓
-              </span>
+              <CheckIcon aria-hidden="true" className="mt-1 size-3 shrink-0 text-[var(--ink-terminal)]" />
             ) : (
               <span aria-hidden="true" className="shrink-0 text-muted-foreground select-none">
                 ·

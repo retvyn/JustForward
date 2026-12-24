@@ -21,7 +21,7 @@ export default function ColumnResizeHandle({ column, onResize, onReset }: { colu
     table.style.userSelect = "none"; event.currentTarget.setPointerCapture(event.pointerId);
   };
   return <span role="separator" tabIndex={0} aria-orientation="vertical" aria-label={t("调整{0}列宽", [t(column.label)])} aria-valuemin={column.min} aria-valuemax={column.max} aria-valuenow={column.width} title={t("拖动调整列宽，双击恢复默认")}
-    className="absolute inset-y-0 right-0 z-10 flex w-2.5 touch-none cursor-col-resize items-center justify-center rounded-sm hover:bg-primary/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary"
+    className="absolute inset-y-0 right-0 z-10 flex w-3 touch-none cursor-col-resize items-center justify-center rounded-[2px] hover:bg-primary/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary"
     onPointerDown={start}
     onPointerMove={(event) => {
       const current = drag.current;

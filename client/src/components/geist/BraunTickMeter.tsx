@@ -77,7 +77,7 @@ export const BraunTickMeter = memo(function BraunTickMeter({
   const activeTickClass = inverted ? "bg-white dark:bg-[#0a0a0a]" : "bg-[#171717] dark:bg-[#ededed]";
   const inactiveTickClass = inverted ? "bg-white/20 dark:bg-black/15" : "bg-black/[0.11] dark:bg-white/[0.14]";
 
-  const heightClass = size === "md" ? "h-3" : "h-2.5";
+  const heightClass = size === "md" ? "h-3" : "h-2";
   const tickWidthClass = tickCount <= 28 ? "w-[1.5px]" : "w-px";
   const majorStep = tickCount >= 30 ? 10 : tickCount % 6 === 0 ? 6 : tickCount % 4 === 0 ? 4 : 5;
 
@@ -85,7 +85,7 @@ export const BraunTickMeter = memo(function BraunTickMeter({
   const meterAriaLabel = typeof label === "string" ? label : undefined;
 
   return (
-    <div className={cn("flex flex-col", compact ? "gap-1" : "gap-1.5", className)}>
+    <div className={cn("flex flex-col", compact ? "gap-1" : "gap-2", className)}>
       {showHeader ? (
         <div className="flex items-center justify-between gap-2">
           {label !== undefined ? (
@@ -95,9 +95,9 @@ export const BraunTickMeter = memo(function BraunTickMeter({
           ) : (
             <span />
           )}
-          <span className="inline-flex shrink-0 items-center gap-1.5">
+          <span className="inline-flex shrink-0 items-center gap-1">
             {showPip && isValid ? (
-              <span aria-hidden="true" className={cn("size-[5px] shrink-0 rounded-full", pipColorClass)} />
+              <span aria-hidden="true" className={cn("size-1 shrink-0 rounded-full", pipColorClass)} />
             ) : null}
             <span
               className={cn(

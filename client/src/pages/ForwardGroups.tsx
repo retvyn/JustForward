@@ -13,11 +13,13 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { IconSwitch } from "@/components/ui/icon-switch";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { Table, TableBody, TableCell, TableRow } from "@/components/ui/table";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useAutoFitTableColumns } from "@/hooks/useAutoFitTableColumns";
 import { useLocalTableLayout } from "@/hooks/useLocalTableLayout";
 import { usePageVisible } from "@/hooks/usePageVisible";
@@ -34,7 +36,7 @@ import { buildIdMap } from "@/lib/viewModelIndex";
 import { FORWARD_TYPES, FORWARD_TYPE_LABELS, isForwardProtocolEnabled, normalizeForwardProtocolSettings, type ForwardType } from "@shared/forwardTypes";
 import type { TableColumn } from "@shared/tableLayout";
 import { formatTrafficMultiplier, trafficMultiplierFromInput } from "@shared/trafficMultiplier";
-import { ArrowsClockwiseIcon, ArrowsLeftRightIcon, GaugeIcon, HardDrivesIcon, PencilSimpleIcon, PlusIcon, SpinnerGapIcon, TrashIcon, WarningIcon } from "@phosphor-icons/react";
+import { ArrowsClockwiseIcon, ArrowsLeftRightIcon, CheckIcon, GaugeIcon, HardDrivesIcon, PencilSimpleIcon, PlusIcon, SpinnerGapIcon, TrashIcon, WarningIcon } from "@phosphor-icons/react";
 import { useEffect, useMemo, useRef, useState } from "react";
 
 type ForwardGroupViewMode = "card" | "table";
@@ -82,6 +84,24 @@ export function ForwardGroupsContent({ embedded = false, viewMode: ctrlView, onV
   useEffect(() => { setHasPendingGroup(anyPending); }, [anyPending]);
 
   const [showDialog, setShowDialog] = useState(false), [editingId, setEditingId] = useState<number | null>(null), [form, setForm] = useState<PortForm>(() => defaultForm(fallbackTool)), [deletingGroup, setDeletingGroup] = useState<any | null>(null);
+  const selectedEntryHosts = useMemo(() => form.hostIds.map((id) => hostById.get(id)).filter(Boolean), [form.hostIds, hostById]);
+  const justforwardUnsupportedHosts = useMemo(() => {
+    const out: Array<{ name: string; reason: string }> = [];
+    for (const h of selectedEntryHosts) {
+      const tools = (h as any)?.forwardTools as Partial<Record<ForwardType, boolean>> | undefined;
+      const reasons = (h as any)?.forwardToolReasons as Partial<Record<ForwardType, string>> | undefined;
+      const st = tools?.justforward;
+      const online = Boolean((h as any)?.isOnline);
+      if (st === false || (st === undefined && online)) {
+        out.push({
+          name: String((h as any)?.name || `#${(h as any)?.id || ""}`),
+          reason: reasons?.justforward || translateText("Agent 版本过低或内核不支持（需 Linux 5.10+、BTF 与 fq 队列）"),
+        });
+      }
+    }
+    return out;
+  }, [selectedEntryHosts]);
+  const justforwardDisabledByHost = selectedEntryHosts.length > 0 && justforwardUnsupportedHosts.length > 0;
   const preflightQ = trpc.forwardGroups.toolPreflight.useQuery({ hostIds: form.hostIds, forwardType: form.forwardType }, { enabled: showDialog && isAdmin && form.hostIds.length > 0, staleTime: 10_000, retry: false });
   const delImpactQ = trpc.forwardGroups.deleteImpact.useQuery({ id: Number(deletingGroup?.id || 0) }, { enabled: isAdmin && !!deletingGroup?.id, staleTime: 0 });
   const invalidateAll = () => { void utils.forwardGroups.listPage.invalidate(); void utils.forwardGroups.list.invalidate(); void utils.forwardGroups.options.invalidate(); void utils.tunnels.sectionCounts.invalidate(); };
@@ -132,40 +152,73 @@ export function ForwardGroupsContent({ embedded = false, viewMode: ctrlView, onV
     if (!hostIds.length) { toast.error(translateText("请至少选择 1 台入口主机")); return; }
     const pr = validatePortRangeInputs(form.portRangeStart, form.portRangeEnd); if (!pr.ok) { toast.error(pr.error); return; }
     const rm = validateRateAndMultiplier(form.rateLimitMbps, form.trafficMultiplier); if (!rm.ok) { toast.error(rm.error); return; }
-    const payload = { name, remark: form.remark.trim() || null, groupMode: "port" as const, groupType: "host" as const, entryGroupId: null, protocol: "both" as const, forwardType: form.forwardType, portRangeStart: pr.start, portRangeEnd: pr.end, rateLimitMbps: rm.rateLimitMbps, trafficMultiplier: trafficMultiplierFromInput(rm.multInput), proxyProtocolReceive: false, proxyProtocolSend: false, proxyProtocolVersion: 2 as const, isEnabled: form.isEnabled, members: hostIds.map((hostId, priority) => ({ memberType: "host" as const, hostId, priority, isEnabled: true })) };
+    const payload = { name, remark: form.remark.trim() || null, groupMode: "port" as const, groupType: "host" as const, entryGroupId: null, protocol: "both" as const, forwardType: form.forwardType, justforwardTcpMode: "tc_l4" as const, portRangeStart: pr.start, portRangeEnd: pr.end, rateLimitMbps: rm.rateLimitMbps, trafficMultiplier: trafficMultiplierFromInput(rm.multInput), proxyProtocolReceive: false, proxyProtocolSend: false, proxyProtocolVersion: 2 as const, isEnabled: form.isEnabled, members: hostIds.map((hostId, priority) => ({ memberType: "host" as const, hostId, priority, isEnabled: true })) };
     if (editingId) updateMut.mutate({ id: editingId, ...payload }); else createMut.mutate(payload);
   };
 
   const isSaving = createMut.isPending || updateMut.isPending;
-  const preflightWarnings = (preflightQ.data as any)?.warnings as string[] | undefined;
+  const preflightWarnings = useMemo(() => {
+    const out: string[] = [];
+    const seen = new Set<string>();
+    const pushUnique = (msg: string) => { if (msg && !seen.has(msg)) { seen.add(msg); out.push(msg); } };
+    const rows = Array.isArray(preflightQ.data) ? preflightQ.data : [];
+    const toolLabel = FORWARD_TYPE_LABELS[form.forwardType] || form.forwardType;
+    for (const row of rows) {
+      if (row?.status !== "missing") continue;
+      const hostName = String(row.hostName || `#${row.hostId || ""}`);
+      const detail = row.reason ? `${hostName}（${row.reason}）` : hostName;
+      pushUnique(form.forwardType === "justforward"
+        ? translateText("所选入口不支持 {0} 转发引擎：{1}", [toolLabel, detail])
+        : translateText("所选入口缺少转发工具 {0}：{1}", [toolLabel, detail]));
+    }
+    if (form.forwardType === "justforward" && out.length === 0 && justforwardUnsupportedHosts.length > 0) {
+      for (const h of justforwardUnsupportedHosts) {
+        const detail = h.reason ? `${h.name}（${h.reason}）` : h.name;
+        pushUnique(translateText("所选入口不支持 {0} 转发引擎：{1}", [toolLabel, detail]));
+      }
+    }
+    return out;
+  }, [preflightQ.data, form.forwardType, justforwardUnsupportedHosts]);
   const renderActions = (g: any, opts: { includeSwitch?: boolean; centered?: boolean } = {}) => !isAdmin ? null : (
     <div data-hit-gap-row="sm" className={cn("flex shrink-0 items-center gap-1", opts.centered ? "justify-center" : "justify-end")}>
       {opts.includeSwitch !== false && <Switch checked={g.isEnabled !== false} disabled={toggleMut.isPending} onCheckedChange={(c) => toggleMut.mutate({ id: Number(g.id), isEnabled: c })} aria-label={g.isEnabled !== false ? translateText("停用") : translateText("启用")} />}
-      <Button type="button" variant="ghost" size="icon" className="h-8 w-8" title={translateText("编辑")} aria-label={translateText("编辑")} onClick={() => openEdit(g)}><PencilSimpleIcon className="h-3.5 w-3.5 shrink-0" /></Button>
-      <Button type="button" variant="ghost" size="icon" className="h-8 w-8 text-kumo-subtle hover:bg-kumo-danger-tint hover:text-kumo-danger" title={translateText("删除")} aria-label={translateText("删除")} onClick={() => setDeletingGroup(g)}><TrashIcon className="h-3.5 w-3.5 shrink-0" /></Button>
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <Button type="button" variant="ghost" size="icon" className="h-8 w-8" aria-label={translateText("编辑")} onClick={() => openEdit(g)}><PencilSimpleIcon className="h-4 w-4 shrink-0" /></Button>
+        </TooltipTrigger>
+        <TooltipContent side="top">{translateText("编辑")}</TooltipContent>
+      </Tooltip>
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <Button type="button" variant="ghost" size="icon" className="h-8 w-8 text-muted-foreground hover:bg-destructive/10 hover:text-destructive" aria-label={translateText("删除")} onClick={() => setDeletingGroup(g)}><TrashIcon className="h-4 w-4 shrink-0" /></Button>
+        </TooltipTrigger>
+        <TooltipContent side="top">{translateText("删除")}</TooltipContent>
+      </Tooltip>
     </div>
   );
   const resolveVm = (g: any) => {
     const entryHosts = getEntryHosts(g);
-    return { entryHosts, tool: String(g.forwardType || "realm"), portRangeText: formatEffectivePortRange(g, entryHosts), opStatus: resolvePortForwardOperationalStatus({ isEnabled: g.isEnabled !== false, entryHosts, entryRuntime: g.entryRuntime }) };
+    const toolKey = String(g.forwardType || "realm");
+    const toolLabel = FORWARD_TYPE_LABELS[toolKey as ForwardType] || toolKey;
+    return { entryHosts, tool: toolLabel, portRangeText: formatEffectivePortRange(g, entryHosts), opStatus: resolvePortForwardOperationalStatus({ isEnabled: g.isEnabled !== false, entryHosts, entryRuntime: g.entryRuntime }) };
   };
 
   return (
     <div className="space-y-4">
       {!embedded && !hideHeaderActions && (
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div><h1 className="font-heading text-[22px] font-[450] tracking-[-0.035em] text-foreground sm:text-2xl">{translateText("端口转发")}</h1></div>
-          <div className="flex items-center gap-2" data-hit-gap-row="md"><HostViewSelect value={viewMode} onChange={setViewMode} /><Button variant="outline" size="sm" onClick={() => void pageQ.refetch()}><ArrowsClockwiseIcon className="h-3.5 w-3.5 shrink-0" />{translateText("刷新")}</Button>{isAdmin && <Button size="sm" onClick={openCreate}><PlusIcon className="h-4 w-4 shrink-0" />{translateText("新建端口转发")}</Button>}</div>
+          <div><h1 className="text-balance font-heading text-[22px] font-[450] tracking-[-0.03em] text-foreground sm:text-2xl">{translateText("端口转发")}</h1></div>
+          <div className="flex items-center gap-2" data-hit-gap-row="md"><HostViewSelect value={viewMode} onChange={setViewMode} /><Button variant="outline" size="sm" className="gap-2" onClick={() => void pageQ.refetch()}><ArrowsClockwiseIcon className="h-4 w-4 shrink-0" />{translateText("刷新")}</Button>{isAdmin && <Button size="sm" className="gap-2" onClick={openCreate}><PlusIcon className="h-4 w-4 shrink-0" />{translateText("新建端口转发")}</Button>}</div>
         </div>
       )}
       {pageQ.isLoading && items.length === 0 ? <DataSectionLoading label={translateText("正在加载端口转发配置...")} /> : pageQ.isError ? (
         <QueryErrorCard message={pageQ.error?.message || translateText("加载失败")} onRetry={() => void pageQ.refetch()} />
       ) : items.length === 0 ? (
-        <EmptyStateCard icon={<ArrowsLeftRightIcon className="h-10 w-10 text-muted-foreground/50" />} title={normSearch ? translateText("没有匹配的端口转发") : translateText("暂无端口转发")} description={normSearch ? translateText("请尝试更换搜索关键字") : isAdmin ? translateText("创建端口转发后，可在转发规则中将其作为单机直连入口使用") : translateText("管理员暂未为您分配可用的端口转发")} action={isAdmin && !normSearch ? <Button size="sm" className="mt-1 gap-1.5" onClick={openCreate}><PlusIcon className="h-4 w-4" />{translateText("新建端口转发")}</Button> : undefined} />
+        <EmptyStateCard icon={<ArrowsLeftRightIcon className="h-10 w-10 text-muted-foreground/50" />} title={normSearch ? translateText("没有匹配的端口转发") : translateText("暂无端口转发")} description="" action={isAdmin && !normSearch ? <Button size="sm" className="mt-1 gap-2" onClick={openCreate}><PlusIcon className="h-4 w-4" />{translateText("新建端口转发")}</Button> : undefined} />
       ) : viewMode === "table" ? (
-        <Table floatingScrollbar ref={tableRef} className="table-fixed" style={tableLayoutStyle(effCols, sortingOn ? "32px" : undefined)}>
-          <ResizableColGroup columns={effCols} prefixClass={sortingOn ? "w-8" : undefined} />
-          <ResizableTableHeader columns={effCols} prefixClass={sortingOn ? "w-8 px-1" : undefined} onResize={layout.setColumnWidth} onReset={layout.resetColumnWidth} />
+        <Table floatingScrollbar ref={tableRef} className="table-fixed" style={tableLayoutStyle(effCols, sortingOn ? "40px" : undefined)}>
+          <ResizableColGroup columns={effCols} prefixClass={sortingOn ? "w-10" : undefined} />
+          <ResizableTableHeader columns={effCols} prefixClass={sortingOn ? "w-10 px-1" : undefined} onResize={layout.setColumnWidth} onReset={layout.resetColumnWidth} />
           <SortableReorderContext sortable={sortable} strategy="vertical">
             <TableBody>
               {items.map((g) => {
@@ -177,13 +230,13 @@ export function ForwardGroupsContent({ embedded = false, viewMode: ctrlView, onV
                   <SortableItem key={g.id} id={Number(g.id)} itemKind="row" disabled={!sortingOn}>
                     {({ itemProps, handleProps, isDragging }) => (
                       <TableRow {...itemProps} className={cn("group/sortable", isDragging && "opacity-60")}>
-                        {sortingOn && <TableCell className="w-8 px-1"><SortableDragHandle dragHandleProps={handleProps} /></TableCell>}
+                        {sortingOn && <TableCell className="w-10 px-1"><SortableDragHandle dragHandleProps={handleProps} className="mx-auto h-8 w-8" /></TableCell>}
                         <TableCell className="overflow-hidden font-medium"><div className="min-w-0"><div className="truncate whitespace-nowrap" title={g.name}>{g.name}</div>{g.remark && <p className="truncate whitespace-nowrap text-xs text-muted-foreground" title={g.remark}>{g.remark}</p>}</div></TableCell>
-                        <TableCell className="overflow-hidden"><div className="flex min-w-0 items-center justify-center gap-1.5 whitespace-nowrap text-xs" title={title}><span className={cn("size-1.5 shrink-0 rounded-full", entryHosts.some((h: any) => h?.isOnline) ? "bg-[#297a3a] dark:bg-[#3dd68c]" : "bg-destructive")} /><span className="min-w-0 truncate font-[450]">{label}</span>{primary && entryHosts.length === 1 && <span className="shrink-0 font-mono tabular-nums text-muted-foreground">({hostPrimaryIp(primary)})</span>}{entryHosts.length > 1 && <Badge variant="secondary" className="h-4 shrink-0 px-1.5 text-[10px] font-normal tabular-nums">+{entryHosts.length - 1}</Badge>}</div></TableCell>
+                        <TableCell className="overflow-hidden"><div className="flex min-w-0 items-center justify-center gap-2 whitespace-nowrap text-xs" title={title}><span className={cn("size-2 shrink-0 rounded-full", entryHosts.some((h: any) => h?.isOnline) ? "bg-[var(--ink-terminal)]" : "bg-destructive")} /><span className="min-w-0 truncate font-[450]">{label}</span>{primary && entryHosts.length === 1 && <span className="shrink-0 font-mono tabular-nums text-muted-foreground">({hostPrimaryIp(primary)})</span>}{entryHosts.length > 1 && <Badge variant="secondary" className="h-4 shrink-0 px-2 text-[10px] font-normal tabular-nums">+{entryHosts.length - 1}</Badge>}</div></TableCell>
                         <TableCell className="overflow-hidden text-center whitespace-nowrap"><Badge variant="outline" className="font-mono text-xs">{tool}</Badge></TableCell>
                         <TableCell className="overflow-hidden font-mono text-xs text-muted-foreground tabular-nums"><span className="block min-w-0 truncate whitespace-nowrap" title={portRangeText}>{portRangeText}</span></TableCell>
                         <TableCell className="overflow-hidden text-xs text-muted-foreground tabular-nums"><span className="block min-w-0 truncate whitespace-nowrap" title={limitsText}>{limitsText}</span></TableCell>
-                        <TableCell className="overflow-hidden"><div className="flex min-w-0 items-center justify-center gap-1.5 overflow-hidden py-0.5 whitespace-nowrap" title={opStatus.title}>{g.isEnabled !== false && <Badge variant="outline" className="shrink-0 border-[#297a3a]/30 text-[var(--ink-terminal)] dark:border-[#3dd68c]/30">{translateText("已启用")}</Badge>}<Badge variant="outline" className={cn("shrink-0", operationalBadgeClass(opStatus.tone))}>{opStatus.label}</Badge></div></TableCell>
+                        <TableCell className="overflow-hidden"><div className="flex min-w-0 items-center justify-center gap-2 overflow-hidden py-1 whitespace-nowrap" title={opStatus.title}>{g.isEnabled !== false && <Badge variant="outline" className="shrink-0 border-[#297a3a]/30 text-[var(--ink-terminal)] dark:border-[#3dd68c]/30">{translateText("已启用")}</Badge>}<Badge variant="outline" className={cn("shrink-0", operationalBadgeClass(opStatus.tone))}>{opStatus.label}</Badge></div></TableCell>
                         {isAdmin && <TableCell className="overflow-hidden whitespace-nowrap">{renderActions(g, { centered: true })}</TableCell>}
                       </TableRow>
                     )}
@@ -203,21 +256,21 @@ export function ForwardGroupsContent({ embedded = false, viewMode: ctrlView, onV
                 <SortableItem key={g.id} id={Number(g.id)} disabled={!sortingOn}>
                   {({ itemProps, handleProps, isDragging }) => (
                     <div {...itemProps}>
-                      <Card interactive disableEnterAnimation className={cn("group/sortable h-full", isDragging && "opacity-60 ring-2 ring-foreground/20")}>
+                      <Card interactive disableEnterAnimation className={cn("group/sortable h-full", isDragging && "opacity-60 [box-shadow:0_0_0_2px_color-mix(in_srgb,var(--foreground)_25%,transparent),var(--geist-shadow-elevated)]")}>
                         <CardHeader className="pb-2">
                           <div className="flex items-start justify-between gap-2">
                             <div className="flex min-w-0 items-center gap-2">
                               {sortingOn && <SortableDragHandle dragHandleProps={handleProps} />}
                               <div className="min-w-0">
                                 <div className="flex items-center gap-2">
-                                  <span aria-hidden="true" className={cn("size-1.5 shrink-0 rounded-full", g.isEnabled !== false && (opStatus.tone === "success" || opStatus.tone === "info") ? "bg-[#297a3a] dark:bg-[#3dd68c]" : opStatus.tone === "danger" ? "bg-destructive" : "bg-muted-foreground/45")} />
+                                  <span aria-hidden="true" className={cn("size-2 shrink-0 rounded-full", g.isEnabled !== false && (opStatus.tone === "success" || opStatus.tone === "info") ? "bg-[var(--ink-terminal)]" : opStatus.tone === "danger" ? "bg-destructive" : "bg-muted-foreground/45")} />
                                   <CardTitle className="truncate text-[14px] font-[450] tracking-[-0.015em]" title={g.name}>{g.name}</CardTitle>
                                 </div>
-                                <div className="mt-1.5 flex flex-wrap items-center gap-1.5 font-mono text-[11px] text-muted-foreground" title={opStatus.title}>{g.isEnabled !== false && <span className="text-[var(--ink-terminal)]">{translateText("已启用")}</span>}<Badge variant="outline" className={cn("h-5 rounded-[4px] px-1.5 text-[10px] font-normal", operationalBadgeClass(opStatus.tone))}>{opStatus.label}</Badge></div>
-                                {g.remark && <p className="mt-0.5 truncate text-xs text-muted-foreground">{g.remark}</p>}
+                                <div className="mt-2 flex flex-wrap items-center gap-2 font-mono text-[11px] text-muted-foreground" title={opStatus.title}>{g.isEnabled !== false && <span className="text-[var(--ink-terminal)]">{translateText("已启用")}</span>}<Badge variant="outline" className={cn("h-5 rounded-[4px] px-2 text-[10px] font-normal", operationalBadgeClass(opStatus.tone))}>{opStatus.label}</Badge></div>
+                                {g.remark && <p className="mt-1 truncate text-xs text-muted-foreground">{g.remark}</p>}
                               </div>
                             </div>
-                            {isAdmin && <Switch checked={g.isEnabled !== false} disabled={toggleMut.isPending} onCheckedChange={(c) => toggleMut.mutate({ id: Number(g.id), isEnabled: c })} aria-label={g.isEnabled !== false ? translateText("停用") : translateText("启用")} className="mt-0.5 shrink-0" />}
+                            {isAdmin && <Switch checked={g.isEnabled !== false} disabled={toggleMut.isPending} onCheckedChange={(c) => toggleMut.mutate({ id: Number(g.id), isEnabled: c })} aria-label={g.isEnabled !== false ? translateText("停用") : translateText("启用")} className="shrink-0" />}
                           </div>
                         </CardHeader>
                         <CardContent className="space-y-3 text-xs">
@@ -225,12 +278,12 @@ export function ForwardGroupsContent({ embedded = false, viewMode: ctrlView, onV
                             {g.entryRuntime && <PortEntryRuntimeSummary summary={g.entryRuntime} resourceName={g.name} />}
                           </ForwardGroupMembers>
                           <div className="flex items-center justify-between text-xs"><span className="text-muted-foreground">{translateText("端口范围")}</span><span className="font-mono tabular-nums text-foreground">{portRangeText}</span></div>
-                          <div className="flex flex-wrap items-center gap-1.5">
+                          <div className="flex flex-wrap items-center gap-2">
                             <Badge variant="outline" className="font-mono text-[11px]">{tool}</Badge>
-                            <Badge variant="secondary" className="h-5 rounded-[4px] px-1.5 font-normal tabular-nums"><GaugeIcon className="h-3 w-3 shrink-0" />{Number(g.rateLimitMbps || 0) > 0 ? `${g.rateLimitMbps} Mbps` : translateText("不限速")}</Badge>
-                            <Badge variant="secondary" className="h-5 rounded-[4px] px-1.5 font-normal tabular-nums">{translateText("倍率 ")}{formatTrafficMultiplier(g.trafficMultiplier)}</Badge>
+                            <Badge variant="secondary" className="h-5 rounded-[4px] px-2 font-normal tabular-nums"><GaugeIcon className="h-3 w-3 shrink-0" />{Number(g.rateLimitMbps || 0) > 0 ? `${g.rateLimitMbps} Mbps` : translateText("不限速")}</Badge>
+                            <Badge variant="secondary" className="h-5 rounded-[4px] px-2 font-normal tabular-nums">{translateText("倍率 ")}{formatTrafficMultiplier(g.trafficMultiplier)}</Badge>
                           </div>
-                          {isAdmin && <div className="flex items-center justify-end border-t border-kumo-hairline pt-2">{renderActions(g, { includeSwitch: false })}</div>}
+                          {isAdmin && <div className="flex items-center justify-end border-t border-border pt-3">{renderActions(g, { includeSwitch: false })}</div>}
                         </CardContent>
                       </Card>
                     </div>
@@ -254,20 +307,41 @@ export function ForwardGroupsContent({ embedded = false, viewMode: ctrlView, onV
                 <Label>{translateText("转发工具")}</Label>
                 <Select value={form.forwardType} onValueChange={(v) => setForm({ ...form, forwardType: v as ForwardType })}>
                   <SelectTrigger><SelectValue /></SelectTrigger>
-                  <SelectContent>{FORWARD_TYPES.map((tool) => { const dis = !isForwardProtocolEnabled(protoSettings, tool); return <SelectItem key={tool} value={tool} disabled={dis}>{FORWARD_TYPE_LABELS[tool]}{dis ? ` (${translateText("系统已禁用")})` : ""}</SelectItem>; })}</SelectContent>
+                  <SelectContent>{FORWARD_TYPES.map((tool) => {
+                    const sysDis = !isForwardProtocolEnabled(protoSettings, tool);
+                    const hostDis = tool === "justforward" && justforwardDisabledByHost;
+                    const dis = sysDis || hostDis;
+                    return <SelectItem key={tool} value={tool} disabled={dis}>{FORWARD_TYPE_LABELS[tool]}{sysDis ? ` (${translateText("系统已禁用")})` : hostDis ? ` (${translateText("当前主机不支持")})` : ""}</SelectItem>;
+                  })}</SelectContent>
                 </Select>
-                {preflightWarnings && preflightWarnings.length > 0 && <div role="alert" data-testid="port-forward-tool-preflight" className="flex items-start gap-2 rounded-[6px] border border-border bg-secondary/70 p-3 text-xs text-foreground"><WarningIcon className="mt-0.5 h-3.5 w-3.5 shrink-0 text-foreground" /><div className="space-y-0.5 font-[450]">{preflightWarnings.map((w, i) => <p key={i}>{w}</p>)}</div></div>}
+                {justforwardDisabledByHost && form.forwardType !== "justforward" && (
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <p tabIndex={0} className="inline-flex items-center gap-1 text-[11px] text-muted-foreground">
+                        <WarningIcon className="h-3.5 w-3.5 shrink-0" />
+                        <span>{translateText("JustForward 已禁用：{0} 不支持", [justforwardUnsupportedHosts.map((h) => h.name).join("、")])}</span>
+                      </p>
+                    </TooltipTrigger>
+                    <TooltipContent className="max-w-80 space-y-1 text-pretty text-xs">
+                      {justforwardUnsupportedHosts.map((h) => <p key={h.name}>{h.name}: {h.reason}</p>)}
+                    </TooltipContent>
+                  </Tooltip>
+                )}
+                {preflightWarnings && preflightWarnings.length > 0 && <div role="alert" data-testid="port-forward-tool-preflight" className="flex items-start gap-2 rounded-[4px] border border-border bg-secondary/70 bg-clip-padding p-3 text-xs leading-5 text-foreground"><WarningIcon className="mt-0.5 h-4 w-4 shrink-0 text-foreground" /><div className="space-y-1 font-[450]">{preflightWarnings.map((w, i) => <p key={i} className="text-pretty">{w}</p>)}</div></div>}
               </div>
               <PortRangeFields start={form.portRangeStart} end={form.portRangeEnd} onStart={(v) => setForm({ ...form, portRangeStart: v })} onEnd={(v) => setForm({ ...form, portRangeEnd: v })} />
               <div className="grid grid-cols-2 gap-3">
                 <div className="space-y-2"><Label>{translateText("限速 (Mbps)")}</Label><Input type="number" min={0} max={1000000} className="font-mono tabular-nums" value={form.rateLimitMbps} onChange={(e) => setForm({ ...form, rateLimitMbps: e.target.value })} placeholder="0" /></div>
                 <div className="space-y-2"><Label>{translateText("流量倍率")}</Label><Input type="number" step="0.01" min={0.01} max={50} className="font-mono tabular-nums" value={form.trafficMultiplier} onChange={(e) => setForm({ ...form, trafficMultiplier: e.target.value })} placeholder="1" /></div>
               </div>
-              <div className="space-y-2"><Label>{translateText("备注")} <span className="text-xs text-muted-foreground">{translateText("可选")}</span></Label><Input placeholder={translateText("可选说明")} value={form.remark} onChange={(e) => setForm({ ...form, remark: e.target.value })} /></div>
+              <div className="space-y-2"><Label>{translateText("备注")}</Label><Input placeholder={translateText("可选说明")} value={form.remark} onChange={(e) => setForm({ ...form, remark: e.target.value })} /></div>
             </div>
-            <DialogFooter>
+            <DialogFooter data-hit-gap-row="md">
               <Button variant="outline" onClick={closeDialog} disabled={isSaving}>{translateText("取消")}</Button>
-              <Button onClick={handleSubmit} disabled={isSaving}>{isSaving && <SpinnerGapIcon className="justforward-icon-spin h-4 w-4 shrink-0" />}{editingId ? translateText("保存") : translateText("创建")}</Button>
+              <Button className="gap-2" onClick={handleSubmit} disabled={isSaving || (form.forwardType === "justforward" && justforwardDisabledByHost)}>
+                <IconSwitch className="h-4 w-4" active={isSaving} activeIcon={<SpinnerGapIcon className="justforward-icon-spin h-4 w-4" />} inactiveIcon={editingId ? <CheckIcon className="h-4 w-4" /> : <PlusIcon className="h-4 w-4" />} />
+                {editingId ? translateText("保存") : translateText("创建")}
+              </Button>
             </DialogFooter>
           </DialogContent>
         </Dialog>
@@ -278,15 +352,18 @@ export function ForwardGroupsContent({ embedded = false, viewMode: ctrlView, onV
           <DialogContent className="sm:max-w-md">
             <DialogHeader><DialogTitle>{translateText("删除端口转发")}{deletingGroup ? ` · ${deletingGroup.name}` : ""}</DialogTitle></DialogHeader>
             {delImpactQ.isLoading ? <div className="flex items-center gap-2 py-3 text-sm text-muted-foreground"><SpinnerGapIcon className="justforward-icon-spin h-4 w-4 shrink-0" /><span>{translateText("正在检查关联规则...")}</span></div> : delImpactQ.isError ? (
-              <div role="alert" className="space-y-3 rounded-[6px] border border-destructive/40 bg-destructive/10 p-3 text-sm text-destructive"><p className="break-words">{translateErrorNotificationText(delImpactQ.error?.message || "获取端口转发关联规则失败，请重试")}</p><Button type="button" size="sm" variant="outline" disabled={delImpactQ.isFetching} onClick={() => void delImpactQ.refetch()}>{translateText("重新检查")}</Button></div>
+              <div role="alert" className="space-y-3 rounded-[4px] border border-destructive/35 bg-destructive/5 bg-clip-padding p-3 text-sm text-destructive"><p className="break-words text-pretty">{translateErrorNotificationText(delImpactQ.error?.message || "获取端口转发关联规则失败，请重试")}</p><Button type="button" size="sm" variant="outline" disabled={delImpactQ.isFetching} onClick={() => void delImpactQ.refetch()}>{translateText("重新检查")}</Button></div>
             ) : (
               <div className="space-y-2 text-sm">
-                {Number(delImpactQ.data?.forwardRuleCount || 0) > 0 ? <div role="alert" className="flex items-start gap-2 rounded-[6px] border border-border bg-secondary/70 p-3 text-foreground"><WarningIcon className="mt-0.5 h-4 w-4 shrink-0 text-foreground" /><p className="font-[450] tabular-nums">{translateText("当前端口转发关联了 {0} 条转发规则，确认删除将一并移除这些关联规则。", [delImpactQ.data?.forwardRuleCount])}</p></div> : <p>{translateText("确定要删除该端口转发配置吗？此操作不可撤销。")}</p>}
+                {Number(delImpactQ.data?.forwardRuleCount || 0) > 0 ? <div role="alert" className="flex items-start gap-2 rounded-[4px] border border-border bg-secondary/70 bg-clip-padding p-3 leading-5 text-foreground"><WarningIcon className="mt-0.5 h-4 w-4 shrink-0 text-foreground" /><p className="font-[450] text-pretty tabular-nums">{translateText("当前端口转发关联了 {0} 条转发规则，确认删除将一并移除这些关联规则。", [delImpactQ.data?.forwardRuleCount])}</p></div> : <p className="text-pretty">{translateText("确定要删除该端口转发配置吗？此操作不可撤销。")}</p>}
               </div>
             )}
-            <DialogFooter>
+            <DialogFooter data-hit-gap-row="md">
               <Button variant="outline" onClick={() => setDeletingGroup(null)} disabled={deleteMut.isPending}>{translateText("取消")}</Button>
-              <Button variant="destructive" disabled={deleteMut.isPending || delImpactQ.isFetching || delImpactQ.isError || !delImpactQ.data} onClick={() => deletingGroup && deleteMut.mutate({ id: Number(deletingGroup.id), confirmRules: Number(delImpactQ.data?.forwardRuleCount || 0) > 0 })}>{deleteMut.isPending && <SpinnerGapIcon className="justforward-icon-spin h-4 w-4 shrink-0" />}{translateText("确认删除")}</Button>
+              <Button variant="destructive" className="gap-2" disabled={deleteMut.isPending || delImpactQ.isFetching || delImpactQ.isError || !delImpactQ.data} onClick={() => deletingGroup && deleteMut.mutate({ id: Number(deletingGroup.id), confirmRules: Number(delImpactQ.data?.forwardRuleCount || 0) > 0 })}>
+                <IconSwitch className="h-4 w-4" active={deleteMut.isPending} activeIcon={<SpinnerGapIcon className="justforward-icon-spin h-4 w-4" />} inactiveIcon={<TrashIcon className="h-4 w-4" />} />
+                {translateText("确认删除")}
+              </Button>
             </DialogFooter>
           </DialogContent>
         </Dialog>

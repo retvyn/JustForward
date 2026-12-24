@@ -1,8 +1,9 @@
 import { t } from "@/i18n";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ArrowCounterClockwiseIcon, ArrowsClockwiseIcon, CheckIcon, DotsSixIcon, SpinnerGapIcon, XCircleIcon } from "@phosphor-icons/react";
-import { IconMorph } from "./ui/icon-switch";
+import { IconMorph, IconSwitch } from "./ui/icon-switch";
 import { Label } from "./ui/label";
+import { Tooltip, TooltipContent, TooltipTrigger } from "./ui/tooltip";
 
 export type LocalCaptchaChallenge =
   | { kind: "slider"; captchaId: string; width: number; height: number; pieceWidth: number; maxSlideX: number; bgDataUrl: string; pieceDataUrl: string; expiresAt: number }
@@ -20,9 +21,9 @@ const HINTS: Record<Exclude<LocalCaptchaChallenge["kind"], "word_click">, string
   concat: "拖动滑块对齐上下拼接图形",
 };
 const HANDLE_W = 44;
-const HANDLE_INSET = 3;
+const HANDLE_INSET = 4;
 const BTN_CLS =
-  "relative inline-flex min-h-8 min-w-8 [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:min-w-11 items-center justify-center gap-1.5 rounded-[6px] px-2 text-xs text-muted-foreground [text-box:trim-both_text] touch-manipulation transition-[transform,background-color,color,box-shadow] duration-150 ease-[cubic-bezier(0.2,0,0,1)] hover:bg-accent hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring active:scale-[0.98] disabled:pointer-events-none disabled:opacity-50 motion-reduce:transition-none motion-reduce:active:scale-100";
+  "relative inline-flex min-h-8 min-w-8 [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:min-w-11 items-center justify-center gap-1 rounded-[4px] px-2 text-xs text-muted-foreground [text-box:trim-both_cap_alphabetic] touch-manipulation transition-[transform,background-color,color,box-shadow] duration-150 ease-[cubic-bezier(0.2,0,0,1)] hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:[box-shadow:0_0_0_2px_var(--ring)] active:scale-[0.98] disabled:pointer-events-none disabled:opacity-50 motion-reduce:transition-none motion-reduce:active:scale-100";
 
 export default function LocalCaptchaField(props: {
   challenge: LocalCaptchaChallenge | null; answer: LocalCaptchaAnswer | null; status?: LocalCaptchaStatus; loading: boolean; refreshDisabled: boolean; refreshTitle: string;
@@ -187,11 +188,13 @@ export default function LocalCaptchaField(props: {
           ? t("已记录验证位置，请点击登录")
           : t("请依次点击：");
 
+  const isRefreshDisabled = Boolean(props.disabled || props.refreshDisabled || isVerifying);
+
   return (
     <div className="min-w-0 space-y-2" data-local-captcha-kind={challenge?.kind || "loading"} data-local-captcha-status={status || (isAnswered ? "answered" : "idle")}>
       <div className="flex items-center justify-between gap-2">
-        <Label className="text-xs font-medium text-muted-foreground [text-box:trim-both_text]">{titleText}</Label>
-        <div className="flex items-center gap-1" data-hit-gap-row="xs">
+        <Label className="text-xs font-medium text-muted-foreground [text-box:trim-both_cap_alphabetic]">{titleText}</Label>
+        <div className="flex items-center gap-1" data-hit-gap-row="sm">
           {challenge?.kind === "word_click" && clickPoints.length > 0 && !isVerifying && !isVerified && !isFailed && (
             <button
               type="button"
@@ -199,38 +202,51 @@ export default function LocalCaptchaField(props: {
               disabled={props.disabled}
               className={BTN_CLS}
             >
-              <ArrowCounterClockwiseIcon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <ArrowCounterClockwiseIcon className="h-4 w-4 shrink-0" aria-hidden="true" />
               <span>{t("重置")}</span>
             </button>
           )}
-          <button
-            type="button"
-            onClick={props.onRefresh}
-            disabled={props.disabled || props.refreshDisabled || isVerifying}
-            title={props.refreshTitle}
-            aria-label={props.refreshTitle}
-            className={`${BTN_CLS} disabled:cursor-not-allowed`}
-          >
-            <ArrowsClockwiseIcon className={`h-3.5 w-3.5 shrink-0 ${props.loading ? "motion-safe:animate-spin" : ""}`} aria-hidden="true" />
-            <span>{t("换一张")}</span>
-          </button>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <span
+                className={`relative inline-flex ${isRefreshDisabled ? "cursor-not-allowed" : "[&:not(:first-child)]:before:absolute [&:not(:first-child)]:before:inset-y-0 [&:not(:first-child)]:before:right-full [&:not(:first-child)]:before:w-1 [&:not(:first-child)]:before:content-['']"}`}
+              >
+                <button
+                  type="button"
+                  onClick={props.onRefresh}
+                  disabled={isRefreshDisabled}
+                  aria-label={props.refreshTitle}
+                  className={BTN_CLS}
+                >
+                  <IconSwitch
+                    active={props.loading}
+                    className="h-4 w-4"
+                    activeIcon={<SpinnerGapIcon className="justforward-icon-spin h-4 w-4 shrink-0" />}
+                    inactiveIcon={<ArrowsClockwiseIcon className="h-4 w-4 shrink-0" />}
+                  />
+                  <span>{t("换一张")}</span>
+                </button>
+              </span>
+            </TooltipTrigger>
+            <TooltipContent>{props.refreshTitle}</TooltipContent>
+          </Tooltip>
         </div>
       </div>
 
       {/* Concentric outer frame: rounded-[8px] with p-1 (4px) -> inner stage rounded-[4px] (8 - 4 = 4) */}
-      <div className="relative rounded-[8px] border border-black/[0.08] bg-kumo-recessed bg-clip-padding p-1 select-none dark:border-white/[0.1] dark:[box-shadow:inset_0_1px_0_rgba(255,255,255,0.06)]">
+      <div className="relative rounded-[8px] border-0 bg-secondary/45 bg-clip-padding p-1 select-none [box-shadow:var(--geist-shadow-subtle-2)]">
         {props.loading || !challenge ? (
           <div
             role="status"
             aria-live="polite"
-            className="flex h-[156px] items-center justify-center gap-2 rounded-[4px] bg-background/60 text-xs text-muted-foreground [box-shadow:0_0_0_1px_rgba(0,0,0,0.05)] dark:[box-shadow:0_0_0_1px_rgba(255,255,255,0.06)]"
+            className="flex h-[156px] items-center justify-center gap-2 rounded-[4px] bg-background/60 bg-clip-padding text-xs text-muted-foreground [box-shadow:var(--geist-shadow-subtle-2)]"
           >
-            <SpinnerGapIcon className="h-4 w-4 shrink-0 motion-safe:animate-spin" aria-hidden="true" />
-            <span className="[text-box:trim-both_text]">{t("加载中...")}</span>
+            <SpinnerGapIcon className="justforward-icon-spin h-4 w-4 shrink-0" aria-hidden="true" />
+            <span className="[text-box:trim-both_cap_alphabetic]">{t("加载中...")}</span>
           </div>
         ) : challenge.kind === "slider" ? (
           <div
-            className="relative mx-auto w-full overflow-hidden rounded-[4px] bg-background [box-shadow:0_0_0_1px_rgba(0,0,0,0.06)] dark:[box-shadow:0_0_0_1px_rgba(255,255,255,0.08)]"
+            className="relative mx-auto w-full overflow-hidden rounded-[4px] bg-background bg-clip-padding [box-shadow:var(--geist-shadow-subtle-2)]"
             style={{ aspectRatio: `${challenge.width} / ${challenge.height}` }}
           >
             <img src={challenge.bgDataUrl} alt={t("滑块背景图")} draggable={false} className="block h-full w-full object-cover" />
@@ -250,14 +266,14 @@ export default function LocalCaptchaField(props: {
               role="button"
               tabIndex={interactionLocked ? -1 : 0}
               aria-label={t("按顺序点击图中文字")}
-              className={`relative mx-auto w-full overflow-hidden rounded-[4px] bg-background [box-shadow:0_0_0_1px_rgba(0,0,0,0.06)] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring dark:[box-shadow:0_0_0_1px_rgba(255,255,255,0.08)] ${interactionLocked ? "cursor-default" : "cursor-crosshair"}`}
+              className={`relative mx-auto w-full overflow-hidden rounded-[4px] bg-background bg-clip-padding [box-shadow:var(--geist-shadow-subtle-2)] focus-visible:outline-none focus-visible:[box-shadow:0_0_0_2px_var(--ring)] ${interactionLocked ? "cursor-default" : "cursor-crosshair"}`}
               style={{ aspectRatio: `${challenge.width} / ${challenge.height}` }}
             >
               <img src={challenge.bgDataUrl} alt={t("文字点选图")} draggable={false} className="block h-full w-full object-cover" />
               {clickPoints.map((pt, idx) => (
                 <span
                   key={idx}
-                  className={`pointer-events-none absolute flex h-6 w-6 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full font-mono text-[11px] font-medium tabular-nums [text-box:trim-both_text] [box-shadow:0_0_0_1.5px_var(--card),0_1px_3px_rgba(0,0,0,0.22)] ${
+                  className={`pointer-events-none absolute flex h-6 w-6 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full font-mono text-[11px] font-medium tabular-nums [text-box:trim-both_cap_alphabetic] [box-shadow:0_0_0_1px_var(--card),0_1px_3px_rgba(0,0,0,0.22)] ${
                     isFailed ? "bg-destructive text-destructive-foreground" : isVerified ? "bg-[var(--ink-terminal)] text-white dark:text-[#0a0a0a]" : "bg-foreground text-background"
                   }`}
                   style={{ left: `${(pt.x / challenge.width) * 100}%`, top: `${(pt.y / challenge.height) * 100}%` }}
@@ -266,31 +282,38 @@ export default function LocalCaptchaField(props: {
                 </span>
               ))}
             </div>
-            <div className="mt-1 flex items-center justify-between gap-2 rounded-[4px] bg-card px-2.5 py-1.5 text-xs [box-shadow:inset_0_0_0_1px_rgba(0,0,0,0.06)] dark:[box-shadow:inset_0_0_0_1px_rgba(255,255,255,0.08)]">
+            <div className="mt-1 flex items-center justify-between gap-2 rounded-[4px] bg-card bg-clip-padding px-3 py-2 text-xs [box-shadow:var(--geist-shadow-subtle-2)]">
               <span
-                className={`inline-flex items-center gap-1.5 [text-box:trim-both_text] transition-colors duration-150 ease-[cubic-bezier(0.2,0,0,1)] motion-reduce:transition-none ${
+                className={`inline-flex items-center gap-2 [text-box:trim-both_cap_alphabetic] transition-colors duration-150 ease-[cubic-bezier(0.2,0,0,1)] motion-reduce:transition-none ${
                   isVerified ? "text-[var(--ink-terminal)]" : isFailed ? "text-destructive" : "text-muted-foreground"
                 }`}
               >
-                {isVerifying && <SpinnerGapIcon className="h-3.5 w-3.5 shrink-0 justforward-icon-spin" aria-hidden="true" />}
-                {isVerified && <CheckIcon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />}
-                {isFailed && <XCircleIcon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />}
+                <IconMorph
+                  activeKey={handleIconKey}
+                  className="h-4 w-4"
+                  items={[
+                    { key: "idle", icon: <span className="h-2 w-2 rounded-full bg-muted-foreground/45" /> },
+                    { key: "verifying", icon: <SpinnerGapIcon className="justforward-icon-spin h-4 w-4 shrink-0" /> },
+                    { key: "verified", icon: <CheckIcon className="h-4 w-4 shrink-0" /> },
+                    { key: "failed", icon: <XCircleIcon className="h-4 w-4 shrink-0" /> },
+                  ]}
+                />
                 <span>{wordStatusText}</span>
               </span>
-              <div className="flex items-center gap-1.5">
+              <div className="flex items-center gap-1">
                 {challenge.promptChars.map((ch, idx) => {
                   const hit = idx < clickPoints.length;
                   return (
                     <span
                       key={`${ch}-${idx}`}
-                      className={`inline-flex h-6 min-w-6 items-center justify-center rounded-[4px] px-1.5 font-mono text-xs tabular-nums [text-box:trim-both_text] transition-[background-color,color,box-shadow] duration-150 ease-[cubic-bezier(0.2,0,0,1)] motion-reduce:transition-none ${
+                      className={`inline-flex h-6 min-w-6 items-center justify-center rounded-[2px] bg-clip-padding px-2 font-mono text-xs tabular-nums [text-box:trim-both_cap_alphabetic] transition-[background-color,color,box-shadow] duration-150 ease-[cubic-bezier(0.2,0,0,1)] motion-reduce:transition-none ${
                         isFailed
                           ? "bg-destructive/10 text-destructive [box-shadow:inset_0_0_0_1px_color-mix(in_srgb,var(--destructive)_35%,transparent)]"
                           : isVerified
                             ? "bg-[#297a3a]/12 text-[var(--ink-terminal)] [box-shadow:inset_0_0_0_1px_rgba(41,122,58,0.4)] dark:bg-[#3dd68c]/15 dark:[box-shadow:inset_0_0_0_1px_rgba(61,214,140,0.4)]"
                             : hit
                               ? "bg-foreground/10 text-foreground [box-shadow:inset_0_0_0_1px_rgba(0,0,0,0.2)] dark:[box-shadow:inset_0_0_0_1px_rgba(255,255,255,0.22)]"
-                              : "bg-secondary text-foreground [box-shadow:inset_0_0_0_1px_rgba(0,0,0,0.08)] dark:[box-shadow:inset_0_0_0_1px_rgba(255,255,255,0.1)]"
+                              : "bg-secondary text-foreground [box-shadow:var(--geist-shadow-subtle-2)]"
                       }`}
                     >
                       {ch}
@@ -301,21 +324,21 @@ export default function LocalCaptchaField(props: {
             </div>
           </div>
         ) : challenge.kind === "rotate" ? (
-          <div className="flex h-[168px] items-center justify-center rounded-[4px] bg-background/80 py-2 [box-shadow:0_0_0_1px_rgba(0,0,0,0.05)] dark:[box-shadow:0_0_0_1px_rgba(255,255,255,0.06)]">
+          <div className="flex h-[168px] items-center justify-center rounded-[4px] bg-background/80 bg-clip-padding py-2 [box-shadow:var(--geist-shadow-subtle-2)]">
             <div
-              className="relative flex items-center justify-center rounded-full border border-black/[0.08] bg-card bg-clip-padding p-1 dark:border-white/[0.12] dark:bg-[#0d0d0d] dark:[box-shadow:inset_0_1px_0_rgba(255,255,255,0.06)]"
+              className="relative flex items-center justify-center rounded-full border-0 bg-card bg-clip-padding p-1 [box-shadow:var(--geist-shadow-subtle)] dark:bg-[#0d0d0d]"
               style={{ width: challenge.size + 8, height: challenge.size + 8 }}
             >
               {/* Stationary 12-o'clock upright datum index and cardinal bezel ticks */}
               <span
                 aria-hidden="true"
-                className={`pointer-events-none absolute -top-[4px] left-1/2 h-0 w-0 -translate-x-1/2 border-x-[4px] border-t-[5px] border-x-transparent transition-colors duration-150 ease-[cubic-bezier(0.2,0,0,1)] motion-reduce:transition-none ${
+                className={`pointer-events-none absolute -top-1 left-1/2 h-0 w-0 -translate-x-1/2 border-x-[4px] border-t-[4px] border-x-transparent transition-colors duration-150 ease-[cubic-bezier(0.2,0,0,1)] motion-reduce:transition-none ${
                   isVerified ? "border-t-[var(--ink-terminal)]" : isFailed ? "border-t-destructive" : "border-t-foreground/75"
                 }`}
               />
-              <span aria-hidden="true" className="pointer-events-none absolute -bottom-[3px] left-1/2 h-1.5 w-px -translate-x-1/2 bg-foreground/25" />
-              <span aria-hidden="true" className="pointer-events-none absolute top-1/2 -left-[3px] h-px w-1.5 -translate-y-1/2 bg-foreground/25" />
-              <span aria-hidden="true" className="pointer-events-none absolute top-1/2 -right-[3px] h-px w-1.5 -translate-y-1/2 bg-foreground/25" />
+              <span aria-hidden="true" className="pointer-events-none absolute -bottom-1 left-1/2 h-1 w-px -translate-x-1/2 bg-foreground/25" />
+              <span aria-hidden="true" className="pointer-events-none absolute top-1/2 -left-1 h-px w-1 -translate-y-1/2 bg-foreground/25" />
+              <span aria-hidden="true" className="pointer-events-none absolute top-1/2 -right-1 h-px w-1 -translate-y-1/2 bg-foreground/25" />
               <img
                 ref={rotateRef}
                 src={challenge.imageDataUrl}
@@ -328,7 +351,7 @@ export default function LocalCaptchaField(props: {
           </div>
         ) : (
           <div
-            className="relative mx-auto w-full overflow-hidden rounded-[4px] bg-background [box-shadow:0_0_0_1px_rgba(0,0,0,0.06)] dark:[box-shadow:0_0_0_1px_rgba(255,255,255,0.08)]"
+            className="relative mx-auto w-full overflow-hidden rounded-[4px] bg-background bg-clip-padding [box-shadow:var(--geist-shadow-subtle-2)]"
             style={{ aspectRatio: `${challenge.width} / ${challenge.height}` }}
           >
             <img src={challenge.bgDataUrl} alt={t("拼接背景图")} draggable={false} className="block h-full w-full object-cover" />
@@ -346,7 +369,7 @@ export default function LocalCaptchaField(props: {
         )}
       </div>
 
-      {/* Concentric slider track: rounded-[6px] with inset-[3px] handle -> handle rounded-[3px] (6 - 3 = 3) */}
+      {/* Concentric slider track: rounded-[8px] with inset 4px handle -> handle rounded-[4px] (8 - 4 = 4) */}
       {challenge && challenge.kind !== "word_click" && (
         <div
           ref={trackRef}
@@ -354,7 +377,7 @@ export default function LocalCaptchaField(props: {
           onPointerMove={onPointerMove}
           onPointerUp={finishDrag}
           onPointerCancel={finishDrag}
-          className={`relative h-10 [@media(pointer:coarse)]:h-[50px] w-full overflow-hidden rounded-[6px] bg-secondary/80 bg-clip-padding select-none touch-none [box-shadow:inset_0_0_0_1px_rgba(0,0,0,0.08)] dark:[box-shadow:inset_0_0_0_1px_rgba(255,255,255,0.1),inset_0_1px_0_rgba(255,255,255,0.04)] ${interactionLocked ? "cursor-default" : "cursor-pointer"}`}
+          className={`relative h-10 [@media(pointer:coarse)]:h-12 w-full overflow-hidden rounded-[8px] bg-secondary/80 bg-clip-padding select-none touch-none [box-shadow:var(--geist-shadow-subtle-2)] ${interactionLocked ? "cursor-default" : "cursor-pointer"}`}
         >
           <div
             ref={fillRef}
@@ -364,7 +387,7 @@ export default function LocalCaptchaField(props: {
             style={{ transform: `scaleX(${sliderVal > 0 ? sliderRatio : 0})` }}
           />
           <div
-            className={`pointer-events-none absolute inset-0 flex items-center justify-center px-12 text-center text-xs [text-box:trim-both_text] transition-colors duration-150 ease-[cubic-bezier(0.2,0,0,1)] motion-reduce:transition-none ${
+            className={`pointer-events-none absolute inset-0 flex items-center justify-center px-12 text-center text-xs [text-box:trim-both_cap_alphabetic] transition-colors duration-150 ease-[cubic-bezier(0.2,0,0,1)] motion-reduce:transition-none ${
               isVerified && !isDragging ? "text-[var(--ink-terminal)]" : isFailed && !isDragging ? "text-destructive" : "text-muted-foreground"
             }`}
           >
@@ -379,14 +402,14 @@ export default function LocalCaptchaField(props: {
             aria-valuemax={maxValue}
             aria-valuenow={sliderVal}
             onKeyDown={onSliderKeyDown}
-            className={`absolute top-[3px] bottom-[3px] left-[3px] flex w-[44px] items-center justify-center rounded-[3px] transition-[background-color,color,box-shadow] duration-150 ease-[cubic-bezier(0.2,0,0,1)] focus-visible:outline-2 focus-visible:outline-offset-0 focus-visible:outline-ring motion-reduce:transition-none ${
+            className={`absolute inset-y-1 left-1 flex w-11 items-center justify-center rounded-[4px] bg-clip-padding transition-[background-color,color,box-shadow] duration-150 ease-[cubic-bezier(0.2,0,0,1)] focus-visible:outline-none focus-visible:[box-shadow:0_0_0_2px_var(--ring)] motion-reduce:transition-none ${
               interactionLocked ? "cursor-default" : "cursor-grab active:cursor-grabbing"
             } ${
               isVerified
                 ? "bg-[#297a3a]/12 text-[var(--ink-terminal)] [box-shadow:inset_0_0_0_1px_rgba(41,122,58,0.42)] dark:bg-[#3dd68c]/15 dark:[box-shadow:inset_0_0_0_1px_rgba(61,214,140,0.42),inset_0_1px_0_rgba(61,214,140,0.12)]"
                 : isFailed
                   ? "bg-destructive/12 text-destructive [box-shadow:inset_0_0_0_1px_color-mix(in_srgb,var(--destructive)_42%,transparent)]"
-                  : "bg-card text-foreground [box-shadow:inset_0_0_0_1px_rgba(0,0,0,0.1),0_1px_2px_rgba(0,0,0,0.06)] hover:bg-background dark:[box-shadow:inset_0_0_0_1px_rgba(255,255,255,0.14),inset_0_1px_0_rgba(255,255,255,0.08)]"
+                  : "bg-card text-foreground [box-shadow:var(--geist-shadow-subtle)] hover:bg-background"
             }`}
             style={{ transform: "translate3d(0, 0, 0)" }}
           >

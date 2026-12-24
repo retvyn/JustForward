@@ -73,14 +73,15 @@ export function QueryErrorCard({ message, onRetry }: { message: string; onRetry:
   );
 }
 
-export function EmptyStateCard({ icon, title, description, action }: { icon: ReactNode; title: string; description: string; action?: ReactNode }) {
+export function EmptyStateCard({ icon, title, description, action }: { icon: ReactNode; title: string; description?: string; action?: ReactNode }) {
+  const trimmedDescription = typeof description === "string" ? description.trim() : "";
   return (
-    <Card className="border border-dashed border-border bg-background shadow-none">
-      <CardContent className="flex flex-col items-center justify-center gap-3 py-14 text-center">
+    <Card className="border border-dashed border-border bg-background bg-clip-padding shadow-none">
+      <CardContent className="flex flex-col items-center justify-center gap-3 py-12 text-center">
         <div className="text-muted-foreground">{icon}</div>
         <div className="space-y-1">
           <p className="text-sm font-[450] text-foreground">{title}</p>
-          <p className="text-xs text-muted-foreground">{description}</p>
+          {trimmedDescription ? <p className="text-xs text-muted-foreground">{trimmedDescription}</p> : null}
         </div>
         {action}
       </CardContent>
@@ -89,21 +90,23 @@ export function EmptyStateCard({ icon, title, description, action }: { icon: Rea
 }
 
 export function PortRangeFields({ start, end, onStart, onEnd }: { start: string; end: string; onStart: (v: string) => void; onEnd: (v: string) => void }) {
+  const rangeError = Boolean(start.trim() && end.trim() && Number(start) > Number(end));
   return (
     <div className="space-y-2">
       <div className="flex min-h-5 items-center justify-between gap-2">
         <Label>{translateText("端口限制")}</Label>
-        <span className="text-xs text-muted-foreground">{translateText("留空不限")}</span>
       </div>
       <div className="grid grid-cols-2 gap-3">
         {([[translateText("起始端口"), start, onStart], [translateText("结束端口"), end, onEnd]] as const).map(([label, val, set]) => (
-          <div key={label} className="space-y-1.5">
+          <div key={label} className="space-y-1">
             <Label className="text-xs text-muted-foreground">{label}</Label>
-            <Input type="number" min={1} max={65535} step={1} placeholder={translateText("不限制（跟随入口主机）")} value={val} onChange={(e) => set(e.target.value)} />
+            <Input type="number" min={1} max={65535} step={1} className="font-mono tabular-nums" placeholder={translateText("不限制（跟随入口主机）")} value={val} onChange={(e) => set(e.target.value)} />
           </div>
         ))}
       </div>
-      {start.trim() && end.trim() && Number(start) > Number(end) && <p className="text-xs text-destructive">{translateText("起始端口不能大于结束端口")}</p>}
+      <div className="min-h-4">
+        {rangeError && <p className="text-xs text-destructive">{translateText("起始端口不能大于结束端口")}</p>}
+      </div>
     </div>
   );
 }

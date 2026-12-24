@@ -175,29 +175,25 @@ export default function Login() {
             <button
               type="button"
               onClick={() => setShowPwd(!showPwd)}
-              className="auth-password-toggle cursor-pointer !rounded-[4px] transition-[color,background-color,box-shadow,transform] duration-150 ease-[cubic-bezier(0.2,0,0,1)] focus-visible:outline-none focus-visible:[box-shadow:0_0_0_2px_var(--ring)] active:scale-[0.95] motion-reduce:transition-none motion-reduce:active:scale-100 [@media(pointer:coarse)]:right-0 [@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:w-11"
+              className="auth-password-toggle cursor-pointer !rounded-[4px] transition-[color,background-color,box-shadow,transform] duration-150 ease-[cubic-bezier(0.2,0,0,1)] focus-visible:outline-none focus-visible:[box-shadow:0_0_0_2px_var(--ring)] active:scale-[0.98] motion-reduce:transition-none motion-reduce:active:scale-100 [@media(pointer:coarse)]:right-0 [@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:w-11"
               aria-label={translateText(showPwd ? "隐藏密码" : "显示密码")}
               aria-pressed={showPwd}
               disabled={pending}
             >
-              <IconSwitch active={showPwd} activeIcon={<EyeSlashIcon className="h-4 w-4 shrink-0" />} inactiveIcon={<EyeIcon className="h-4 w-4 shrink-0" />} />
+              <IconSwitch active={showPwd} className="h-4 w-4" activeIcon={<EyeSlashIcon className="h-4 w-4 shrink-0" />} inactiveIcon={<EyeIcon className="h-4 w-4 shrink-0" />} />
             </button>
           </div>
         </div>
         {isTurnstile && <TurnstileWidget siteKey={siteKey} theme={resolvedTheme} disabled={pending} resetKey={resetKey} onToken={setTurnstileToken} onError={() => toast.error(translateText("人机验证加载失败，请重试"))} />}
         {isLocal && <LocalCaptchaField challenge={localChallenge} answer={localAnswer} status={captchaStatus} loading={createCaptcha.isPending} refreshDisabled={createCaptcha.isPending || cdSec > 0} refreshTitle={cdSec > 0 ? translateText("{0} 秒后可刷新", [cdSec]) : translateText("刷新验证码")} disabled={pending} onChange={handleLocalCaptchaChange} onRefresh={requestCaptcha} />}
         <Button type="submit" className="auth-login-submit w-full gap-2 tabular-nums" size="lg" disabled={pending || captchaStatus === "verifying"}>
-          {pending ? (
-            <>
-              <SpinnerGapIcon className="justforward-icon-spin h-4 w-4 shrink-0" aria-hidden="true" />
-              <span>{translateText("登录中...")}</span>
-            </>
-          ) : (
-            <>
-              <SignInIcon className="h-4 w-4 shrink-0" aria-hidden="true" />
-              <span>{translateText("登录")}</span>
-            </>
-          )}
+          <IconSwitch
+            active={pending}
+            className="h-4 w-4"
+            activeIcon={<SpinnerGapIcon className="justforward-icon-spin h-4 w-4 shrink-0" />}
+            inactiveIcon={<SignInIcon className="h-4 w-4 shrink-0" />}
+          />
+          <span>{pending ? translateText("登录中...") : translateText("登录")}</span>
         </Button>
       </form>
     </LoginLayout>

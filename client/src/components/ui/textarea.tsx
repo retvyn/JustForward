@@ -6,7 +6,7 @@ export const Textarea = ({ className, "aria-invalid": ariaInvalid, ...props }: R
     data-slot="textarea"
     data-kumo-component="Textarea"
     aria-invalid={ariaInvalid}
-    className={kumoFieldClass("min-h-[84px] py-2", "h-auto text-sm leading-relaxed", ariaInvalid, className)}
+    className={kumoFieldClass("min-h-20 py-2", "h-auto text-sm leading-relaxed", ariaInvalid, className)}
     {...props}
   />
 )

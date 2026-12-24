@@ -2,7 +2,8 @@ import { t as translateText } from "@/i18n";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { IconMorph, IconSwitch } from "@/components/ui/icon-switch";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Progress } from "@/components/ui/progress";
@@ -23,7 +24,7 @@ type BackupTaskProgress = { percent: number; step: string; detail: string; statu
 
 const CACHE_KEY = "justforward.settings.backupSummary", DEFAULT_SQLITE = "/data/justforward.db";
 const ZERO_SUMMARY: BackupSummaryCache = { userCount: 0, hostCount: 0, ruleCount: 0, tunnelCount: 0, forwardGroupCount: 0, hasExistingData: false };
-const DB_META: Record<DatabaseType, { label: string; desc: string }> = { sqlite: { label: "SQLite", desc: "本地数据文件" }, mysql: { label: "MySQL", desc: "外部 MySQL 数据库" }, postgresql: { label: "PostgreSQL", desc: "外部 PostgreSQL 数据库" } };
+const DB_META: Record<DatabaseType, { label: string }> = { sqlite: { label: "SQLite" }, mysql: { label: "MySQL" }, postgresql: { label: "PostgreSQL" } };
 const defaultExternalDb = (port: number) => ({ host: "127.0.0.1", port, user: "justforward", password: "", database: "justforward", ssl: false });
 const formatDuration = (ms: number) => {
   const s = Math.max(0, Math.floor(ms / 1000)); if (s < 60) return translateText("{0} 秒", [s]);
@@ -36,11 +37,48 @@ const writeCache = (s: BackupSummaryCache) => { if (typeof window !== "undefined
 
 function BackupTaskProgressView({ progress }: { progress: BackupTaskProgress | null }) {
   if (!progress) return null;
-  const icon = progress.status === "running" ? <SpinnerGapIcon className="justforward-icon-spin h-4 w-4 shrink-0 text-foreground" /> : progress.status === "success" ? <CheckCircleIcon className="h-4 w-4 shrink-0 text-[var(--ink-terminal)]" /> : <WarningIcon className="h-4 w-4 shrink-0 text-destructive" />;
-  return <div className="rounded-[6px] border border-border bg-secondary/50 p-4"><div className="flex items-center justify-between gap-3 text-sm"><div className="flex min-w-0 items-center gap-2">{icon}<span className="truncate font-[450]">{progress.step}</span></div><span className="shrink-0 font-mono text-xs tabular-nums">{progress.percent}%</span></div><Progress value={progress.percent} className="mt-3" /><p className="mt-2 text-xs text-muted-foreground">{progress.detail}</p></div>;
+  return (
+    <div className="border-t border-border pt-4">
+      <div className="flex items-center justify-between gap-3 text-sm">
+        <div className="flex min-w-0 items-center gap-2">
+          <IconMorph
+            activeKey={progress.status}
+            className="h-4 w-4"
+            items={[
+              { key: "running", icon: <SpinnerGapIcon className="justforward-icon-spin h-4 w-4 shrink-0 text-foreground" /> },
+              { key: "success", icon: <CheckCircleIcon className="h-4 w-4 shrink-0 text-[var(--ink-terminal)]" /> },
+              { key: "error", icon: <WarningIcon className="h-4 w-4 shrink-0 text-destructive" /> },
+            ]}
+          />
+          <span className="truncate font-[450]">{progress.step}</span>
+        </div>
+        <span className="shrink-0 font-mono text-xs tabular-nums">{progress.percent}%</span>
+      </div>
+      <Progress value={progress.percent} className="mt-3" />
+      <p className="mt-2 text-xs [text-wrap:pretty] text-muted-foreground">{progress.detail}</p>
+    </div>
+  );
 }
-function ConfirmActionDialog({ open, onOpenChange, title, desc, alertTitle, alertDesc, body, cancelDisabled, confirmDisabled, confirmLabel, onConfirm }: { open: boolean; onOpenChange: (o: boolean) => void; title: string; desc: string; alertTitle: string; alertDesc: string; body?: ReactNode; cancelDisabled?: boolean; confirmDisabled?: boolean; confirmLabel: string; onConfirm: () => void }) {
-  return <Dialog open={open} onOpenChange={onOpenChange}><DialogContent><DialogHeader><DialogTitle className="flex items-center gap-2"><WarningIcon className="h-5 w-5 text-foreground" />{title}</DialogTitle><DialogDescription>{desc}</DialogDescription></DialogHeader><Alert><ShieldCheckIcon className="h-4 w-4" /><AlertTitle>{alertTitle}</AlertTitle><AlertDescription>{alertDesc}</AlertDescription></Alert>{body}<DialogFooter><Button variant="outline" onClick={() => onOpenChange(false)} disabled={cancelDisabled}>{translateText("取消")}</Button><Button onClick={onConfirm} disabled={confirmDisabled}>{confirmLabel}</Button></DialogFooter></DialogContent></Dialog>;
+function ConfirmActionDialog({ open, onOpenChange, title, alertTitle, alertDesc, body, cancelDisabled, confirmDisabled, confirmLabel, onConfirm }: { open: boolean; onOpenChange: (o: boolean) => void; title: string; alertTitle: string; alertDesc: string; body?: ReactNode; cancelDisabled?: boolean; confirmDisabled?: boolean; confirmLabel: string; onConfirm: () => void }) {
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle className="flex items-center gap-2"><WarningIcon className="h-5 w-5 shrink-0 text-foreground" />{title}</DialogTitle>
+        </DialogHeader>
+        <Alert>
+          <ShieldCheckIcon className="h-4 w-4 shrink-0" />
+          <AlertTitle>{alertTitle}</AlertTitle>
+          <AlertDescription>{alertDesc}</AlertDescription>
+        </Alert>
+        {body}
+        <DialogFooter data-hit-gap-row="md">
+          <Button variant="outline" onClick={() => onOpenChange(false)} disabled={cancelDisabled}>{translateText("取消")}</Button>
+          <Button onClick={onConfirm} disabled={confirmDisabled}>{confirmLabel}</Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
 }
 function useTaskTicker(pending: boolean, setProgress: React.Dispatch<React.SetStateAction<BackupTaskProgress | null>>, opts: { cap: number; fastBelow: number; slowAt: number; step: string; detail: string }) {
   const optsRef = useRef(opts);
@@ -145,7 +183,16 @@ export default function BackupRestoreSection({ panelUrl }: { panelUrl: string })
   return (
     <div className="space-y-4">
       <div className="stagger-children grid gap-4 sm:grid-cols-2 lg:grid-cols-5">
-        {[[translateText("当前用户"), displaySummary.userCount], [translateText("当前主机"), displaySummary.hostCount], [translateText("当前规则"), displaySummary.ruleCount], [translateText("当前隧道"), displaySummary.tunnelCount], [translateText("端口转发"), displaySummary.forwardGroupCount]].map(([label, value]) => <Card key={String(label)} disableEnterAnimation><CardContent className="min-h-[80px] p-4"><p className="geist-eyebrow">{label}</p><div className="mt-1.5 flex h-7 items-center"><p className="font-heading text-2xl font-[450] leading-7 tracking-[-0.04em] tabular-nums">{value ?? 0}</p></div></CardContent></Card>)}
+        {[[translateText("当前用户"), displaySummary.userCount], [translateText("当前主机"), displaySummary.hostCount], [translateText("当前规则"), displaySummary.ruleCount], [translateText("当前隧道"), displaySummary.tunnelCount], [translateText("端口转发"), displaySummary.forwardGroupCount]].map(([label, value]) => (
+          <Card key={String(label)} disableEnterAnimation>
+            <CardContent className="min-h-[80px] p-4">
+              <p className="geist-eyebrow">{label}</p>
+              <div className="mt-2 flex h-7 items-center">
+                <p className="font-heading text-2xl font-[450] leading-7 tracking-[-0.03em] tabular-nums [text-box:trim-both_cap_alphabetic]">{value ?? 0}</p>
+              </div>
+            </CardContent>
+          </Card>
+        ))}
       </div>
       <div className="grid gap-4 xl:grid-cols-2">
         <Card>
@@ -157,8 +204,16 @@ export default function BackupRestoreSection({ panelUrl }: { panelUrl: string })
             </div>
             <BackupTaskProgressView progress={exportProgress} />
             <div className="flex flex-wrap gap-2" data-hit-gap-row="md">
-              <Button className="gap-2" onClick={handleExport} disabled={exportBackupMutation.isPending}>{exportBackupMutation.isPending ? <SpinnerGapIcon className="justforward-icon-spin h-4 w-4 shrink-0" /> : <DownloadSimpleIcon className="h-4 w-4 shrink-0" />}{exportBackupMutation.isPending ? translateText("正在导出...") : translateText("导出备份")}</Button>
-              {pendingDownload && <Button variant="outline" className="gap-2" onClick={handleRetryDownload} disabled={saveCooldown}>{saveCooldown ? <SpinnerGapIcon className="justforward-icon-spin h-4 w-4 shrink-0" /> : <DownloadSimpleIcon className="h-4 w-4 shrink-0" />}{saveCooldown ? translateText("请稍候...") : translateText("再次保存已生成备份")}</Button>}
+              <Button className="gap-2" onClick={handleExport} disabled={exportBackupMutation.isPending}>
+                <IconSwitch active={exportBackupMutation.isPending} className="h-4 w-4" activeIcon={<SpinnerGapIcon className="justforward-icon-spin h-4 w-4 shrink-0" />} inactiveIcon={<DownloadSimpleIcon className="h-4 w-4 shrink-0" />} />
+                <span>{exportBackupMutation.isPending ? translateText("正在导出...") : translateText("导出备份")}</span>
+              </Button>
+              {pendingDownload && (
+                <Button variant="outline" className="gap-2" onClick={handleRetryDownload} disabled={saveCooldown}>
+                  <IconSwitch active={saveCooldown} className="h-4 w-4" activeIcon={<SpinnerGapIcon className="justforward-icon-spin h-4 w-4 shrink-0" />} inactiveIcon={<DownloadSimpleIcon className="h-4 w-4 shrink-0" />} />
+                  <span>{saveCooldown ? translateText("请稍候...") : translateText("再次保存已生成备份")}</span>
+                </Button>
+              )}
             </div>
           </CardContent>
         </Card>
@@ -170,18 +225,46 @@ export default function BackupRestoreSection({ panelUrl }: { panelUrl: string })
               <div className="min-w-0 space-y-2"><Label>{translateText("备份密码")}</Label><Input type="password" value={importFileEncrypted === false ? "" : importPassword} onChange={(e) => setImportPassword(e.target.value)} disabled={importFileEncrypted === false} placeholder={importFileEncrypted === false ? translateText("无密码备份") : translateText("加密备份需输入密码")} /></div>
             </div>
             <BackupTaskProgressView progress={importProgress} />
-            <div className="flex flex-wrap gap-2"><Button className="gap-2" onClick={openImportConfirm} disabled={importBackupMutation.isPending}>{importBackupMutation.isPending ? <SpinnerGapIcon className="justforward-icon-spin h-4 w-4 shrink-0" /> : <UploadSimpleIcon className="h-4 w-4 shrink-0" />}{importBackupMutation.isPending ? translateText("正在恢复...") : translateText("恢复备份")}</Button></div>
+            <div className="flex flex-wrap gap-2">
+              <Button className="gap-2" onClick={openImportConfirm} disabled={importBackupMutation.isPending}>
+                <IconSwitch active={importBackupMutation.isPending} className="h-4 w-4" activeIcon={<SpinnerGapIcon className="justforward-icon-spin h-4 w-4 shrink-0" />} inactiveIcon={<UploadSimpleIcon className="h-4 w-4 shrink-0" />} />
+                <span>{importBackupMutation.isPending ? translateText("正在恢复...") : translateText("恢复备份")}</span>
+              </Button>
+            </div>
           </CardContent>
         </Card>
       </div>
       <Card>
         <CardHeader><CardTitle className="flex items-center gap-2 font-heading text-[15px] font-[450] tracking-[-0.02em]"><DatabaseIcon className="h-4 w-4 shrink-0 text-foreground" />{translateText("数据库在线切换")}</CardTitle></CardHeader>
         <CardContent className="space-y-4">
-          <div className="grid gap-3 sm:grid-cols-3">{(["sqlite", "mysql", "postgresql"] as DatabaseType[]).map((type) => <button key={type} type="button" onClick={() => { setDbType(type); setTestedDbKey(""); }} className={`rounded-[6px] border p-3 text-left transition-[border-color,background-color] duration-150 ${dbType === type ? "border-foreground bg-secondary/80" : "border-border bg-card hover:bg-secondary/45"}`}><div className="flex items-center justify-between gap-3"><span className="font-heading text-sm font-[450]">{DB_META[type].label}</span>{dbType === type && <CheckCircleIcon className="h-4 w-4 shrink-0 text-[var(--ink-terminal)]" />}</div><p className="mt-1 text-xs text-muted-foreground">{translateText(DB_META[type].desc)}</p></button>)}</div>
+          <div className="grid gap-2 sm:grid-cols-3" data-hit-gap-row="md">
+            {(["sqlite", "mysql", "postgresql"] as DatabaseType[]).map((type) => (
+              <button
+                key={type}
+                type="button"
+                aria-pressed={dbType === type}
+                onClick={() => { setDbType(type); setTestedDbKey(""); }}
+                className={cn(
+                  "flex min-h-11 items-center justify-between gap-3 rounded-[4px] border-0 bg-clip-padding px-3 py-3 text-left touch-manipulation transition-[background-color,box-shadow,transform] duration-150 ease-[cubic-bezier(0.2,0,0,1)] focus-visible:outline-none focus-visible:[box-shadow:0_0_0_2px_var(--ring)] active:scale-[0.98] motion-reduce:transition-none motion-reduce:active:scale-100",
+                  dbType === type
+                    ? "bg-secondary/80 [box-shadow:inset_0_0_0_1px_var(--foreground)]"
+                    : "bg-card [box-shadow:var(--geist-shadow-subtle-2)] hover:bg-secondary/45",
+                )}
+              >
+                <span className="font-heading text-sm font-[450] [text-box:trim-both_cap_alphabetic]">{DB_META[type].label}</span>
+                <IconSwitch
+                  active={dbType === type}
+                  className="h-4 w-4"
+                  activeIcon={<CheckCircleIcon className="h-4 w-4 shrink-0 text-[var(--ink-terminal)]" />}
+                  inactiveIcon={<span className="h-4 w-4 shrink-0" />}
+                />
+              </button>
+            ))}
+          </div>
           <Alert><DatabaseIcon className="h-4 w-4 shrink-0" /><AlertTitle>{translateText("数据库版本要求")}</AlertTitle><AlertDescription>{translateText("SQLite 无需额外服务；MySQL 需要 8.0.13 或更高版本；PostgreSQL 建议使用 12 或更高版本。")}</AlertDescription></Alert>
-          <div className="grid gap-4 rounded-[6px] border border-border bg-secondary/45 p-4">
+          <div className="grid gap-4 border-t border-border pt-4">
             <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-              <div><p className="text-sm font-[450]">{translateText("当前数据库：")}{dbStatus?.currentType ? DB_META[dbStatus.currentType as DatabaseType]?.label || dbStatus.currentType : translateText("未识别")}</p><p className="text-xs text-muted-foreground">{translateText("目标数据库需要为空库；迁移完成后面板会自动重启或刷新连接。")}</p></div>
+              <p className="text-sm font-[450]">{translateText("当前数据库：")}{dbStatus?.currentType ? DB_META[dbStatus.currentType as DatabaseType]?.label || dbStatus.currentType : translateText("未识别")}</p>
               <Badge variant={isDbTested ? "success" : "outline"} className="w-fit">{isDbTested ? translateText("连接与写入已验证") : translateText("等待测试")}</Badge>
             </div>
             {dbStatus?.blockedReason && <Alert variant="destructive"><WarningIcon className="h-4 w-4 shrink-0" /><AlertTitle>{translateText("当前环境暂不支持面板内切换")}</AlertTitle><AlertDescription>{dbStatus.blockedReason}</AlertDescription></Alert>}
@@ -190,32 +273,55 @@ export default function BackupRestoreSection({ panelUrl }: { panelUrl: string })
                 <div className="grid min-w-0 grid-cols-[minmax(0,1fr)_5.5rem] gap-3 sm:grid-cols-[minmax(0,1fr)_120px]"><div className="min-w-0 space-y-2"><Label>{translateText("地址")}</Label><Input value={extDb.host} onChange={(e) => updateExtDb({ host: e.target.value })} placeholder="127.0.0.1" className="font-mono" /></div><div className="space-y-2"><Label>{translateText("端口")}</Label><Input type="number" min={1} max={65535} value={extDb.port} onChange={(e) => updateExtDb({ port: Number(e.target.value || (dbType === "postgresql" ? 5432 : 3306)) })} className="font-mono tabular-nums" /></div></div>
                 <div className="grid gap-4 sm:grid-cols-2"><div className="space-y-2"><Label>{translateText("数据库名")}</Label><Input value={extDb.database} onChange={(e) => updateExtDb({ database: e.target.value })} className="font-mono" /></div><div className="space-y-2"><Label>{translateText("用户名")}</Label><Input value={extDb.user} onChange={(e) => updateExtDb({ user: e.target.value })} className="font-mono" /></div></div>
                 <div className="space-y-2"><Label>{translateText("密码")}</Label><Input type="password" value={extDb.password} onChange={(e) => updateExtDb({ password: e.target.value })} /></div>
-                <div className="flex items-center justify-between rounded-[6px] border border-border bg-card p-3"><p className="text-sm font-[450]">{translateText("启用 SSL")}</p><Switch checked={extDb.ssl} onCheckedChange={(ssl) => updateExtDb({ ssl })} /></div>
+                <div className="flex items-center justify-between border-t border-border pt-3"><p className="text-sm font-[450]">{translateText("启用 SSL")}</p><Switch checked={extDb.ssl} onCheckedChange={(ssl) => updateExtDb({ ssl })} /></div>
               </div>
             )}
-            {dbValErr && <Alert variant="destructive"><WarningIcon className="h-4 w-4 shrink-0" /><AlertTitle>{translateText("目标数据库验证失败，迁移未启动")}</AlertTitle><AlertDescription className="space-y-2"><p className="whitespace-pre-wrap break-words">{dbValErr}</p></AlertDescription></Alert>}
+            {dbValErr && <Alert variant="destructive"><WarningIcon className="h-4 w-4 shrink-0" /><AlertTitle>{translateText("目标数据库验证失败，迁移未启动")}</AlertTitle><AlertDescription className="space-y-2"><p className="whitespace-pre-wrap break-words [text-wrap:pretty]">{dbValErr}</p></AlertDescription></Alert>}
             {dbJob && (
-              <div className={cn("rounded-[6px] border p-4", dbFailed ? "border-destructive/35 bg-destructive/5" : dbSucceeded ? "border-[#297a3a]/30 bg-[#297a3a]/8 dark:border-[#3dd68c]/30 dark:bg-[#3dd68c]/10" : "border-border bg-card")}>
+              <div className={cn("rounded-[4px] border-0 bg-clip-padding p-4", dbFailed ? "bg-destructive/5 [box-shadow:inset_0_0_0_1px_color-mix(in_srgb,var(--destructive)_35%,transparent)]" : dbSucceeded ? "bg-[#297a3a]/8 [box-shadow:inset_0_0_0_1px_rgba(41,122,58,0.3)] dark:bg-[#3dd68c]/10 dark:[box-shadow:inset_0_0_0_1px_rgba(61,214,140,0.3)]" : "bg-card [box-shadow:var(--geist-shadow-subtle-2)]")}>
                 <div className="flex items-start justify-between gap-4">
                   <div className="flex min-w-0 items-start gap-3">
-                    {dbFailed ? <WarningIcon className="mt-0.5 h-4 w-4 shrink-0 text-destructive" /> : dbSucceeded ? <CheckCircleIcon className="mt-0.5 h-4 w-4 shrink-0 text-[var(--ink-terminal)]" /> : dbRunning ? <SpinnerGapIcon className="justforward-icon-spin mt-0.5 h-4 w-4 shrink-0 text-foreground" /> : <DatabaseIcon className="mt-0.5 h-4 w-4 shrink-0 text-muted-foreground" />}
-                    <div className="min-w-0"><p className="text-sm font-[450]">{dbJob.step}</p><p className="mt-0.5 font-mono text-xs text-muted-foreground">{dbJob.sourceType || translateText("未识别")} → {dbJob.targetType || dbCfg.type}</p></div>
+                    <IconMorph
+                      activeKey={dbFailed ? "failed" : dbSucceeded ? "success" : dbRunning ? "running" : "pending"}
+                      className="h-4 w-4"
+                      items={[
+                        { key: "failed", icon: <WarningIcon className="h-4 w-4 shrink-0 text-destructive" /> },
+                        { key: "success", icon: <CheckCircleIcon className="h-4 w-4 shrink-0 text-[var(--ink-terminal)]" /> },
+                        { key: "running", icon: <SpinnerGapIcon className="justforward-icon-spin h-4 w-4 shrink-0 text-foreground" /> },
+                        { key: "pending", icon: <DatabaseIcon className="h-4 w-4 shrink-0 text-muted-foreground" /> },
+                      ]}
+                    />
+                    <div className="min-w-0"><p className="text-sm font-[450]">{dbJob.step}</p><p className="mt-1 font-mono text-xs text-muted-foreground">{dbJob.sourceType || translateText("未识别")} → {dbJob.targetType || dbCfg.type}</p></div>
                   </div>
                   <div className="flex shrink-0 items-center gap-2"><Badge variant={dbFailed ? "destructive" : dbSucceeded ? "success" : dbRunning ? "secondary" : "outline"}>{dbFailed ? translateText("已失败") : dbSucceeded ? translateText("已完成") : dbRunning ? translateText("执行中") : translateText("等待中")}</Badge><span className="font-mono text-xs tabular-nums">{dbJob.progress}%</span></div>
                 </div>
-                <Progress value={dbJob.progress} className="mt-3 h-2" indicatorClassName={dbFailed ? "bg-kumo-danger" : undefined} />
-                <div className="mt-2 space-y-1.5 text-xs text-muted-foreground"><p>{dbJob.detail || dbJob.error || dbJob.message || translateText("数据库迁移切换正在执行，请不要重复提交。")}</p><div className="flex flex-wrap gap-x-4 gap-y-1 tabular-nums"><span>{translateText("耗时：")}{dbElapsed}</span>{dbRunning && <span>{translateText("最后进度更新：")}{dbUpdatedAgo}{translateText("前")}</span>}</div></div>
+                <Progress value={dbJob.progress} className="mt-3 h-2" indicatorClassName={dbFailed ? "bg-destructive" : undefined} />
+                <div className="mt-2 space-y-2 text-xs text-muted-foreground"><p className="[text-wrap:pretty]">{dbJob.detail || dbJob.error || dbJob.message || translateText("数据库迁移切换正在执行，请不要重复提交。")}</p><div className="flex flex-wrap gap-x-4 gap-y-1 tabular-nums"><span>{translateText("耗时：")}{dbElapsed}</span>{dbRunning && <span>{translateText("最后进度更新：")}{dbUpdatedAgo}{translateText("前")}</span>}</div></div>
               </div>
             )}
             <div className="flex flex-col gap-2 sm:flex-row sm:justify-end" data-hit-gap-row="md">
-              <Button variant="outline" onClick={() => { setTestedDbKey(""); setDbValErr(""); testDbMutation.mutate(dbCfg); }} disabled={testDbMutation.isPending || dbRunning || !!dbStatus?.blockedReason}>{testDbMutation.isPending ? translateText("验证中...") : translateText("验证连接与权限")}</Button>
-              <Button className="gap-2" onClick={openDbConfirm} disabled={!isDbTested || dbRunning || startDbMutation.isPending || !!dbStatus?.blockedReason}><ArrowRightIcon className="h-4 w-4 shrink-0" />{translateText("开始迁移切换")}</Button>
+              <Button variant="outline" className="gap-2" onClick={() => { setTestedDbKey(""); setDbValErr(""); testDbMutation.mutate(dbCfg); }} disabled={testDbMutation.isPending || dbRunning || !!dbStatus?.blockedReason}>
+                <IconMorph
+                  activeKey={testDbMutation.isPending ? "testing" : isDbTested ? "tested" : "idle"}
+                  className="h-4 w-4"
+                  items={[
+                    { key: "testing", icon: <SpinnerGapIcon className="justforward-icon-spin h-4 w-4 shrink-0" /> },
+                    { key: "tested", icon: <CheckCircleIcon className="h-4 w-4 shrink-0 text-[var(--ink-terminal)]" /> },
+                    { key: "idle", icon: <ShieldCheckIcon className="h-4 w-4 shrink-0" /> },
+                  ]}
+                />
+                <span>{testDbMutation.isPending ? translateText("验证中...") : translateText("验证连接与权限")}</span>
+              </Button>
+              <Button className="gap-2" onClick={openDbConfirm} disabled={!isDbTested || dbRunning || startDbMutation.isPending || !!dbStatus?.blockedReason}>
+                <IconSwitch active={startDbMutation.isPending} className="h-4 w-4" activeIcon={<SpinnerGapIcon className="justforward-icon-spin h-4 w-4 shrink-0" />} inactiveIcon={<ArrowRightIcon className="h-4 w-4 shrink-0" />} />
+                <span>{translateText("开始迁移切换")}</span>
+              </Button>
             </div>
           </div>
         </CardContent>
       </Card>
-      <ConfirmActionDialog open={showImportConfirm} onOpenChange={setShowImportConfirm} title={translateText("确认恢复备份")} desc={translateText("恢复后会将备份内的主机、规则、隧道和系统配置导入当前面板。")} alertTitle={hasExistingData ? translateText("将执行增量恢复") : translateText("将执行完整恢复")} alertDesc={hasExistingData ? translateText("当前面板已有数据会被保留，备份内数据会增量追加；重复数据会尽量复用现有记录。") : translateText("当前面板没有业务数据，恢复后会保留当前管理员账户，并以备份数据作为当前面板数据。")} cancelDisabled={importBackupMutation.isPending} confirmDisabled={importBackupMutation.isPending} confirmLabel={importBackupMutation.isPending ? translateText("正在恢复...") : translateText("确认恢复")} onConfirm={confirmImport} />
-      <ConfirmActionDialog open={showDbConfirm} onOpenChange={setShowDbConfirm} title={translateText("确认切换数据库")} desc={translateText("面板会把当前数据迁移到目标数据库，完成后自动重启或刷新连接。")} alertTitle={translateText("请确认目标数据库为空库")} alertDesc={translateText("迁移会保留当前数据 ID；如果目标数据库已有业务数据，后端会阻止切换以避免覆盖或混合数据。")} body={<div className="rounded-[6px] border border-border bg-secondary/45 p-3 text-sm"><div className="flex items-center justify-between gap-3"><span className="text-muted-foreground">{translateText("当前数据库")}</span><code>{dbStatus?.currentType || "-"}</code></div><div className="mt-2 flex items-center justify-between gap-3"><span className="text-muted-foreground">{translateText("目标数据库")}</span><code>{dbCfg.type}</code></div></div>} cancelDisabled={startDbMutation.isPending} confirmDisabled={startDbMutation.isPending || !isDbTested} confirmLabel={translateText("确认切换")} onConfirm={() => startDbMutation.mutate({ target: dbCfg, confirmed: true })} />
+      <ConfirmActionDialog open={showImportConfirm} onOpenChange={setShowImportConfirm} title={translateText("确认恢复备份")} alertTitle={hasExistingData ? translateText("将执行增量恢复") : translateText("将执行完整恢复")} alertDesc={hasExistingData ? translateText("当前面板已有数据会被保留，备份内数据会增量追加；重复数据会尽量复用现有记录。") : translateText("当前面板没有业务数据，恢复后会保留当前管理员账户，并以备份数据作为当前面板数据。")} cancelDisabled={importBackupMutation.isPending} confirmDisabled={importBackupMutation.isPending} confirmLabel={importBackupMutation.isPending ? translateText("正在恢复...") : translateText("确认恢复")} onConfirm={confirmImport} />
+      <ConfirmActionDialog open={showDbConfirm} onOpenChange={setShowDbConfirm} title={translateText("确认切换数据库")} alertTitle={translateText("请确认目标数据库为空库")} alertDesc={translateText("迁移会保留当前数据 ID；如果目标数据库已有业务数据，后端会阻止切换以避免覆盖或混合数据。")} body={<div className="divide-y divide-border border-y border-border text-sm"><div className="flex items-center justify-between gap-3 py-2.5"><span className="text-muted-foreground">{translateText("当前数据库")}</span><code className="font-mono tabular-nums">{dbStatus?.currentType || "-"}</code></div><div className="flex items-center justify-between gap-3 py-2.5"><span className="text-muted-foreground">{translateText("目标数据库")}</span><code className="font-mono tabular-nums">{dbCfg.type}</code></div></div>} cancelDisabled={startDbMutation.isPending} confirmDisabled={startDbMutation.isPending || !isDbTested} confirmLabel={translateText("确认切换")} onConfirm={() => startDbMutation.mutate({ target: dbCfg, confirmed: true })} />
     </div>
   );
 }

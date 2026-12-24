@@ -5,7 +5,7 @@ export type BadgeVariant = "default" | "primary" | "secondary" | "destructive" |
 export interface BadgeProps extends React.HTMLAttributes<HTMLSpanElement> { variant?: BadgeVariant | null }
 
 const BASE_BADGE_CLASSES =
-  "group/badge inline-flex min-h-5 w-fit shrink-0 items-center justify-center gap-1 rounded-[6px] border border-transparent bg-clip-padding px-2 py-0.5 font-mono text-[11px] leading-[1.2] font-normal tracking-[0.04em] tabular-nums whitespace-nowrap transition-[background-color,color,border-color,box-shadow] duration-150 [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg]:size-3"
+  "group/badge inline-flex min-h-5 w-fit shrink-0 items-center justify-center gap-1 rounded-[4px] border border-transparent bg-clip-padding px-2 py-0 font-mono text-[11px] leading-[1.2] font-normal tracking-[0.04em] tabular-nums whitespace-nowrap transition-[background-color,color,border-color,box-shadow] duration-150 [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg]:size-3"
 
 const BADGE_CLASSES: Record<BadgeVariant, string> = {
   default: "bg-primary text-primary-foreground",

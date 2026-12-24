@@ -17,10 +17,10 @@ export function LatencyRating({ latencyMs, isTimeout = false, emptyText = transl
   if (typeof latencyMs !== "number" || !Number.isFinite(latencyMs)) return <span className={cn("font-mono text-xs text-muted-foreground", className)}>{emptyText}</span>;
   const rating = getLatencyRating(latencyMs);
   return (
-    <span className={cn("inline-flex items-center gap-1.5 font-mono text-xs", rating.className, className)}>
+    <span className={cn("inline-flex items-center gap-1 font-mono text-xs", rating.className, className)}>
       {icon === "activity" ? <PulseIcon className="h-3 w-3" /> : null}
       <span className="tabular-nums">{latencyMs}ms</span>
-      <span className="rounded-[2px] border border-current/25 px-1 py-0.5 text-[10px] font-normal leading-none">{rating.label}</span>
+      <span className="inline-flex h-4 items-center rounded-[2px] border border-current/25 bg-clip-padding px-1 py-0 text-[10px] font-normal leading-none [text-box:trim-both_cap_alphabetic]">{rating.label}</span>
     </span>
   );
 }

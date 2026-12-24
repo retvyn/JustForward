@@ -39,7 +39,7 @@ export default function PearlSidebarContent({ activeKey, scrollKey, className, c
       if (first && prev && prev.mode === next.mode && prev.viewport === next.viewport && prev.rail === next.rail && (prev.left !== next.left || prev.top !== next.top || prev.height !== next.height) && motionEnabled && !document.hidden && !reducedMotion.matches && typeof marker.animate === "function") {
         const scaleY = prev.height > 0 && next.height > 0 && prev.height !== next.height ? Number((prev.height / next.height).toFixed(4)) : 1;
         marker.style.transformOrigin = "50% 0";
-        animation = marker.animate([{ transform: scaleY !== 1 ? `translate(${prev.left - next.left}px, ${prev.top - next.top}px) scaleY(${scaleY})` : `translate(${prev.left - next.left}px, ${prev.top - next.top}px)` }, { transform: scaleY !== 1 ? "translate(0, 0) scaleY(1)" : "translate(0, 0)" }], { duration: 220, easing: "cubic-bezier(.22,1,.36,1)" });
+        animation = marker.animate([{ transform: scaleY !== 1 ? `translate(${prev.left - next.left}px, ${prev.top - next.top}px) scaleY(${scaleY})` : `translate(${prev.left - next.left}px, ${prev.top - next.top}px)` }, { transform: scaleY !== 1 ? "translate(0, 0) scaleY(1)" : "translate(0, 0)" }], { duration: 220, easing: "cubic-bezier(0.2, 0, 0, 1)" });
       }
       lastMarker = next; first = false;
     };

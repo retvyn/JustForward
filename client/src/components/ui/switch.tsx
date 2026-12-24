@@ -17,7 +17,7 @@ export const Switch = ({ className, instant = false, onCheckedChange, ref, ...pr
     {...props}
     ref={ref as any}
     className={cn(
-      "pearl-switch peer relative inline-flex h-[18px] w-[32px] shrink-0 cursor-pointer items-center rounded-full border border-transparent p-0 outline-none focus-visible:ring-2 focus-visible:ring-ring/30 disabled:cursor-not-allowed disabled:opacity-50 data-[checked]:bg-primary data-[unchecked]:bg-[var(--ink-faint)]",
+      "pearl-switch peer relative inline-flex h-[18px] w-[32px] shrink-0 cursor-pointer items-center rounded-full border border-transparent p-0 outline-none after:content-[''] after:absolute after:-inset-y-[8px] after:-inset-x-[1px] focus-visible:ring-2 focus-visible:ring-ring/30 disabled:cursor-not-allowed disabled:opacity-50 data-[checked]:bg-primary data-[unchecked]:bg-[var(--ink-faint)]",
       !instant && "transition-colors duration-150 ease-[cubic-bezier(0.2,0,0,1)] motion-reduce:transition-none",
       className,
     )}

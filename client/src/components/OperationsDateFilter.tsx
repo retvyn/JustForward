@@ -11,6 +11,6 @@ export default function OperationsDateFilter({ from, to, minimum, today, onFromC
     <div className="min-w-0 space-y-2 lg:w-48"><Label htmlFor="operations-from" className="block leading-5">{t("开始日期")}</Label><DatePickerInput id="operations-from" min={minimum} max={to} value={from} onChange={onFromChange} allowClear={false} /></div>
     <div className="min-w-0 space-y-2 lg:w-48"><Label htmlFor="operations-to" className="block leading-5">{t("结束日期")}</Label><DatePickerInput id="operations-to" min={from} max={today} value={to} onChange={onToChange} allowClear={false} /></div>
     {children}
-    <div className="flex min-w-0 flex-wrap items-center gap-2 sm:col-span-2"><Button onClick={onApply}>{t("查询")}</Button><Button variant="outline" onClick={onToday}>{t("当天")}</Button><Button variant="ghost" onClick={onMonth}>{t("最近 30 天")}</Button></div>
+    <div data-hit-gap-row="md" className="flex min-w-0 flex-wrap items-center gap-2 sm:col-span-2"><Button onClick={onApply}>{t("查询")}</Button><Button variant="outline" onClick={onToday}>{t("当天")}</Button><Button variant="ghost" onClick={onMonth}>{t("最近 30 天")}</Button></div>
   </div>;
 }

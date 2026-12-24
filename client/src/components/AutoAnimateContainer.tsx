@@ -4,7 +4,7 @@ import { cn } from "@/lib/utils";
 import { useMotionEnabled } from "./MotionPolicy";
 
 type AutoAnimateContainerProps<T extends ElementType = "div"> = { as?: T; children: ReactNode; className?: string; duration?: number; layout?: boolean } & Omit<ComponentPropsWithoutRef<T>, "as" | "children" | "className">;
-const GRID_RE = /\bstandard-card-grid(?:-compact)?\b/, LAYOUT_CHILD_LIMIT = 36, EASING = "cubic-bezier(0.22, 1, 0.36, 1)";
+const GRID_RE = /\bstandard-card-grid(?:-compact)?\b/, LAYOUT_CHILD_LIMIT = 36, EASING = "cubic-bezier(0.2, 0, 0, 1)";
 const isDialogMotionLocked = () => typeof document !== "undefined" && (document.body.hasAttribute("data-dialog-motion-lock") || document.body.hasAttribute("data-dialog-scroll-lock") || document.body.hasAttribute("data-scroll-locked") || Date.now() < Number(document.body.dataset.dialogMotionLockUntil || "0"));
 const visibleChildren = (el: Element) => Array.from(el.children).filter((c): c is HTMLElement => c instanceof HTMLElement && window.getComputedStyle(c).display !== "none");
 const measureChildren = (el: Element) => new Map<Element, DOMRect>(visibleChildren(el).map((c) => [c, c.getBoundingClientRect()]));

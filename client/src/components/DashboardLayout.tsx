@@ -4,16 +4,15 @@ import LanguageSelector from "@/components/LanguageSelector";
 import ThemeSwitcher from "@/components/ThemeSwitcher";
 import PearlSidebarContent from "@/components/PearlSidebarContent";
 import { Progress } from "@/components/ui/progress";
-import { IconMorph } from "@/components/ui/icon-switch";
+import { IconMorph, IconSwitch } from "@/components/ui/icon-switch";
 import { Sidebar, SidebarFooter, SidebarHeader, SidebarInset, SidebarMenu, SidebarMenuButton, SidebarMenuItem, SidebarProvider, SidebarTrigger, useSidebar, SidebarGroup, SidebarGroupLabel } from "@/components/ui/sidebar";
-import { useTheme } from "@/contexts/ThemeContext";
 import { SquaresFourIcon, SidebarSimpleIcon, HardDrivesIcon, ArrowsLeftRightIcon, UsersIcon, GearSixIcon, KeyIcon, SignOutIcon, UserCircleIcon, RocketLaunchIcon, PathIcon, LightningIcon, CheckCircleIcon, WarningIcon, SpinnerGapIcon, ArrowsClockwiseIcon, GlobeHemisphereWestIcon, BellSlashIcon, CaretUpDownIcon, type Icon } from "@phosphor-icons/react";
 import { createContext, useContext, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { prefetchRoute } from "@/lib/routeModules";
 import { useLocation } from "wouter";
 import { Alert, AlertDescription, AlertTitle } from "./ui/alert";
 import { Button } from "./ui/button";
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "./ui/dialog";
+import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "./ui/dialog";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "./ui/dropdown-menu";
 import { Tooltip, TooltipContent, TooltipTrigger } from "./ui/tooltip";
 import { Input } from "./ui/input";
@@ -80,7 +79,7 @@ function DashboardLayoutContent({ children }: { children: React.ReactNode }) {
   const cancelPrefetch = () => clearTimeout(routePrefetchTimer.current);
   useEffect(() => () => clearTimeout(routePrefetchTimer.current), []);
   const warmRoute = (p: string, delayed = false) => { cancelPrefetch(); if (delayed) routePrefetchTimer.current = setTimeout(() => prefetchRoute(p, user?.role), 120); else prefetchRoute(p, user?.role); };
-  const utils = trpc.useUtils(), { resolvedTheme } = useTheme(), pageVisible = usePageVisible(), [deferBg, setDeferBg] = useState(true);
+  const utils = trpc.useUtils(), pageVisible = usePageVisible(), [deferBg, setDeferBg] = useState(true);
   useEffect(() => { const id = window.setTimeout(() => setDeferBg(false), 1200); return () => window.clearTimeout(id); }, []);
   const { data: publicInfo, isFetched: publicInfoFetched } = trpc.system.publicInfo.useQuery(undefined, { enabled: !!user, refetchOnWindowFocus: false, retry: false });
   const { data: systemSettings, isFetched: systemSettingsFetched } = trpc.system.getSettings.useQuery(undefined, { enabled: !!user, refetchOnWindowFocus: false, retry: false });
@@ -90,10 +89,10 @@ function DashboardLayoutContent({ children }: { children: React.ReactNode }) {
 
   const [cachedBranding] = useState(() => readSiteBranding());
   const siteTitle = publicInfo ? String((publicInfo as any)?.siteName || (publicInfo as any)?.siteTitle || "").trim() || "JustForward" : cachedBranding.siteTitle;
-  const logoSrc = publicInfo?.siteLogoDataUrl || (publicInfo ? (resolvedTheme === "dark" ? "/logo-dark.png" : "/logo-light.png") : cachedBranding.siteLogoDataUrl);
+  const logoSrc = publicInfo ? String(publicInfo.siteLogoDataUrl || "").trim() : cachedBranding.siteLogoDataUrl;
   const [displayLogoSrc, setDisplayLogoSrc] = useState(logoSrc), [logoLoadFailed, setLogoLoadFailed] = useState(false);
-  const logoMark = logoLoadFailed ? <div className="flex h-6 w-6 shrink-0 items-center justify-center rounded-[5px] bg-primary text-primary-foreground"><LightningIcon className="h-3.5 w-3.5" /></div>
-    : displayLogoSrc && displayLogoSrc !== "/logo-dark.png" && displayLogoSrc !== "/logo-light.png" ? <img src={displayLogoSrc} alt={siteTitle} className="h-6 w-6 shrink-0 rounded-[4px] object-contain" onError={() => setLogoLoadFailed(true)} />
+  const logoMark = logoLoadFailed ? <div className="flex h-6 w-6 shrink-0 items-center justify-center rounded-[4px] bg-primary text-primary-foreground"><LightningIcon className="h-3.5 w-3.5" /></div>
+    : displayLogoSrc ? <img src={displayLogoSrc} alt={siteTitle} className="h-6 w-6 shrink-0 rounded-[4px] object-contain" onError={() => setLogoLoadFailed(true)} />
     : <JustForwardLogo size={22} alt={siteTitle} />;
 
   const [showUpgradeDialog, setShowUpgradeDialog] = useState(false), [upgradeCountdown, setUpgradeCountdown] = useState<number | null>(null);
@@ -151,7 +150,7 @@ function DashboardLayoutContent({ children }: { children: React.ReactNode }) {
     scheduleUpgradeRefresh(JSON.stringify(upgradeStatus.job?.startedAt ? ["upgrade", upgradeStatus.job.targetVersion, upgradeStatus.job.startedAt] : ["upgrade", bgUpgrade.targetVersion, bgUpgrade.startedAt]));
   }, [bgUpgrade?.startedAt, bgUpgrade?.targetVersion, scheduleUpgradeRefresh, upgradeStatus?.currentVersion, upgradeStatus?.job?.status]);
 
-  const [showAccountDialog, setShowAccountDialog] = useState(false), [showChangePassword, setShowChangePassword] = useState(false);
+  const [showAccountDialog, setShowAccountDialog] = useState(false), [showChangePassword, setShowChangePassword] = useState(false), [userMenuOpen, setUserMenuOpen] = useState(false);
   const [avatarDraft, setAvatarDraft] = useState(""), [displayNameDraft, setDisplayNameDraft] = useState(""), [passwordForm, setPasswordForm] = useState({ old: "", next: "", confirm: "" });
   const { data: avatarQuota } = trpc.users.avatarQuota.useQuery(undefined, { enabled: !!user && showAccountDialog, refetchOnWindowFocus: false, retry: false });
   const invAvatar = () => { utils.auth.me.invalidate(); utils.users.list.invalidate(); utils.users.avatarQuota.invalidate(); };
@@ -175,7 +174,7 @@ function DashboardLayoutContent({ children }: { children: React.ReactNode }) {
   const allMenuItems = [...primaryMenuItems, ...managementMenuItems];
   const [cachedSidebar] = useState(() => readSidebarPresentation(`${user?.id}:${user?.role}`));
   const sidebarReady = publicInfoFetched && systemSettingsFetched, pendingSidebar = !sidebarReady && cachedSidebar.length > 0 ? cachedSidebar : null;
-  const sidebarGroups = [{ label: translateText("主菜单"), items: primaryMenuItems, cls: "pb-2 mobile-sidebar-group" }, { label: translateText("管理"), items: managementMenuItems, cls: "mt-1 shrink-0 border-t border-border pt-2 mobile-sidebar-group mobile-sidebar-admin-group" }];
+  const sidebarGroups = [{ label: translateText("主菜单"), items: primaryMenuItems, cls: "px-2 pt-3 pb-2 mobile-sidebar-group" }, { label: translateText("管理"), items: managementMenuItems, cls: "mt-1 shrink-0 border-t border-border px-2 pt-3 pb-2 mobile-sidebar-group mobile-sidebar-admin-group" }];
   const sidebarPresJson = JSON.stringify(sidebarGroups.map((g) => ({ label: g.label, items: g.items.map((i) => ({ path: i.path, label: i.label })) })));
   useEffect(() => { if (sidebarReady && publicInfo && user) saveSidebarPresentation(`${user.id}:${user.role}`, JSON.parse(sidebarPresJson)); }, [sidebarReady, !!publicInfo, user?.id, user?.role, sidebarPresJson]);
 
@@ -217,22 +216,32 @@ function DashboardLayoutContent({ children }: { children: React.ReactNode }) {
     : upgradeJobStatus === "waiting_assets" ? { key: "waiting_assets", heading: translateText("发布资产构建中"), subtitle: displayUpgradeJob?.error || translateText("请稍后重新检查更新"), title: translateText("发布资产构建中") }
     : upgradeJobStatus === "error" ? { key: "error", heading: translateText("升级失败"), subtitle: displayUpgradeJob?.error || translateText("点击查看详情"), title: translateText("升级失败") }
     : { key: "available", heading: translateText("发现新版本"), subtitle: translateText("可升级到 {0}", [formattedTarget]), title: translateText("发现新版本 {0}", [formattedTarget]) };
-  const renderStepIcon = (step: { done: boolean; active: boolean }, compact: boolean) => step.done ? <CheckCircleIcon className={cn(compact ? "h-3 w-3" : "h-3.5 w-3.5", "shrink-0 text-[var(--ink-terminal)]")} /> : step.active ? <SpinnerGapIcon className={cn("justforward-icon-spin shrink-0", compact ? "h-3 w-3" : "h-3.5 w-3.5 text-foreground")} /> : <span className={cn("shrink-0 rounded-full border", compact ? "h-3 w-3 border-current/25" : "h-3.5 w-3.5 border-border")} />;
+  const renderStepIcon = (step: { done: boolean; active: boolean }, compact: boolean) => (
+    <IconMorph
+      className="shrink-0"
+      activeKey={step.done ? "done" : step.active ? "active" : "idle"}
+      items={[
+        { key: "done", icon: <CheckCircleIcon className={cn(compact ? "h-3 w-3" : "h-3.5 w-3.5", "shrink-0 text-[var(--ink-terminal)]")} /> },
+        { key: "active", icon: <SpinnerGapIcon className={cn(step.active && "justforward-icon-spin", "shrink-0", compact ? "h-3 w-3" : "h-3.5 w-3.5 text-foreground")} /> },
+        { key: "idle", icon: <span className={cn("shrink-0 rounded-full border", compact ? "h-3 w-3 border-current/25" : "h-3.5 w-3.5 border-border")} /> },
+      ]}
+    />
+  );
 
   return (
     <>
       <Sidebar data-theme-part="sidebar" side="left" collapsible="icon" className="pearl-sidebar border-r border-border">
         <SidebarHeader className="h-14 justify-center mobile-sidebar-header">
-          <div className={cn("flex w-full items-center gap-2.5", isDesktopCollapsed ? "justify-center px-0" : "px-2")}>
-            {!isDesktopCollapsed ? <div className="flex items-center justify-between flex-1 min-w-0"><div className="flex items-center gap-2 min-w-0">{logoMark}<span className="truncate text-[14px] font-medium tracking-[-0.02em] text-foreground">{siteTitle}</span></div><div className="flex items-center gap-1"><Tooltip><TooltipTrigger asChild><button type="button" onClick={toggleSidebar} className="h-8 w-8 flex items-center justify-center rounded-[6px] text-muted-foreground transition-[background-color,color] duration-150 hover:bg-muted/70 hover:text-foreground focus:outline-none focus-visible:ring-2 focus-visible:ring-ring/30 shrink-0" aria-label={translateText("收起侧边栏")}><SidebarSimpleIcon className="h-4 w-4 shrink-0" /></button></TooltipTrigger><TooltipContent side="right">{translateText("收起侧边栏")}</TooltipContent></Tooltip></div></div>
-              : <Tooltip><TooltipTrigger asChild><button type="button" onClick={toggleSidebar} className="collapsed-sidebar-logo-button flex h-8 w-8 items-center justify-center rounded-[6px] transition-[background-color,color] duration-150 hover:bg-muted/70 focus:outline-none focus-visible:ring-2 focus-visible:ring-ring/30" aria-label={translateText("展开侧边栏")}>{logoMark}</button></TooltipTrigger><TooltipContent side="right">{translateText("展开侧边栏")}</TooltipContent></Tooltip>}
+          <div className={cn("flex w-full items-center gap-2", isDesktopCollapsed ? "justify-center px-0" : "pl-2 pr-0")}>
+            {!isDesktopCollapsed ? <div className="flex items-center justify-between flex-1 min-w-0"><div className="flex items-center gap-2 min-w-0">{logoMark}<span className="truncate text-[14px] font-medium tracking-[-0.02em] text-foreground">{siteTitle}</span></div><div className="flex items-center gap-1"><Tooltip><TooltipTrigger asChild><button type="button" onClick={toggleSidebar} data-icon-button="true" className="pearl-button h-8 w-8 flex items-center justify-center rounded-[8px] text-muted-foreground hover:bg-muted/70 hover:text-foreground focus:outline-none focus-visible:ring-2 focus-visible:ring-ring/30 shrink-0" aria-label={translateText("收起侧边栏")}><SidebarSimpleIcon className="h-4 w-4 shrink-0" /></button></TooltipTrigger><TooltipContent side="right">{translateText("收起侧边栏")}</TooltipContent></Tooltip></div></div>
+              : <Tooltip><TooltipTrigger asChild><button type="button" onClick={toggleSidebar} data-icon-button="true" className="pearl-button collapsed-sidebar-logo-button flex h-8 w-8 items-center justify-center rounded-[8px] hover:bg-muted/70 focus:outline-none focus-visible:ring-2 focus-visible:ring-ring/30" aria-label={translateText("展开侧边栏")}>{logoMark}</button></TooltipTrigger><TooltipContent side="right">{translateText("展开侧边栏")}</TooltipContent></Tooltip>}
           </div>
         </SidebarHeader>
         <PearlSidebarContent activeKey={currentPath} scrollKey={`${user?.id}:${user?.role}`} className="gap-1 pb-2 mobile-sidebar-content">
           {pendingSidebar ? <SidebarPresentation groups={pendingSidebar} path={currentPath} /> : sidebarGroups.map((g) => g.items.length > 0 && (
             <SidebarGroup key={g.label} className={g.cls}>
               <SidebarGroupLabel className="geist-eyebrow px-2 text-[var(--ink-subtle)]">{g.label}</SidebarGroupLabel>
-              <SidebarMenu className={cn("py-1 mobile-sidebar-menu", isDesktopCollapsed ? "items-center px-0" : "px-2")}>
+              <SidebarMenu className={cn("px-0 py-0 mobile-sidebar-menu", isDesktopCollapsed && "items-center")}>
                 {g.items.map((item) => { const active = currentPath === item.path; return <SidebarMenuItem key={item.path}><SidebarMenuButton isActive={active} aria-current={active ? "page" : undefined} onClick={() => navigate(item.path)} onPointerEnter={() => warmRoute(item.path, true)} onPointerLeave={cancelPrefetch} onFocus={() => warmRoute(item.path)} onBlur={cancelPrefetch} onPointerDown={() => warmRoute(item.path)} tooltip={item.label} className={cn("h-9 font-normal mobile-sidebar-menu-button", isDesktopCollapsed && "justify-center")}><item.icon className={cn("sidebar-nav-icon h-4 w-4", isDesktopCollapsed && "h-[17px] w-[17px]")} /><span className={cn(isDesktopCollapsed && "sr-only")}>{item.label}</span></SidebarMenuButton></SidebarMenuItem>; })}
               </SidebarMenu>
             </SidebarGroup>
@@ -240,25 +249,41 @@ function DashboardLayoutContent({ children }: { children: React.ReactNode }) {
         </PearlSidebarContent>
         <SidebarFooter className={cn("mobile-sidebar-footer", isDesktopCollapsed ? "items-center p-2" : "p-2")}>
           {showUpgradeNotice && (
-            <button type="button" onClick={() => { setShowUpgradeDialog(true); refetchUpgradeStatus(); }} className="geist-card-inverted w-full px-3 py-2.5 text-left transition-[opacity,transform] duration-150 hover:opacity-90 active:scale-[0.98] focus:outline-none focus-visible:ring-2 focus-visible:ring-ring/40 group-data-[collapsible=icon]:flex group-data-[collapsible=icon]:h-8 group-data-[collapsible=icon]:w-8 group-data-[collapsible=icon]:items-center group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:px-0 group-data-[collapsible=icon]:py-0" title={upgradeNotice.title}>
-              <div className="flex items-center gap-2">
-                <IconMorph className="shrink-0" activeKey={upgradeNotice.key} items={[{ key: "running", icon: <SpinnerGapIcon className={cn("h-3.5 w-3.5 shrink-0", displayUpgradeJob?.status === "running" && "justforward-icon-spin")} /> }, { key: "success", icon: <CheckCircleIcon className="h-3.5 w-3.5 shrink-0 text-[#3dd68c] dark:text-[#297a3a]" /> }, { key: "waiting_assets", icon: <ArrowsClockwiseIcon className="h-3.5 w-3.5 shrink-0 opacity-75" /> }, { key: "error", icon: <WarningIcon className="h-3.5 w-3.5 shrink-0 text-[#ff4d6a] dark:text-[#d91b38]" /> }, { key: "available", icon: <RocketLaunchIcon className="h-3.5 w-3.5 shrink-0" /> }]} />
-                <div className="min-w-0 flex-1 group-data-[collapsible=icon]:hidden">
-                  <p className="truncate text-xs font-medium">{upgradeNotice.heading}</p><p className="mt-0.5 truncate font-mono text-[11px] tabular-nums opacity-65">{upgradeNotice.subtitle}</p>
-                  {(upgradeJobStatus === "running" || upgradeJobStatus === "waiting_assets") && <div className="mt-2 space-y-2"><Progress value={upgradeProgress.percent} className="h-1 bg-white/15 dark:bg-black/15" indicatorClassName="bg-white dark:bg-[#0a0a0a]" /><div className="space-y-1">{upgradeProgress.steps.map((s) => <div key={s.label} className="flex min-w-0 items-center gap-1.5 font-mono text-[10px] leading-4 opacity-75">{renderStepIcon(s, true)}<span className="truncate">{s.label}</span></div>)}</div></div>}
-                </div>
-              </div>
-            </button>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <button type="button" onClick={() => { setShowUpgradeDialog(true); refetchUpgradeStatus(); }} className="pearl-button geist-card-inverted w-full rounded-[8px] px-3 py-2 text-left hover:opacity-90 focus:outline-none focus-visible:ring-2 focus-visible:ring-ring/40 group-data-[collapsible=icon]:flex group-data-[collapsible=icon]:h-8 group-data-[collapsible=icon]:w-8 group-data-[collapsible=icon]:items-center group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:px-0 group-data-[collapsible=icon]:py-0" aria-label={upgradeNotice.title}>
+                  <div className="flex items-center gap-2">
+                    <IconMorph className="shrink-0" activeKey={upgradeNotice.key} items={[{ key: "running", icon: <SpinnerGapIcon className={cn("h-3.5 w-3.5 shrink-0", displayUpgradeJob?.status === "running" && "justforward-icon-spin")} /> }, { key: "success", icon: <CheckCircleIcon className="h-3.5 w-3.5 shrink-0 text-[#3dd68c] dark:text-[#297a3a]" /> }, { key: "waiting_assets", icon: <ArrowsClockwiseIcon className="h-3.5 w-3.5 shrink-0 opacity-75" /> }, { key: "error", icon: <WarningIcon className="h-3.5 w-3.5 shrink-0 text-[#ff4d6a] dark:text-[#d91b38]" /> }, { key: "available", icon: <RocketLaunchIcon className="h-3.5 w-3.5 shrink-0" /> }]} />
+                    <div className="min-w-0 flex-1 group-data-[collapsible=icon]:hidden">
+                      <p className="truncate text-xs font-medium">{upgradeNotice.heading}</p><p className="mt-1 truncate font-mono text-[11px] tabular-nums opacity-65">{upgradeNotice.subtitle}</p>
+                      {(upgradeJobStatus === "running" || upgradeJobStatus === "waiting_assets") && <div className="mt-2 space-y-2"><Progress value={upgradeProgress.percent} className="h-1 bg-white/15 dark:bg-black/15" indicatorClassName="bg-white dark:bg-[#0a0a0a]" /><div className="space-y-1">{upgradeProgress.steps.map((s) => <div key={s.label} className="flex min-w-0 items-center gap-2 font-mono text-[10px] leading-4 opacity-75">{renderStepIcon(s, true)}<span className="truncate">{s.label}</span></div>)}</div></div>}
+                    </div>
+                  </div>
+                </button>
+              </TooltipTrigger>
+              <TooltipContent side="right" hidden={!isDesktopCollapsed}>{upgradeNotice.title}</TooltipContent>
+            </Tooltip>
           )}
-          <DropdownMenu modal={false}>
-            <DropdownMenuTrigger asChild>
-              <button type="button" data-user-menu-trigger="" className="flex w-full items-center gap-2 rounded-[6px] bg-card px-2 py-2 text-left [box-shadow:var(--geist-shadow-subtle-2)] transition-[background-color,color,box-shadow] duration-150 hover:bg-muted/60 focus:outline-none focus-visible:ring-2 focus-visible:ring-ring/30 group-data-[collapsible=icon]:h-9 group-data-[collapsible=icon]:w-9 group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:bg-transparent group-data-[collapsible=icon]:px-0 group-data-[collapsible=icon]:[box-shadow:none]" title={accountDisplayName}>
-                <UserAvatar user={user as any} decorative className="h-7 w-7 shrink-0" />
-                <div className="min-w-0 flex-1 group-data-[collapsible=icon]:hidden"><p className="truncate text-[13px] font-medium leading-tight text-foreground">{accountDisplayName}</p><p className="mt-0.5 truncate font-mono text-[10px] uppercase tracking-[0.04em] leading-4 text-muted-foreground">{isAdmin ? translateText("管理员") : translateText("用户")}</p></div>
-                <CaretUpDownIcon className="h-3.5 w-3.5 shrink-0 text-muted-foreground group-data-[collapsible=icon]:hidden" aria-hidden="true" />
-              </button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent side={isDesktopCollapsed ? "right" : "top"} align="start" sideOffset={8} className="min-w-48">
+          <DropdownMenu modal={false} open={userMenuOpen} onOpenChange={setUserMenuOpen}>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <DropdownMenuTrigger asChild>
+                  <button type="button" data-user-menu-trigger="" className="pearl-button group/user flex w-full items-center gap-2 rounded-[8px] bg-transparent bg-clip-padding px-2 py-2 text-left hover:bg-card hover:[box-shadow:var(--geist-shadow-subtle-2)] focus:outline-none focus-visible:ring-2 focus-visible:ring-ring/30 aria-expanded:bg-card aria-expanded:[box-shadow:var(--geist-shadow-subtle-2)] group-data-[collapsible=icon]:h-8 group-data-[collapsible=icon]:w-8 group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:p-0" aria-label={accountDisplayName}>
+                    <UserAvatar user={user as any} decorative className="h-8 w-8 shrink-0 rounded-[4px] group-data-[collapsible=icon]:h-6 group-data-[collapsible=icon]:w-6" />
+                    <div className="min-w-0 flex-1 group-data-[collapsible=icon]:hidden">
+                      <div className="truncate text-[13px] font-medium leading-4 tracking-[-0.015em] text-foreground">{accountDisplayName}</div>
+                      <div className="mt-1 flex items-center gap-1 font-mono text-[11px] leading-none tracking-[0.02em] text-muted-foreground">
+                        <span aria-hidden="true" className={cn("size-1 shrink-0 rounded-full", isAdmin ? "bg-[var(--ink-terminal)]" : "bg-muted-foreground/50")} />
+                        <span className="truncate">{isAdmin ? translateText("管理员") : translateText("用户")}</span>
+                      </div>
+                    </div>
+                    <CaretUpDownIcon className="h-3.5 w-3.5 shrink-0 text-muted-foreground/65 transition-colors duration-150 ease-[cubic-bezier(0.2,0,0,1)] group-hover/user:text-foreground group-data-[collapsible=icon]:hidden" aria-hidden="true" />
+                  </button>
+                </DropdownMenuTrigger>
+              </TooltipTrigger>
+              <TooltipContent side="right" hidden={!isDesktopCollapsed || userMenuOpen}>{accountDisplayName}</TooltipContent>
+            </Tooltip>
+            <DropdownMenuContent side={isDesktopCollapsed ? "right" : "top"} align="start" sideOffset={8} className="min-w-52">
               <DropdownMenuItem onSelect={openAccountDialog}><UserCircleIcon className="h-4 w-4" /><span>{translateText("账号信息")}</span></DropdownMenuItem>
               <DropdownMenuItem onSelect={openChangePasswordDialog}><KeyIcon className="h-4 w-4" /><span>{translateText("修改密码")}</span></DropdownMenuItem>
               <DropdownMenuSeparator />
@@ -275,7 +300,7 @@ function DashboardLayoutContent({ children }: { children: React.ReactNode }) {
           </header>
         ) : (
           <div ref={mobileHeaderRef} data-mobile-header="true" className="fixed inset-x-0 top-0 z-40 flex min-h-14 items-center justify-between border-b border-border bg-background/90 px-3 text-foreground backdrop-blur-[20px] md:sticky">
-            <div className="flex items-center gap-2"><SidebarTrigger className="h-8 w-8 rounded-[6px]" /><span className="text-[14px] font-medium tracking-[-0.02em] text-foreground">{activeMenuItem?.label ?? siteTitle}</span></div>
+            <div className="flex items-center gap-2"><SidebarTrigger className="h-8 w-8 rounded-[8px]" /><span className="text-[14px] font-medium tracking-[-0.02em] text-foreground">{activeMenuItem?.label ?? siteTitle}</span></div>
             <div className="flex items-center gap-1" data-hit-gap-row="sm"><LanguageSelector /><ThemeSwitcher /></div>
           </div>
         )}
@@ -293,27 +318,27 @@ function DashboardLayoutContent({ children }: { children: React.ReactNode }) {
       </SidebarInset>
       <Dialog open={showUpgradeDialog} onOpenChange={setShowUpgradeDialog}>
         <DialogContent className="w-[calc(100vw-2rem)] max-w-[560px] overflow-x-hidden sm:max-w-xl">
-          <DialogHeader><DialogTitle className="flex items-center gap-2"><RocketLaunchIcon className="h-4 w-4 shrink-0 text-foreground" />{translateText("发现新版本")}</DialogTitle><DialogDescription>{translateText("后台升级，完成后自动重启。")}</DialogDescription></DialogHeader>
+          <DialogHeader><DialogTitle className="flex items-center gap-2"><RocketLaunchIcon className="h-4 w-4 shrink-0 text-foreground" />{translateText("发现新版本")}</DialogTitle></DialogHeader>
           <div className="min-w-0 space-y-4 overflow-x-hidden py-1">
-            <div className="grid gap-3 rounded-[6px] border border-border bg-background p-3 text-sm sm:grid-cols-2">
+            <div className="grid gap-3 rounded-[4px] border border-border bg-background bg-clip-padding p-3 text-sm sm:grid-cols-2">
               <div className="min-w-0"><p className="geist-eyebrow text-muted-foreground">{translateText("当前版本")}</p><p className="mt-1 break-all font-mono text-xs tabular-nums">{formatVersionLabel(upgradeStatus?.currentVersion || effectiveUpdateInfo?.currentVersion) || "-"}</p></div>
               <div className="min-w-0"><p className="geist-eyebrow text-muted-foreground">{translateText("目标版本")}</p><p className="mt-1 break-all font-mono text-xs tabular-nums">{formatVersionLabel(upgradeTargetVersion) || "-"}</p></div>
             </div>
             {["running", "success", "waiting_assets", "error"].includes(String(upgradeJobStatus || "")) && (
-              <div className="space-y-3 rounded-[6px] border border-border bg-background p-3">
+              <div className="space-y-3 rounded-[4px] border border-border bg-background bg-clip-padding p-3">
                 <div className="flex items-center justify-between gap-3 text-sm"><span className="font-medium">{upgradeProgress.label}</span><span className="font-mono text-xs text-muted-foreground tabular-nums">{upgradeProgress.percent}%</span></div>
-                <Progress value={upgradeProgress.percent} className="h-1.5" />
+                <Progress value={upgradeProgress.percent} className="h-1" />
                 <div className="grid min-w-0 gap-2 sm:grid-cols-2">{upgradeProgress.steps.map((s) => <div key={s.label} className="flex min-w-0 items-center gap-2 text-xs">{renderStepIcon(s, false)}<span className={s.done || s.active ? "truncate text-foreground" : "truncate text-muted-foreground"}>{s.label}</span></div>)}</div>
               </div>
             )}
-            {(upgradeJobStatus === "waiting_assets" || (!isTaskVisible && Boolean(effectiveUpdateInfo?.pendingReason))) && <div className="rounded-[6px] border border-border bg-background p-3 text-sm text-foreground"><div className="flex items-center gap-2 font-medium"><ArrowsClockwiseIcon className="h-4 w-4 shrink-0 text-muted-foreground" />{translateText("发布资产构建中")}</div><p className="mt-1.5 break-words text-xs leading-5 text-muted-foreground">{(upgradeJobStatus === "waiting_assets" ? displayUpgradeJob?.error : effectiveUpdateInfo?.pendingReason) || translateText("GitHub Actions 正在生成 Docker 镜像，请稍后重新检查更新。")}</p></div>}
-            {upgradeJobStatus === "error" && <div className="rounded-[6px] border border-destructive/35 bg-card p-3 text-sm text-destructive"><div className="flex items-center gap-2 font-medium"><WarningIcon className="h-4 w-4 shrink-0" />{translateText("升级失败")}</div><p className="mt-1 text-xs">{displayUpgradeJob?.error || translateText("升级任务执行失败，请到系统设置查看日志。")}</p></div>}
-            {upgradeJobStatus === "success" && <div className="flex items-start gap-2 rounded-[6px] border border-border bg-background p-3 text-sm text-foreground"><CheckCircleIcon className="mt-0.5 h-4 w-4 shrink-0 text-[var(--ink-terminal)]" /><span className="font-medium">{translateText("升级任务已完成，面板正在重启。{0}。", [upgradeRefreshText])}</span></div>}
+            {(upgradeJobStatus === "waiting_assets" || (!isTaskVisible && Boolean(effectiveUpdateInfo?.pendingReason))) && <div className="rounded-[4px] border border-border bg-background bg-clip-padding p-3 text-sm text-foreground"><div className="flex items-center gap-2 font-medium"><ArrowsClockwiseIcon className="h-4 w-4 shrink-0 text-muted-foreground" />{translateText("发布资产构建中")}</div><p className="mt-1 break-words text-xs leading-5 text-muted-foreground">{(upgradeJobStatus === "waiting_assets" ? displayUpgradeJob?.error : effectiveUpdateInfo?.pendingReason) || translateText("GitHub Actions 正在生成 Docker 镜像，请稍后重新检查更新。")}</p></div>}
+            {upgradeJobStatus === "error" && <div className="rounded-[4px] border border-destructive/35 bg-card bg-clip-padding p-3 text-sm text-destructive"><div className="flex items-center gap-2 font-medium"><WarningIcon className="h-4 w-4 shrink-0" />{translateText("升级失败")}</div><p className="mt-1 text-xs">{displayUpgradeJob?.error || translateText("升级任务执行失败，请到系统设置查看日志。")}</p></div>}
+            {upgradeJobStatus === "success" && <div className="flex items-start gap-2 rounded-[4px] border border-border bg-background bg-clip-padding p-3 text-sm text-foreground"><CheckCircleIcon className="h-4 w-4 shrink-0 text-[var(--ink-terminal)]" /><span className="font-medium">{translateText("升级任务已完成，面板正在重启。{0}。", [upgradeRefreshText])}</span></div>}
           </div>
           <DialogFooter className="gap-2">
             {canDismissNotice && <Button className="w-full gap-2 sm:w-auto" variant="outline" onClick={dismissNotice}><BellSlashIcon className="h-4 w-4 shrink-0" />{translateText("不再提醒")}</Button>}
             <Button className="w-full sm:w-auto" variant="outline" onClick={() => setShowUpgradeDialog(false)}>{upgradeJobStatus === "running" ? translateText("后台执行") : translateText("取消")}</Button>
-            <Button className="w-full gap-2 sm:w-auto" disabled={!upgradeTargetVersion || !upgradeEnabled || (!isTaskVisible && Boolean(effectiveUpdateInfo?.pendingReason)) || upgradeJobStatus === "running" || upgradeJobStatus === "success" || startUpgradeMutation.isPending} onClick={() => upgradeTargetVersion && startUpgradeMutation.mutate({ targetVersion: upgradeTargetVersion })}>{startUpgradeMutation.isPending || upgradeJobStatus === "running" ? <SpinnerGapIcon className="justforward-icon-spin h-4 w-4 shrink-0" /> : <RocketLaunchIcon className="h-4 w-4 shrink-0" />}{upgradeJobStatus === "running" ? translateText("升级中...") : translateText("升级")}</Button>
+            <Button className="w-full gap-2 sm:w-auto" disabled={!upgradeTargetVersion || !upgradeEnabled || (!isTaskVisible && Boolean(effectiveUpdateInfo?.pendingReason)) || upgradeJobStatus === "running" || upgradeJobStatus === "success" || startUpgradeMutation.isPending} onClick={() => upgradeTargetVersion && startUpgradeMutation.mutate({ targetVersion: upgradeTargetVersion })}><IconSwitch active={startUpgradeMutation.isPending || upgradeJobStatus === "running"} activeIcon={<SpinnerGapIcon className={cn("h-4 w-4 shrink-0", (startUpgradeMutation.isPending || upgradeJobStatus === "running") && "justforward-icon-spin")} />} inactiveIcon={<RocketLaunchIcon className="h-4 w-4 shrink-0" />} />{upgradeJobStatus === "running" ? translateText("升级中...") : translateText("升级")}</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
@@ -328,13 +353,13 @@ function DashboardLayoutContent({ children }: { children: React.ReactNode }) {
         <DialogContent className="grid max-h-[min(90svh,calc(100svh-1.5rem))] w-[calc(100vw-1.5rem)] grid-rows-[auto_minmax(0,1fr)_auto] gap-4 overflow-hidden p-4 sm:max-h-[min(90svh,calc(100svh-3rem))] sm:w-full sm:max-w-xl sm:p-6">
           <DialogHeader><DialogTitle className="flex items-center gap-2"><UserCircleIcon className="h-4 w-4 text-foreground" />{translateText("账号信息")}</DialogTitle></DialogHeader>
           <div className="-mx-4 min-h-0 space-y-4 overflow-y-auto overscroll-contain px-4 py-1 sm:-mx-6 sm:px-6">
-            <div className={`grid gap-3 rounded-[6px] border border-border bg-background p-3 text-sm ${avatarQuotaUnlimited ? "sm:grid-cols-[minmax(0,0.8fr)_minmax(0,1.2fr)]" : "sm:grid-cols-[minmax(0,0.7fr)_minmax(0,1.15fr)_minmax(96px,0.45fr)]"}`}>
-              <div className="flex min-w-0 flex-col justify-center"><p className="geist-eyebrow text-muted-foreground">{translateText("账号")}</p><p className="mt-1.5 truncate font-mono text-xs font-medium">{user?.username || "-"}</p></div>
+            <div className={`grid gap-3 rounded-[4px] border border-border bg-background bg-clip-padding p-3 text-sm ${avatarQuotaUnlimited ? "sm:grid-cols-[minmax(0,0.8fr)_minmax(0,1.2fr)]" : "sm:grid-cols-[minmax(0,0.7fr)_minmax(0,1.15fr)_minmax(96px,0.45fr)]"}`}>
+              <div className="flex min-w-0 flex-col justify-center"><p className="geist-eyebrow text-muted-foreground">{translateText("账号")}</p><p className="mt-1 truncate font-mono text-xs font-medium">{user?.username || "-"}</p></div>
               <div className="min-w-0 space-y-2"><Label htmlFor="account-display-name" className="text-xs text-muted-foreground">{translateText("显示名称")}</Label><div className="flex items-center gap-2"><Input id="account-display-name" value={displayNameDraft} onChange={(e) => setDisplayNameDraft(e.target.value)} maxLength={DISPLAY_NAME_MAX_LENGTH} placeholder={user?.username || translateText("请输入显示名称")} className="h-8 min-w-0 flex-1" /><Button type="button" size="sm" className="h-8 shrink-0" onClick={handleSaveDisplayName} disabled={updateProfileMutation.isPending}>{updateProfileMutation.isPending ? translateText("保存中...") : translateText("保存")}</Button></div></div>
-              {!avatarQuotaUnlimited && <div className="flex min-w-0 flex-col justify-center"><p className="geist-eyebrow text-muted-foreground">{translateText("今日剩余")}</p><p className="mt-1.5 truncate font-mono text-xs font-medium tabular-nums">{avatarQuotaRemaining} / {avatarQuota?.limit ?? 3}{translateText(" 次")}</p></div>}
+              {!avatarQuotaUnlimited && <div className="flex min-w-0 flex-col justify-center"><p className="geist-eyebrow text-muted-foreground">{translateText("今日剩余")}</p><p className="mt-1 truncate font-mono text-xs font-medium tabular-nums">{avatarQuotaRemaining} / {avatarQuota?.limit ?? 3}{translateText(" 次")}</p></div>}
             </div>
-            <div className="rounded-[6px] border border-border bg-background p-3"><AvatarPicker value={avatarDraft} onChange={setAvatarDraft} fallback={user?.id || user?.username} disabled={avatarBusy || avatarQuotaExhausted} randomDisabled={avatarQuotaExhausted} randomLoading={randomAvatarMutation.isPending} onRandom={() => randomAvatarMutation.mutate()} onError={(msg) => toast.error(msg)} controlsClassName="items-center" previewClassName="h-14 w-14" gridClassName="grid-cols-5 sm:grid-cols-6" /></div>
-            {avatarQuotaExhausted && <div className="rounded-[6px] border border-border bg-background p-3 text-xs text-muted-foreground">{translateText("今日头像修改次数已用完，明天可继续修改。")}</div>}
+            <div className="rounded-[4px] border border-border bg-background bg-clip-padding p-3"><AvatarPicker value={avatarDraft} onChange={setAvatarDraft} fallback={user?.id || user?.username} disabled={avatarBusy || avatarQuotaExhausted} randomDisabled={avatarQuotaExhausted} randomLoading={randomAvatarMutation.isPending} onRandom={() => randomAvatarMutation.mutate()} onError={(msg) => toast.error(msg)} controlsClassName="items-center" previewClassName="h-14 w-14" gridClassName="grid-cols-5 sm:grid-cols-6" /></div>
+            {avatarQuotaExhausted && <div className="rounded-[4px] border border-border bg-background bg-clip-padding p-3 text-xs text-muted-foreground">{translateText("今日头像修改次数已用完，明天可继续修改。")}</div>}
           </div>
           <DialogFooter><Button variant="outline" onClick={() => setShowAccountDialog(false)} disabled={avatarBusy}>{translateText("关闭")}</Button><Button onClick={handleSaveAvatar} disabled={avatarBusy || avatarQuotaExhausted}>{updateAvatarMutation.isPending ? translateText("保存中...") : translateText("保存头像")}</Button></DialogFooter>
         </DialogContent>

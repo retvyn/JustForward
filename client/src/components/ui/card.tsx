@@ -30,7 +30,7 @@ export function Card({ className, style, disableEnterAnimation, variant = "defau
         variant === "inverted"
           ? "geist-card-inverted overflow-visible"
           : cn(
-              "pearl-card rounded-[6px] bg-card bg-clip-padding text-card-foreground border-0 overflow-visible transition-[box-shadow,background-color,opacity] duration-150",
+              "pearl-card rounded-[12px] bg-card bg-clip-padding text-card-foreground border-0 overflow-visible transition-[box-shadow,background-color,opacity] duration-150",
               variant === "featured"
                 ? "pearl-card-featured [box-shadow:var(--geist-shadow-elevated)]"
                 : "[box-shadow:var(--geist-shadow-subtle)]",

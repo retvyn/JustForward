@@ -36,7 +36,7 @@ export const SelectTrigger = ({ className, children, ...props }: React.Component
     data-kumo-component="Select"
     data-slot="select-trigger"
     className={cn(
-      "pearl-select-trigger flex h-8 min-w-0 w-full items-center justify-between gap-2 rounded-[6px] border border-input bg-card bg-clip-padding px-3 py-1 text-sm font-normal text-foreground shadow-none transition-[border-color,background-color,color,box-shadow] duration-150 outline-none select-none placeholder:text-[var(--ink-subtle)] hover:border-foreground/20 focus-visible:border-foreground focus-visible:ring-2 focus-visible:ring-ring/20 data-[popup-open]:border-foreground data-[popup-open]:ring-2 data-[popup-open]:ring-ring/20 disabled:cursor-not-allowed disabled:opacity-50 [&>span:not([data-select-caret])]:min-w-0 [&>span:not([data-select-caret])]:truncate [&_svg]:shrink-0",
+      "pearl-select-trigger flex h-8 min-w-0 w-full items-center justify-between gap-2 rounded-[8px] border border-input bg-card bg-clip-padding px-3 py-1 text-sm font-normal text-foreground shadow-none transition-[border-color,background-color,color,box-shadow] duration-150 outline-none select-none placeholder:text-[var(--ink-subtle)] hover:border-foreground/20 focus-visible:border-foreground focus-visible:ring-2 focus-visible:ring-ring/20 data-[popup-open]:border-foreground data-[popup-open]:ring-2 data-[popup-open]:ring-ring/20 disabled:cursor-not-allowed disabled:opacity-50 [&>span:not([data-select-caret])]:min-w-0 [&>span:not([data-select-caret])]:truncate [&_svg]:shrink-0",
       className,
     )}
     {...props}
@@ -61,7 +61,7 @@ export const SelectContent = ({ className, children, position: _p, side = "botto
         )}
         {...props}
       >
-        <SelectPrimitive.List className="pearl-select-list flex flex-col gap-0.5">{children}</SelectPrimitive.List>
+        <SelectPrimitive.List className="pearl-select-list flex flex-col gap-1">{children}</SelectPrimitive.List>
       </SelectPrimitive.Popup>
     </SelectPrimitive.Positioner>
   </SelectPortal>
@@ -74,7 +74,7 @@ export function SelectItem({ className, children, showIndicator = true, textValu
       data-slot="select-item"
       className={cn(
         "pearl-select-item relative flex min-h-8 w-full cursor-pointer select-none items-center rounded-[4px] py-1 text-sm font-normal text-foreground outline-none transition-colors duration-150 data-[selected]:bg-accent data-[highlighted]:bg-accent data-[disabled]:pointer-events-none data-[disabled]:opacity-50",
-        showIndicator ? "pl-7 pr-2.5" : "px-2.5",
+        showIndicator ? "pl-8 pr-2" : "px-2",
         className,
       )}
       {...props}

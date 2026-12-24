@@ -1,7 +1,7 @@
 <div align="center">
   <img src="./client/public/logo.svg" width="72" height="72" alt="JustForward" />
   <h1>JustForward</h1>
-  <p>Linux port forwarding and encrypted tunnel management panel (GOST / Realm / iptables / nftables / socat)</p>
+  <p>High-performance Linux native kernel forwarding & encrypted tunnel panel (JustForward Native Engine / GOST / Realm / iptables / nftables / socat)</p>
   <p>
     <a href="https://github.com/retvyn/JustForward/releases"><img src="https://img.shields.io/github/v/release/retvyn/JustForward?include_prereleases&label=Release&color=0ea5e9" alt="Release" /></a>
     <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT" /></a>
@@ -9,6 +9,14 @@
   </p>
   <p><a href="./README.md">简体中文</a> · <strong>English</strong> · <a href="./docs/guide/index.md">Docs</a> · <a href="https://github.com/retvyn/JustForward/releases">Releases</a></p>
 </div>
+
+## Key Capabilities
+
+- **JustForward Native Kernel Forwarding Engine** (Linux `5.10+`, supporting both port forwarding and multi-entry × multi-exit tunnels): Built on kernel TC FullNAT (5s FIB/MAC cache, coalesced checksum updates, `BPF_F_NO_COMMON_LRU`), **XDP UDP high-PPS direct forwarding** (bypassing `sk_buff` allocation), and **Sockmap zero-copy TCP**. Automatically transitions per host between pure kernel passthrough and smart inspection based on protocol blocking, PROXY Protocol, and IPv4/IPv6 cross-family requirements, with dual-NIC transparent routing, 5-tuple FullNAT source-port reuse (compatible with small-port NAT VPS), lock-free Per-CPU accounting, unified EDT rate pacing, and zero-drop `exec` self-upgrades.
+- **Out-of-the-Box Multi-Queue & High-BDP Kernel Tuning**: Installer and Agent runtime automatically preserve/configure `root mq` with independent lock-free per-queue `fq` children on multi-queue NICs (avoiding single global TX qdisc lock contention), and best-effort enable BBR, 32 MiB BDP socket/TCP windows, `tcp_slow_start_after_idle=0`, and `tcp_mtu_probing=1`. Unsupported older kernels or restricted containers gracefully disable the native engine in the UI without blocking Agent installation.
+- **Zero-Dependency Rust High-Performance Dataplane (`justforward-dataplane`)**: Features Linux `SO_REUSEPORT` multi-core reactors, batched `recvmmsg`/`sendmmsg` UDP I/O, O(1) generation-indexed `ConnSlab`, zero-allocation direct-write fastpaths, runtime-dispatched SIMD (`AVX2`/`SSE2`, `NEON`) for first-packet HTTP/SOCKS/TLS inspection and PROXY Protocol v1/v2, plus container-memory-tiered connection/buffer caps to prevent OOM.
+- **Multi-Engine Tunnels & Load Balancing**: Integrates hardened GOST, hardened Realm, `iptables`, `nftables`, and `socat` alongside the JustForward native engine, supporting multi-entry/multi-exit topologies, chained multi-hop forwarding, failover/round-robin/random/IP-hash balancing, active latency/speed tests, and automatic failover.
+- **Dual-Port Isolation & Online Operations**: Strictly separates Web management (`54321`) and encrypted Agent communication (`54322`) by default, with built-in SQLite, zero-downtime online migration to MySQL / PostgreSQL, in-panel self-upgrade, zero-drop Agent `exec` upgrade, multi-panel slot isolation, and live English / Simplified Chinese UI.
 
 ## Panel Deployment (Docker Compose)
 
@@ -76,7 +84,7 @@ docker exec -u justforward:justforward -it justforward-panel node dist/reset-adm
 docker compose down && rm -rf ./data docker-compose.yml
 ```
 
-> Panel images are published to `ghcr.io/retvyn/justforward` (`linux/amd64` and `linux/arm64`); Agent, hardened GOST (`gost-amd64` / `gost-arm64`), and hardened Realm (`realm-amd64` / `realm-arm64`) runtime binaries plus `SHA256SUMS` (7 release assets) are published on [GitHub Releases](https://github.com/retvyn/JustForward/releases). If hosts have slow or restricted access to GitHub, configure a proxy URL in **Settings → System → GitHub Download Accelerator** (or pass `--github-accelerator` to `install-agent.sh`); downloads automatically fall back to direct GitHub on failure.
+> Panel images are published to `ghcr.io/retvyn/justforward` (`linux/amd64` and `linux/arm64`); Agent binaries (with embedded JustForward kernel bytecode), Rust dataplane (`justforward-dataplane-linux-amd64` / `arm64`), hardened GOST (`gost-amd64` / `arm64`), hardened Realm (`realm-amd64` / `arm64`), panel self-upgrade overlay (`justforward-panel-overlay.tar.gz`), and `SHA256SUMS` (10 release assets) are published on [GitHub Releases](https://github.com/retvyn/JustForward/releases). If hosts have slow or restricted access to GitHub, configure a proxy URL in **Settings → System → GitHub Download Accelerator** (or pass `--github-accelerator` to `install-agent.sh`); downloads automatically fall back to direct GitHub on failure.
 
 ## First Login & Agent Setup
 
@@ -106,7 +114,7 @@ curl -fsSL 'https://mirror.example.com/https://raw.githubusercontent.com/retvyn/
 curl --proxy 'socks5h://127.0.0.1:1080' -fsSL 'https://raw.githubusercontent.com/retvyn/JustForward/main/scripts/install-agent.sh' | \
   sh -s -- --panel 'https://panel.example.com' --token 'YOUR_AGENT_TOKEN' --proxy 'socks5h://127.0.0.1:1080'
 
-# Upgrade / Install forwarding runtime (iptables|nftables|realm|socat|gost) / Uninstall (add --panel URL or --all on multi-panel hosts)
+# Upgrade / Install forwarding runtime (iptables|nftables|realm|socat|gost; JustForward native engine is built into Agent + Dataplane) / Uninstall (add --panel URL or --all on multi-panel hosts)
 curl -fsSL 'https://raw.githubusercontent.com/retvyn/JustForward/main/scripts/install-agent.sh' | sh -s -- --upgrade
 curl -fsSL 'https://raw.githubusercontent.com/retvyn/JustForward/main/scripts/install-agent.sh' | sh -s -- --install-tool gost
 curl -fsSL 'https://raw.githubusercontent.com/retvyn/JustForward/main/scripts/install-agent.sh' | sh -s -- --uninstall

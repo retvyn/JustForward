@@ -2,7 +2,6 @@ import DatePickerInput, { formatDateInputValue, parseDateInputValue } from "@/co
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { HelpDetails } from "@/components/ui/help-details";
 import { t } from "@/i18n";
 import { ruleTrafficUsed, type RuleTrafficMode } from "@shared/ruleLimits";
 import { CaretDownIcon } from "@phosphor-icons/react";
@@ -29,10 +28,9 @@ export function ruleLimitsPayload(value: RuleLimitsFormValue) {
 }
 export function RuleLimitsForm({ value, onChange }: { value: RuleLimitsFormValue; onChange: (value: RuleLimitsFormValue) => void }) {
   const patch = (data: Partial<RuleLimitsFormValue>) => onChange({ ...value, ...data });
-  return <details className="pearl-disclosure rounded-[6px] border border-border bg-secondary/45 p-3">
-    <summary className="flex cursor-pointer items-center justify-between gap-3 text-sm font-medium"><span>{t("限额与有效期")}</span><CaretDownIcon aria-hidden="true" className="pearl-disclosure-chevron h-4 w-4 shrink-0 text-muted-foreground" /></summary>
-    <div className="mt-4 space-y-4">
-      <p className="text-xs text-muted-foreground">{t("0 或留空不限，与账户限额同时生效。")}</p>
+  return <details className="pearl-disclosure border-t border-border pt-3">
+    <summary className="flex min-h-8 cursor-pointer items-center justify-between gap-3 text-sm font-medium [@media(pointer:coarse)]:min-h-11"><span className="[text-box:trim-both_cap_alphabetic]">{t("限额与有效期")}</span><CaretDownIcon aria-hidden="true" className="pearl-disclosure-chevron h-4 w-4 shrink-0 text-muted-foreground" /></summary>
+    <div className="mt-3 space-y-4">
       {value.quotaUsedIn !== null && <p className="font-mono text-xs tabular-nums text-muted-foreground">{t("已用额度：{0} 字节", [ruleTrafficUsed(value.mode, value.quotaUsedIn || 0, value.quotaUsedOut || 0).toLocaleString()])}</p>}
       <div className="grid min-w-0 grid-cols-2 gap-3 [&>*]:min-w-0">
         <div className="space-y-2"><Label>{t("速度限制 (Mbps)")}</Label><Input type="number" min="0" max="1000000" step="1" className="font-mono tabular-nums" value={value.speed} placeholder="0" onChange={e => patch({ speed: e.target.value })} /></div>
@@ -44,7 +42,6 @@ export function RuleLimitsForm({ value, onChange }: { value: RuleLimitsFormValue
           <div key={dk} className="space-y-2"><Label>{t(label)}</Label><div className="space-y-2"><DatePickerInput value={value[dk]} placeholder={ph} onChange={v => patch({ [dk]: v })} /><Input aria-label={t(label)} type="time" step="1" className="font-mono tabular-nums" disabled={dis} value={value[tk]} onChange={e => patch({ [tk]: e.target.value })} /></div></div>
         ))}
       </div>
-      <HelpDetails><p>{t("管理员可为本人或其他用户的规则设置独立限额；本人账户下提供给他人使用的规则同样适用。")}</p><p>{t("到期时间留空表示永久有效；创建时间仅用于记录，不影响启用时间。修改日期不会清零已用流量。")}</p></HelpDetails>
     </div>
   </details>;
 }

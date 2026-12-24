@@ -12,6 +12,7 @@ import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { IconSwitch } from "@/components/ui/icon-switch";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Progress } from "@/components/ui/progress";
@@ -32,7 +33,7 @@ import { BRAND_LOGO_MAX_BYTES } from "@shared/avatar";
 import { FORWARD_PROTOCOL_LABELS, FORWARD_TYPES, normalizeForwardProtocolSettings, TUNNEL_PROTOCOLS, type ForwardProtocolSettings } from "@shared/forwardTypes";
 import { normalizeGithubAcceleratorUrl } from "@shared/githubAccelerator";
 import { formatVersionLabel } from "@shared/versions";
-import { ArrowsClockwiseIcon, DatabaseIcon, FileTextIcon, GithubLogoIcon, GlobeIcon, ImageIcon, RocketLaunchIcon, ShieldCheckIcon, ShieldIcon, SlidersIcon, SpinnerGapIcon, UploadSimpleIcon, WarningIcon, WifiHighIcon } from "@phosphor-icons/react";
+import { ArrowsClockwiseIcon, CheckIcon, DatabaseIcon, FileTextIcon, GithubLogoIcon, GlobeIcon, ImageIcon, RocketLaunchIcon, ShieldCheckIcon, ShieldIcon, SlidersIcon, SpinnerGapIcon, UploadSimpleIcon, WarningIcon, WifiHighIcon } from "@phosphor-icons/react";
 import { useEffect, useRef, useState } from "react";
 import { useLocation } from "wouter";
 
@@ -59,7 +60,7 @@ function SettingsContent() {
   const tabItems = [{ value: "system", label: translateText("系统配置"), icon: SlidersIcon }, { value: "backup", label: translateText("备份恢复"), icon: DatabaseIcon }, { value: "logs", label: translateText("面板日志"), icon: FileTextIcon }] as const;
   return (
     <div className="space-y-4 sm:space-y-6">
-      <div className="pearl-page-header flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between"><h1 className="font-heading text-[22px] font-[450] tracking-[-0.035em] text-foreground sm:text-2xl">{translateText("系统设置")}</h1></div>
+      <div className="pearl-page-header flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between"><h1 className="font-heading text-[22px] font-[450] tracking-[-0.03em] [text-wrap:balance] [text-box:trim-both_cap_alphabetic] text-foreground sm:text-2xl">{translateText("系统设置")}</h1></div>
       <Tabs value={activeTab} onValueChange={setTab} className="space-y-4">
         <SlidingTabsList items={tabItems} activeValue={activeTab} onValueChange={setTab} ariaLabel={translateText("系统设置")} minItemWidthRem={7.5} />
         <TabsContent value="system" className="space-y-4"><SystemInfoSection /><PersonalizationSection /></TabsContent>
@@ -90,19 +91,33 @@ function PersonalizationSection() {
   return (
     <div className="grid gap-4 xl:grid-cols-2">
       <Card>
-        <CardHeader><CardTitle className="flex items-center gap-2 font-heading text-[15px] font-[450] tracking-[-0.02em]"><GlobeIcon className="h-4 w-4 text-foreground" />{translateText("网站标题")}</CardTitle></CardHeader>
-        <CardContent><div className="flex flex-col gap-2 sm:flex-row"><Input value={titleInput} onChange={(e) => setTitleInput(e.target.value.slice(0, 64))} placeholder="JustForward" className="flex-1" /><Button type="button" onClick={() => save("title", { siteTitle: titleInput.trim().slice(0, 64) })} disabled={isBusy("title")} className="gap-2">{isBusy("title") && <SpinnerGapIcon className="justforward-icon-spin h-4 w-4 shrink-0" />}{translateText("保存")}</Button></div></CardContent>
+        <CardHeader><CardTitle className="flex items-center gap-2 font-heading text-[15px] font-[450] tracking-[-0.02em]"><GlobeIcon className="h-4 w-4 shrink-0 text-foreground" />{translateText("网站标题")}</CardTitle></CardHeader>
+        <CardContent>
+          <div className="flex flex-col gap-2 sm:flex-row">
+            <Input value={titleInput} onChange={(e) => setTitleInput(e.target.value.slice(0, 64))} placeholder="JustForward" className="flex-1" />
+            <Button type="button" onClick={() => save("title", { siteTitle: titleInput.trim().slice(0, 64) })} disabled={isBusy("title")} className="gap-2">
+              <IconSwitch active={isBusy("title")} className="h-4 w-4" activeIcon={<SpinnerGapIcon className="justforward-icon-spin h-4 w-4 shrink-0" />} inactiveIcon={<CheckIcon className="h-4 w-4 shrink-0" />} />
+              <span>{translateText("保存")}</span>
+            </Button>
+          </div>
+        </CardContent>
       </Card>
       <Card>
         <CardHeader><CardTitle className="flex items-center gap-2 font-heading text-[15px] font-[450] tracking-[-0.02em]"><ImageIcon className="h-4 w-4 shrink-0 text-foreground" />Logo</CardTitle></CardHeader>
         <CardContent>
           <div className="flex items-center gap-4">
-            <div className="flex h-16 w-16 shrink-0 items-center justify-center overflow-hidden rounded-[6px] border border-border bg-secondary/45">{logoUrl ? <img src={logoUrl} alt={translateText("Logo 预览")} className="h-full w-full object-contain p-2" /> : <JustForwardLogo size={48} alt={translateText("默认 Logo")} />}</div>
+            <div className="flex h-16 w-16 shrink-0 items-center justify-center overflow-hidden rounded-[4px] border-0 bg-secondary/45 bg-clip-padding [box-shadow:var(--geist-shadow-subtle-2)]">{logoUrl ? <img src={logoUrl} alt={translateText("Logo 预览")} className="h-full w-full object-contain p-2" /> : <JustForwardLogo size={48} alt={translateText("默认 Logo")} />}</div>
             <div className="flex min-w-0 flex-1 flex-wrap gap-2" data-hit-gap-row="md">
               <input ref={logoInputRef} type="file" accept="image/*" className="hidden" onChange={(e) => void onLogoFile(e.target.files?.[0])} />
-              <Button type="button" variant="outline" onClick={() => logoInputRef.current?.click()} disabled={compressing || isBusy("logo")}>{compressing ? <SpinnerGapIcon className="justforward-icon-spin h-4 w-4 shrink-0" /> : <UploadSimpleIcon className="h-4 w-4 shrink-0" />}{translateText("上传 Logo")}</Button>
-              <Button type="button" variant="outline" onClick={() => setLogoUrl("")} disabled={!logoUrl || compressing || isBusy("logo")}><ArrowsClockwiseIcon className="h-4 w-4 shrink-0" />{translateText("还原默认")}</Button>
-              <Button type="button" onClick={() => { if (logoUrl && imageDataUrlSize(logoUrl) > BRAND_LOGO_MAX_BYTES) toast.error(translateText("Logo 超过 100KB，请重新上传")); else save("logo", { siteLogoDataUrl: logoUrl }); }} disabled={compressing || isBusy("logo")} className="gap-2">{isBusy("logo") && <SpinnerGapIcon className="justforward-icon-spin h-4 w-4 shrink-0" />}{translateText("保存 Logo")}</Button>
+              <Button type="button" variant="outline" className="gap-2" onClick={() => logoInputRef.current?.click()} disabled={compressing || isBusy("logo")}>
+                <IconSwitch active={compressing} className="h-4 w-4" activeIcon={<SpinnerGapIcon className="justforward-icon-spin h-4 w-4 shrink-0" />} inactiveIcon={<UploadSimpleIcon className="h-4 w-4 shrink-0" />} />
+                <span>{translateText("上传 Logo")}</span>
+              </Button>
+              <Button type="button" variant="outline" className="gap-2" onClick={() => setLogoUrl("")} disabled={!logoUrl || compressing || isBusy("logo")}><ArrowsClockwiseIcon className="h-4 w-4 shrink-0" /><span>{translateText("还原默认")}</span></Button>
+              <Button type="button" onClick={() => { if (logoUrl && imageDataUrlSize(logoUrl) > BRAND_LOGO_MAX_BYTES) toast.error(translateText("Logo 超过 100KB，请重新上传")); else save("logo", { siteLogoDataUrl: logoUrl }); }} disabled={compressing || isBusy("logo")} className="gap-2">
+                <IconSwitch active={isBusy("logo")} className="h-4 w-4" activeIcon={<SpinnerGapIcon className="justforward-icon-spin h-4 w-4 shrink-0" />} inactiveIcon={<CheckIcon className="h-4 w-4 shrink-0" />} />
+                <span>{translateText("保存 Logo")}</span>
+              </Button>
             </div>
           </div>
         </CardContent>
@@ -202,12 +217,12 @@ function SystemInfoSection() {
     <div className="space-y-4">
       <Card>
         <CardHeader className="responsive-actions space-y-0 gap-3 sm:flex-row sm:flex-wrap sm:items-start sm:justify-between">
-          <CardTitle className="flex items-center gap-2 font-heading text-[15px] font-[450] tracking-[-0.02em]"><ShieldCheckIcon className="h-4 w-4 text-foreground" />{translateText("转发协议总开关")}</CardTitle>
-          <Button variant="outline" size="sm" className="w-full gap-1.5 sm:w-auto" onClick={() => { setProtocols(normalizeForwardProtocolSettings(settings?.forwardProtocols)); setShowProtoDlg(true); }}><SlidersIcon className="h-3.5 w-3.5" />{translateText("管理协议开关")}</Button>
+          <CardTitle className="flex items-center gap-2 font-heading text-[15px] font-[450] tracking-[-0.02em]"><ShieldCheckIcon className="h-4 w-4 shrink-0 text-foreground" />{translateText("转发协议总开关")}</CardTitle>
+          <Button variant="outline" size="sm" className="w-full gap-2 sm:w-auto" onClick={() => { setProtocols(normalizeForwardProtocolSettings(settings?.forwardProtocols)); setShowProtoDlg(true); }}><SlidersIcon className="h-4 w-4 shrink-0" /><span>{translateText("管理协议开关")}</span></Button>
         </CardHeader>
-        <CardContent className="space-y-3">
-          <div className="stagger-children grid gap-3 sm:grid-cols-3">{([[translateText("全部协议"), directOn + tunnelOn, DIRECT_KEYS.length + TUNNEL_KEYS.length], [translateText("端口转发"), directOn, DIRECT_KEYS.length], [translateText("隧道协议"), tunnelOn, TUNNEL_KEYS.length]] as const).map(([l, on, tot]) => <div key={l} className="rounded-[6px] border border-border bg-secondary/45 p-3"><p className="geist-eyebrow">{l}</p><p className="mt-1 font-heading text-xl font-[450] tracking-[-0.03em] tabular-nums">{on} / {tot}</p></div>)}</div>
-          <div className="flex items-center justify-between gap-3 rounded-[6px] border border-border bg-secondary/45 p-3">
+        <CardContent className="space-y-4">
+          <div className="stagger-children grid divide-y divide-border sm:grid-cols-3 sm:divide-x sm:divide-y-0">{([[translateText("全部协议"), directOn + tunnelOn, DIRECT_KEYS.length + TUNNEL_KEYS.length], [translateText("端口转发"), directOn, DIRECT_KEYS.length], [translateText("隧道协议"), tunnelOn, TUNNEL_KEYS.length]] as const).map(([l, on, tot]) => <div key={l} className="py-2 first:pt-0 last:pb-0 sm:px-4 sm:py-0 sm:first:pl-0 sm:last:pr-0"><p className="geist-eyebrow">{l}</p><p className="mt-1 font-heading text-xl font-[450] tracking-[-0.03em] tabular-nums">{on} / {tot}</p></div>)}</div>
+          <div className="flex items-center justify-between gap-3 border-t border-border pt-4">
             <p className="min-w-0 text-[13px] font-[450]">{translateText("允许普通用户转发到本地/内网地址")}</p>
             <OptimisticSwitch className="shrink-0" aria-label={translateText("允许普通用户转发到本地/内网地址")} checked={allowPrivate} onCheckedChangeAsync={(c) => switchMut.mutateAsync({ allowPrivateRuleTargets: c } as any)} onToggleSuccess={(c) => { setAllowPrivate(c); invalidate(); toast.success(translateText("内网转发限制已更新")); }} onToggleError={(e) => toast.error(e instanceof Error ? e.message : translateText("保存失败"))} />
           </div>
@@ -216,11 +231,11 @@ function SystemInfoSection() {
 
       <div className={cn("grid gap-4", !isDockerWeb && "xl:grid-cols-2")}>
         <Card>
-          <CardHeader><CardTitle className="flex items-center gap-2 font-heading text-[15px] font-[450] tracking-[-0.02em]"><GlobeIcon className="h-4 w-4 text-foreground" />{translateText("面板后端地址")}</CardTitle></CardHeader>
+          <CardHeader><CardTitle className="flex items-center gap-2 font-heading text-[15px] font-[450] tracking-[-0.02em]"><GlobeIcon className="h-4 w-4 shrink-0 text-foreground" />{translateText("面板后端地址")}</CardTitle></CardHeader>
           <CardContent className="space-y-4">
             <AgentPanelUrlSection panelUrlInput={panelUrlInput} configuredPanelUrl={String((settings as any)?.panelPublicUrl || "")} onPanelUrlInputChange={setPanelUrlInput} onSave={() => { const v = panelUrlInput.trim(); if (v && !/^https?:\/\//i.test(v)) toast.error(translateText("面板后端地址必须以 http:// 或 https:// 开头")); else saveKey("panelUrl", { panelPublicUrl: v }); }} saving={savingKey === "panelUrl" && updateMut.isPending} startedRolloutId={rolloutId} />
             {!isDockerBackend && <>
-              <div className="space-y-2"><Label htmlFor="settings-backend-port">{translateText("后端监听端口")}</Label><div className="flex flex-col gap-2 sm:flex-row"><Input id="settings-backend-port" type="number" inputMode="numeric" min={1} max={65535} placeholder={translateText("留空则共用 Web 端口（{0}）", [webPortDisp])} value={backendPortInput} onChange={(e) => setBackendPortInput(e.target.value.replace(/\D/g, "").slice(0, 5))} disabled={!settings?.backendPortManagement?.enabled} className="flex-1 font-mono tabular-nums" /><Button onClick={() => { if (!settings?.backendPortManagement?.enabled) return void toast.info(translateText("当前环境不支持在后台修改后端端口。")); const t = backendPortInput.trim(); if (!t) return void (backendPortDisp === 0 ? toast.info(translateText("面板后端监听端口未变化")) : backendPortMut.mutate({ port: null })); if (!isValidPort(t)) return void toast.error(translateText("请输入有效的后端监听端口（1-65535），或留空共用 Web 端口")); const p = Math.floor(Number(t)); if (p === backendPortDisp) toast.info(translateText("面板后端监听端口未变化")); else backendPortMut.mutate({ port: p }); }} disabled={!settings?.backendPortManagement?.enabled || backendPortMut.isPending}>{translateText("保存端口")}</Button></div></div>
+              <div className="space-y-2"><Label htmlFor="settings-backend-port">{translateText("后端监听端口")}</Label><div className="flex flex-col gap-2 sm:flex-row"><Input id="settings-backend-port" type="number" inputMode="numeric" min={1} max={65535} placeholder={translateText("留空则共用 Web 端口（{0}）", [webPortDisp])} value={backendPortInput} onChange={(e) => setBackendPortInput(e.target.value.replace(/\D/g, "").slice(0, 5))} disabled={!settings?.backendPortManagement?.enabled} className="flex-1 font-mono tabular-nums" /><Button className="gap-2" onClick={() => { if (!settings?.backendPortManagement?.enabled) return void toast.info(translateText("当前环境不支持在后台修改后端端口。")); const t = backendPortInput.trim(); if (!t) return void (backendPortDisp === 0 ? toast.info(translateText("面板后端监听端口未变化")) : backendPortMut.mutate({ port: null })); if (!isValidPort(t)) return void toast.error(translateText("请输入有效的后端监听端口（1-65535），或留空共用 Web 端口")); const p = Math.floor(Number(t)); if (p === backendPortDisp) toast.info(translateText("面板后端监听端口未变化")); else backendPortMut.mutate({ port: p }); }} disabled={!settings?.backendPortManagement?.enabled || backendPortMut.isPending}><IconSwitch active={backendPortMut.isPending} className="h-4 w-4" activeIcon={<SpinnerGapIcon className="justforward-icon-spin h-4 w-4 shrink-0" />} inactiveIcon={<CheckIcon className="h-4 w-4 shrink-0" />} /><span>{translateText("保存端口")}</span></Button></div></div>
               {!settings?.backendPortManagement?.enabled && backendPortDisp > 0 && portAlert}
             </>}
           </CardContent>
@@ -229,7 +244,7 @@ function SystemInfoSection() {
           <Card>
             <CardHeader><CardTitle className="flex items-center gap-2 font-heading text-[15px] font-[450] tracking-[-0.02em]"><WifiHighIcon className="h-4 w-4 shrink-0 text-foreground" />{translateText("Web 服务监听端口")}</CardTitle></CardHeader>
             <CardContent className="space-y-4">
-              <div className="space-y-2"><Label htmlFor="settings-web-port">{translateText("前端监听端口")}</Label><div className="flex flex-col gap-2 sm:flex-row"><Input id="settings-web-port" type="number" inputMode="numeric" min={1} max={65535} value={webPortInput} onChange={(e) => setWebPortInput(e.target.value.replace(/\D/g, "").slice(0, 5))} disabled={!settings?.webPortManagement?.enabled} className="flex-1 font-mono tabular-nums" /><Button onClick={() => { if (!settings?.webPortManagement?.enabled) toast.info(translateText("当前环境不支持在后台修改 Web 端口。")); else if (!isValidPort(webPortInput)) toast.error(translateText("端口必须是 1-65535 的数字")); else if (Math.floor(Number(webPortInput)) === webPortDisp) toast.info(translateText("端口未变化")); else setShowWebPortConfirm(true); }} disabled={!settings?.webPortManagement?.enabled || webPortMut.isPending}>{translateText("修改端口")}</Button></div></div>
+              <div className="space-y-2"><Label htmlFor="settings-web-port">{translateText("前端监听端口")}</Label><div className="flex flex-col gap-2 sm:flex-row"><Input id="settings-web-port" type="number" inputMode="numeric" min={1} max={65535} value={webPortInput} onChange={(e) => setWebPortInput(e.target.value.replace(/\D/g, "").slice(0, 5))} disabled={!settings?.webPortManagement?.enabled} className="flex-1 font-mono tabular-nums" /><Button className="gap-2" onClick={() => { if (!settings?.webPortManagement?.enabled) toast.info(translateText("当前环境不支持在后台修改 Web 端口。")); else if (!isValidPort(webPortInput)) toast.error(translateText("端口必须是 1-65535 的数字")); else if (Math.floor(Number(webPortInput)) === webPortDisp) toast.info(translateText("端口未变化")); else setShowWebPortConfirm(true); }} disabled={!settings?.webPortManagement?.enabled || webPortMut.isPending}><IconSwitch active={webPortMut.isPending} className="h-4 w-4" activeIcon={<SpinnerGapIcon className="justforward-icon-spin h-4 w-4 shrink-0" />} inactiveIcon={<CheckIcon className="h-4 w-4 shrink-0" />} /><span>{translateText("修改端口")}</span></Button></div></div>
               {!settings?.webPortManagement?.enabled && portAlert}
             </CardContent>
           </Card>
@@ -242,41 +257,47 @@ function SystemInfoSection() {
       </Card>
 
       <Card className="@container/panel-upgrade min-w-0">
-        <CardHeader><CardTitle className="flex items-center gap-2 font-heading text-[15px] font-[450] tracking-[-0.02em]"><RocketLaunchIcon className="h-4 w-4 text-foreground" />{translateText("版本升级")}</CardTitle></CardHeader>
+        <CardHeader><CardTitle className="flex items-center gap-2 font-heading text-[15px] font-[450] tracking-[-0.02em]"><RocketLaunchIcon className="h-4 w-4 shrink-0 text-foreground" />{translateText("版本升级")}</CardTitle></CardHeader>
         <CardContent className="space-y-4">
-          <div className="grid min-w-0 gap-3 @min-[20rem]/panel-upgrade:grid-cols-2 @min-[38rem]/panel-upgrade:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_minmax(14rem,1.2fr)]">
-            {([[translateText("当前面板版本"), formatVersionLabel(upgradeStatus?.currentVersion || settings?.version) || "-"], [translateText("当前 Agent 目标版本"), formatVersionLabel(upgradeStatus?.currentAgentVersion || settings?.agentVersion) || "-"]] as const).map(([l, v]) => <div key={l} className="min-w-0 rounded-[6px] border border-border bg-secondary/45 p-3"><p className="geist-eyebrow">{l}</p><p className="mt-1 break-all font-mono text-sm tabular-nums text-foreground">{v}</p></div>)}
-            <div className="col-span-full flex min-w-0 items-center justify-between gap-3 rounded-[6px] border border-border bg-secondary/45 p-3 @min-[38rem]/panel-upgrade:col-span-1">
+          <div className="grid min-w-0 divide-y divide-border @min-[38rem]/panel-upgrade:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_minmax(14rem,1.2fr)] @min-[38rem]/panel-upgrade:divide-x @min-[38rem]/panel-upgrade:divide-y-0">
+            {([[translateText("当前面板版本"), formatVersionLabel(upgradeStatus?.currentVersion || settings?.version) || "-"], [translateText("当前 Agent 目标版本"), formatVersionLabel(upgradeStatus?.currentAgentVersion || settings?.agentVersion) || "-"]] as const).map(([l, v]) => <div key={l} className="min-w-0 py-2 first:pt-0 @min-[38rem]/panel-upgrade:px-4 @min-[38rem]/panel-upgrade:py-0 @min-[38rem]/panel-upgrade:first:pl-0"><p className="geist-eyebrow">{l}</p><p className="mt-1 break-all font-mono text-sm tabular-nums text-foreground">{v}</p></div>)}
+            <div className="flex min-w-0 items-center justify-between gap-3 pt-3 @min-[38rem]/panel-upgrade:pl-4 @min-[38rem]/panel-upgrade:pt-0">
               <p className="min-w-0 text-[13px] font-[450]">{translateText("自动检查更新")}</p>
               <OptimisticSwitch className="shrink-0" aria-label={translateText("自动检查更新")} checked={autoCheck} onCheckedChangeAsync={(c) => switchMut.mutateAsync({ updateAutoCheckEnabled: c })} onToggleSuccess={(c) => { setAutoCheck(c); invalidate(true); toast.success(translateText("自动检查更新已{0}", [c ? translateText("开启") : translateText("关闭")])); }} onToggleError={(e) => toast.error(e instanceof Error ? e.message : translateText("自动检查更新失败"))} />
             </div>
           </div>
-          {updateInfo?.error && <Alert variant="destructive"><WarningIcon className="h-4 w-4" /><AlertTitle>{translateText("检查更新失败")}</AlertTitle><AlertDescription>{translateErrorNotificationText(updateInfo.error)}</AlertDescription></Alert>}
+          {updateInfo?.error && <Alert variant="destructive"><WarningIcon className="h-4 w-4 shrink-0" /><AlertTitle>{translateText("检查更新失败")}</AlertTitle><AlertDescription>{translateErrorNotificationText(updateInfo.error)}</AlertDescription></Alert>}
           {updateInfo?.hasUpdate && (
             <div className="geist-card-inverted p-4">
               <div className="flex flex-wrap items-start justify-between gap-3">
                 <div className="flex min-w-0 flex-[1_1_14rem] items-start gap-3">
-                  <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-[6px] bg-white/15 dark:bg-black/15"><RocketLaunchIcon className="h-4 w-4" /></div>
+                  <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-[4px] bg-white/15 dark:bg-black/15"><RocketLaunchIcon className="h-4 w-4" /></div>
                   <div className="min-w-0 flex-1">
                     <p className="break-words font-heading text-sm font-[450] tabular-nums">{translateText("发现新版本 ")}{updateInfo.latestVersion}</p>
                     <p className="mt-1 break-words font-mono text-[11px] tabular-nums opacity-70">{translateText("来源：")}{updateInfo.source === "release" ? "GitHub Release" : updateInfo.source === "tag" ? "GitHub Tag" : "GitHub"}{updateInfo.publishedAt ? translateText("，发布时间：{0}", [new Date(updateInfo.publishedAt).toLocaleString(getFormatLocale())]) : ""}</p>
                   </div>
                 </div>
-                <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-white/15 px-2.5 py-0.5 font-mono text-[11px] dark:bg-black/15"><span className="size-1.5 rounded-full bg-[#3dd68c] dark:bg-[#297a3a]" />{translateText("可升级")}</span>
+                <span className="inline-flex shrink-0 items-center gap-2 rounded-full bg-white/15 px-3 py-1 font-mono text-[11px] [text-box:trim-both_cap_alphabetic] dark:bg-black/15"><span className="size-2 rounded-full bg-[#3dd68c] dark:bg-[#297a3a]" />{translateText("可升级")}</span>
               </div>
             </div>
           )}
           {updateInfo && !updateInfo.error && updateInfo.pendingReason && <Alert><WarningIcon className="h-4 w-4 shrink-0" /><AlertTitle>{translateText("发布资产构建中")}</AlertTitle><AlertDescription>{updateInfo.pendingReason}</AlertDescription></Alert>}
-          {updateInfo && !updateInfo.error && !updateInfo.pendingReason && !updateInfo.hasUpdate && <div className="rounded-[6px] border border-border bg-secondary/45 p-3 text-xs text-muted-foreground">{translateText("当前已是最新版本，上次检查时间：")}<span className="font-mono tabular-nums">{new Date(updateInfo.checkedAt).toLocaleString(getFormatLocale())}</span></div>}
+          {updateInfo && !updateInfo.error && !updateInfo.pendingReason && !updateInfo.hasUpdate && <p className="border-t border-border pt-3 text-xs [text-wrap:pretty] text-muted-foreground">{translateText("当前已是最新版本，上次检查时间：")}<time className="font-mono tabular-nums">{new Date(updateInfo.checkedAt).toLocaleString(getFormatLocale())}</time></p>}
           <div className="flex flex-wrap gap-2" data-hit-gap-row="md">
-            <Button variant="outline" size="sm" onClick={() => void checkUpdate()} disabled={checkingUpdate || upgradeRunning} className="gap-1.5"><ArrowsClockwiseIcon className={`h-3.5 w-3.5 shrink-0 ${checkingUpdate ? "justforward-icon-spin" : ""}`} />{translateText("检查更新")}</Button>
-            <Button size="sm" onClick={() => { if (!updateInfo?.latestVersion) toast.error(translateText("请先检查更新")); else setShowUpgradeDlg(true); }} disabled={!canUpgrade || upgradeRunning || startUpgradeMut.isPending} className="gap-1.5"><RocketLaunchIcon className="h-3.5 w-3.5 shrink-0" />{upgradeRunning ? translateText("升级中...") : translateText("升级")}</Button>
+            <Button variant="outline" size="sm" onClick={() => void checkUpdate()} disabled={checkingUpdate || upgradeRunning} className="gap-2">
+              <IconSwitch active={checkingUpdate} className="h-4 w-4" activeIcon={<SpinnerGapIcon className="justforward-icon-spin h-4 w-4 shrink-0" />} inactiveIcon={<ArrowsClockwiseIcon className="h-4 w-4 shrink-0" />} />
+              <span>{translateText("检查更新")}</span>
+            </Button>
+            <Button size="sm" onClick={() => { if (!updateInfo?.latestVersion) toast.error(translateText("请先检查更新")); else setShowUpgradeDlg(true); }} disabled={!canUpgrade || upgradeRunning || startUpgradeMut.isPending} className="gap-2">
+              <IconSwitch active={upgradeRunning || startUpgradeMut.isPending} className="h-4 w-4" activeIcon={<SpinnerGapIcon className="justforward-icon-spin h-4 w-4 shrink-0" />} inactiveIcon={<RocketLaunchIcon className="h-4 w-4 shrink-0" />} />
+              <span>{upgradeRunning ? translateText("升级中...") : translateText("升级")}</span>
+            </Button>
           </div>
           {upgradeStatus?.job && upgradeStatus.job.status !== "idle" && (
-            <div className="rounded-[6px] border border-border bg-secondary/45 p-4">
+            <div className="border-t border-border pt-4">
               <div className="flex items-center justify-between font-mono text-xs tabular-nums text-muted-foreground"><span>{progress.label}</span><span>{progress.percent}%</span></div>
-              <Progress value={progress.percent} className="mt-2 h-1.5" />
-              {upgradeStatus.job.status === "error" && <div className="mt-3 space-y-2">{upgradeStatus.job.error && <p className="text-xs font-medium text-destructive">{upgradeStatus.job.error}</p>}<pre className="max-h-52 overflow-auto rounded-[6px] border border-destructive/30 bg-destructive/5 p-3 font-mono text-xs leading-relaxed text-destructive">{(upgradeStatus.job.logs || []).slice(-80).join("\n") || translateText("暂无异常日志")}</pre></div>}
+              <Progress value={progress.percent} className="mt-2 h-2" />
+              {upgradeStatus.job.status === "error" && <div className="mt-3 space-y-2">{upgradeStatus.job.error && <p className="text-xs font-medium [text-wrap:pretty] text-destructive">{upgradeStatus.job.error}</p>}<pre className="max-h-52 overflow-auto rounded-[4px] border-0 bg-destructive/5 bg-clip-padding p-3 font-mono text-xs leading-relaxed tabular-nums text-destructive [box-shadow:inset_0_0_0_1px_color-mix(in_srgb,var(--destructive)_30%,transparent)]">{(upgradeStatus.job.logs || []).slice(-80).join("\n") || translateText("暂无异常日志")}</pre></div>}
             </div>
           )}
         </CardContent>
@@ -287,8 +308,8 @@ function SystemInfoSection() {
           <CardTitle className="flex items-center gap-2 font-heading text-[15px] font-[450] tracking-[-0.02em]"><GithubLogoIcon className="h-4 w-4 shrink-0 text-foreground" />{translateText("GitHub 下载加速")}</CardTitle>
         </CardHeader>
         <CardContent className="space-y-4">
-          <div className="grid gap-3 sm:grid-cols-2">
-            <div className="flex items-center justify-between gap-3 rounded-[6px] border border-border bg-secondary/45 p-3">
+          <div className="grid divide-y divide-border sm:grid-cols-2 sm:divide-x sm:divide-y-0">
+            <div className="flex items-center justify-between gap-3 py-2 first:pt-0 sm:py-0 sm:pr-4">
               <p className="min-w-0 text-[13px] font-[450]">{translateText("启用 GitHub 加速地址")}</p>
               <OptimisticSwitch
                 className="shrink-0"
@@ -312,19 +333,22 @@ function SystemInfoSection() {
                 onToggleError={(e) => toast.error(e instanceof Error ? e.message : translateText("保存失败"))}
               />
             </div>
-            <div className="flex items-center justify-between gap-3 rounded-[6px] border border-border bg-secondary/45 p-3">
+            <div className="flex items-center justify-between gap-3 pt-3 sm:pl-4 sm:pt-0">
               <p className="min-w-0 text-[13px] font-[450]">{translateText("面板更新使用加速站")}</p>
               <OptimisticSwitch className="shrink-0" aria-label={translateText("面板更新使用加速站")} checked={accelPanelUpdate} onCheckedChangeAsync={(c) => switchMut.mutateAsync({ githubAccelerator: { panelUpdateEnabled: c } })} onToggleSuccess={(c) => { setAccelPanelUpdate(c); invalidate(); void utils.system.upgradeStatus.invalidate(); toast.success(translateText("面板设置已保存")); }} onToggleError={(e) => toast.error(e instanceof Error ? e.message : translateText("保存失败"))} />
             </div>
           </div>
-          <div className="space-y-2">
+          <div className="space-y-2 border-t border-border pt-4">
             <Label htmlFor="settings-github-accelerator-url">{translateText("GitHub 加速地址")}</Label>
             <div className="flex flex-col gap-2 sm:flex-row">
               <Input id="settings-github-accelerator-url" value={accelUrlInput} onChange={(e) => setAccelUrlInput(e.target.value)} placeholder="https://mirror.example.com" className="flex-1 font-mono" />
-              <Button onClick={saveGithubAcceleratorUrl} disabled={savingKey === "githubAccelerator" && updateMut.isPending}>{translateText("保存")}</Button>
+              <Button className="gap-2" onClick={saveGithubAcceleratorUrl} disabled={savingKey === "githubAccelerator" && updateMut.isPending}>
+                <IconSwitch active={savingKey === "githubAccelerator" && updateMut.isPending} className="h-4 w-4" activeIcon={<SpinnerGapIcon className="justforward-icon-spin h-4 w-4 shrink-0" />} inactiveIcon={<CheckIcon className="h-4 w-4 shrink-0" />} />
+                <span>{translateText("保存")}</span>
+              </Button>
             </div>
             {!accelEnabled && accelUrlInput.trim() && (
-              <p className="text-xs text-foreground">{translateText("当前尚未开启「启用 GitHub 加速地址」开关，开启后加速地址才会生效。")}</p>
+              <p className="text-xs [text-wrap:pretty] text-foreground">{translateText("当前尚未开启「启用 GitHub 加速地址」开关，开启后加速地址才会生效。")}</p>
             )}
           </div>
         </CardContent>
@@ -332,31 +356,31 @@ function SystemInfoSection() {
 
       <Dialog open={showWebPortConfirm} onOpenChange={setShowWebPortConfirm}>
         <DialogContent className="sm:max-w-md">
-          <DialogHeader><DialogTitle className="flex items-center gap-2"><WarningIcon className="h-5 w-5 shrink-0 text-foreground" />{translateText("确认修改 Web 端口")}</DialogTitle><DialogDescription className="tabular-nums">{translateText("将 Web 监听端口从 {0} 修改为 {1}，保存后服务会自动重启。", [webPortDisp, webPortInput])}</DialogDescription></DialogHeader>
-          <DialogFooter><Button variant="outline" onClick={() => setShowWebPortConfirm(false)} disabled={webPortMut.isPending}>{translateText("取消")}</Button><Button className="tabular-nums" onClick={() => { if (!isValidPort(webPortInput)) toast.error(translateText("端口必须是 1-65535 的数字")); else webPortMut.mutate({ port: Math.floor(Number(webPortInput)), confirmed: true }); }} disabled={webPortCountdown > 0 || webPortMut.isPending}>{webPortCountdown > 0 ? translateText("确认修改（{0}s）", [webPortCountdown]) : translateText("确认并重启")}</Button></DialogFooter>
+          <DialogHeader><DialogTitle className="flex items-center gap-2"><WarningIcon className="h-5 w-5 shrink-0 text-foreground" />{translateText("确认修改 Web 端口")}</DialogTitle><DialogDescription className="tabular-nums [text-wrap:pretty]">{translateText("将 Web 监听端口从 {0} 修改为 {1}，保存后服务会自动重启。", [webPortDisp, webPortInput])}</DialogDescription></DialogHeader>
+          <DialogFooter data-hit-gap-row="md"><Button variant="outline" onClick={() => setShowWebPortConfirm(false)} disabled={webPortMut.isPending}>{translateText("取消")}</Button><Button className="gap-2 tabular-nums" onClick={() => { if (!isValidPort(webPortInput)) toast.error(translateText("端口必须是 1-65535 的数字")); else webPortMut.mutate({ port: Math.floor(Number(webPortInput)), confirmed: true }); }} disabled={webPortCountdown > 0 || webPortMut.isPending}><IconSwitch active={webPortMut.isPending} className="h-4 w-4" activeIcon={<SpinnerGapIcon className="justforward-icon-spin h-4 w-4 shrink-0" />} inactiveIcon={<CheckIcon className="h-4 w-4 shrink-0" />} /><span>{webPortCountdown > 0 ? translateText("确认修改（{0}s）", [webPortCountdown]) : translateText("确认并重启")}</span></Button></DialogFooter>
         </DialogContent>
       </Dialog>
       <Dialog open={showProtoDlg} onOpenChange={(o) => { if (o) setProtocols(normalizeForwardProtocolSettings(settings?.forwardProtocols)); setShowProtoDlg(o); }}>
         <DialogContent className="flex max-h-[calc(100svh-1.5rem)] w-[calc(100vw-0.75rem)] max-w-[42rem] flex-col gap-3 overflow-hidden p-3 sm:max-h-[92svh] sm:w-full sm:max-w-3xl sm:p-6">
           <DialogHeader className="shrink-0 pr-8"><DialogTitle className="flex items-center gap-2"><ShieldCheckIcon className="h-5 w-5 shrink-0 text-primary" />{translateText("转发协议总开关")}</DialogTitle></DialogHeader>
           <div className="-mx-1 min-h-0 overflow-y-auto overscroll-contain px-1 pb-1">
-            <div className="grid gap-3 min-[360px]:grid-cols-2">
+            <div className="grid gap-6 min-[420px]:grid-cols-2 min-[420px]:divide-x min-[420px]:divide-border">
               {([{ title: translateText("端口转发"), keys: DIRECT_KEYS }, { title: translateText("隧道协议"), keys: TUNNEL_KEYS }]).map((g) => (
-                <div key={g.title} className="space-y-2 rounded-[6px] border border-border bg-secondary/45 p-3">
-                  <p className="text-sm font-medium">{g.title}</p>
-                  <div className="flex flex-col gap-2">{g.keys.map((k) => <div key={k} className="flex min-h-10 items-center justify-between gap-2 rounded-[4px] border border-border bg-card px-3 py-2"><span className="min-w-0 truncate text-sm">{FORWARD_PROTOCOL_LABELS[k]}</span><OptimisticSwitch className="shrink-0" aria-label={FORWARD_PROTOCOL_LABELS[k]} checked={protocols[k]} onCheckedChangeAsync={(c) => switchMut.mutateAsync({ forwardProtocols: { [k]: c } as any })} onToggleSuccess={(c) => { setProtocols((p) => ({ ...p, [k]: c })); invalidate(); }} onToggleError={(e) => toast.error(e instanceof Error ? e.message : translateText("保存失败"))} /></div>)}</div>
+                <div key={g.title} className="min-w-0 space-y-2 min-[420px]:last:pl-6">
+                  <p className="geist-eyebrow text-muted-foreground">{g.title}</p>
+                  <div className="divide-y divide-border border-t border-border">{g.keys.map((k) => <div key={k} className="flex min-h-10 items-center justify-between gap-3 py-2"><span className="min-w-0 truncate text-sm">{FORWARD_PROTOCOL_LABELS[k]}</span><OptimisticSwitch className="shrink-0" aria-label={FORWARD_PROTOCOL_LABELS[k]} checked={protocols[k]} onCheckedChangeAsync={(c) => switchMut.mutateAsync({ forwardProtocols: { [k]: c } as any })} onToggleSuccess={(c) => { setProtocols((p) => ({ ...p, [k]: c })); invalidate(); }} onToggleError={(e) => toast.error(e instanceof Error ? e.message : translateText("保存失败"))} /></div>)}</div>
                 </div>
               ))}
             </div>
           </div>
-          <DialogFooter className="shrink-0 gap-2 border-t border-border pt-3 sm:border-0 sm:pt-0"><Button variant="outline" onClick={() => setShowProtoDlg(false)}>{translateText("关闭")}</Button></DialogFooter>
+          <DialogFooter className="shrink-0 gap-2 pt-2"><Button variant="outline" onClick={() => setShowProtoDlg(false)}>{translateText("关闭")}</Button></DialogFooter>
         </DialogContent>
       </Dialog>
       <Dialog open={showUpgradeDlg} onOpenChange={setShowUpgradeDlg}>
         <DialogContent className="sm:max-w-md">
           <DialogHeader><DialogTitle className="flex items-center gap-2"><RocketLaunchIcon className="h-5 w-5 shrink-0 text-primary" />{translateText("确认升级并重启")}</DialogTitle></DialogHeader>
-          <div className="rounded-[6px] border border-border bg-secondary/45 p-3 text-sm"><div className="flex items-center justify-between"><span className="text-muted-foreground">{translateText("当前版本")}</span><code className="font-mono tabular-nums">{formatVersionLabel(upgradeStatus?.currentVersion || settings?.version) || "-"}</code></div><div className="mt-2 flex items-center justify-between"><span className="text-muted-foreground">{translateText("目标版本")}</span><code className="font-mono tabular-nums">{formatVersionLabel(updateInfo?.latestVersion) || "-"}</code></div></div>
-          <DialogFooter className="gap-2"><Button variant="outline" onClick={() => setShowUpgradeDlg(false)}>{translateText("取消")}</Button><Button className="gap-2" disabled={startUpgradeMut.isPending || upgradeRunning} onClick={() => { if (updateInfo?.latestVersion) { setShowUpgradeDlg(false); startUpgradeMut.mutate({ targetVersion: updateInfo.latestVersion }); } }}><RocketLaunchIcon className="h-4 w-4 shrink-0" />{translateText("确认升级")}</Button></DialogFooter>
+          <div className="divide-y divide-border border-y border-border text-sm"><div className="flex items-center justify-between py-2.5"><span className="text-muted-foreground">{translateText("当前版本")}</span><code className="font-mono tabular-nums">{formatVersionLabel(upgradeStatus?.currentVersion || settings?.version) || "-"}</code></div><div className="flex items-center justify-between py-2.5"><span className="text-muted-foreground">{translateText("目标版本")}</span><code className="font-mono tabular-nums">{formatVersionLabel(updateInfo?.latestVersion) || "-"}</code></div></div>
+          <DialogFooter className="gap-2" data-hit-gap-row="md"><Button variant="outline" onClick={() => setShowUpgradeDlg(false)}>{translateText("取消")}</Button><Button className="gap-2" disabled={startUpgradeMut.isPending || upgradeRunning} onClick={() => { if (updateInfo?.latestVersion) { setShowUpgradeDlg(false); startUpgradeMut.mutate({ targetVersion: updateInfo.latestVersion }); } }}><IconSwitch active={startUpgradeMut.isPending || upgradeRunning} className="h-4 w-4" activeIcon={<SpinnerGapIcon className="justforward-icon-spin h-4 w-4 shrink-0" />} inactiveIcon={<RocketLaunchIcon className="h-4 w-4 shrink-0" />} /><span>{translateText("确认升级")}</span></Button></DialogFooter>
         </DialogContent>
       </Dialog>
     </div>

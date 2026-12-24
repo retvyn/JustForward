@@ -1,6 +1,7 @@
 import * as React from "react"
 import { SpinnerGapIcon } from "@phosphor-icons/react"
 import { cn } from "@/lib/utils"
+import { IconSwitch } from "./icon-switch"
 import { cloneAsChild } from "./overlay-root"
 
 export type ButtonVariant = "default" | "primary" | "destructive" | "secondary-destructive" | "outline" | "secondary" | "ghost" | "link" | "pill"
@@ -8,7 +9,7 @@ export type ButtonSize = "default" | "base" | "xs" | "sm" | "lg" | "icon"
 export interface ButtonProps extends React.ComponentProps<"button"> { variant?: ButtonVariant | null; size?: ButtonSize | null; asChild?: boolean; loading?: boolean }
 
 const BASE_CLASSES =
-  "pearl-button group/button inline-flex shrink-0 items-center justify-center rounded-[6px] border border-transparent bg-clip-padding text-sm font-normal whitespace-nowrap outline-none select-none focus-visible:ring-2 focus-visible:ring-ring/30 disabled:pointer-events-none disabled:opacity-45 [&_svg]:pointer-events-none [&_svg]:shrink-0"
+  "pearl-button group/button inline-flex shrink-0 items-center justify-center rounded-[8px] border border-transparent bg-clip-padding text-sm font-normal whitespace-nowrap outline-none select-none focus-visible:ring-2 focus-visible:ring-ring/30 disabled:pointer-events-none disabled:opacity-45 [&_svg]:pointer-events-none [&_svg]:shrink-0"
 
 const VARIANT_CLASSES: Record<ButtonVariant, string> = {
   default: "bg-primary text-primary-foreground hover:bg-primary/90",
@@ -23,10 +24,10 @@ const VARIANT_CLASSES: Record<ButtonVariant, string> = {
 }
 
 const SIZE_CLASSES: Record<ButtonSize, string> = {
-  xs: "h-6 gap-1 px-2 text-xs",
-  sm: "h-8 min-w-8 gap-1.5 px-3 text-[13px]",
-  default: "h-8 min-w-8 gap-1.5 px-3 text-sm",
-  base: "h-8 min-w-8 gap-1.5 px-3 text-sm",
+  xs: "h-8 min-h-8 min-w-8 gap-1 px-2 text-xs",
+  sm: "h-8 min-w-8 gap-2 px-3 text-[13px]",
+  default: "h-8 min-w-8 gap-2 px-3 text-sm",
+  base: "h-8 min-w-8 gap-2 px-3 text-sm",
   lg: "h-10 min-w-10 gap-2 px-4 text-sm",
   icon: "h-8 w-8 p-0",
 }
@@ -57,14 +58,34 @@ export function Button({ className, variant = "default", size = "default", asChi
       {...props}
       {...(iconAriaLabel ? { "aria-label": iconAriaLabel } : {})}
     >
-      {loading ? (
+      {loading !== undefined ? (
         s === "icon" ? (
-          <SpinnerGapIcon className="justforward-icon-spin h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+          <IconSwitch
+            active={Boolean(loading)}
+            activeIcon={<SpinnerGapIcon className={cn("h-4 w-4 shrink-0", loading && "justforward-icon-spin")} aria-hidden="true" />}
+            inactiveIcon={children}
+          />
         ) : (
-          <>
-            <SpinnerGapIcon className="justforward-icon-spin h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-            {children}
-          </>
+          <span className="inline-grid place-items-center">
+            <span
+              className={cn(
+                "col-start-1 row-start-1 inline-flex items-center justify-center transition-[opacity,transform,filter] duration-150 ease-[cubic-bezier(0.2,0,0,1)] motion-reduce:transition-none",
+                s === "xs" ? "gap-1" : "gap-2",
+                loading ? "scale-[0.92] opacity-0 blur-[2px]" : "scale-100 opacity-100 blur-0",
+              )}
+            >
+              {children}
+            </span>
+            <span
+              className={cn(
+                "pointer-events-none col-start-1 row-start-1 inline-flex items-center justify-center transition-[opacity,transform,filter] duration-150 ease-[cubic-bezier(0.2,0,0,1)] motion-reduce:transition-none",
+                loading ? "scale-100 opacity-100 blur-0" : "scale-[0.85] opacity-0 blur-[3px]",
+              )}
+              aria-hidden="true"
+            >
+              <SpinnerGapIcon className={cn("h-4 w-4 shrink-0", loading && "justforward-icon-spin")} />
+            </span>
+          </span>
         )
       ) : (
         children

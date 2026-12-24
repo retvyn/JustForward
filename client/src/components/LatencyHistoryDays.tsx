@@ -92,7 +92,7 @@ export function LatencyHistoryDayStrip({ days, selectedDay, onSelect, samples = 
     const loss = s?.total ? ((s.total - s.successes) / s.total) * 100 : null;
     return {
       date: day.date, health, label, trend: <HistoryDayTrendBand segments={loading || error ? [] : trends.get(day.date) || []} />,
-      tooltip: <><p className="font-medium">{day.date} · {label}</p>{!loading && !error && s && s.total > 0 && <><p>{t("上报探测样本")}：{s.total.toLocaleString()} · {t("失败率")}：{loss!.toFixed(2)}%</p><p>{t("平均延迟")}：{s.latencyWeight ? `${Math.round(s.sum / s.latencyWeight)} ms` : "—"}</p><p>{t("最小延迟")}：{s.min == null ? "—" : `${s.min} ms`} · {t("最大延迟")}：{s.max == null ? "—" : `${s.max} ms`}</p></>}<p className="text-[11px] opacity-75">{t("按上报样本失败率：绿色 ≤1%，黄色 ≤5%，红色 >5%。")}</p></>,
+      tooltip: <div className="space-y-1 font-mono tabular-nums"><p className="font-sans font-medium">{day.date} · {label}</p>{!loading && !error && s && s.total > 0 && <><p>{t("上报探测样本")}：{s.total.toLocaleString()} · {t("失败率")}：{loss!.toFixed(2)}%</p><p>{t("平均延迟")}：{s.latencyWeight ? `${Math.round(s.sum / s.latencyWeight)} ms` : "—"}</p><p>{t("最小延迟")}：{s.min == null ? "—" : `${s.min} ms`} · {t("最大延迟")}：{s.max == null ? "—" : `${s.max} ms`}</p></>}</div>,
     };
   })} />;
 }

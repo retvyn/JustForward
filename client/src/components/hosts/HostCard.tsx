@@ -18,18 +18,18 @@ const formatOptionalBytes = (v: number | null) => v === null ? "--" : formatByte
 type HostCardProps = { host: any; traffic?: { bytesIn?: number; bytesOut?: number } | null; onSelect?: (host: any) => void; onInstallCommand?: (host: any) => void; onEdit: (host: any) => void; onDelete: (id: number) => void; onUpgrade: (host: any) => void; metrics?: any[] | null; canUpgrade: boolean; isAdmin?: boolean; latestAgentVersion?: string; refreshInterval: number | false; compact?: boolean; dragHandle?: ReactNode; sortableClassName?: string };
 type HostActionButtonsProps = Pick<HostCardProps, "host" | "onInstallCommand" | "onEdit" | "onDelete" | "onUpgrade" | "canUpgrade" | "isAdmin"> & { className?: string; buttonClassName?: string };
 
-export function HostActionButtons({ host, onInstallCommand, onEdit, onDelete, onUpgrade, canUpgrade, isAdmin = true, className = "flex shrink-0 items-center justify-end gap-0.5", buttonClassName = "h-8 w-8" }: HostActionButtonsProps) {
+export function HostActionButtons({ host, onInstallCommand, onEdit, onDelete, onUpgrade, canUpgrade, isAdmin = true, className = "flex shrink-0 items-center justify-end gap-1", buttonClassName = "h-8 w-8" }: HostActionButtonsProps) {
   const [menuOpen, setMenuOpen] = useState(false);
   if (!isAdmin) return null;
   const isOnline = !!host.isOnline, stop = (e: { stopPropagation: () => void }) => e.stopPropagation();
   const upgradeTitle = !isOnline ? translateText("主机离线，无法下发升级任务") : isAgentUpgradeTimedOut(host) ? translateText("升级超时，可重新下发") : translateText("升级 Agent");
   return (
-    <div data-theme-part="host-actions" data-hit-gap-row="xs" className={className} onClick={stop} onKeyDown={stop}>
+    <div data-theme-part="host-actions" data-hit-gap-row="sm" className={className} onClick={stop} onKeyDown={stop}>
       {onInstallCommand && (
         <Tooltip>
           <TooltipTrigger asChild>
             <Button type="button" variant="ghost" size="icon" className={buttonClassName} aria-label={translateText("安装命令")} onClick={(e) => { stop(e); onInstallCommand(host); }}>
-              <TerminalWindowIcon className="h-3.5 w-3.5" />
+              <TerminalWindowIcon className="h-4 w-4" />
             </Button>
           </TooltipTrigger>
           <TooltipContent side="top">{translateText("安装命令")}</TooltipContent>
@@ -38,7 +38,7 @@ export function HostActionButtons({ host, onInstallCommand, onEdit, onDelete, on
       <Tooltip>
         <TooltipTrigger asChild>
           <Button type="button" variant="ghost" size="icon" className={buttonClassName} aria-label={translateText("编辑主机")} onClick={(e) => { stop(e); onEdit(host); }}>
-            <PencilSimpleIcon className="h-3.5 w-3.5" />
+            <PencilSimpleIcon className="h-4 w-4" />
           </Button>
         </TooltipTrigger>
         <TooltipContent side="top">{translateText("编辑主机")}</TooltipContent>
@@ -55,7 +55,18 @@ export function HostActionButtons({ host, onInstallCommand, onEdit, onDelete, on
           <TooltipContent side="top" hidden={menuOpen}>{translateText("更多操作")}</TooltipContent>
         </Tooltip>
         <DropdownMenuContent align="end" className="w-40 min-w-40" onClick={stop}>
-          <DropdownMenuItem disabled={!canUpgrade || !isOnline} title={upgradeTitle} onSelect={() => onUpgrade(host)}><DownloadSimpleIcon /><span>{translateText("升级 Agent")}</span></DropdownMenuItem>
+          {(!canUpgrade || !isOnline || isAgentUpgradeTimedOut(host)) ? (
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <span className="block">
+                  <DropdownMenuItem disabled={!canUpgrade || !isOnline} onSelect={() => onUpgrade(host)}><DownloadSimpleIcon /><span>{translateText("升级 Agent")}</span></DropdownMenuItem>
+                </span>
+              </TooltipTrigger>
+              <TooltipContent side="left">{upgradeTitle}</TooltipContent>
+            </Tooltip>
+          ) : (
+            <DropdownMenuItem onSelect={() => onUpgrade(host)}><DownloadSimpleIcon /><span>{translateText("升级 Agent")}</span></DropdownMenuItem>
+          )}
           <DropdownMenuSeparator />
           <DropdownMenuItem variant="destructive" onSelect={() => onDelete(host.id)}><TrashIcon /><span>{translateText("删除主机")}</span></DropdownMenuItem>
         </DropdownMenuContent>
@@ -93,7 +104,7 @@ const HostCard = memo(function HostCard({ host, traffic, onSelect, onInstallComm
       data-theme-host-status={isOnline ? "online" : "offline"}
       data-theme-card-mode={compact ? "compact" : "standard"}
       className={cn(
-        "geist-card host-card-shell group relative flex h-full flex-col justify-between p-5 text-left transition-[box-shadow,opacity] duration-150",
+        "geist-card host-card-shell group relative flex h-full flex-col justify-between p-5 text-left transition-[box-shadow,opacity] duration-150 ease-[cubic-bezier(0.2,0,0,1)] motion-reduce:transition-none",
         "hover:[box-shadow:var(--geist-shadow-hover)]",
         onSelect && "cursor-pointer",
         !isOnline && "opacity-75 focus-within:opacity-100 hover:opacity-100",
@@ -105,27 +116,35 @@ const HostCard = memo(function HostCard({ host, traffic, onSelect, onInstallComm
       <div className="space-y-2">
         <div className="flex min-w-0 items-center justify-between gap-2">
           <div className="flex min-w-0 flex-1 items-center gap-2">
-            <span
-              aria-label={isOnline ? translateText("在线") : translateText("离线")}
-              title={isOnline ? translateText("在线") : translateText("离线")}
-              className={cn("size-[6px] shrink-0 rounded-full", isOnline ? "bg-[#297a3a] dark:bg-[#3dd68c]" : "bg-[#a8a8a8] dark:bg-[#525252]")}
-            />
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <span
+                  aria-label={isOnline ? translateText("在线") : translateText("离线")}
+                  className={cn("size-2 shrink-0 rounded-full", isOnline ? "bg-[var(--ink-terminal)]" : "bg-muted-foreground/45")}
+                />
+              </TooltipTrigger>
+              <TooltipContent side="top">{isOnline ? translateText("在线") : translateText("离线")}</TooltipContent>
+            </Tooltip>
             {onSelect ? (
-              <button
-                type="button"
-                onClick={(e) => { e.stopPropagation(); handleCardClick(); }}
-                className="min-w-0 truncate rounded-[2px] text-left text-[15px] font-medium leading-snug tracking-[-0.02em] text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring/30"
-                title={hostName}
-              >
-                {hostName}
-              </button>
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <button
+                    type="button"
+                    onClick={(e) => { e.stopPropagation(); handleCardClick(); }}
+                    className="inline-flex min-h-8 min-w-0 items-center truncate rounded-[4px] text-left text-[15px] font-medium leading-snug tracking-[-0.02em] text-foreground outline-none touch-manipulation transition-[transform,color] duration-150 ease-[cubic-bezier(0.2,0,0,1)] active:scale-[0.98] motion-reduce:transition-none motion-reduce:active:scale-100 focus-visible:ring-2 focus-visible:ring-ring/30 [@media(pointer:coarse)]:min-h-11"
+                  >
+                    <span className="truncate">{hostName}</span>
+                  </button>
+                </TooltipTrigger>
+                <TooltipContent side="top">{hostName}</TooltipContent>
+              </Tooltip>
             ) : (
-              <h3 className="min-w-0 truncate text-[15px] font-medium leading-snug tracking-[-0.02em] text-foreground" title={hostName}>
+              <h3 className="min-w-0 truncate text-balance text-[15px] font-medium leading-snug tracking-[-0.02em] text-foreground" title={hostName}>
                 {hostName}
               </h3>
             )}
           </div>
-          <div className="flex shrink-0 items-center gap-0.5">
+          <div className="flex shrink-0 items-center gap-1">
             {dragHandle && <span onClick={(e) => e.stopPropagation()} onKeyDown={(e) => e.stopPropagation()}>{dragHandle}</span>}
             <HostActionButtons host={host} onInstallCommand={onInstallCommand} onEdit={onEdit} onDelete={onDelete} onUpgrade={onUpgrade} canUpgrade={canUpgrade} isAdmin={isAdmin} />
           </div>
@@ -133,19 +152,19 @@ const HostCard = memo(function HostCard({ host, traffic, onSelect, onInstallComm
 
         <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-2 gap-y-1 font-mono text-[11px] tabular-nums text-muted-foreground">
           <span className="min-w-0 truncate" title={hostPrimaryAddressText(host)}>{hostPrimaryAddressText(host)}</span>
-          <span className="inline-flex shrink-0 items-center gap-1.5">
+          <span className="inline-flex shrink-0 items-center gap-2">
             <span>{formatVersionLabel(host.agentVersion) || translateText("未上报")}</span>
             {!compact && osInfoText && (
               <>
                 <span aria-hidden="true">·</span>
-                <span className="max-w-[110px] truncate" title={host.osInfo || ""}>{osInfoText}</span>
+                <span className="max-w-[112px] truncate" title={host.osInfo || ""}>{osInfoText}</span>
               </>
             )}
           </span>
         </div>
 
         {(needsUpdate || host.agentUpgradeRequested || trafficExcluded) && (
-          <div className="flex flex-wrap gap-1.5 pt-0.5">
+          <div className="flex flex-wrap gap-2 pt-1">
             {needsUpdate && !host.agentUpgradeRequested && <Badge variant="outline">{translateText("新版")}</Badge>}
             {host.agentUpgradeRequested && <Badge variant={upgradeTimedOut ? "destructive" : "secondary"}>{upgradeTimedOut ? translateText("升级失败") : translateText("升级中")}</Badge>}
             {trafficExcluded && <Badge variant="destructive">{translateText("月流量达限 · 隧道禁用")}</Badge>}
@@ -154,7 +173,7 @@ const HostCard = memo(function HostCard({ host, traffic, onSelect, onInstallComm
       </div>
 
       {/* Zone 2: Precision BraunTickMeter Metrics Band */}
-      <div className="my-3 border-y border-border/80 py-3">
+      <div className="my-3 border-y border-border py-3">
         {latest ? (
           <div className="grid grid-cols-2 gap-4">
             {[
@@ -165,7 +184,7 @@ const HostCard = memo(function HostCard({ host, traffic, onSelect, onInstallComm
               const pct = isValid ? Math.min(100, Math.max(0, m.value as number)) : null;
               const isHigh = pct !== null && pct >= 90;
               return (
-                <div key={m.key} className="flex min-w-0 flex-col gap-1.5" title={m.detail}>
+                <div key={m.key} className="flex min-w-0 flex-col gap-2" title={m.detail}>
                   <span className="font-mono text-[10px] tracking-[0.071em] text-muted-foreground uppercase">{m.label}</span>
                   <div className="flex items-baseline justify-between gap-2">
                     <span className={cn("font-heading text-[20px] leading-none font-[450] tracking-[-0.03em] tabular-nums", !isValid ? "text-muted-foreground" : isHigh ? "text-destructive" : "text-foreground")}>
@@ -185,7 +204,7 @@ const HostCard = memo(function HostCard({ host, traffic, onSelect, onInstallComm
         )}
 
         {monthlyLimit > 0 && (
-          <div className="mt-3 border-t border-border/70 pt-3">
+          <div className="mt-3 border-t border-border pt-3">
             <BraunTickMeter
               ticks={24}
               value={monthlyPct}
@@ -214,7 +233,7 @@ const HostCard = memo(function HostCard({ host, traffic, onSelect, onInstallComm
             Σ ↓ {totalIn} · ↑ {totalOut}
           </span>
           {!isOnline ? (
-            <span className="rounded-[2px] bg-primary px-1.5 py-0.5 text-[10px] leading-none text-primary-foreground">
+            <span className="inline-flex min-h-5 items-center rounded-[2px] bg-primary bg-clip-padding px-2 text-[10px] leading-none text-primary-foreground [text-box:trim-both_cap_alphabetic]">
               {translateText("离线")}
             </span>
           ) : (

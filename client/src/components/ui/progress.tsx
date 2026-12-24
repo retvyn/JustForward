@@ -14,7 +14,7 @@ export function Progress({ className, trackClassName, indicatorClassName, value,
       data-kumo-component="Progress"
       value={value ?? null}
       max={safeMax}
-      className={cn("pearl-progress relative h-1.5 w-full overflow-hidden rounded-full bg-secondary", className)}
+      className={cn("pearl-progress relative h-1 w-full overflow-hidden rounded-full bg-secondary", className)}
       {...props}
     >
       <ProgressPrimitive.Track className={cn("h-full w-full overflow-hidden rounded-full", trackClassName)}>

@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { CheckIcon } from "@phosphor-icons/react";
+import { IconSwitch } from "@/components/ui/icon-switch";
 import { getLanguage, getLanguagePreference, initializeLanguage, setLanguagePreference, t, useLanguage, type Language } from "@/i18n";
 import { toast } from "@/lib/localizedToast";
 import { cn } from "@/lib/utils";
@@ -48,17 +49,17 @@ export default function LanguageSelector({
               data-language-selector
               aria-label={title}
               className={cn(
-                "pearl-button relative inline-flex h-8 min-w-8 shrink-0 items-center justify-center rounded-[6px] px-2 font-mono text-[12px] font-normal tabular-nums text-[var(--ink-secondary)] hover:bg-muted/70 hover:text-foreground focus:outline-none focus-visible:ring-2 focus-visible:ring-ring/30",
+                "pearl-button relative inline-flex h-8 min-w-8 shrink-0 items-center justify-center rounded-[8px] px-2 font-mono text-[12px] font-normal tabular-nums text-[var(--ink-secondary)] hover:bg-muted/70 hover:text-foreground focus:outline-none focus-visible:ring-2 focus-visible:ring-ring/30",
                 className,
               )}
             >
-              {current === "en" ? "EN" : "中"}
+              <IconSwitch active={current === "en"} activeIcon={<span>EN</span>} inactiveIcon={<span>中</span>} />
             </button>
           </DropdownMenuTrigger>
         </TooltipTrigger>
         <TooltipContent side={side} hidden={menuOpen}>{title}</TooltipContent>
       </Tooltip>
-      <DropdownMenuContent align={align} side={side} sideOffset={6} className="w-auto min-w-[8.5rem]">
+      <DropdownMenuContent align={align} side={side} sideOffset={8} className="w-auto min-w-[8.5rem]">
         <DropdownMenuRadioGroup value={current} onValueChange={(v) => { if (v === "zh-CN" || v === "en") void selectLanguage(v); }}>
           {LANGUAGE_OPTIONS.map((item) => (
             <DropdownMenuRadioItem

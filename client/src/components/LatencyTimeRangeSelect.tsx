@@ -10,7 +10,7 @@ export const latencyTimeRangeLabel = (hours: number) => LATENCY_TIME_RANGE_OPTIO
 
 export function LatencyTimeRangeSelect({ value, onChange, className, daySelected = false }: { value: LatencyTimeRangeHours; onChange: (value: LatencyTimeRangeHours) => void; className?: string; daySelected?: boolean }) {
   return <Select value={daySelected ? "day" : String(value)} onValueChange={(next) => { const opt = LATENCY_TIME_RANGE_OPTIONS.find((i) => i.value === next); if (opt) onChange(opt.hours); }}>
-    <SelectTrigger className={cn("h-8 w-24 shrink-0 text-xs", className)}><SelectValue /></SelectTrigger>
-    <SelectContent align="end">{daySelected && <SelectItem value="day" disabled>{t("按天")}</SelectItem>}{LATENCY_TIME_RANGE_OPTIONS.map((o) => <SelectItem key={o.value} value={o.value}>{o.label}</SelectItem>)}</SelectContent>
+    <SelectTrigger className={cn("h-8 w-24 shrink-0 font-mono text-xs tabular-nums", className)}><SelectValue /></SelectTrigger>
+    <SelectContent align="end">{daySelected && <SelectItem value="day" disabled>{t("按天")}</SelectItem>}{LATENCY_TIME_RANGE_OPTIONS.map((o) => <SelectItem key={o.value} value={o.value} className="font-mono tabular-nums">{o.label}</SelectItem>)}</SelectContent>
   </Select>;
 }

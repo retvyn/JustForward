@@ -1,5 +1,5 @@
 import { t as translateText } from "@/i18n";
-import { FORWARD_TYPES, type ForwardRuleProtocol, type ForwardType } from "@shared/forwardTypes";
+import { FORWARD_TYPES, JUSTFORWARD_TCP_MODES, type ForwardRuleProtocol, type ForwardType, type JustForwardTcpMode } from "@shared/forwardTypes";
 import { z } from "zod";
 
 export const RULE_TRANSFER_FILE_KIND = "justforward.forward-rules";
@@ -12,7 +12,7 @@ export const FLUX_RULE_MAX_TARGETS = 21;
 export type ProxyProtocolVersion = 1 | 2;
 export type FailoverStrategy = "fallback" | "round_robin" | "random" | "ip_hash";
 export type RuleTransferFileRule = {
-  name: string; forwardType: ForwardType; protocol: ForwardRuleProtocol; sourcePort: number; targetIp: string; targetPort: number; isEnabled: boolean;
+  name: string; forwardType: ForwardType; justforwardTcpMode?: JustForwardTcpMode; protocol: ForwardRuleProtocol; sourcePort: number; targetIp: string; targetPort: number; isEnabled: boolean;
   rateLimitMbps?: number; telegramErrorNotifyEnabled?: boolean; proxyProtocolReceive: boolean; proxyProtocolSend: boolean; proxyProtocolExitReceive: boolean; proxyProtocolExitSend: boolean;
   proxyProtocolVersion: ProxyProtocolVersion; tcpFastOpen: boolean; zeroCopy: boolean; udpOverTcp: boolean; udpOverTcpPort: number;
   failoverEnabled: boolean; failoverStrategy: FailoverStrategy; failoverTargets: Array<{ targetIp: string; targetPort: number }>; failoverSeconds: number; recoverSeconds: number; autoFailback: boolean;
@@ -37,6 +37,7 @@ const optBool = (def = false) => z.boolean().optional().default(def);
 const ruleTransferRuleSchema = z.object({
   name: z.string().trim().min(1).max(128).optional().default("导入规则"),
   forwardType: z.enum(FORWARD_TYPES).optional().default("iptables"),
+  justforwardTcpMode: z.enum(JUSTFORWARD_TCP_MODES).optional().default("sockmap"),
   protocol: z.enum(["tcp", "udp", "both"]).optional().default("both"),
   sourcePort: z.number().int().min(0).max(65535), targetIp: targetHostSchema, targetPort: portSchema,
   isEnabled: optBool(true), telegramErrorNotifyEnabled: optBool(),

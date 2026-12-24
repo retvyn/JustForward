@@ -135,6 +135,8 @@ fn base_rule(rule_id: i64, listen_port: u16, target_port: u16, protocol: &str, b
         protocol: protocol.to_string(), policy: ProtocolPolicy::default(),
         proxy_protocol_receive: false, proxy_protocol_send: false, proxy_protocol_version: 2,
         limit_in: 0, limit_out: 0, rate_limit_scope: String::new(),
+        engine_mode: String::new(), sockhash_map_path: String::new(), sock_meta_map_path: String::new(),
+        mark_value: 0, interface_name: String::new(), balance: String::new(),
     }
 }
 
@@ -4483,4 +4485,1172 @@ fn regression_wave16_queued_guards_half_close_write_and_udp_refused_failover() {
     udp_stop.store(true, Ordering::Release);
     umgr.stop_all();
     backup_th.join().unwrap();
+}
+
+#[test]
+fn justforward_epoll_sockmap_engine_relay_dpi_proxy_and_concurrency() {
+    // 1. Verify JSON contract parses engineMode, sockhash paths, markValue, interfaceName.
+    let raw = r#"{"op":"apply","id":7,"guards":[{"ruleId":501,"listenPort":24443,"bindAddress":"127.0.0.1","targetIp":"127.0.0.1","targetPort":34443,"protocol":"tcp","engineMode":"justforward_sockmap","sockhashMapPath":"/sys/fs/bpf/justforward/jf_sockhash_map","sockMetaMapPath":"/sys/fs/bpf/justforward/jf_sock_meta_map","markValue":1241514485,"interfaceName":"eth1","policy":{"blockHttp":true,"blockSocks":true,"blockTls":true},"proxyProtocolReceive":true,"proxyProtocolSend":true,"proxyProtocolVersion":2}]}"#;
+    let cmd = parse_command(raw).unwrap();
+    let Command::Apply { guards, .. } = cmd else { panic!("expected apply"); };
+    assert_eq!(guards.len(), 1);
+    assert!(guards[0].is_justforward_sockmap());
+    assert_eq!(guards[0].mark_value, 0x4A0001F5);
+    assert_eq!(guards[0].interface_name, "eth1");
+    assert_eq!(guards[0].sockhash_map_path, "/sys/fs/bpf/justforward/jf_sockhash_map");
+
+    // 2. Live loopback TCP half-close echo + HTTP/TLS DPI blocking + PROXY Protocol v1 send via epoll_proxy.
+    let (echo_port, echo_stop) = spawn_tcp_echo(b"");
+    let listen_port = free_tcp_port();
+    let events: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let ev_c = events.clone();
+    let emitter: crate::guard::EventEmitter = Arc::new(move |line| { ev_c.lock().unwrap().push(line); });
+
+    let mut mgr = GuardManager::with_max_tcp_conns(emitter, 16);
+    let mut rule = base_rule(502, listen_port, echo_port, "tcp", "127.0.0.1");
+    rule.engine_mode = "justforward_sockmap".to_string();
+    rule.mark_value = 0x4A00_01F6;
+    rule.policy = ProtocolPolicy { block_http: true, block_socks: true, block_tls: true };
+    rule.proxy_protocol_send = true;
+    rule.proxy_protocol_version = 1;
+    let (active, err) = mgr.apply(vec![rule]);
+    assert!(err.is_none(), "epoll_proxy apply err: {:?}", err);
+    assert_eq!(active, vec![format!("502:{}", listen_port)]);
+
+    // 2a. Non-blocked binary stream succeeds with PROXY v1 header + half-close drain.
+    let mut c = TcpStream::connect(("127.0.0.1", listen_port)).unwrap();
+    c.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    c.write_all(b"\x99\x88hello-justforward-epoll-halfclose").unwrap();
+    c.shutdown(Shutdown::Write).unwrap();
+    let mut got = Vec::new();
+    c.read_to_end(&mut got).unwrap();
+    let got_str = String::from_utf8_lossy(&got);
+    assert!(got_str.starts_with("PROXY TCP4 127.0.0.1 127.0.0.1 "), "expected PROXY v1 header, got {:?}", got_str);
+    assert!(got_str.ends_with("hello-justforward-epoll-halfclose"), "expected full payload echo, got {:?}", got_str);
+
+    // 2b. HTTP/1.1 is actively blocked by DPI and emits a blocked event.
+    let mut http_c = TcpStream::connect(("127.0.0.1", listen_port)).unwrap();
+    http_c.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    http_c.write_all(b"GET /secret HTTP/1.1\r\nHost: qhixp.local\r\n\r\n").unwrap();
+    let mut http_out = Vec::new();
+    let _ = http_c.read_to_end(&mut http_out);
+    assert!(http_out.is_empty(), "expected HTTP blocked in epoll_proxy, got {:?}", http_out);
+
+    // 2c. TLS ClientHello is actively blocked by DPI.
+    let mut tls_payload = vec![0x16u8, 0x03, 0x01, 0x00, 0x48, 0x01, 0x00, 0x00, 0x44, 0x03, 0x03];
+    tls_payload.resize(5 + 0x48, 0x42);
+    let mut tls_c = TcpStream::connect(("127.0.0.1", listen_port)).unwrap();
+    tls_c.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    tls_c.write_all(&tls_payload).unwrap();
+    let mut tls_out = Vec::new();
+    let _ = tls_c.read_to_end(&mut tls_out);
+    assert!(tls_out.is_empty(), "expected TLS blocked in epoll_proxy, got {:?}", tls_out);
+
+    // 2d. Verify 24 concurrent connections complete cleanly through single event-loop thread.
+    let mut handles = Vec::new();
+    for i in 0..24u32 {
+        handles.push(thread::spawn(move || {
+            let mut s = TcpStream::connect(("127.0.0.1", listen_port)).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let msg = format!("jf-msg-{:03}", i);
+            s.write_all(msg.as_bytes()).unwrap();
+            s.shutdown(Shutdown::Write).unwrap();
+            let mut out = Vec::new();
+            s.read_to_end(&mut out).unwrap();
+            assert!(out.ends_with(msg.as_bytes()), "conn {} mismatch", i);
+        }));
+    }
+    for h in handles { h.join().unwrap(); }
+
+    let snap = mgr.snapshot();
+    assert_eq!(snap.len(), 1);
+    assert!(snap[0].tcp_ready);
+    assert!(snap[0].connections >= 27);
+    assert!(snap[0].bytes_in > 0 && snap[0].bytes_out > 0);
+    let evs = events.lock().unwrap();
+    assert!(evs.iter().any(|e| e.contains("\"protocol\":\"http\"")), "expected http block event, got {:?}", *evs);
+    assert!(evs.iter().any(|e| e.contains("\"protocol\":\"tls\"")), "expected tls block event, got {:?}", *evs);
+
+    mgr.stop_all();
+    echo_stop.store(true, Ordering::Release);
+}
+
+#[test]
+fn justforward_multi_backend_lb_bandwidth_aggregation_and_zero_drop_failover() {
+    let noop: crate::guard::EventEmitter = Arc::new(|_| {});
+
+    fn spawn_tagged_once_echo(tag: &'static [u8; 3]) -> (u16, Arc<AtomicBool>) {
+        let ln = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = ln.local_addr().unwrap().port();
+        ln.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_c = stop.clone();
+        thread::spawn(move || {
+            while !stop_c.load(Ordering::Acquire) {
+                match ln.accept() {
+                    Ok((mut s, _)) => {
+                        let _ = s.set_nonblocking(false);
+                        thread::spawn(move || {
+                            if s.write_all(tag).is_err() {
+                                return;
+                            }
+                            let mut buf = [0u8; 16 * 1024];
+                            loop {
+                                match s.read(&mut buf) {
+                                    Ok(0) => break,
+                                    Ok(n) => {
+                                        if s.write_all(&buf[..n]).is_err() {
+                                            break;
+                                        }
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                        });
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(5)),
+                    Err(_) => break,
+                }
+            }
+        });
+        (port, stop)
+    }
+
+    // 1. Spawn 3 distinct tagged TCP echo backends simulating 3 IX/exit hosts.
+    let (p0, s0) = spawn_tagged_once_echo(b"B0:");
+    let (p1, s1) = spawn_tagged_once_echo(b"B1:");
+    let (p2, s2) = spawn_tagged_once_echo(b"B2:");
+
+    let listen_rr = free_tcp_port();
+    let mut mgr = GuardManager::with_max_tcp_conns(noop.clone(), 64);
+    let mut rr_rule = base_rule(601, listen_rr, p0, "tcp", "127.0.0.1");
+    rr_rule.engine_mode = "justforward_sockmap".to_string();
+    rr_rule.balance = "round_robin".to_string();
+    rr_rule.backup_targets = vec![("127.0.0.1".to_string(), p1), ("127.0.0.1".to_string(), p2)];
+    let (_, err) = mgr.apply(vec![rr_rule]);
+    assert!(err.is_none(), "rr apply err: {:?}", err);
+
+    // 1a. Launch 18 parallel 128KB streams (2.3MB total) and verify exact 6/6/6 bandwidth aggregation + zero byte loss.
+    let payload: Arc<Vec<u8>> = Arc::new((0..131_072usize).map(|i| ((i * 31 + 7) & 0x7f) as u8).collect());
+    let mut handles = Vec::new();
+    for _ in 0..18usize {
+        let pay = payload.clone();
+        handles.push(thread::spawn(move || {
+            let mut s = TcpStream::connect(("127.0.0.1", listen_rr)).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            s.write_all(&pay).unwrap();
+            s.shutdown(Shutdown::Write).unwrap();
+            let mut got = Vec::with_capacity(pay.len() + 3);
+            s.read_to_end(&mut got).unwrap();
+            assert_eq!(got.len(), pay.len() + 3, "exact byte preservation");
+            assert_eq!(&got[3..], pay.as_slice(), "payload corruption detected");
+            let tag = [got[0], got[1], got[2]];
+            match &tag {
+                b"B0:" => 0usize,
+                b"B1:" => 1usize,
+                b"B2:" => 2usize,
+                other => panic!("unexpected backend tag {:?}", other),
+            }
+        }));
+    }
+    let mut counts = [0usize; 3];
+    for h in handles {
+        counts[h.join().unwrap()] += 1;
+    }
+    assert_eq!(counts, [6, 6, 6], "round_robin must distribute 18 flows evenly 6/6/6 across 3 backends, got {:?}", counts);
+    mgr.stop_all();
+
+    // 2. Zero-drop failover: replace backend #1 with an unbound dead port and send 12 parallel streams.
+    //    Every single stream must succeed (0% drops) and aggregate across surviving B0 & B2!
+    let dead_tcp = free_tcp_port();
+    let listen_fail = free_tcp_port();
+    let mut mgr_fail = GuardManager::with_max_tcp_conns(noop.clone(), 64);
+    let mut fail_rule = base_rule(602, listen_fail, p0, "tcp", "127.0.0.1");
+    fail_rule.engine_mode = "justforward_sockmap".to_string();
+    fail_rule.balance = "round_robin".to_string();
+    fail_rule.backup_targets = vec![("127.0.0.1".to_string(), dead_tcp), ("127.0.0.1".to_string(), p2)];
+    let (_, ferr) = mgr_fail.apply(vec![fail_rule]);
+    assert!(ferr.is_none(), "failover apply err: {:?}", ferr);
+
+    let mut f_handles = Vec::new();
+    for i in 0..12usize {
+        f_handles.push(thread::spawn(move || {
+            let mut s = TcpStream::connect(("127.0.0.1", listen_fail)).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let msg = format!("zero-drop-stream-{:02}", i);
+            s.write_all(msg.as_bytes()).unwrap();
+            s.shutdown(Shutdown::Write).unwrap();
+            let mut got = Vec::new();
+            s.read_to_end(&mut got).unwrap();
+            assert!(got.ends_with(msg.as_bytes()), "stream {} dropped or corrupted: {:?}", i, got);
+            if got.starts_with(b"B0:") { 0usize } else if got.starts_with(b"B2:") { 2usize } else { panic!("bad tag {:?}", got) }
+        }));
+    }
+    let mut f_counts = [0usize; 3];
+    for h in f_handles {
+        f_counts[h.join().unwrap()] += 1;
+    }
+    assert_eq!(f_counts[0] + f_counts[2], 12, "all 12 streams must survive dead node with zero drop");
+    assert!(f_counts[0] >= 4 && f_counts[2] >= 4, "surviving backends must both aggregate load: {:?}", f_counts);
+    mgr_fail.stop_all();
+
+    // 3. ip_hash affinity: 6 consecutive connections from 127.0.0.1 stick to the exact same backend.
+    let listen_hash = free_tcp_port();
+    let mut mgr_hash = GuardManager::with_max_tcp_conns(noop.clone(), 16);
+    let mut hash_rule = base_rule(603, listen_hash, p0, "tcp", "127.0.0.1");
+    hash_rule.engine_mode = "justforward_sockmap".to_string();
+    hash_rule.balance = "ip_hash".to_string();
+    hash_rule.backup_targets = vec![("127.0.0.1".to_string(), p1), ("127.0.0.1".to_string(), p2)];
+    let (_, herr) = mgr_hash.apply(vec![hash_rule]);
+    assert!(herr.is_none());
+    let mut first_tag: Option<[u8; 3]> = None;
+    for _ in 0..6 {
+        let mut s = TcpStream::connect(("127.0.0.1", listen_hash)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        s.write_all(b"hash-check").unwrap();
+        s.shutdown(Shutdown::Write).unwrap();
+        let mut got = Vec::new();
+        s.read_to_end(&mut got).unwrap();
+        let tag = [got[0], got[1], got[2]];
+        if let Some(prev) = first_tag {
+            assert_eq!(tag, prev, "ip_hash must pin same client IP to same backend");
+        } else {
+            first_tag = Some(tag);
+        }
+    }
+    mgr_hash.stop_all();
+    s0.store(true, Ordering::Release);
+    s1.store(true, Ordering::Release);
+    s2.store(true, Ordering::Release);
+
+    // 4. Multi-backend UDP round_robin aggregation + 0% packet loss across 3 UDP backends.
+    let udp_stop = Arc::new(AtomicBool::new(false));
+    let mut udp_ports = Vec::new();
+    let mut udp_threads = Vec::new();
+    for tag in [b"U0:", b"U1:", b"U2:"] {
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = sock.local_addr().unwrap().port();
+        sock.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+        udp_ports.push(port);
+        let st = udp_stop.clone();
+        udp_threads.push(thread::spawn(move || {
+            let mut b = [0u8; 2048];
+            while !st.load(Ordering::Acquire) {
+                if let Ok((n, from)) = sock.recv_from(&mut b) {
+                    let mut out = tag.to_vec();
+                    out.extend_from_slice(&b[..n]);
+                    let _ = sock.send_to(&out, from);
+                }
+            }
+        }));
+    }
+
+    let listen_udp = free_udp_port();
+    let mut mgr_udp = GuardManager::with_max_tcp_conns(noop, 16);
+    let mut udp_rule = base_rule(604, listen_udp, udp_ports[0], "udp", "127.0.0.1");
+    udp_rule.balance = "round_robin".to_string();
+    udp_rule.backup_targets = vec![("127.0.0.1".to_string(), udp_ports[1]), ("127.0.0.1".to_string(), udp_ports[2])];
+    let (_, uerr) = mgr_udp.apply(vec![udp_rule]);
+    assert!(uerr.is_none());
+
+    let mut udp_hits = [0usize; 3];
+    for c_idx in 0..12usize {
+        let cli = UdpSocket::bind("127.0.0.1:0").unwrap();
+        cli.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut pinned: Option<usize> = None;
+        for seq in 0..10usize {
+            let msg = format!("udp-c{:02}-p{:02}", c_idx, seq);
+            cli.send_to(msg.as_bytes(), ("127.0.0.1", listen_udp)).unwrap();
+            let mut rbuf = [0u8; 256];
+            let (n, _) = cli.recv_from(&mut rbuf).unwrap();
+            assert!(rbuf[..n].ends_with(msg.as_bytes()), "udp packet mismatch");
+            let idx = match &rbuf[..3] {
+                b"U0:" => 0,
+                b"U1:" => 1,
+                b"U2:" => 2,
+                other => panic!("unexpected udp tag {:?}", other),
+            };
+            if let Some(p) = pinned {
+                assert_eq!(idx, p, "UDP 5-tuple session must remain sticky to its chosen backend");
+            } else {
+                pinned = Some(idx);
+            }
+            udp_hits[idx] += 1;
+        }
+    }
+    assert_eq!(udp_hits, [40, 40, 40], "UDP round_robin must aggregate evenly 40/40/40 with 0% loss, got {:?}", udp_hits);
+
+    udp_stop.store(true, Ordering::Release);
+    mgr_udp.stop_all();
+    for th in udp_threads { th.join().unwrap(); }
+}
+
+#[test]
+fn simd_runtime_dispatch_differential_and_edge_cases() {
+    use crate::simd;
+
+    let backend = simd::active_simd_backend();
+    assert!(
+        matches!(
+            backend,
+            "x86_64-avx2" | "x86_64-sse2" | "aarch64-sve" | "aarch64-neon" | "scalar"
+        ),
+        "unexpected SIMD backend name: {}",
+        backend
+    );
+
+    // 1. Differential find_byte across lengths 0..=260, all alignments 0..=33, and needle positions.
+    let mut backing = vec![b'A'; 320];
+    for align in 0..=33usize {
+        for len in [0usize, 1, 2, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 255] {
+            let slice = &mut backing[align..align + len];
+            slice.fill(b'a');
+            assert_eq!(simd::find_byte(slice, b'\n'), None, "len={} align={}", len, align);
+            assert_eq!(simd::find_byte_scalar(slice, b'\n'), None);
+            if len > 0 {
+                for &pos in &[0usize, len / 2, len - 1] {
+                    slice[pos] = b'\n';
+                    let expected = simd::find_byte_scalar(slice, b'\n');
+                    assert_eq!(simd::find_byte(slice, b'\n'), expected, "pos={} len={} align={}", pos, len, align);
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        // SAFETY: SSE2 is baseline on x86_64.
+                        assert_eq!(unsafe { simd::find_byte_sse2(slice, b'\n') }, expected);
+                        if std::is_x86_feature_detected!("avx2") {
+                            // SAFETY: runtime-verified avx2 above.
+                            assert_eq!(unsafe { simd::find_byte_avx2(slice, b'\n') }, expected);
+                        }
+                    }
+                    #[cfg(target_arch = "aarch64")]
+                    {
+                        // SAFETY: NEON is baseline on aarch64.
+                        assert_eq!(unsafe { simd::find_byte_neon(slice, b'\n') }, expected);
+                        if std::arch::is_aarch64_feature_detected!("sve") {
+                            // SAFETY: runtime-verified sve above.
+                            assert_eq!(unsafe { simd::find_byte_sve(slice, b'\n') }, expected);
+                        }
+                    }
+                    slice[pos] = b'a';
+                }
+            }
+        }
+    }
+
+    // 2. find_crlf edge cases: empty, 1 byte, bare \r, trailing \r, \r\r\n, multi-vector spans.
+    assert_eq!(simd::find_crlf(b""), None);
+    assert_eq!(simd::find_crlf(b"\r"), None);
+    assert_eq!(simd::find_crlf(b"\n"), None);
+    assert_eq!(simd::find_crlf(b"\r\n"), Some(0));
+    assert_eq!(simd::find_crlf(b"\r\r\n"), Some(1));
+    assert_eq!(simd::find_crlf(b"GET /index.html HTTP/1.1\rX\r\nHost: a"), Some(26));
+    let mut long_http = vec![b'x'; 200];
+    long_http[17] = b'\r';
+    long_http[18] = b' ';
+    long_http[131] = b'\r';
+    long_http[132] = b'\n';
+    assert_eq!(simd::find_crlf(&long_http), Some(131));
+    long_http[132] = b'z';
+    long_http[199] = b'\r';
+    assert_eq!(simd::find_crlf(&long_http), None);
+
+    // 3. all_in_ascii_range differential across boundary bytes (0x00, 0x1f, 0x20, 0x21, 0x7e, 0x7f, 0x80, 0xff).
+    for &(lo, hi) in &[(0x21u8, 0x7eu8), (0x20u8, 0x7eu8), (0x00u8, 0xffu8)] {
+        for len in [0usize, 1, 15, 16, 17, 31, 32, 33, 63, 64, 65, 140] {
+            let mut buf = vec![lo; len];
+            for (idx, b) in buf.iter_mut().enumerate() {
+                *b = lo + (idx as u8 % (hi.saturating_sub(lo).saturating_add(1).max(1)));
+            }
+            assert!(simd::all_in_ascii_range(&buf, lo, hi), "all-valid len={}", len);
+            assert!(simd::all_in_ascii_range_scalar(&buf, lo, hi));
+            if len > 0 && (lo > 0 || hi < 255) {
+                for &bad in &[0x00u8, 0x1f, 0x20, 0x7f, 0x80, 0xff] {
+                    if bad >= lo && bad <= hi {
+                        continue;
+                    }
+                    for &pos in &[0usize, len / 2, len - 1] {
+                        let prev = buf[pos];
+                        buf[pos] = bad;
+                        assert!(!simd::all_in_ascii_range(&buf, lo, hi), "bad=0x{:02x} pos={} len={}", bad, pos, len);
+                        #[cfg(target_arch = "x86_64")]
+                        {
+                            // SAFETY: SSE2 is baseline on x86_64.
+                            assert!(!unsafe { simd::all_in_ascii_range_sse2(&buf, lo, hi) });
+                            if std::is_x86_feature_detected!("avx2") {
+                                // SAFETY: runtime-verified avx2 above.
+                                assert!(!unsafe { simd::all_in_ascii_range_avx2(&buf, lo, hi) });
+                            }
+                        }
+                        #[cfg(target_arch = "aarch64")]
+                        {
+                            // SAFETY: NEON is baseline on aarch64.
+                            assert!(!unsafe { simd::all_in_ascii_range_neon(&buf, lo, hi) });
+                            if std::arch::is_aarch64_feature_detected!("sve") {
+                                // SAFETY: runtime-verified sve above.
+                                assert!(!unsafe { simd::all_in_ascii_range_sve(&buf, lo, hi) });
+                            }
+                        }
+                        buf[pos] = prev;
+                    }
+                }
+            }
+        }
+    }
+    assert!(simd::all_in_ascii_range(b"", 0x7e, 0x20));
+    assert!(!simd::all_in_ascii_range(b"a", 0x7e, 0x20));
+}
+
+#[test]
+fn regression_epoll_proxy_cpu_spin_oom_cap_and_half_close_idle() {
+    #[repr(C)]
+    struct Timespec {
+        tv_sec: i64,
+        tv_nsec: i64,
+    }
+    extern "C" {
+        fn clock_gettime(clk_id: i32, tp: *mut Timespec) -> i32;
+    }
+    fn process_cpu_ms() -> f64 {
+        #[cfg(target_os = "linux")]
+        const CLOCK_PROCESS_CPUTIME_ID: i32 = 2;
+        #[cfg(target_os = "macos")]
+        const CLOCK_PROCESS_CPUTIME_ID: i32 = 12;
+        let mut ts = Timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: &mut ts is an initialized repr(C) timespec for clock_gettime.
+        if unsafe { clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &mut ts) } != 0 {
+            return 0.0;
+        }
+        (ts.tv_sec as f64) * 1000.0 + (ts.tv_nsec as f64) / 1_000_000.0
+    }
+
+    let _fd = fd_test_exclusive();
+    let noop: crate::guard::EventEmitter = Arc::new(|_| {});
+
+    // 1. Memory-tiered connection cap must govern justforward_sockmap (no hardcoded 65,536 OOM bypass).
+    {
+        let stall_ln = TcpListener::bind("127.0.0.1:0").unwrap();
+        let stall_port = stall_ln.local_addr().unwrap().port();
+        stall_ln.set_nonblocking(true).unwrap();
+        let stop_stall = Arc::new(AtomicBool::new(false));
+        let stop_stall_c = stop_stall.clone();
+        let stall_th = thread::spawn(move || {
+            let mut held = Vec::new();
+            while !stop_stall_c.load(Ordering::Acquire) {
+                match stall_ln.accept() {
+                    Ok((s, _)) => held.push(s),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            drop(held);
+        });
+
+        let lp = free_tcp_port();
+        // With max_tcp_conns=4, single-threaded epoll_proxy allows 4*4 = 16 concurrent conns (bounded, never 65,536).
+        let mut mgr = GuardManager::with_max_tcp_conns(noop.clone(), 4);
+        let mut rule = base_rule(701, lp, stall_port, "tcp", "127.0.0.1");
+        rule.engine_mode = "justforward_sockmap".to_string();
+        assert!(mgr.apply(vec![rule]).1.is_none());
+
+        let mut clients = Vec::new();
+        for _ in 0..24 {
+            if let Ok(mut s) = TcpStream::connect(("127.0.0.1", lp)) {
+                let _ = s.set_read_timeout(Some(Duration::from_millis(80)));
+                let _ = s.write_all(b"x");
+                clients.push(s);
+            }
+        }
+        thread::sleep(Duration::from_millis(120));
+        let mut rejected = 24usize.saturating_sub(clients.len());
+        let mut buf = [0u8; 16];
+        for s in &mut clients {
+            match s.read(&mut buf) {
+                Ok(0) => rejected += 1,
+                Err(e)
+                    if !matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    rejected += 1;
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            rejected >= 8,
+            "epoll_proxy bypassed memory-tiered connection cap (max_tcp_conns=4 -> 16 epoll cap): only {}/24 rejected",
+            rejected
+        );
+        drop(clients);
+        mgr.stop_all();
+        stop_stall.store(true, Ordering::Release);
+        stall_th.join().unwrap();
+    }
+
+    // 2. TCP half-close (client FIN while backend delays reply 250ms, AND backend FIN + full close while
+    //    client stays open 250ms) must NOT busy-spin CPU (EPOLLRDHUP / POLLHUP spin regression).
+    {
+        let delay_ln = TcpListener::bind("127.0.0.1:0").unwrap();
+        let delay_port = delay_ln.local_addr().unwrap().port();
+        let backend_th = thread::spawn(move || {
+            // Conn A: client sends payload + FIN; backend sleeps 250ms before replying.
+            let (mut s1, _) = delay_ln.accept().unwrap();
+            s1.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut req = Vec::new();
+            s1.read_to_end(&mut req).unwrap();
+            assert_eq!(req, b"half-close-req");
+            thread::sleep(Duration::from_millis(250));
+            s1.write_all(b"half-close-reply").unwrap();
+            let _ = s1.shutdown(Shutdown::Write);
+            drop(s1);
+
+            // Conn B: backend writes data + immediately closes (FIN + RST/close) while client keeps write open 220ms.
+            let (mut s2, _) = delay_ln.accept().unwrap();
+            s2.write_all(b"upstream-early-eof").unwrap();
+            let _ = s2.shutdown(Shutdown::Write);
+            thread::sleep(Duration::from_millis(220));
+            drop(s2);
+        });
+
+        let lp = free_tcp_port();
+        let mut mgr = GuardManager::with_max_tcp_conns(noop, 16);
+        let mut rule = base_rule(702, lp, delay_port, "tcp", "127.0.0.1");
+        rule.engine_mode = "justforward_sockmap".to_string();
+        assert!(mgr.apply(vec![rule]).1.is_none());
+
+        // Conn A: client half-closes write side, then sleeps waiting for 250ms backend reply.
+        let mut c1 = TcpStream::connect(("127.0.0.1", lp)).unwrap();
+        c1.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        c1.write_all(b"half-close-req").unwrap();
+        c1.shutdown(Shutdown::Write).unwrap();
+        let cpu_before_a = process_cpu_ms();
+        let mut reply1 = Vec::new();
+        c1.read_to_end(&mut reply1).unwrap();
+        let cpu_delta_a = process_cpu_ms() - cpu_before_a;
+        assert_eq!(reply1, b"half-close-reply");
+        assert!(
+            cpu_delta_a < 80.0,
+            "epoll_proxy busy-spun CPU during client half-close wait: {:.1}ms CPU in 250ms wall window",
+            cpu_delta_a
+        );
+
+        // Conn B: upstream half-closes immediately while client waits 220ms before closing write side.
+        let mut c2 = TcpStream::connect(("127.0.0.1", lp)).unwrap();
+        c2.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut reply2 = Vec::new();
+        c2.read_to_end(&mut reply2).unwrap();
+        assert_eq!(reply2, b"upstream-early-eof");
+        let cpu_before_b = process_cpu_ms();
+        thread::sleep(Duration::from_millis(200));
+        let cpu_delta_b = process_cpu_ms() - cpu_before_b;
+        drop(c2);
+        assert!(
+            cpu_delta_b < 80.0,
+            "epoll_proxy busy-spun CPU during upstream half-close wait: {:.1}ms CPU in 200ms wall window",
+            cpu_delta_b
+        );
+
+        backend_th.join().unwrap();
+        mgr.stop_all();
+    }
+
+    // 3. Verify epoll mask disarms idle half-closed/backpressured fds (preventing EPOLLRDHUP/EPOLLHUP spin),
+    //    never arms EPOLLRDHUP on write-only fds, and keeps container-memory-tiered buffer ceilings bounded.
+    {
+        use crate::epoll_proxy::{
+            consume_vec_buf, epoll_mask_for, epoll_max_conns_for_tcp_limit, per_conn_buf_limit,
+        };
+        const IN: u32 = 0x001;
+        const OUT: u32 = 0x004;
+        const ERR_HUP: u32 = 0x008 | 0x010;
+        const RDHUP: u32 = 0x2000;
+
+        assert_eq!(epoll_mask_for(false, false, false), 0);
+        assert_eq!(epoll_mask_for(false, true, false), OUT | ERR_HUP);
+        assert_eq!(epoll_mask_for(true, false, false), IN | RDHUP | ERR_HUP);
+        assert_eq!(epoll_mask_for(false, false, true), RDHUP | ERR_HUP);
+
+        let small_cap = epoll_max_conns_for_tcp_limit(256);
+        assert_eq!(small_cap, 1024);
+        assert_eq!(per_conn_buf_limit(16, small_cap), 256 * 1024);
+        assert_eq!(per_conn_buf_limit(small_cap, small_cap), 16 * 1024);
+        let worst_case = small_cap * per_conn_buf_limit(small_cap, small_cap) * 2;
+        assert!(worst_case <= 32 * 1024 * 1024);
+
+        let mut buf = vec![0xABu8; 200 * 1024];
+        let mut off = 0usize;
+        assert!(buf.capacity() >= 200 * 1024);
+        consume_vec_buf(&mut buf, &mut off, 200 * 1024);
+        assert_eq!(buf.capacity(), 0, "large burst buffer must be released after drain");
+        assert_eq!(off, 0);
+        buf.extend_from_slice(&[1u8; 1024]);
+        consume_vec_buf(&mut buf, &mut off, 1024);
+        assert!(buf.capacity() >= 1024 && buf.capacity() <= 16 * 1024);
+    }
+}
+
+#[test]
+fn regression_sockmap_fionread_and_prequeued_connect_drain() {
+    use std::os::unix::io::AsRawFd;
+    use crate::epoll_proxy::{
+        fds_drained_for_sockmap, test_drive_connect_transition_and_direct_write,
+    };
+    use crate::guard::test_guard_runtime;
+    use crate::sys::socket_bytes_readable;
+
+    let _fd = fd_test_shared();
+
+    // 1. Verify socket_bytes_readable (ioctl FIONREAD) and fds_drained_for_sockmap guard.
+    let (mut cli_a, mut srv_a) = tcp_loopback_pair();
+    let (mut cli_b, mut srv_b) = tcp_loopback_pair();
+    assert_eq!(socket_bytes_readable(srv_a.as_raw_fd()).unwrap(), 0);
+    assert_eq!(socket_bytes_readable(srv_b.as_raw_fd()).unwrap(), 0);
+    assert!(fds_drained_for_sockmap(srv_a.as_raw_fd(), srv_b.as_raw_fd()));
+
+    let msg_a = b"queued-on-client-fd";
+    cli_a.write_all(msg_a).unwrap();
+    let dl = Instant::now() + Duration::from_secs(2);
+    while socket_bytes_readable(srv_a.as_raw_fd()).unwrap() < msg_a.len() && Instant::now() < dl {
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(socket_bytes_readable(srv_a.as_raw_fd()).unwrap(), msg_a.len());
+    assert!(
+        !fds_drained_for_sockmap(srv_a.as_raw_fd(), srv_b.as_raw_fd()),
+        "must refuse sockmap promotion while client sk_receive_queue has unread bytes"
+    );
+    let mut tmp_a = vec![0u8; msg_a.len()];
+    srv_a.read_exact(&mut tmp_a).unwrap();
+    assert_eq!(socket_bytes_readable(srv_a.as_raw_fd()).unwrap(), 0);
+    assert!(fds_drained_for_sockmap(srv_a.as_raw_fd(), srv_b.as_raw_fd()));
+
+    // Symmetric check on upstream_fd (server speaks first).
+    let msg_b = b"server-speaks-first!";
+    cli_b.write_all(msg_b).unwrap();
+    let dl2 = Instant::now() + Duration::from_secs(2);
+    while socket_bytes_readable(srv_b.as_raw_fd()).unwrap() < msg_b.len() && Instant::now() < dl2 {
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(socket_bytes_readable(srv_b.as_raw_fd()).unwrap(), msg_b.len());
+    assert!(
+        !fds_drained_for_sockmap(srv_a.as_raw_fd(), srv_b.as_raw_fd()),
+        "must refuse sockmap promotion while upstream sk_receive_queue has unread bytes"
+    );
+    let mut tmp_b = vec![0u8; msg_b.len()];
+    srv_b.read_exact(&mut tmp_b).unwrap();
+    assert!(fds_drained_for_sockmap(srv_a.as_raw_fd(), srv_b.as_raw_fd()));
+
+    // 2. Direct regression test for P0 Bug #1: bytes queued in client_fd AND upstream_fd BEFORE
+    //    upstream transitions upstream_connected: false -> true MUST be drained & forwarded in the
+    //    exact same drive_conn call, via the zero-allocation direct-write fastpath (0 heap buf cap).
+    let (mut cli_peer, srv_client) = tcp_loopback_pair();
+    let (srv_upstream, mut backend_peer) = tcp_loopback_pair();
+    backend_peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    cli_peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+
+    let pre_client = b"client-bytes-before-connect-completes";
+    let pre_server = b"server-banner-on-connect";
+    cli_peer.write_all(pre_client).unwrap();
+    backend_peer.write_all(pre_server).unwrap();
+
+    let wait_q = Instant::now() + Duration::from_secs(2);
+    while (socket_bytes_readable(srv_client.as_raw_fd()).unwrap() < pre_client.len()
+        || socket_bytes_readable(srv_upstream.as_raw_fd()).unwrap() < pre_server.len())
+        && Instant::now() < wait_q
+    {
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(socket_bytes_readable(srv_client.as_raw_fd()).unwrap(), pre_client.len());
+    assert_eq!(socket_bytes_readable(srv_upstream.as_raw_fd()).unwrap(), pre_server.len());
+
+    let mut rule = base_rule(710, 1, 1, "tcp", "127.0.0.1");
+    rule.engine_mode = "justforward_sockmap".to_string();
+    let rt = test_guard_runtime(rule);
+    let (keep, c2u_cap, u2c_cap) =
+        test_drive_connect_transition_and_direct_write(rt, srv_client, srv_upstream);
+    assert!(keep, "drive_conn must succeed on connect transition");
+    assert_eq!(c2u_cap, 0, "direct-write fastpath must keep c2u_buf capacity == 0");
+    assert_eq!(u2c_cap, 0, "direct-write fastpath must keep u2c_buf capacity == 0");
+
+    let mut got_backend = vec![0u8; pre_client.len()];
+    backend_peer.read_exact(&mut got_backend).unwrap();
+    assert_eq!(got_backend, pre_client, "queued client bytes must be forwarded on connect transition");
+
+    let mut got_client = vec![0u8; pre_server.len()];
+    cli_peer.read_exact(&mut got_client).unwrap();
+    assert_eq!(got_client, pre_server, "queued server banner must be forwarded on connect transition");
+
+    // 3. End-to-end live justforward_sockmap test where client sends immediately while backend
+    //    delays accept slightly (and replies with server-first banner).
+    let delayed_ln = TcpListener::bind("127.0.0.1:0").unwrap();
+    let delayed_port = delayed_ln.local_addr().unwrap().port();
+    let be_th = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(30));
+        let (mut s, _) = delayed_ln.accept().unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        s.write_all(b"BANNER:").unwrap();
+        let mut req = Vec::new();
+        s.read_to_end(&mut req).unwrap();
+        s.write_all(&req).unwrap();
+        let _ = s.shutdown(Shutdown::Write);
+    });
+
+    let lp = free_tcp_port();
+    let mut mgr = GuardManager::with_max_tcp_conns(Arc::new(|_| {}), 16);
+    let mut live_rule = base_rule(711, lp, delayed_port, "tcp", "127.0.0.1");
+    live_rule.engine_mode = "justforward_sockmap".to_string();
+    assert!(mgr.apply(vec![live_rule]).1.is_none());
+
+    let mut cli = TcpStream::connect(("127.0.0.1", lp)).unwrap();
+    cli.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    cli.write_all(b"early-client-payload").unwrap();
+    cli.shutdown(Shutdown::Write).unwrap();
+    let mut resp = Vec::new();
+    cli.read_to_end(&mut resp).unwrap();
+    assert_eq!(resp, b"BANNER:early-client-payload");
+
+    be_th.join().unwrap();
+    mgr.stop_all();
+}
+
+#[test]
+fn regression_proxy_proto_split_and_short_prefix_epoll() {
+    let _fd = fd_test_shared();
+
+    // 1. Unit checks: every <6B prefix of "PROXY " and <12B prefix of V2_SIGNATURE MUST return Err("incomplete...").
+    for len in 1..6usize {
+        let err = parse_proxy_protocol_slice(&b"PROXY "[..len]).unwrap_err();
+        assert!(
+            err.starts_with("incomplete"),
+            "prefix {:?} must return incomplete error, got {:?}",
+            &b"PROXY "[..len],
+            err
+        );
+    }
+    for len in 1..V2_SIGNATURE.len() {
+        let err = parse_proxy_protocol_slice(&V2_SIGNATURE[..len]).unwrap_err();
+        assert!(
+            err.starts_with("incomplete"),
+            "v2 prefix len={} must return incomplete error, got {:?}",
+            len,
+            err
+        );
+    }
+    // Non-PROXY short slices still pass through cleanly with consumed=false.
+    for non_proxy in [b"GET".as_slice(), b"X", b"PRX", b"HELLO"] {
+        let p = parse_proxy_protocol_slice(non_proxy).unwrap();
+        assert!(!p.consumed && p.remainder == non_proxy);
+    }
+
+    // 2. Stream consumer handles <6B split PROXY v1 AND non-PROXY starting with "PRO".
+    {
+        let (mut cli, srv) = tcp_loopback_pair();
+        let t = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(15));
+            cli.write_all(b"XY TCP4 203.0.113.5 198.51.100.2 12345 443\r\nBODY").unwrap();
+        });
+        let (info, rem, consumed) =
+            consume_proxy_protocol_from_stream(&srv, b"PRO", Duration::from_secs(2)).unwrap();
+        assert!(consumed);
+        assert_eq!(info.source_ip, Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5))));
+        assert_eq!(info.source_port, 12345);
+        assert_eq!(rem, b"BODY");
+        t.join().unwrap();
+    }
+    {
+        let (mut cli, srv) = tcp_loopback_pair();
+        let t = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(15));
+            cli.write_all(b"TOCOL_DATA\r\n").unwrap();
+        });
+        let (_, rem, consumed) =
+            consume_proxy_protocol_from_stream(&srv, b"PRO", Duration::from_secs(2)).unwrap();
+        assert!(!consumed && rem == b"PROTOCOL_DATA\r\n");
+        t.join().unwrap();
+    }
+
+    // 3. Live justforward_sockmap end-to-end tests: receive split PROXY v1 / <6B prefix / split v2,
+    //    forward as PROXY v2 to sink backend so we verify real client IP + exact uncorrupted payload!
+    let sink_ln = TcpListener::bind("127.0.0.1:0").unwrap();
+    let sink_port = sink_ln.local_addr().unwrap().port();
+    let captured = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+    let cap_c = captured.clone();
+    let sink_th = thread::spawn(move || {
+        for _ in 0..4 {
+            let (mut s, _) = sink_ln.accept().unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut all = Vec::new();
+            let _ = s.read_to_end(&mut all);
+            cap_c.lock().unwrap().push(all);
+        }
+    });
+
+    let lp = free_tcp_port();
+    let mut mgr = GuardManager::with_max_tcp_conns(Arc::new(|_| {}), 16);
+    let mut rule = base_rule(712, lp, sink_port, "tcp", "127.0.0.1");
+    rule.engine_mode = "justforward_sockmap".to_string();
+    rule.proxy_protocol_receive = true;
+    rule.proxy_protocol_send = true;
+    rule.proxy_protocol_version = 2;
+    assert!(mgr.apply(vec![rule]).1.is_none());
+
+    // (a) Split PROXY v1 header across two writes.
+    {
+        let mut c = TcpStream::connect(("127.0.0.1", lp)).unwrap();
+        let _ = c.set_nodelay(true);
+        c.write_all(b"PROXY TCP4 203.0.113.5 ").unwrap();
+        thread::sleep(Duration::from_millis(25));
+        c.write_all(b"198.51.100.2 12345 443\r\nHELLO").unwrap();
+        c.shutdown(Shutdown::Write).unwrap();
+        let mut drain = Vec::new();
+        let _ = c.read_to_end(&mut drain);
+    }
+
+    // (b) Short <6B split prefix ("PRO" then "XY TCP4 ...") — real IP preserved, NEVER leaks "PRO"!
+    {
+        let mut c = TcpStream::connect(("127.0.0.1", lp)).unwrap();
+        let _ = c.set_nodelay(true);
+        c.write_all(b"PRO").unwrap();
+        thread::sleep(Duration::from_millis(25));
+        c.write_all(b"XY TCP4 203.0.113.5 198.51.100.2 12345 443\r\nHELLO").unwrap();
+        c.shutdown(Shutdown::Write).unwrap();
+        let mut drain = Vec::new();
+        let _ = c.read_to_end(&mut drain);
+    }
+
+    // (c) Split PROXY v2 signature (&V2_SIGNATURE[..5] then rest of header + payload).
+    {
+        let info_v2 = ProxyProtocolInfo {
+            source_ip: Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 77))),
+            dest_ip: Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 88))),
+            source_port: 54321,
+            dest_port: 8443,
+        };
+        let hdr = encode_proxy_protocol_stack(2, &info_v2, None, None, None);
+        let mut wire = hdr.as_slice().to_vec();
+        wire.extend_from_slice(b"V2-HELLO");
+
+        let mut c = TcpStream::connect(("127.0.0.1", lp)).unwrap();
+        let _ = c.set_nodelay(true);
+        c.write_all(&wire[..5]).unwrap();
+        thread::sleep(Duration::from_millis(25));
+        c.write_all(&wire[5..15]).unwrap();
+        thread::sleep(Duration::from_millis(25));
+        c.write_all(&wire[15..]).unwrap();
+        c.shutdown(Shutdown::Write).unwrap();
+        let mut drain = Vec::new();
+        let _ = c.read_to_end(&mut drain);
+    }
+
+    // (d) Plain non-PROXY client still passes through cleanly.
+    {
+        let mut c = TcpStream::connect(("127.0.0.1", lp)).unwrap();
+        let _ = c.set_nodelay(true);
+        c.write_all(b"PLAIN-PAYLOAD").unwrap();
+        c.shutdown(Shutdown::Write).unwrap();
+        let mut drain = Vec::new();
+        let _ = c.read_to_end(&mut drain);
+    }
+
+    sink_th.join().unwrap();
+    mgr.stop_all();
+
+    let records = captured.lock().unwrap();
+    assert_eq!(records.len(), 4);
+
+    let p_a = parse_proxy_protocol_slice(&records[0]).expect("case (a) valid forwarded v2");
+    assert!(p_a.consumed);
+    assert_eq!(p_a.info.source_ip, Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5))));
+    assert_eq!(p_a.info.dest_ip, Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2))));
+    assert_eq!((p_a.info.source_port, p_a.info.dest_port), (12345, 443));
+    assert_eq!(p_a.remainder, b"HELLO");
+
+    let p_b = parse_proxy_protocol_slice(&records[1]).expect("case (b) valid forwarded v2");
+    assert!(p_b.consumed);
+    assert_eq!(p_b.info.source_ip, Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5))));
+    assert_eq!((p_b.info.source_port, p_b.info.dest_port), (12345, 443));
+    assert_eq!(p_b.remainder, b"HELLO", "short <6B prefix must NOT leak PRO to backend");
+
+    let p_c = parse_proxy_protocol_slice(&records[2]).expect("case (c) valid forwarded v2");
+    assert!(p_c.consumed);
+    assert_eq!(p_c.info.source_ip, Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 77))));
+    assert_eq!(p_c.info.dest_ip, Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 88))));
+    assert_eq!((p_c.info.source_port, p_c.info.dest_port), (54321, 8443));
+    assert_eq!(p_c.remainder, b"V2-HELLO");
+
+    let p_d = parse_proxy_protocol_slice(&records[3]).expect("case (d) valid forwarded v2");
+    assert!(p_d.consumed);
+    assert_eq!(p_d.remainder, b"PLAIN-PAYLOAD");
+}
+
+#[test]
+fn regression_epoll_conn_slab_direct_write_and_hostname_dns() {
+    use crate::epoll_proxy::{pack_conn_token, unpack_conn_token, ConnSlab};
+
+    let _fd = fd_test_shared();
+
+    // 1. ConnSlab O(1) generation-indexed slot reuse, stale-token rejection, and automatic compaction.
+    let mut slab: ConnSlab<u64> = ConnSlab::new(16);
+    assert!(slab.is_empty());
+    let mut keys = Vec::with_capacity(600);
+    for i in 0..600u64 {
+        let k = slab.insert(i * 10);
+        let tok_c = pack_conn_token(k, false);
+        let tok_u = pack_conn_token(k, true);
+        assert_ne!(tok_c, u64::MAX);
+        assert_ne!(tok_c, u64::MAX - 1);
+        assert_ne!(tok_u, u64::MAX);
+        assert_ne!(tok_u, u64::MAX - 1);
+        assert_eq!(unpack_conn_token(tok_c), (k, false));
+        assert_eq!(unpack_conn_token(tok_u), (k, true));
+        keys.push(k);
+    }
+    assert_eq!(slab.len(), 600);
+    assert_eq!(slab.slots_len(), 600);
+
+    // Evict key[42] and re-insert into the same slot index -> generation increments, stale key rejected.
+    let old_k = keys[42];
+    assert_eq!(slab.remove(old_k), Some(420));
+    let new_k = slab.insert(9999);
+    assert_eq!(new_k.idx, old_k.idx);
+    assert_ne!(new_k.gen, old_k.gen);
+    assert_eq!(slab.get_mut(old_k), None, "stale generation key must be rejected");
+    assert_eq!(slab.remove(old_k), None, "removing stale generation must not touch new occupant");
+    assert_eq!(slab.get_mut(new_k).copied(), Some(9999));
+
+    // Remove all entries -> automatic compaction reclaims backing Vec capacity.
+    assert_eq!(slab.remove(new_k), Some(9999));
+    for (idx, k) in keys.into_iter().enumerate() {
+        if idx != 42 {
+            assert_eq!(slab.remove(k), Some((idx as u64) * 10));
+        }
+    }
+    assert!(slab.is_empty());
+    assert_eq!(slab.slots_len(), 0);
+    assert!(
+        slab.slots_capacity() <= 256,
+        "ConnSlab must compact when empty, got cap={}",
+        slab.slots_capacity()
+    );
+
+    // 2. Live justforward_sockmap bulk streaming (4 concurrent 512 KiB streams = 2 MiB each way)
+    //    + cold hostname ("localhost") target resolution without stalling active connections.
+    let echo_ln = bind_tcp_dual_stack(0).unwrap_or_else(|_| TcpListener::bind("127.0.0.1:0").unwrap());
+    let echo_port = echo_ln.local_addr().unwrap().port();
+    echo_ln.set_nonblocking(true).unwrap();
+    let echo_stop = Arc::new(AtomicBool::new(false));
+    let echo_stop_c = echo_stop.clone();
+    thread::spawn(move || {
+        while !echo_stop_c.load(Ordering::Acquire) {
+            match echo_ln.accept() {
+                Ok((mut conn, _)) => {
+                    let _ = conn.set_nonblocking(false);
+                    thread::spawn(move || {
+                        let mut buf = [0u8; 32 * 1024];
+                        while let Ok(n) = conn.read(&mut buf) {
+                            if n == 0 || conn.write_all(&buf[..n]).is_err() {
+                                break;
+                            }
+                        }
+                    });
+                }
+                Err(_) => thread::sleep(Duration::from_millis(5)),
+            }
+        }
+    });
+    let lp = free_tcp_port();
+    let mut mgr = GuardManager::with_max_tcp_conns(Arc::new(|_| {}), 32);
+    let mut rule = base_rule(713, lp, echo_port, "tcp", "127.0.0.1");
+    rule.engine_mode = "justforward_sockmap".to_string();
+    rule.target_ip = "localhost".to_string();
+    assert!(mgr.apply(vec![rule]).1.is_none());
+
+    // First single connection warms cold "localhost" DNS cache (even across multi-reactor SO_REUSEPORT).
+    {
+        let mut warm = TcpStream::connect(("127.0.0.1", lp)).unwrap();
+        warm.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        warm.write_all(b"dns-warm").unwrap();
+        warm.shutdown(Shutdown::Write).unwrap();
+        let mut out = Vec::new();
+        warm.read_to_end(&mut out).unwrap();
+        assert_eq!(out, b"dns-warm");
+    }
+
+    let payload: Arc<Vec<u8>> = Arc::new((0..512 * 1024usize).map(|i| ((i * 29 + 11) & 0xff) as u8).collect());
+    let mut handles = Vec::new();
+    for _ in 0..4usize {
+        let data = payload.clone();
+        handles.push(thread::spawn(move || {
+            let mut s = TcpStream::connect(("127.0.0.1", lp)).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut sr = s.try_clone().unwrap();
+            let expect = data.clone();
+            let rd = thread::spawn(move || {
+                let mut got = Vec::with_capacity(expect.len());
+                sr.read_to_end(&mut got).unwrap();
+                assert_eq!(got, *expect);
+            });
+            s.write_all(&data).unwrap();
+            s.shutdown(Shutdown::Write).unwrap();
+            rd.join().unwrap();
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    mgr.stop_all();
+    echo_stop.store(true, Ordering::Release);
+}
+
+#[test]
+fn regression_udp_buffers_mmsg_and_reuseport_burst() {
+    use std::os::unix::io::AsRawFd;
+    use crate::sys::set_udp_socket_buffers;
+
+    let _fd = fd_test_exclusive();
+
+    // 1. set_udp_socket_buffers works cleanly on live UDP sockets.
+    let probe = UdpSocket::bind("127.0.0.1:0").unwrap();
+    set_udp_socket_buffers(probe.as_raw_fd());
+    drop(probe);
+
+    // 2. Linux-specific verification of zero-crate recvmmsg/sendmmsg batching (IPv4 + jumbo 16 KiB)
+    //    and SO_REUSEPORT multi-socket binders + AddrInUse conflict enforcement.
+    #[cfg(target_os = "linux")]
+    {
+        use crate::sys::platform::{UdpRecvBatch, UdpSendBatch, UDP_MMSG_BATCH};
+        use crate::sys::{bind_tcp_reuseport_listeners, bind_udp_reuseport_sockets};
+
+        let rx_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        rx_sock.set_nonblocking(true).unwrap();
+        set_udp_socket_buffers(rx_sock.as_raw_fd());
+        let rx_addr = rx_sock.local_addr().unwrap();
+
+        let tx_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        tx_sock.set_nonblocking(true).unwrap();
+        tx_sock.connect(rx_addr).unwrap();
+        set_udp_socket_buffers(tx_sock.as_raw_fd());
+
+        // Send 32 distinct datagrams in one sendmmsg call and receive via recvmmsg.
+        let owned_pkts: Vec<Vec<u8>> = (0..UDP_MMSG_BATCH)
+            .map(|i| format!("mmsg-pkt-{:02}-payload", i).into_bytes())
+            .collect();
+        let refs: Vec<&[u8]> = owned_pkts.iter().map(Vec::as_slice).collect();
+        let mut tx_batch = UdpSendBatch::new(UDP_MMSG_BATCH);
+        let (sent_cnt, sent_bytes) = tx_batch.send_connected_batch(tx_sock.as_raw_fd(), &refs).unwrap();
+        assert_eq!(sent_cnt, UDP_MMSG_BATCH);
+        assert_eq!(sent_bytes, owned_pkts.iter().map(Vec::len).sum::<usize>());
+
+        let mut rx_batch = UdpRecvBatch::new(UDP_MMSG_BATCH);
+        let mut received = Vec::new();
+        let dl = Instant::now() + Duration::from_secs(2);
+        while received.len() < UDP_MMSG_BATCH && Instant::now() < dl {
+            match rx_batch.recv_from_batch(rx_sock.as_raw_fd()) {
+                Ok(n) => {
+                    for i in 0..n {
+                        assert_eq!(rx_batch.packet_addr(i), Some(tx_sock.local_addr().unwrap()));
+                        received.push(rx_batch.packet_data(i).to_vec());
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(2));
+                }
+                Err(e) => panic!("recvmmsg error: {}", e),
+            }
+        }
+        assert_eq!(received, owned_pkts);
+
+        // Jumbo 16 KiB datagram roundtrip via send_to_batch + recv_connected_batch (zero truncation).
+        let jumbo = vec![0x5cu8; 16 * 1024];
+        let jumbo_refs = [jumbo.as_slice()];
+        let (jsent, jbytes) = tx_batch
+            .send_to_batch(rx_sock.as_raw_fd(), tx_sock.local_addr().unwrap(), &jumbo_refs)
+            .unwrap();
+        assert_eq!((jsent, jbytes), (1, jumbo.len()));
+        let mut got_jumbo = Vec::new();
+        let dl_j = Instant::now() + Duration::from_secs(2);
+        while got_jumbo.is_empty() && Instant::now() < dl_j {
+            match rx_batch.recv_connected_batch(tx_sock.as_raw_fd()) {
+                Ok(n) if n > 0 => got_jumbo = rx_batch.packet_data(0).to_vec(),
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(2)),
+                Err(e) => panic!("recv_connected_batch error: {}", e),
+            }
+        }
+        assert_eq!(got_jumbo, jumbo);
+
+        // SO_REUSEPORT multi-socket binding + strict AddrInUse conflict against non-reuseport blocker.
+        let rp_udp_port = free_udp_port();
+        let rp_udps = bind_udp_reuseport_sockets("127.0.0.1", rp_udp_port, 4).unwrap();
+        assert_eq!(rp_udps.len(), 4);
+        drop(rp_udps);
+
+        let block_u = UdpSocket::bind(("127.0.0.1", rp_udp_port)).unwrap();
+        let err_u = bind_udp_reuseport_sockets("127.0.0.1", rp_udp_port, 4).unwrap_err();
+        assert_eq!(err_u.kind(), std::io::ErrorKind::AddrInUse);
+        drop(block_u);
+
+        let rp_tcp_port = free_tcp_port();
+        let rp_tcps = bind_tcp_reuseport_listeners("127.0.0.1", rp_tcp_port, 4).unwrap();
+        assert_eq!(rp_tcps.len(), 4);
+        drop(rp_tcps);
+
+        let block_t = TcpListener::bind(("127.0.0.1", rp_tcp_port)).unwrap();
+        let err_t = bind_tcp_reuseport_listeners("127.0.0.1", rp_tcp_port, 4).unwrap_err();
+        assert_eq!(err_t.kind(), std::io::ErrorKind::AddrInUse);
+        drop(block_t);
+    }
+
+    // 3. End-to-end multi-client UDP burst + fast clean stop_all across all workers.
+    let backend = UdpSocket::bind("127.0.0.1:0").unwrap();
+    set_udp_socket_buffers(backend.as_raw_fd());
+    let backend_port = backend.local_addr().unwrap().port();
+    backend.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+    let stop_be = Arc::new(AtomicBool::new(false));
+    let stop_be_c = stop_be.clone();
+    let be_th = thread::spawn(move || {
+        let mut b = [0u8; 2048];
+        while !stop_be_c.load(Ordering::Acquire) {
+            if let Ok((n, peer)) = backend.recv_from(&mut b) {
+                let _ = backend.send_to(&b[..n], peer);
+            }
+        }
+    });
+
+    let lp = free_udp_port();
+    let mut mgr = GuardManager::new(Arc::new(|_| {}));
+    assert!(mgr.apply(vec![base_rule(714, lp, backend_port, "udp", "127.0.0.1")]).1.is_none());
+
+    let mut ths = Vec::new();
+    for cid in 0..8usize {
+        ths.push(thread::spawn(move || {
+            let cli = UdpSocket::bind("127.0.0.1:0").unwrap();
+            set_udp_socket_buffers(cli.as_raw_fd());
+            cli.connect(("127.0.0.1", lp)).unwrap();
+            cli.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut rbuf = [0u8; 256];
+            for seq in 0..100usize {
+                let msg = format!("burst-c{:02}-s{:03}", cid, seq);
+                cli.send(msg.as_bytes()).unwrap();
+                let n = cli.recv(&mut rbuf).unwrap();
+                assert_eq!(&rbuf[..n], msg.as_bytes());
+            }
+        }));
+    }
+    for th in ths {
+        th.join().unwrap();
+    }
+
+    let snap = mgr.snapshot();
+    assert_eq!(snap.len(), 1);
+    assert_eq!(snap[0].connections, 8);
+    assert!(snap[0].bytes_in >= 800 * 14 && snap[0].bytes_out >= 800 * 14);
+
+    let t_stop = Instant::now();
+    mgr.stop_all();
+    assert!(t_stop.elapsed() < Duration::from_secs(1), "multi-worker UDP stop_all must be fast");
+
+    stop_be.store(true, Ordering::Release);
+    be_th.join().unwrap();
 }

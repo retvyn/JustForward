@@ -276,6 +276,14 @@ impl ProtocolPolicy {
     pub fn enabled(self) -> bool { self.block_http || self.block_socks || self.block_tls }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BalanceStrategy {
+    Fallback,
+    RoundRobin,
+    Random,
+    IpHash,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GuardRuleSpec {
     pub rule_id: i64,
@@ -295,10 +303,29 @@ pub struct GuardRuleSpec {
     pub limit_in: i64,
     pub limit_out: i64,
     pub rate_limit_scope: String,
+    pub engine_mode: String,
+    pub sockhash_map_path: String,
+    pub sock_meta_map_path: String,
+    pub mark_value: u32,
+    pub interface_name: String,
+    pub balance: String,
 }
 
 impl GuardRuleSpec {
     pub fn guard_id(&self) -> String { format!("{}:{}", self.rule_id, self.listen_port) }
+    pub fn is_justforward_sockmap(&self) -> bool {
+        self.engine_mode.trim().eq_ignore_ascii_case("justforward_sockmap")
+    }
+    pub fn normalized_balance_strategy(&self) -> BalanceStrategy {
+        let raw = self.balance.trim();
+        let head = raw.split(':').next().unwrap_or("").trim().to_ascii_lowercase();
+        match head.as_str() {
+            "round_robin" | "roundrobin" | "round" | "rr" => BalanceStrategy::RoundRobin,
+            "random" | "rand" => BalanceStrategy::Random,
+            "ip_hash" | "iphash" | "hash" => BalanceStrategy::IpHash,
+            _ => BalanceStrategy::Fallback,
+        }
+    }
     pub fn normalized_protocol(&self) -> &'static str {
         match self.protocol.trim().to_ascii_lowercase().as_str() {
             "udp" => "udp",
@@ -318,12 +345,13 @@ impl GuardRuleSpec {
     }
     pub fn routing_signature(&self) -> String {
         let mut s = format!(
-            "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+            "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
             self.rule_id, self.tunnel_id, self.listen_port, self.clean_bind_address(),
             self.target_ip, self.target_port, self.backend_port, self.backend_forward_type.trim(),
             self.normalized_protocol(), self.policy.block_http, self.policy.block_socks,
             self.policy.block_tls, self.proxy_protocol_receive, self.proxy_protocol_send,
-            self.normalized_proxy_version()
+            self.normalized_proxy_version(), self.engine_mode.trim(), self.sockhash_map_path.trim(),
+            self.sock_meta_map_path.trim(), self.mark_value, self.interface_name.trim(), self.balance.trim()
         );
         for (h, p) in &self.backup_targets { let _ = write!(s, ",{}:{}", h, p); }
         s
@@ -364,6 +392,12 @@ impl GuardRuleSpec {
             limit_in: val.i64_or("limitIn", 0).max(0),
             limit_out: val.i64_or("limitOut", 0).max(0),
             rate_limit_scope: val.str_or("rateLimitScope", ""),
+            engine_mode: val.str_or("engineMode", ""),
+            sockhash_map_path: val.str_or("sockhashMapPath", ""),
+            sock_meta_map_path: val.str_or("sockMetaMapPath", ""),
+            mark_value: u32::try_from(val.i64_or("markValue", 0).max(0)).unwrap_or(0),
+            interface_name: val.str_or("interfaceName", ""),
+            balance: val.str_or("balance", ""),
         })
     }
 }

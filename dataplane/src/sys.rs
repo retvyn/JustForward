@@ -29,21 +29,29 @@ const IPPROTO_IPV6: i32 = 41;
 #[cfg(target_os = "linux")] const SOL_SOCKET: i32 = 1;
 #[cfg(target_os = "linux")] const SO_REUSEADDR: i32 = 2;
 #[cfg(target_os = "linux")] const SO_ERROR: i32 = 4;
+#[cfg(target_os = "linux")] const SO_SNDBUF: i32 = 7;
+#[cfg(target_os = "linux")] const SO_RCVBUF: i32 = 8;
 #[cfg(target_os = "linux")] const SO_KEEPALIVE: i32 = 9;
+#[cfg(target_os = "linux")] const SO_REUSEPORT: i32 = 15;
 #[cfg(target_os = "linux")] const TCP_KEEPIDLE: i32 = 4;
 #[cfg(target_os = "linux")] const TCP_KEEPINTVL: i32 = 5;
 #[cfg(target_os = "linux")] const TCP_KEEPCNT: i32 = 6;
 #[cfg(target_os = "linux")] const IPV6_V6ONLY: i32 = 26;
 #[cfg(target_os = "linux")] const EINPROGRESS: i32 = 115;
+#[cfg(target_os = "linux")] const FIONREAD: usize = 0x541B;
 #[cfg(not(target_os = "linux"))] const SOL_SOCKET: i32 = 0xffff;
 #[cfg(not(target_os = "linux"))] const SO_REUSEADDR: i32 = 0x0004;
 #[cfg(not(target_os = "linux"))] const SO_KEEPALIVE: i32 = 0x0008;
+#[cfg(not(target_os = "linux"))] const SO_SNDBUF: i32 = 0x1001;
+#[cfg(not(target_os = "linux"))] const SO_RCVBUF: i32 = 0x1002;
 #[cfg(not(target_os = "linux"))] const SO_ERROR: i32 = 0x1007;
 #[cfg(target_os = "macos")] const TCP_KEEPALIVE: i32 = 0x10;
 #[cfg(target_os = "macos")] const TCP_KEEPINTVL: i32 = 0x101;
 #[cfg(target_os = "macos")] const TCP_KEEPCNT: i32 = 0x102;
 #[cfg(not(target_os = "linux"))] const IPV6_V6ONLY: i32 = 27;
 #[cfg(not(target_os = "linux"))] const EINPROGRESS: i32 = 36;
+#[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))]
+const FIONREAD: usize = 0x4004_667F;
 const CONNECT_STOP_POLL_SLICE_MS: i32 = 50;
 
 #[cfg(target_os = "linux")]
@@ -73,6 +81,8 @@ extern "C" {
     fn bind(fd: i32, addr: *const c_void, addrlen: u32) -> i32;
     fn connect(fd: i32, addr: *const c_void, addrlen: u32) -> i32;
     fn listen(fd: i32, backlog: i32) -> i32;
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))]
+    fn ioctl(fd: i32, request: usize, ...) -> i32;
 }
 
 struct OwnedFd(RawFd);
@@ -138,6 +148,87 @@ pub fn set_tcp_keepalive(stream: &TcpStream) {
         let _ = set_sockopt_int(fd, IPPROTO_TCP, TCP_KEEPALIVE, 30);
         let _ = set_sockopt_int(fd, IPPROTO_TCP, TCP_KEEPINTVL, 10);
         let _ = set_sockopt_int(fd, IPPROTO_TCP, TCP_KEEPCNT, 3);
+    }
+}
+
+pub fn start_nonblocking_tcp_connect(addr: SocketAddr) -> io::Result<(TcpStream, bool)> {
+    let domain = match addr {
+        SocketAddr::V4(_) => AF_INET,
+        SocketAddr::V6(_) => AF_INET6,
+    };
+    let guard = OwnedFd(platform::create_nonblocking_cloexec_tcp_socket(domain)?);
+    let rc = match addr {
+        SocketAddr::V4(v4) => {
+            let sa = make_in4(v4);
+            // SAFETY: guard.0 is an open non-blocking socket fd and &sa is a valid initialized #[repr(C)] SockAddrIn.
+            unsafe { connect(guard.0, (&sa as *const SockAddrIn).cast::<c_void>(), std::mem::size_of::<SockAddrIn>() as u32) }
+        }
+        SocketAddr::V6(v6) => {
+            let sa = make_in6(v6);
+            // SAFETY: guard.0 is an open non-blocking socket fd and &sa is a valid initialized #[repr(C)] SockAddrIn6.
+            unsafe { connect(guard.0, (&sa as *const SockAddrIn6).cast::<c_void>(), std::mem::size_of::<SockAddrIn6>() as u32) }
+        }
+    };
+    let connected = if rc == 0 {
+        true
+    } else {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(EINPROGRESS) {
+            false
+        } else {
+            return Err(err);
+        }
+    };
+    // SAFETY: guard.into_raw() transfers unique ownership of the open socket fd to TcpStream.
+    Ok((unsafe { TcpStream::from_raw_fd(guard.into_raw()) }, connected))
+}
+
+pub fn take_socket_error(fd: RawFd) -> io::Result<i32> {
+    let mut so_err: i32 = 0;
+    let mut len: u32 = std::mem::size_of::<i32>() as u32;
+    // SAFETY: fd is an open socket and &mut so_err / &mut len are initialized stack variables for getsockopt(SO_ERROR).
+    let rc = unsafe {
+        getsockopt(fd, SOL_SOCKET, SO_ERROR, (&mut so_err as *mut i32).cast::<c_void>(), &mut len as *mut u32)
+    };
+    if rc != 0 { Err(io::Error::last_os_error()) } else { Ok(so_err) }
+}
+
+pub fn socket_bytes_readable(fd: RawFd) -> io::Result<usize> {
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))]
+    {
+        loop {
+            let mut avail: i32 = 0;
+            // SAFETY: fd is an open socket descriptor and &mut avail points to an initialized 4-byte i32 for ioctl(FIONREAD).
+            let rc = unsafe { ioctl(fd, FIONREAD, &mut avail as *mut i32) };
+            if rc == 0 {
+                return Ok(avail.max(0) as usize);
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::Interrupted {
+                return Err(err);
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd")))]
+    {
+        let _ = fd;
+        Err(io::Error::new(io::ErrorKind::Unsupported, "FIONREAD unsupported"))
+    }
+}
+
+/// Best-effort enlarge UDP socket receive/send buffers (4 MiB -> 2 MiB -> 1 MiB).
+/// NEVER call on TCP sockets so kernel TCP buffer auto-tuning stays intact.
+pub fn set_udp_socket_buffers(fd: RawFd) {
+    const TARGET_SIZES: [i32; 3] = [4 * 1024 * 1024, 2 * 1024 * 1024, 1024 * 1024];
+    for &sz in &TARGET_SIZES {
+        if set_sockopt_int(fd, SOL_SOCKET, SO_RCVBUF, sz).is_ok() {
+            break;
+        }
+    }
+    for &sz in &TARGET_SIZES {
+        if set_sockopt_int(fd, SOL_SOCKET, SO_SNDBUF, sz).is_ok() {
+            break;
+        }
     }
 }
 
@@ -225,6 +316,124 @@ pub fn bind_udp_dual_stack(port: u16) -> io::Result<UdpSocket> {
     let guard = create_dual_stack_ipv6_socket(SOCK_DGRAM, port, false)?;
     // SAFETY: guard.into_raw() transfers sole ownership of the bound UDP socket fd to UdpSocket.
     Ok(unsafe { UdpSocket::from_raw_fd(guard.into_raw()) })
+}
+
+#[cfg(target_os = "linux")]
+fn bind_single_reuseport_fd(
+    sock_type: i32,
+    addr: SocketAddr,
+    dual_stack: bool,
+    reuse_addr: bool,
+    listen_backlog: Option<i32>,
+) -> io::Result<OwnedFd> {
+    let domain = match addr {
+        SocketAddr::V4(_) => AF_INET,
+        SocketAddr::V6(_) => AF_INET6,
+    };
+    let guard = OwnedFd(platform::create_nonblocking_cloexec_socket(domain, sock_type)?);
+    if reuse_addr {
+        set_sockopt_int(guard.0, SOL_SOCKET, SO_REUSEADDR, 1)?;
+    }
+    set_sockopt_int(guard.0, SOL_SOCKET, SO_REUSEPORT, 1)?;
+    if dual_stack {
+        set_sockopt_int(guard.0, IPPROTO_IPV6, IPV6_V6ONLY, 0)?;
+    }
+    let rc = match addr {
+        SocketAddr::V4(v4) => {
+            let sa = make_in4(v4);
+            // SAFETY: guard.0 is an open socket fd and &sa is a valid initialized #[repr(C)] SockAddrIn.
+            unsafe { bind(guard.0, (&sa as *const SockAddrIn).cast::<c_void>(), std::mem::size_of::<SockAddrIn>() as u32) }
+        }
+        SocketAddr::V6(v6) => {
+            let sa = make_in6(v6);
+            // SAFETY: guard.0 is an open socket fd and &sa is a valid initialized #[repr(C)] SockAddrIn6.
+            unsafe { bind(guard.0, (&sa as *const SockAddrIn6).cast::<c_void>(), std::mem::size_of::<SockAddrIn6>() as u32) }
+        }
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if let Some(backlog) = listen_backlog {
+        // SAFETY: guard.0 is a valid bound SOCK_STREAM descriptor owned by guard.
+        if unsafe { listen(guard.0, backlog) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(guard)
+}
+
+#[cfg(target_os = "linux")]
+fn bind_reuseport_fds(
+    sock_type: i32,
+    bind_host: &str,
+    port: u16,
+    count: usize,
+    reuse_addr: bool,
+    listen_backlog: Option<i32>,
+) -> io::Result<Vec<OwnedFd>> {
+    use std::net::{Ipv4Addr, Ipv6Addr, ToSocketAddrs};
+    if port == 0 || count == 0 {
+        return Err(io::Error::new(io::ErrorKind::Unsupported, "SO_REUSEPORT requires explicit port"));
+    }
+    let (first_fd, chosen_addr, chosen_dual) = if bind_host.is_empty() {
+        let v6_any = SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, port, 0, 0));
+        match bind_single_reuseport_fd(sock_type, v6_any, true, reuse_addr, listen_backlog) {
+            Ok(fd) => (fd, v6_any, true),
+            Err(e)
+                if !matches!(e.kind(), io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied)
+                    && !matches!(e.raw_os_error(), Some(92 | 95)) =>
+            {
+                let v4_any = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port));
+                let fd = bind_single_reuseport_fd(sock_type, v4_any, false, reuse_addr, listen_backlog)?;
+                (fd, v4_any, false)
+            }
+            Err(e) => return Err(e),
+        }
+    } else {
+        let addr_str = if bind_host.contains(':') {
+            format!("[{}]:{}", bind_host, port)
+        } else {
+            format!("{}:{}", bind_host, port)
+        };
+        let target_addr = addr_str
+            .to_socket_addrs()?
+            .next()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::AddrNotAvailable, "no resolved bind address"))?;
+        let fd = bind_single_reuseport_fd(sock_type, target_addr, false, reuse_addr, listen_backlog)?;
+        (fd, target_addr, false)
+    };
+    let mut out = Vec::with_capacity(count);
+    out.push(first_fd);
+    for _ in 1..count {
+        match bind_single_reuseport_fd(sock_type, chosen_addr, chosen_dual, reuse_addr, listen_backlog) {
+            Ok(fd) => out.push(fd),
+            Err(_) => break,
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(target_os = "linux")]
+pub fn bind_udp_reuseport_sockets(bind_host: &str, port: u16, count: usize) -> io::Result<Vec<UdpSocket>> {
+    let fds = bind_reuseport_fds(SOCK_DGRAM, bind_host, port, count, false, None)?;
+    let mut out = Vec::with_capacity(fds.len());
+    for fd in fds {
+        set_udp_socket_buffers(fd.0);
+        // SAFETY: fd.into_raw() transfers sole ownership of the bound non-blocking UDP socket fd to UdpSocket.
+        out.push(unsafe { UdpSocket::from_raw_fd(fd.into_raw()) });
+    }
+    Ok(out)
+}
+
+#[cfg(target_os = "linux")]
+pub fn bind_tcp_reuseport_listeners(bind_host: &str, port: u16, count: usize) -> io::Result<Vec<TcpListener>> {
+    let fds = bind_reuseport_fds(SOCK_STREAM, bind_host, port, count, true, Some(4096))?;
+    let mut out = Vec::with_capacity(fds.len());
+    for fd in fds {
+        // SAFETY: fd.into_raw() transfers sole ownership of the bound listening non-blocking TCP socket fd to TcpListener.
+        out.push(unsafe { TcpListener::from_raw_fd(fd.into_raw()) });
+    }
+    Ok(out)
 }
 
 pub(crate) fn poll_retry(fds: &mut [PollFd], timeout_ms: i32) -> io::Result<i32> {
@@ -412,9 +621,303 @@ pub(crate) mod platform {
     const EPOLL_CLOEXEC: i32 = 0o2000000;
     const EPOLL_CTL_ADD: i32 = 1;
     const EPOLL_CTL_DEL: i32 = 2;
+    const EPOLL_CTL_MOD: i32 = 3;
     pub(crate) const EPOLLIN: u32 = 0x001;
+    pub(crate) const EPOLLOUT: u32 = 0x004;
     pub(crate) const EPOLLERR: u32 = 0x008;
     pub(crate) const EPOLLHUP: u32 = 0x010;
+    pub(crate) const EPOLLRDHUP: u32 = 0x2000;
+    const MSG_DONTWAIT: i32 = 0x40;
+    pub(crate) const UDP_MMSG_BATCH: usize = 32;
+    pub(crate) const UDP_SLOT_BUF_LEN: usize = 65536;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(crate) struct IoVec {
+        pub iov_base: *mut c_void,
+        pub iov_len: usize,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(crate) struct MsgHdr {
+        pub msg_name: *mut c_void,
+        pub msg_namelen: u32,
+        #[cfg(target_pointer_width = "64")]
+        pub _pad0: u32,
+        pub msg_iov: *mut IoVec,
+        pub msg_iovlen: usize,
+        pub msg_control: *mut c_void,
+        pub msg_controllen: usize,
+        pub msg_flags: i32,
+        #[cfg(target_pointer_width = "64")]
+        pub _pad1: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(crate) struct MmsgHdr {
+        pub msg_hdr: MsgHdr,
+        pub msg_len: u32,
+        #[cfg(target_pointer_width = "64")]
+        pub _pad: u32,
+    }
+
+    #[repr(C, align(8))]
+    #[derive(Clone, Copy)]
+    pub(crate) struct SockAddrStorage {
+        pub ss_family: u16,
+        pub data: [u8; 126],
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    const _: () = {
+        assert!(std::mem::size_of::<IoVec>() == 16);
+        assert!(std::mem::size_of::<MsgHdr>() == 56);
+        assert!(std::mem::size_of::<MmsgHdr>() == 64);
+    };
+    const _: () = assert!(std::mem::size_of::<SockAddrStorage>() == 128);
+
+    impl MsgHdr {
+        #[inline]
+        const fn zeroed() -> Self {
+            Self {
+                msg_name: std::ptr::null_mut(),
+                msg_namelen: 0,
+                #[cfg(target_pointer_width = "64")]
+                _pad0: 0,
+                msg_iov: std::ptr::null_mut(),
+                msg_iovlen: 0,
+                msg_control: std::ptr::null_mut(),
+                msg_controllen: 0,
+                msg_flags: 0,
+                #[cfg(target_pointer_width = "64")]
+                _pad1: 0,
+            }
+        }
+    }
+
+    impl MmsgHdr {
+        #[inline]
+        const fn zeroed() -> Self {
+            Self {
+                msg_hdr: MsgHdr::zeroed(),
+                msg_len: 0,
+                #[cfg(target_pointer_width = "64")]
+                _pad: 0,
+            }
+        }
+    }
+
+    impl SockAddrStorage {
+        #[inline]
+        const fn zeroed() -> Self {
+            Self { ss_family: 0, data: [0u8; 126] }
+        }
+    }
+
+    #[inline]
+    fn decode_sockaddr_storage(ss: &SockAddrStorage, len: u32) -> Option<SocketAddr> {
+        use std::net::{Ipv4Addr, Ipv6Addr};
+        let fam = ss.ss_family as i32;
+        if fam == super::AF_INET && len >= 16 {
+            let port = u16::from_be_bytes([ss.data[0], ss.data[1]]);
+            let ip = Ipv4Addr::new(ss.data[2], ss.data[3], ss.data[4], ss.data[5]);
+            return Some(SocketAddr::V4(SocketAddrV4::new(ip, port)));
+        }
+        if fam == super::AF_INET6 && len >= 28 {
+            let port = u16::from_be_bytes([ss.data[0], ss.data[1]]);
+            let flowinfo = u32::from_be_bytes([ss.data[2], ss.data[3], ss.data[4], ss.data[5]]);
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(&ss.data[6..22]);
+            let scope_id = u32::from_ne_bytes([ss.data[22], ss.data[23], ss.data[24], ss.data[25]]);
+            return Some(SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::from(octets), port, flowinfo, scope_id)));
+        }
+        None
+    }
+
+    #[inline]
+    fn encode_sockaddr_storage(addr: SocketAddr) -> (SockAddrStorage, u32) {
+        let mut ss = SockAddrStorage::zeroed();
+        match addr {
+            SocketAddr::V4(v4) => {
+                ss.ss_family = super::AF_INET as u16;
+                ss.data[0..2].copy_from_slice(&v4.port().to_be_bytes());
+                ss.data[2..6].copy_from_slice(&v4.ip().octets());
+                (ss, 16)
+            }
+            SocketAddr::V6(v6) => {
+                ss.ss_family = super::AF_INET6 as u16;
+                ss.data[0..2].copy_from_slice(&v6.port().to_be_bytes());
+                ss.data[2..6].copy_from_slice(&v6.flowinfo().to_be_bytes());
+                ss.data[6..22].copy_from_slice(&v6.ip().octets());
+                ss.data[22..26].copy_from_slice(&v6.scope_id().to_ne_bytes());
+                (ss, 28)
+            }
+        }
+    }
+
+    pub(crate) struct UdpRecvBatch {
+        buf: Vec<u8>,
+        addrs: Vec<SockAddrStorage>,
+        iovs: Vec<IoVec>,
+        msgs: Vec<MmsgHdr>,
+        batch_size: usize,
+    }
+
+    impl UdpRecvBatch {
+        pub(crate) fn new(batch_size: usize) -> Self {
+            let n = batch_size.clamp(1, UDP_MMSG_BATCH);
+            Self {
+                buf: vec![0u8; n * UDP_SLOT_BUF_LEN],
+                addrs: vec![SockAddrStorage::zeroed(); n],
+                iovs: vec![IoVec { iov_base: std::ptr::null_mut(), iov_len: 0 }; n],
+                msgs: vec![MmsgHdr::zeroed(); n],
+                batch_size: n,
+            }
+        }
+
+        fn recv_inner(&mut self, fd: RawFd, capture_addr: bool) -> io::Result<usize> {
+            let n = self.batch_size;
+            let buf_ptr = self.buf.as_mut_ptr();
+            let addrs_ptr = self.addrs.as_mut_ptr();
+            let iovs_ptr = self.iovs.as_mut_ptr();
+            for i in 0..n {
+                // SAFETY: i < n and self.buf has n * UDP_SLOT_BUF_LEN bytes, so add(i * UDP_SLOT_BUF_LEN) is in bounds.
+                self.iovs[i].iov_base = unsafe { buf_ptr.add(i * UDP_SLOT_BUF_LEN) }.cast::<c_void>();
+                self.iovs[i].iov_len = UDP_SLOT_BUF_LEN;
+                let mh = &mut self.msgs[i].msg_hdr;
+                if capture_addr {
+                    // SAFETY: i < n and self.addrs has n initialized SockAddrStorage elements.
+                    mh.msg_name = unsafe { addrs_ptr.add(i) }.cast::<c_void>();
+                    mh.msg_namelen = std::mem::size_of::<SockAddrStorage>() as u32;
+                } else {
+                    mh.msg_name = std::ptr::null_mut();
+                    mh.msg_namelen = 0;
+                }
+                // SAFETY: i < n and self.iovs has n initialized IoVec elements.
+                mh.msg_iov = unsafe { iovs_ptr.add(i) };
+                mh.msg_iovlen = 1;
+                mh.msg_control = std::ptr::null_mut();
+                mh.msg_controllen = 0;
+                mh.msg_flags = 0;
+                self.msgs[i].msg_len = 0;
+            }
+            loop {
+                // SAFETY: self.msgs/self.iovs/self.addrs/self.buf are uniquely borrowed for the duration of recvmmsg,
+                // all pointers target disjoint initialized slots of length n, and timeout is NULL for non-blocking recv.
+                let rc = unsafe {
+                    recvmmsg(fd, self.msgs.as_mut_ptr(), n as u32, MSG_DONTWAIT, std::ptr::null_mut())
+                };
+                if rc >= 0 {
+                    return Ok((rc as usize).min(n));
+                }
+                let err = io::Error::last_os_error();
+                if err.kind() != io::ErrorKind::Interrupted {
+                    return Err(err);
+                }
+            }
+        }
+
+        pub(crate) fn recv_from_batch(&mut self, fd: RawFd) -> io::Result<usize> {
+            self.recv_inner(fd, true)
+        }
+
+        pub(crate) fn recv_connected_batch(&mut self, fd: RawFd) -> io::Result<usize> {
+            self.recv_inner(fd, false)
+        }
+
+        #[inline]
+        pub(crate) fn packet_data(&self, idx: usize) -> &[u8] {
+            if idx >= self.batch_size {
+                return &[];
+            }
+            let base = idx * UDP_SLOT_BUF_LEN;
+            let len = (self.msgs[idx].msg_len as usize).min(UDP_SLOT_BUF_LEN);
+            &self.buf[base..base + len]
+        }
+
+        #[inline]
+        pub(crate) fn packet_addr(&self, idx: usize) -> Option<SocketAddr> {
+            if idx >= self.batch_size {
+                return None;
+            }
+            decode_sockaddr_storage(&self.addrs[idx], self.msgs[idx].msg_hdr.msg_namelen)
+        }
+    }
+
+    pub(crate) struct UdpSendBatch {
+        iovs: Vec<IoVec>,
+        msgs: Vec<MmsgHdr>,
+        batch_size: usize,
+    }
+
+    impl UdpSendBatch {
+        pub(crate) fn new(batch_size: usize) -> Self {
+            let n = batch_size.clamp(1, UDP_MMSG_BATCH);
+            Self {
+                iovs: vec![IoVec { iov_base: std::ptr::null_mut(), iov_len: 0 }; n],
+                msgs: vec![MmsgHdr::zeroed(); n],
+                batch_size: n,
+            }
+        }
+
+        fn send_inner(&mut self, fd: RawFd, target: Option<SocketAddr>, payloads: &[&[u8]]) -> io::Result<(usize, usize)> {
+            let count = payloads.len().min(self.batch_size);
+            if count == 0 {
+                return Ok((0, 0));
+            }
+            let (addr_storage, addr_len) = match target {
+                Some(a) => encode_sockaddr_storage(a),
+                None => (SockAddrStorage::zeroed(), 0),
+            };
+            let addr_ptr = if target.is_some() {
+                (&addr_storage as *const SockAddrStorage).cast_mut().cast::<c_void>()
+            } else {
+                std::ptr::null_mut()
+            };
+            let iovs_ptr = self.iovs.as_mut_ptr();
+            for (i, payload) in payloads.iter().take(count).enumerate() {
+                self.iovs[i].iov_base = payload.as_ptr().cast_mut().cast::<c_void>();
+                self.iovs[i].iov_len = payload.len();
+                let mh = &mut self.msgs[i].msg_hdr;
+                mh.msg_name = addr_ptr;
+                mh.msg_namelen = addr_len;
+                // SAFETY: i < count <= self.batch_size and self.iovs has self.batch_size initialized elements.
+                mh.msg_iov = unsafe { iovs_ptr.add(i) };
+                mh.msg_iovlen = 1;
+                mh.msg_control = std::ptr::null_mut();
+                mh.msg_controllen = 0;
+                mh.msg_flags = 0;
+                self.msgs[i].msg_len = 0;
+            }
+            loop {
+                // SAFETY: self.msgs/self.iovs are uniquely borrowed, addr_storage and payloads remain alive and
+                // read-only for the entire sendmmsg syscall, and count <= self.msgs.len().
+                let rc = unsafe { sendmmsg(fd, self.msgs.as_mut_ptr(), count as u32, MSG_DONTWAIT) };
+                if rc >= 0 {
+                    let sent = (rc as usize).min(count);
+                    let mut total_bytes = 0usize;
+                    for m in &self.msgs[..sent] {
+                        total_bytes = total_bytes.saturating_add(m.msg_len as usize);
+                    }
+                    return Ok((sent, total_bytes));
+                }
+                let err = io::Error::last_os_error();
+                if err.kind() != io::ErrorKind::Interrupted {
+                    return Err(err);
+                }
+            }
+        }
+
+        pub(crate) fn send_connected_batch(&mut self, fd: RawFd, payloads: &[&[u8]]) -> io::Result<(usize, usize)> {
+            self.send_inner(fd, None, payloads)
+        }
+
+        pub(crate) fn send_to_batch(&mut self, fd: RawFd, addr: SocketAddr, payloads: &[&[u8]]) -> io::Result<(usize, usize)> {
+            self.send_inner(fd, Some(addr), payloads)
+        }
+    }
 
     #[cfg_attr(target_arch = "x86_64", repr(C, packed))]
     #[cfg_attr(not(target_arch = "x86_64"), repr(C))]
@@ -435,6 +938,8 @@ pub(crate) mod platform {
         fn epoll_create1(flags: i32) -> i32;
         fn epoll_ctl(epfd: i32, op: i32, fd: i32, event: *mut EpollEvent) -> i32;
         fn epoll_wait(epfd: i32, events: *mut EpollEvent, maxevents: i32, timeout: i32) -> i32;
+        fn recvmmsg(sockfd: i32, msgvec: *mut MmsgHdr, vlen: u32, flags: i32, timeout: *mut c_void) -> i32;
+        fn sendmmsg(sockfd: i32, msgvec: *mut MmsgHdr, vlen: u32, flags: i32) -> i32;
     }
 
     pub(crate) struct Epoll(RawFd);
@@ -448,6 +953,15 @@ pub(crate) mod platform {
             let mut ev = EpollEvent { events, data: token };
             // SAFETY: self.0 is a valid epoll fd, fd is open, and &mut ev points to an initialized ABI-matched EpollEvent.
             if unsafe { epoll_ctl(self.0, EPOLL_CTL_ADD, fd, &mut ev as *mut EpollEvent) } != 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        }
+        pub(crate) fn modify(&self, fd: RawFd, events: u32, token: u64) -> io::Result<()> {
+            let mut ev = EpollEvent { events, data: token };
+            // SAFETY: self.0 is a valid epoll fd, fd is registered, and &mut ev points to an initialized ABI-matched EpollEvent.
+            if unsafe { epoll_ctl(self.0, EPOLL_CTL_MOD, fd, &mut ev as *mut EpollEvent) } != 0 {
                 Err(io::Error::last_os_error())
             } else {
                 Ok(())
@@ -488,10 +1002,13 @@ pub(crate) mod platform {
         let fd = unsafe { super::socket(super::AF_INET6, sock_type | SOCK_CLOEXEC, 0) };
         if fd < 0 { Err(io::Error::last_os_error()) } else { Ok(fd) }
     }
-    pub fn create_nonblocking_cloexec_tcp_socket(domain: i32) -> io::Result<RawFd> {
+    pub fn create_nonblocking_cloexec_socket(domain: i32, sock_type: i32) -> io::Result<RawFd> {
         // SAFETY: Standard POSIX socket(2) call with validated domain/type constants.
-        let fd = unsafe { super::socket(domain, super::SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0) };
+        let fd = unsafe { super::socket(domain, sock_type | SOCK_CLOEXEC | SOCK_NONBLOCK, 0) };
         if fd < 0 { Err(io::Error::last_os_error()) } else { Ok(fd) }
+    }
+    pub fn create_nonblocking_cloexec_tcp_socket(domain: i32) -> io::Result<RawFd> {
+        create_nonblocking_cloexec_socket(domain, super::SOCK_STREAM)
     }
     pub fn create_nonblocking_cloexec_pipe() -> io::Result<[RawFd; 2]> {
         let mut fds = [0i32; 2];

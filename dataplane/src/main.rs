@@ -1,8 +1,11 @@
+mod ebpf_sockmap;
+mod epoll_proxy;
 mod guard;
 mod inspect;
 mod protocol;
 mod proxy_proto;
 mod ratelimit;
+mod simd;
 mod sys;
 #[cfg(test)]
 mod tests;
@@ -50,7 +53,7 @@ pub(crate) fn read_bounded_line<R: BufRead>(
                 Ok(BoundedLine::Line)
             };
         }
-        let nl = available.iter().position(|&b| b == b'\n');
+        let nl = simd::find_byte(available, b'\n');
         let consume_len = match nl {
             Some(pos) => pos + 1,
             None => available.len(),

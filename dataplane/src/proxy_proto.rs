@@ -90,6 +90,9 @@ fn parse_u16_strict(b: &[u8]) -> Option<u16> {
 pub fn parse_proxy_protocol_slice(data: &[u8]) -> Result<ParsedProxy<'_>, &'static str> {
     if is_v2_sig(data) { return parse_v2_slice(data); }
     if data.len() >= 6 && &data[..6] == b"PROXY " { return parse_v1_slice(data); }
+    if !data.is_empty() && data.len() < 6 && b"PROXY ".starts_with(data) {
+        return Err("incomplete proxy protocol v1 header");
+    }
     if !data.is_empty() && data.len() < V2_SIGNATURE.len() && V2_SIGNATURE.starts_with(data) {
         return Err("incomplete proxy protocol v2 header");
     }
@@ -98,23 +101,30 @@ pub fn parse_proxy_protocol_slice(data: &[u8]) -> Result<ParsedProxy<'_>, &'stat
 
 fn parse_v1_slice(data: &[u8]) -> Result<ParsedProxy<'_>, &'static str> {
     let scan_end = data.len().min(PROXY_V1_MAX_LEN);
-    let (mut crlf, mut i) = (None, 6usize);
-    while i < scan_end {
-        match data[i] {
-            b'\r' => {
-                if i + 1 < scan_end {
-                    if data[i + 1] == b'\n' {
-                        crlf = Some(i);
-                        break;
-                    }
+    let body_slice = &data[6..scan_end];
+    let crlf = match crate::simd::find_byte(body_slice, b'\r') {
+        Some(rel) => {
+            if !crate::simd::all_in_ascii_range(&body_slice[..rel], 0x20, 0x7e) {
+                return Err("invalid control byte in proxy protocol v1 header");
+            }
+            let pos = 6 + rel;
+            if pos + 1 < scan_end {
+                if data[pos + 1] == b'\n' {
+                    Some(pos)
+                } else {
                     return Err("invalid bare CR in proxy protocol v1 header");
                 }
-                break;
+            } else {
+                None
             }
-            b if !(0x20..0x7f).contains(&b) => return Err("invalid control byte in proxy protocol v1 header"),
-            _ => i += 1,
         }
-    }
+        None => {
+            if !crate::simd::all_in_ascii_range(body_slice, 0x20, 0x7e) {
+                return Err("invalid control byte in proxy protocol v1 header");
+            }
+            None
+        }
+    };
     let end = match crlf {
         Some(pos) => pos,
         None if data.len() >= PROXY_V1_MAX_LEN => return Err("oversized proxy protocol v1 header"),

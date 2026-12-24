@@ -8,7 +8,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::inspect::ProtocolInspection;
-use crate::protocol::{format_blocked, GuardRuleSpec, GuardTrafficStat};
+use crate::protocol::{format_blocked, BalanceStrategy, GuardRuleSpec, GuardTrafficStat};
 use crate::proxy_proto::{
     consume_proxy_protocol_from_stream_deadline, encode_proxy_protocol_stack, ProxyProtocolInfo,
 };
@@ -18,8 +18,10 @@ use crate::ratelimit::{
 };
 use crate::sys::{
     bind_tcp_dual_stack, bind_udp_dual_stack, connect_tcp_with_stop, copy_fastpath_paced,
-    set_tcp_keepalive, write_all_counted_paced, PooledCopyBuf, WakePipe,
+    set_tcp_keepalive, set_udp_socket_buffers, write_all_counted_paced, PooledCopyBuf, WakePipe,
 };
+#[cfg(target_os = "linux")]
+use crate::sys::{bind_tcp_reuseport_listeners, bind_udp_reuseport_sockets};
 
 const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const UDP_SWEEP_INTERVAL: Duration = Duration::from_secs(5);
@@ -802,7 +804,10 @@ impl TargetEndpoint {
 
 pub struct FailoverTargets {
     targets: Vec<TargetEndpoint>,
+    strategy: BalanceStrategy,
     active: AtomicUsize,
+    rr_cursor: AtomicUsize,
+    rng_state: AtomicU64,
     failed_at_ms: Vec<AtomicU64>,
     epoch: Instant,
 }
@@ -815,11 +820,80 @@ impl FailoverTargets {
             targets.push(TargetEndpoint::new(h, *p));
         }
         let failed_at_ms = (0..targets.len()).map(|_| AtomicU64::new(0)).collect();
-        Self { targets, active: AtomicUsize::new(0), failed_at_ms, epoch: Instant::now() }
+        let seed = (rule.rule_id as u64)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ (u64::from(rule.listen_port) << 17)
+            ^ 0xA076_1D64_78BD_642F;
+        Self {
+            targets,
+            strategy: rule.normalized_balance_strategy(),
+            active: AtomicUsize::new(0),
+            rr_cursor: AtomicUsize::new(0),
+            rng_state: AtomicU64::new(seed.max(1)),
+            failed_at_ms,
+            epoch: Instant::now(),
+        }
     }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize { self.targets.len() }
 
     #[cfg(test)]
     pub fn active_index(&self) -> usize { self.active.load(Ordering::Acquire) }
+
+    #[inline]
+    fn hash_ip(ip: IpAddr) -> usize {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        match ip {
+            IpAddr::V4(v4) => {
+                for b in v4.octets() {
+                    h ^= u64::from(b);
+                    h = h.wrapping_mul(0x0000_0100_0000_01b3);
+                }
+            }
+            IpAddr::V6(v6) => {
+                if let Some(v4) = v6.to_ipv4_mapped() {
+                    for b in v4.octets() {
+                        h ^= u64::from(b);
+                        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+                    }
+                } else {
+                    for b in v6.octets() {
+                        h ^= u64::from(b);
+                        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+                    }
+                }
+            }
+        }
+        h as usize
+    }
+
+    #[inline]
+    fn next_rand(&self) -> usize {
+        let mut x = self.rng_state.fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed);
+        x ^= x >> 30;
+        x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x ^= x >> 27;
+        x = x.wrapping_mul(0x94D0_49BB_1331_11EB);
+        x ^= x >> 31;
+        x as usize
+    }
+
+    #[inline]
+    fn select_start_index(&self, client_ip: Option<IpAddr>) -> usize {
+        let n = self.targets.len();
+        if n <= 1 {
+            return 0;
+        }
+        match self.strategy {
+            BalanceStrategy::Fallback => self.active.load(Ordering::Acquire) % n,
+            BalanceStrategy::RoundRobin => self.rr_cursor.fetch_add(1, Ordering::Relaxed) % n,
+            BalanceStrategy::Random => self.next_rand() % n,
+            BalanceStrategy::IpHash => {
+                client_ip.map(Self::hash_ip).unwrap_or_else(|| self.rr_cursor.fetch_add(1, Ordering::Relaxed)) % n
+            }
+        }
+    }
 
     #[inline]
     fn now_ms(&self) -> u64 {
@@ -858,10 +932,11 @@ impl FailoverTargets {
         stop: &AtomicBool,
         deadline: Option<Instant>,
         clear_cooldown_on_pass2_ok: bool,
+        client_ip: Option<IpAddr>,
         mut attempt: impl FnMut(&TargetEndpoint, Option<Duration>) -> std::io::Result<T>,
     ) -> std::io::Result<(T, usize)> {
         let n = self.targets.len();
-        let start = self.active.load(Ordering::Acquire) % n;
+        let start = self.select_start_index(client_ip);
         let now_ms = self.now_ms();
         let mut last = std::io::Error::new(std::io::ErrorKind::AddrNotAvailable, "no target");
         let mut skipped: Vec<(usize, u64, usize)> = Vec::new();
@@ -887,7 +962,9 @@ impl FailoverTargets {
             match attempt(&self.targets[idx], rem) {
                 Ok(v) => {
                     self.failed_at_ms[idx].store(0, Ordering::Release);
-                    if idx != start { self.active.store(idx, Ordering::Release); }
+                    if self.strategy == BalanceStrategy::Fallback && idx != start {
+                        self.active.store(idx, Ordering::Release);
+                    }
                     return Ok((v, idx));
                 }
                 Err(e) => {
@@ -920,7 +997,9 @@ impl FailoverTargets {
                     if clear_cooldown_on_pass2_ok {
                         self.failed_at_ms[idx].store(0, Ordering::Release);
                     }
-                    if idx != start { self.active.store(idx, Ordering::Release); }
+                    if self.strategy == BalanceStrategy::Fallback && idx != start {
+                        self.active.store(idx, Ordering::Release);
+                    }
                     return Ok((v, idx));
                 }
                 Err(e) => {
@@ -936,7 +1015,7 @@ impl FailoverTargets {
 
     #[cfg(test)]
     pub(crate) fn dial_each<T>(&self, stop: &AtomicBool, mut attempt: impl FnMut(&TargetEndpoint) -> std::io::Result<T>) -> std::io::Result<T> {
-        self.dial_each_indexed(stop, None, true, |ep, _| attempt(ep)).map(|(v, _)| v)
+        self.dial_each_indexed(stop, None, true, None, |ep, _| attempt(ep)).map(|(v, _)| v)
     }
 
     #[cfg(test)]
@@ -945,10 +1024,10 @@ impl FailoverTargets {
         stop: &AtomicBool,
         mut attempt: impl FnMut(&TargetEndpoint) -> std::io::Result<T>,
     ) -> std::io::Result<(T, usize)> {
-        self.dial_each_indexed(stop, None, false, |ep, _| attempt(ep))
+        self.dial_each_indexed(stop, None, false, None, |ep, _| attempt(ep))
     }
 
-    fn dial_tcp(&self, timeout: Duration, workers: &Arc<WorkerPool>, stop: &AtomicBool) -> std::io::Result<TcpStream> {
+    fn dial_tcp(&self, timeout: Duration, client_ip: Option<IpAddr>, workers: &Arc<WorkerPool>, stop: &AtomicBool) -> std::io::Result<TcpStream> {
         let deadline = Instant::now() + timeout;
         let per_attempt_cap = if self.targets.len() > 1 {
             (timeout / (self.targets.len() as u32))
@@ -958,55 +1037,122 @@ impl FailoverTargets {
         } else {
             timeout
         };
-        self.dial_each_indexed(stop, Some(deadline), true, |ep, rem| {
+        self.dial_each_indexed(stop, Some(deadline), true, client_ip, |ep, rem| {
             let budget = rem.unwrap_or(timeout).min(per_attempt_cap);
             ep.dial_tcp(budget, workers, stop)
         })
         .map(|(s, _)| s)
     }
 
-    fn connect_udp(&self, workers: &Arc<WorkerPool>, stop: &AtomicBool) -> std::io::Result<(UdpSocket, usize)> {
-        self.dial_each_indexed(stop, None, false, |ep, _| ep.connect_udp(workers, stop))
+    fn connect_udp(&self, client_ip: Option<IpAddr>, workers: &Arc<WorkerPool>, stop: &AtomicBool) -> std::io::Result<(UdpSocket, usize)> {
+        self.dial_each_indexed(stop, None, false, client_ip, |ep, _| ep.connect_udp(workers, stop))
+    }
+
+    pub(crate) fn resolve_next_addr(
+        &self,
+        client_ip: Option<IpAddr>,
+        tried_mask: u64,
+        workers: &Arc<WorkerPool>,
+        stop: &AtomicBool,
+        cold_wait: Duration,
+    ) -> Option<(SocketAddr, usize)> {
+        let n = self.targets.len();
+        if n == 0 {
+            return None;
+        }
+        let start = self.select_start_index(client_ip);
+        let now_ms = self.now_ms();
+        for pass in 0..2 {
+            for off in 0..n {
+                let idx = (start + off) % n;
+                if idx < 64 && (tried_mask & (1u64 << idx)) != 0 {
+                    continue;
+                }
+                if pass == 0 && n > 1 && self.is_in_cooldown(idx, now_ms) {
+                    continue;
+                }
+                match &self.targets[idx] {
+                    TargetEndpoint::Literal(addr) => return Some((*addr, idx)),
+                    TargetEndpoint::Hostname(entry) => {
+                        let addrs = entry.resolve(workers, stop, cold_wait, !cold_wait.is_zero());
+                        if let Some(&addr) = addrs.first() {
+                            return Some((addr, idx));
+                        }
+                    }
+                }
+            }
+        }
+        None
     }
 }
 
 #[repr(align(64))]
-struct AlignedCounter(AtomicU64);
+pub(crate) struct AlignedCounter(pub(crate) AtomicU64);
 
 impl AlignedCounter {
     fn new() -> Self { Self(AtomicU64::new(0)) }
 }
 
-struct GuardRuntimeInner {
-    rule: GuardRuleSpec,
-    targets: FailoverTargets,
-    stop: AtomicBool,
+pub(crate) struct GuardRuntimeInner {
+    pub(crate) rule: GuardRuleSpec,
+    pub(crate) targets: FailoverTargets,
+    pub(crate) stop: AtomicBool,
     rates: GuardRateHandle,
     has_ip_limit: AtomicBool,
     ip_limiter: RwLock<Option<Arc<ShardedIpRateLimiter>>>,
-    workers: Arc<WorkerPool>,
+    pub(crate) workers: Arc<WorkerPool>,
     conn_limiter: Arc<ConnLimiter>,
     active_conns: Arc<ActiveTcpConns>,
-    half_close_timeout: Duration,
+    pub(crate) half_close_timeout: Duration,
     initial_write_timeout: Duration,
-    traffic_in: AlignedCounter,
-    traffic_out: AlignedCounter,
-    traffic_conns: AlignedCounter,
+    pub(crate) traffic_in: AlignedCounter,
+    pub(crate) traffic_out: AlignedCounter,
+    pub(crate) traffic_conns: AlignedCounter,
     emitter: EventEmitter,
     cooldown: Arc<BlockCooldown>,
 }
 
-type GuardRuntime = Arc<GuardRuntimeInner>;
+pub(crate) type GuardRuntime = Arc<GuardRuntimeInner>;
+
+#[cfg(test)]
+pub(crate) fn test_guard_runtime(rule: GuardRuleSpec) -> GuardRuntime {
+    let targets = FailoverTargets::from_rule(&rule);
+    let registry = Arc::new(RateLimiterRegistry::new());
+    let rates = GuardRateHandle::new(registry);
+    Arc::new(GuardRuntimeInner {
+        rule,
+        targets,
+        stop: AtomicBool::new(false),
+        rates,
+        has_ip_limit: AtomicBool::new(false),
+        ip_limiter: RwLock::new(None),
+        workers: WorkerPool::new(2, 8),
+        conn_limiter: ConnLimiter::new(16),
+        active_conns: ActiveTcpConns::new(),
+        half_close_timeout: HALF_CLOSE_DRAIN_TIMEOUT,
+        initial_write_timeout: INITIAL_BACKEND_WRITE_TIMEOUT,
+        traffic_in: AlignedCounter::new(),
+        traffic_out: AlignedCounter::new(),
+        traffic_conns: AlignedCounter::new(),
+        emitter: Arc::new(|_| {}),
+        cooldown: Arc::new(BlockCooldown::new()),
+    })
+}
 
 impl GuardRuntimeInner {
-    fn emit_blocked(&self, proto: &'static str) {
+    pub(crate) fn emit_blocked(&self, proto: &'static str) {
         if self.cooldown.should_emit(self.rule.rule_id, proto) {
             (self.emitter)(format_blocked(self.rule.rule_id, self.rule.tunnel_id, self.rule.listen_port, proto));
         }
     }
 
     #[inline]
-    fn allow_ip(&self, ip: IpAddr, cost: u64) -> bool {
+    pub(crate) fn max_tcp_conns(&self) -> usize {
+        self.conn_limiter.max
+    }
+
+    #[inline]
+    pub(crate) fn allow_ip(&self, ip: IpAddr, cost: u64) -> bool {
         if !self.has_ip_limit.load(Ordering::Acquire) {
             return true;
         }
@@ -1025,8 +1171,8 @@ pub struct GuardServer {
     udp_ready: bool,
     tcp_wake: Option<Arc<WakePipe>>,
     udp_wake: Option<Arc<WakePipe>>,
-    tcp_handle: Option<thread::JoinHandle<()>>,
-    udp_handle: Option<thread::JoinHandle<()>>,
+    tcp_handles: Vec<thread::JoinHandle<()>>,
+    udp_handles: Vec<thread::JoinHandle<()>>,
     epoch: String,
 }
 
@@ -1044,15 +1190,92 @@ impl GuardServer {
     ) -> Result<Self, String> {
         if !rule.tcp_enabled() && !rule.udp_enabled() { return Err("no protocol enabled".to_string()); }
         let clean_bind = rule.clean_bind_address();
+        #[cfg(target_os = "linux")]
+        let reuseport_workers = thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .clamp(1, 4);
+
         let tcp_parts = if rule.tcp_enabled() {
-            let ln = bind_tcp_listener(&clean_bind, rule.listen_port)?;
-            ln.set_nonblocking(true).map_err(|e| format!("tcp nonblocking {}: {}", rule.listen_port, e))?;
-            Some((ln, Arc::new(WakePipe::new().map_err(|e| e.to_string())?)))
+            let listeners = {
+                #[cfg(target_os = "linux")]
+                {
+                    if rule.is_justforward_sockmap() && rule.listen_port > 0 && reuseport_workers > 1 {
+                        match bind_tcp_reuseport_listeners(&clean_bind, rule.listen_port, reuseport_workers) {
+                            Ok(lns) => lns,
+                            Err(e)
+                                if matches!(
+                                    e.kind(),
+                                    std::io::ErrorKind::AddrInUse | std::io::ErrorKind::PermissionDenied
+                                ) =>
+                            {
+                                return Err(format!("tcp listen {}: {}", rule.listen_port, e));
+                            }
+                            Err(_) => {
+                                let ln = bind_tcp_listener(&clean_bind, rule.listen_port)?;
+                                ln.set_nonblocking(true)
+                                    .map_err(|e| format!("tcp nonblocking {}: {}", rule.listen_port, e))?;
+                                vec![ln]
+                            }
+                        }
+                    } else {
+                        let ln = bind_tcp_listener(&clean_bind, rule.listen_port)?;
+                        ln.set_nonblocking(true)
+                            .map_err(|e| format!("tcp nonblocking {}: {}", rule.listen_port, e))?;
+                        vec![ln]
+                    }
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let ln = bind_tcp_listener(&clean_bind, rule.listen_port)?;
+                    ln.set_nonblocking(true)
+                        .map_err(|e| format!("tcp nonblocking {}: {}", rule.listen_port, e))?;
+                    vec![ln]
+                }
+            };
+            Some((listeners, Arc::new(WakePipe::new().map_err(|e| e.to_string())?)))
         } else { None };
+
         let udp_parts = if rule.udp_enabled() {
-            let sock = bind_udp_socket(&clean_bind, rule.listen_port)?;
-            sock.set_nonblocking(true).map_err(|e| format!("udp nonblocking {}: {}", rule.listen_port, e))?;
-            Some((sock, Arc::new(WakePipe::new().map_err(|e| e.to_string())?)))
+            let socks = {
+                #[cfg(target_os = "linux")]
+                {
+                    if rule.listen_port > 0 && reuseport_workers > 1 {
+                        match bind_udp_reuseport_sockets(&clean_bind, rule.listen_port, reuseport_workers) {
+                            Ok(s) => s,
+                            Err(e)
+                                if matches!(
+                                    e.kind(),
+                                    std::io::ErrorKind::AddrInUse | std::io::ErrorKind::PermissionDenied
+                                ) =>
+                            {
+                                return Err(format!("udp listen {}: {}", rule.listen_port, e));
+                            }
+                            Err(_) => {
+                                let sock = bind_udp_socket(&clean_bind, rule.listen_port)?;
+                                set_udp_socket_buffers(sock.as_raw_fd());
+                                sock.set_nonblocking(true)
+                                    .map_err(|e| format!("udp nonblocking {}: {}", rule.listen_port, e))?;
+                                vec![sock]
+                            }
+                        }
+                    } else {
+                        let sock = bind_udp_socket(&clean_bind, rule.listen_port)?;
+                        set_udp_socket_buffers(sock.as_raw_fd());
+                        sock.set_nonblocking(true)
+                            .map_err(|e| format!("udp nonblocking {}: {}", rule.listen_port, e))?;
+                        vec![sock]
+                    }
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let sock = bind_udp_socket(&clean_bind, rule.listen_port)?;
+                    set_udp_socket_buffers(sock.as_raw_fd());
+                    sock.set_nonblocking(true)
+                        .map_err(|e| format!("udp nonblocking {}: {}", rule.listen_port, e))?;
+                    vec![sock]
+                }
+            };
+            Some((socks, Arc::new(WakePipe::new().map_err(|e| e.to_string())?)))
         } else { None };
 
         let signature = rule.routing_signature();
@@ -1084,27 +1307,61 @@ impl GuardServer {
             emitter,
             cooldown,
         });
-        let (mut tcp_wake, mut udp_wake, mut tcp_handle, mut udp_handle) = (None, None, None, None);
+        let (mut tcp_wake, mut udp_wake) = (None, None);
+        let (mut tcp_handles, mut udp_handles) = (Vec::new(), Vec::new());
         let (tcp_ready, udp_ready) = (tcp_parts.is_some(), udp_parts.is_some());
 
-        if let Some((ln, wake)) = tcp_parts {
+        if let Some((listeners, wake)) = tcp_parts {
             tcp_wake = Some(wake.clone());
-            let rt_c = rt.clone();
-            tcp_handle = Some(thread::Builder::new().spawn(move || serve_tcp(ln, wake, rt_c)).map_err(|e| {
-                rt.stop.store(true, Ordering::Release); rt.rates.close(); rt.active_conns.shutdown_all(); format!("spawn tcp: {}", e)
-            })?);
+            let worker_n = listeners.len().max(1);
+            let total_epoll_cap = crate::epoll_proxy::epoll_max_conns_for_tcp_limit(rt.max_tcp_conns());
+            for (idx, ln) in listeners.into_iter().enumerate() {
+                let rt_c = rt.clone();
+                let wake_c = wake.clone();
+                let worker_cap = (total_epoll_cap / worker_n) + usize::from(idx < (total_epoll_cap % worker_n));
+                match thread::Builder::new().spawn(move || {
+                    if rt_c.rule.is_justforward_sockmap() {
+                        crate::epoll_proxy::serve_tcp_epoll_sockmap(ln, wake_c, rt_c, worker_cap);
+                    } else {
+                        serve_tcp(ln, wake_c, rt_c);
+                    }
+                }) {
+                    Ok(h) => tcp_handles.push(h),
+                    Err(e) => {
+                        rt.stop.store(true, Ordering::Release);
+                        wake.wake();
+                        rt.rates.close();
+                        rt.active_conns.shutdown_all();
+                        for h in tcp_handles.drain(..) { let _ = h.join(); }
+                        return Err(format!("spawn tcp: {}", e));
+                    }
+                }
+            }
         }
-        if let Some((sock, wake)) = udp_parts {
+        if let Some((socks, wake)) = udp_parts {
             udp_wake = Some(wake.clone());
-            let rt_c = rt.clone();
-            udp_handle = Some(thread::Builder::new().spawn(move || serve_udp(sock, wake, rt_c)).map_err(|e| {
-                rt.stop.store(true, Ordering::Release); rt.rates.close(); rt.active_conns.shutdown_all();
-                if let Some(ref w) = tcp_wake { w.wake(); }
-                if let Some(h) = tcp_handle.take() { let _ = h.join(); }
-                format!("spawn udp: {}", e)
-            })?);
+            let worker_n = socks.len().max(1);
+            let worker_max_sessions = (UDP_MAX_SESSIONS / worker_n).max(256);
+            for sock in socks {
+                let rt_c = rt.clone();
+                let wake_c = wake.clone();
+                match thread::Builder::new().spawn(move || serve_udp(sock, wake_c, rt_c, worker_max_sessions)) {
+                    Ok(h) => udp_handles.push(h),
+                    Err(e) => {
+                        rt.stop.store(true, Ordering::Release);
+                        if let Some(ref w) = tcp_wake { w.wake(); }
+                        wake.wake();
+                        rt.rates.close();
+                        rt.active_conns.shutdown_all();
+                        for h in tcp_handles.drain(..).chain(udp_handles.drain(..)) {
+                            let _ = h.join();
+                        }
+                        return Err(format!("spawn udp: {}", e));
+                    }
+                }
+            }
         }
-        Ok(Self { rt, signature, tcp_ready, udp_ready, tcp_wake, udp_wake, tcp_handle, udp_handle, epoch: next_epoch() })
+        Ok(Self { rt, signature, tcp_ready, udp_ready, tcp_wake, udp_wake, tcp_handles, udp_handles, epoch: next_epoch() })
     }
 
     fn update_rates(&mut self, rule: &GuardRuleSpec) {
@@ -1163,7 +1420,9 @@ impl GuardServer {
         for w in [&self.tcp_wake, &self.udp_wake].into_iter().flatten() { w.wake(); }
         self.rt.rates.close();
         self.rt.active_conns.shutdown_all();
-        for h in [self.tcp_handle.take(), self.udp_handle.take()].into_iter().flatten() { let _ = h.join(); }
+        for h in self.tcp_handles.drain(..).chain(self.udp_handles.drain(..)) {
+            let _ = h.join();
+        }
     }
 }
 
@@ -1556,7 +1815,8 @@ fn handle_tcp_conn(client: TcpStream, rt: GuardRuntime, _permit: ConnPermit) {
         }
     }
     if rt.stop.load(Ordering::Acquire) { return; }
-    let Ok(target) = rt.targets.dial_tcp(Duration::from_secs(5), &rt.workers, &rt.stop) else { return; };
+    let dial_client_ip = proxy_info.source_ip.or_else(|| client.peer_addr().ok().map(|a| a.ip()));
+    let Ok(target) = rt.targets.dial_tcp(Duration::from_secs(5), dial_client_ip, &rt.workers, &rt.stop) else { return; };
     let _ = target.set_nodelay(true);
     set_tcp_keepalive(&target);
     let target = Arc::new(target);
@@ -1978,8 +2238,10 @@ impl UdpSessionTable<UdpSocket> {
 
 fn connect_udp_addr(addr: SocketAddr) -> std::io::Result<UdpSocket> {
     let norm = SocketAddr::new(normalize_target_ip(addr.ip()), addr.port());
-    UdpSocket::bind(if norm.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" })
-        .and_then(|u| u.connect(norm).map(|()| u))
+    UdpSocket::bind(if norm.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" }).and_then(|u| {
+        set_udp_socket_buffers(u.as_raw_fd());
+        u.connect(norm).map(|()| u)
+    })
 }
 
 enum UdpSend { Ok, ConnRefused, Stopped, Failed }
@@ -2016,12 +2278,15 @@ fn send_udp_retry(send: impl Fn() -> std::io::Result<usize>, counter: &AtomicU64
     }
 }
 
+#[cfg(not(target_os = "linux"))]
+#[allow(clippy::too_many_arguments)]
 fn drain_udp_client_packets(
     sock: &UdpSocket,
     rt: &GuardRuntime,
     wake: &WakePipe,
     table: &mut UdpSessionTable,
     buf: &mut [u8],
+    max_sessions: usize,
     mut on_add: impl FnMut(usize, u32, RawFd) -> bool,
     mut on_del: impl FnMut(RawFd),
 ) -> UdpClientDrain {
@@ -2056,13 +2321,13 @@ fn drain_udp_client_packets(
             table.touch(idx, now);
             idx
         } else {
-            let (up, target_idx) = match rt.targets.connect_udp(&rt.workers, &rt.stop) {
+            let (up, target_idx) = match rt.targets.connect_udp(Some(client_addr.ip()), &rt.workers, &rt.stop) {
                 Ok(v) => v,
                 Err(e) if matches!(e.raw_os_error(), Some(23 | 24)) => {
                     if let Some(oldest_idx) = table.oldest_slot() {
                         table.evict(oldest_idx, &mut on_del);
                     }
-                    match rt.targets.connect_udp(&rt.workers, &rt.stop) {
+                    match rt.targets.connect_udp(Some(client_addr.ip()), &rt.workers, &rt.stop) {
                         Ok(v) => v,
                         Err(e2) if matches!(e2.raw_os_error(), Some(23 | 24)) => {
                             fd_exhausted = true;
@@ -2074,7 +2339,7 @@ fn drain_udp_client_packets(
                 Err(_) => continue,
             };
             if up.set_nonblocking(true).is_err() { continue; }
-            if table.active_count >= UDP_MAX_SESSIONS {
+            if table.active_count >= max_sessions {
                 if let Some(oldest_idx) = table.oldest_slot() {
                     table.evict(oldest_idx, &mut on_del);
                 }
@@ -2123,6 +2388,7 @@ fn drain_udp_client_packets(
     UdpClientDrain { keep_going: true, progressed, fd_exhausted }
 }
 
+#[cfg(not(target_os = "linux"))]
 fn drain_udp_upstream_replies(
     ev: UdpReplyEvent,
     sock: &UdpSocket,
@@ -2192,6 +2458,370 @@ fn drain_udp_upstream_replies(
     }
 }
 
+#[cfg(target_os = "linux")]
+fn send_udp_batch_retry(
+    payloads: &[&[u8]],
+    mut send_batch: impl FnMut(&[&[u8]]) -> std::io::Result<(usize, usize)>,
+    counter: &AtomicU64,
+    stopped: impl Fn() -> bool,
+) -> UdpSend {
+    let mut sent = 0usize;
+    let mut wb_retries = 0u8;
+    while sent < payloads.len() {
+        match send_batch(&payloads[sent..]) {
+            Ok((n, bytes)) => {
+                if bytes > 0 {
+                    counter.fetch_add(bytes as u64, Ordering::Relaxed);
+                }
+                if n == 0 {
+                    break;
+                }
+                sent += n;
+                wb_retries = 0;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                if stopped() {
+                    return UdpSend::Stopped;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if stopped() {
+                    return UdpSend::Stopped;
+                }
+                wb_retries += 1;
+                if wb_retries > 4 {
+                    return UdpSend::Ok;
+                }
+                thread::yield_now();
+            }
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::ConnectionRefused) => {
+                return UdpSend::ConnRefused;
+            }
+            Err(_) => return UdpSend::Failed,
+        }
+    }
+    UdpSend::Ok
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+fn drain_udp_client_packets_linux(
+    sock: &UdpSocket,
+    rt: &GuardRuntime,
+    wake: &WakePipe,
+    table: &mut UdpSessionTable,
+    rx_batch: &mut crate::sys::platform::UdpRecvBatch,
+    tx_batch: &mut crate::sys::platform::UdpSendBatch,
+    max_sessions: usize,
+    mut on_add: impl FnMut(usize, u32, RawFd) -> bool,
+    mut on_del: impl FnMut(RawFd),
+) -> UdpClientDrain {
+    use crate::sys::platform::UDP_MMSG_BATCH;
+    let sock_fd = sock.as_raw_fd();
+    let mut now = Instant::now();
+    let mut progressed = false;
+    let mut fd_exhausted = false;
+
+    for _ in 0..4 {
+        if rt.stop.load(Ordering::Acquire) || wake.is_woken() {
+            return UdpClientDrain { keep_going: false, progressed, fd_exhausted };
+        }
+        let count = match rx_batch.recv_from_batch(sock_fd) {
+            Ok(0) => break,
+            Ok(n) => {
+                progressed = true;
+                n
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                if rt.stop.load(Ordering::Acquire) || wake.wait_timeout(25) {
+                    return UdpClientDrain { keep_going: false, progressed, fd_exhausted };
+                }
+                break;
+            }
+        };
+
+        let mut routed = [(0usize, 0u32, 0usize); UDP_MMSG_BATCH];
+        let mut routed_len = 0usize;
+
+        for pkt_idx in 0..count {
+            if rt.stop.load(Ordering::Acquire) || wake.is_woken() {
+                return UdpClientDrain { keep_going: false, progressed, fd_exhausted };
+            }
+            let data = rx_batch.packet_data(pkt_idx);
+            if data.is_empty() {
+                continue;
+            }
+            let Some(client_addr) = rx_batch.packet_addr(pkt_idx) else {
+                continue;
+            };
+            if !rt.allow_ip(client_addr.ip(), data.len() as u64) {
+                continue;
+            }
+            let limited = rt.rates.has_limit(RateDirection::In);
+            if !rt.rates.wait(RateDirection::In, data.len(), &rt.stop) {
+                return UdpClientDrain { keep_going: false, progressed, fd_exhausted };
+            }
+            if limited {
+                now = Instant::now();
+            }
+            let (slot_idx, slot_gen) = if let Some(&idx) = table.by_client.get(&client_addr) {
+                table.touch(idx, now);
+                let Some(gen) = table.slots.get(idx).and_then(Option::as_ref).map(|s| s.generation) else {
+                    continue;
+                };
+                (idx, gen)
+            } else {
+                let (up, target_idx) = match rt.targets.connect_udp(Some(client_addr.ip()), &rt.workers, &rt.stop) {
+                    Ok(v) => v,
+                    Err(e) if matches!(e.raw_os_error(), Some(23 | 24)) => {
+                        if let Some(oldest_idx) = table.oldest_slot() {
+                            table.evict(oldest_idx, &mut on_del);
+                        }
+                        match rt.targets.connect_udp(Some(client_addr.ip()), &rt.workers, &rt.stop) {
+                            Ok(v) => v,
+                            Err(e2) if matches!(e2.raw_os_error(), Some(23 | 24)) => {
+                                fd_exhausted = true;
+                                break;
+                            }
+                            Err(_) => continue,
+                        }
+                    }
+                    Err(_) => continue,
+                };
+                if up.set_nonblocking(true).is_err() {
+                    continue;
+                }
+                if table.active_count >= max_sessions {
+                    if let Some(oldest_idx) = table.oldest_slot() {
+                        table.evict(oldest_idx, &mut on_del);
+                    }
+                }
+                let (idx, gen, up_fd) = table.insert_for_target(client_addr, up, target_idx, now, &mut on_del);
+                if !on_add(idx, gen, up_fd) {
+                    table.evict(idx, |_| {});
+                    continue;
+                }
+                rt.traffic_conns.0.fetch_add(1, Ordering::Relaxed);
+                (idx, gen)
+            };
+            routed[routed_len] = (slot_idx, slot_gen, pkt_idx);
+            routed_len += 1;
+        }
+
+        let mut done = [false; UDP_MMSG_BATCH];
+        for r_i in 0..routed_len {
+            if done[r_i] {
+                continue;
+            }
+            let (slot_idx, slot_gen, first_pkt) = routed[r_i];
+            done[r_i] = true;
+            let (send_res, target_idx) = if let Some(Some(slot)) = table.slots.get(slot_idx) {
+                if slot.generation != slot_gen {
+                    continue;
+                }
+                let mut pkt_slices: [&[u8]; UDP_MMSG_BATCH] = [&[]; UDP_MMSG_BATCH];
+                pkt_slices[0] = rx_batch.packet_data(first_pkt);
+                let mut m = 1usize;
+                for r_j in (r_i + 1)..routed_len {
+                    if !done[r_j] && routed[r_j].0 == slot_idx && routed[r_j].1 == slot_gen {
+                        done[r_j] = true;
+                        pkt_slices[m] = rx_batch.packet_data(routed[r_j].2);
+                        m += 1;
+                    }
+                }
+                let up_fd = slot.upstream_fd;
+                let tidx = slot.target_idx;
+                let res = if m == 1 {
+                    send_udp_retry(
+                        || slot.upstream.send(pkt_slices[0]),
+                        &rt.traffic_in.0,
+                        || rt.stop.load(Ordering::Acquire),
+                    )
+                } else {
+                    send_udp_batch_retry(
+                        &pkt_slices[..m],
+                        |batch| tx_batch.send_connected_batch(up_fd, batch),
+                        &rt.traffic_in.0,
+                        || rt.stop.load(Ordering::Acquire),
+                    )
+                };
+                (res, Some(tidx))
+            } else {
+                (UdpSend::Ok, None)
+            };
+
+            match send_res {
+                UdpSend::Ok => {}
+                UdpSend::ConnRefused => {
+                    let should_evict = if let Some(Some(slot)) = table.slots.get_mut(slot_idx) {
+                        if slot.generation == slot_gen {
+                            slot.transient_errs = slot.transient_errs.saturating_add(1);
+                            slot.transient_errs > 5
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if should_evict {
+                        if let Some(tidx) = target_idx {
+                            rt.targets.mark_failed(tidx);
+                        }
+                        table.evict(slot_idx, &mut on_del);
+                    }
+                }
+                UdpSend::Stopped => return UdpClientDrain { keep_going: false, progressed, fd_exhausted },
+                UdpSend::Failed => {
+                    if let Some(tidx) = target_idx {
+                        rt.targets.mark_failed(tidx);
+                    }
+                    if table
+                        .slots
+                        .get(slot_idx)
+                        .and_then(Option::as_ref)
+                        .is_some_and(|s| s.generation == slot_gen)
+                    {
+                        table.evict(slot_idx, &mut on_del);
+                    }
+                }
+            }
+        }
+
+        if fd_exhausted || count < UDP_MMSG_BATCH {
+            break;
+        }
+    }
+    UdpClientDrain { keep_going: true, progressed, fd_exhausted }
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+fn drain_udp_upstream_replies_linux(
+    ev: UdpReplyEvent,
+    sock: &UdpSocket,
+    rt: &GuardRuntime,
+    wake: &WakePipe,
+    table: &mut UdpSessionTable,
+    rx_batch: &mut crate::sys::platform::UdpRecvBatch,
+    tx_batch: &mut crate::sys::platform::UdpSendBatch,
+    on_del: impl FnMut(RawFd),
+) {
+    use crate::sys::platform::UDP_MMSG_BATCH;
+    let is_stopped = || rt.stop.load(Ordering::Acquire) || wake.is_woken();
+    let sock_fd = sock.as_raw_fd();
+    let mut should_evict = false;
+    let mut upstream_failed_target: Option<usize> = None;
+    let mut progressed = false;
+    let mut got_reply = false;
+
+    for _ in 0..4 {
+        if is_stopped() {
+            return;
+        }
+        let (up_fd, client_addr, target_idx) = match table.slots.get(ev.slot_idx).and_then(Option::as_ref) {
+            Some(slot) if slot.generation == ev.expected_gen => {
+                (slot.upstream_fd, slot.client_addr, slot.target_idx)
+            }
+            _ => return,
+        };
+        let count = match rx_batch.recv_connected_batch(up_fd) {
+            Ok(0) => break,
+            Ok(n) => {
+                progressed = true;
+                n
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::ConnectionRefused) => {
+                progressed = true;
+                if let Some(Some(slot)) = table.slots.get_mut(ev.slot_idx) {
+                    if slot.generation == ev.expected_gen {
+                        slot.transient_errs = slot.transient_errs.saturating_add(1);
+                        if slot.transient_errs > 5 {
+                            should_evict = true;
+                            upstream_failed_target = Some(target_idx);
+                        }
+                    }
+                }
+                break;
+            }
+            Err(_) => {
+                should_evict = true;
+                upstream_failed_target = Some(target_idx);
+                break;
+            }
+        };
+
+        let mut pkt_slices: [&[u8]; UDP_MMSG_BATCH] = [&[]; UDP_MMSG_BATCH];
+        let mut m = 0usize;
+        for i in 0..count {
+            let data = rx_batch.packet_data(i);
+            if data.is_empty() {
+                continue;
+            }
+            got_reply = true;
+            if !rt.rates.wait(RateDirection::Out, data.len(), &rt.stop) {
+                return;
+            }
+            pkt_slices[m] = data;
+            m += 1;
+        }
+        if m > 0 {
+            if let Some(Some(slot)) = table.slots.get_mut(ev.slot_idx) {
+                if slot.generation == ev.expected_gen {
+                    slot.transient_errs = 0;
+                }
+            }
+            rt.targets.mark_healthy(target_idx);
+            let res = if m == 1 {
+                send_udp_retry(
+                    || sock.send_to(pkt_slices[0], client_addr),
+                    &rt.traffic_out.0,
+                    is_stopped,
+                )
+            } else {
+                send_udp_batch_retry(
+                    &pkt_slices[..m],
+                    |batch| tx_batch.send_to_batch(sock_fd, client_addr, batch),
+                    &rt.traffic_out.0,
+                    is_stopped,
+                )
+            };
+            if !matches!(res, UdpSend::Ok | UdpSend::ConnRefused) {
+                should_evict = true;
+                break;
+            }
+        }
+        if count < UDP_MMSG_BATCH {
+            break;
+        }
+    }
+
+    let stale_err = ev.had_hup || (ev.had_err && !progressed);
+    if (should_evict || stale_err)
+        && table
+            .slots
+            .get(ev.slot_idx)
+            .and_then(Option::as_ref)
+            .is_some_and(|s| s.generation == ev.expected_gen)
+    {
+        if let Some(tidx) = upstream_failed_target {
+            rt.targets.mark_failed(tidx);
+        }
+        table.evict(ev.slot_idx, on_del);
+    } else if got_reply
+        && table
+            .slots
+            .get(ev.slot_idx)
+            .and_then(Option::as_ref)
+            .is_some_and(|s| s.generation == ev.expected_gen)
+    {
+        table.touch(ev.slot_idx, Instant::now());
+    }
+}
+
 pub(crate) fn sweep_idle_udp_sessions_at<S>(
     table: &mut UdpSessionTable<S>,
     now: Instant,
@@ -2232,8 +2862,10 @@ fn sweep_idle_udp_sessions(table: &mut UdpSessionTable, on_del: impl FnMut(RawFd
 }
 
 #[cfg(target_os = "linux")]
-fn serve_udp(sock: UdpSocket, wake: Arc<WakePipe>, rt: GuardRuntime) {
-    use crate::sys::platform::{Epoll, EpollEvent, EPOLLERR, EPOLLHUP, EPOLLIN};
+fn serve_udp(sock: UdpSocket, wake: Arc<WakePipe>, rt: GuardRuntime, max_sessions: usize) {
+    use crate::sys::platform::{
+        Epoll, EpollEvent, UdpRecvBatch, UdpSendBatch, EPOLLERR, EPOLLHUP, EPOLLIN, UDP_MMSG_BATCH,
+    };
     const TOKEN_WAKE: u64 = u64::MAX;
     const TOKEN_LISTENER: u64 = u64::MAX - 1;
 
@@ -2242,7 +2874,8 @@ fn serve_udp(sock: UdpSocket, wake: Arc<WakePipe>, rt: GuardRuntime) {
     if epoll.add(sock.as_raw_fd(), EPOLLIN | EPOLLERR | EPOLLHUP, TOKEN_LISTENER).is_err() { return; }
 
     let mut table = UdpSessionTable::new();
-    let mut buf = vec![0u8; 65535];
+    let mut rx_batch = UdpRecvBatch::new(UDP_MMSG_BATCH);
+    let mut tx_batch = UdpSendBatch::new(UDP_MMSG_BATCH);
     let mut events = [EpollEvent { events: 0, data: 0 }; 128];
     let mut last_sweep = Instant::now();
     let mut fd_backoff_ms: i32 = 0;
@@ -2262,8 +2895,14 @@ fn serve_udp(sock: UdpSocket, wake: Arc<WakePipe>, rt: GuardRuntime) {
                 return;
             }
             if token == TOKEN_LISTENER {
-                let drain = drain_udp_client_packets(
-                    &sock, &rt, &wake, &mut table, &mut buf,
+                let drain = drain_udp_client_packets_linux(
+                    &sock,
+                    &rt,
+                    &wake,
+                    &mut table,
+                    &mut rx_batch,
+                    &mut tx_batch,
+                    max_sessions,
                     |idx, gen, fd| epoll.add(fd, EPOLLIN | EPOLLERR | EPOLLHUP, pack_udp_token(idx, gen)).is_ok(),
                     |fd| epoll.del(fd),
                 );
@@ -2279,14 +2918,19 @@ fn serve_udp(sock: UdpSocket, wake: Arc<WakePipe>, rt: GuardRuntime) {
                 }
             } else {
                 let (slot_idx, expected_gen) = unpack_udp_token(token);
-                drain_udp_upstream_replies(
+                drain_udp_upstream_replies_linux(
                     UdpReplyEvent {
                         slot_idx,
                         expected_gen,
                         had_err: (ev.events & EPOLLERR) != 0,
                         had_hup: (ev.events & EPOLLHUP) != 0,
                     },
-                    &sock, &rt, &wake, &mut table, &mut buf,
+                    &sock,
+                    &rt,
+                    &wake,
+                    &mut table,
+                    &mut rx_batch,
+                    &mut tx_batch,
                     |fd| epoll.del(fd),
                 );
             }
@@ -2299,7 +2943,7 @@ fn serve_udp(sock: UdpSocket, wake: Arc<WakePipe>, rt: GuardRuntime) {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn serve_udp(sock: UdpSocket, wake: Arc<WakePipe>, rt: GuardRuntime) {
+fn serve_udp(sock: UdpSocket, wake: Arc<WakePipe>, rt: GuardRuntime, max_sessions: usize) {
     use crate::sys::{poll_retry, PollFd, POLLERR, POLLHUP, POLLIN, POLLNVAL};
 
     let mut table = UdpSessionTable::new();
@@ -2335,7 +2979,7 @@ fn serve_udp(sock: UdpSocket, wake: Arc<WakePipe>, rt: GuardRuntime) {
             }
             if (lrev & (POLLIN | POLLERR | POLLHUP)) != 0 {
                 let drain = drain_udp_client_packets(
-                    &sock, &rt, &wake, &mut table, &mut buf,
+                    &sock, &rt, &wake, &mut table, &mut buf, max_sessions,
                     |_, _, _| true,
                     |_| {},
                 );

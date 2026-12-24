@@ -549,19 +549,13 @@ pub fn detect_http_protocol(data: &[u8]) -> bool {
     if w0 == W_PRI { return data.starts_with(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"); }
     let limit = data.len().min(256);
     if limit < 16 { return false; }
-    let mut line_end = None;
-    let mut i = 4usize;
-    while i + 1 < limit {
-        if data[i] == b'\r' && data[i + 1] == b'\n' { line_end = Some(i); break; }
-        i += 1;
-    }
-    let Some(end) = line_end else { return false; };
+    let Some(end) = crate::simd::find_crlf(&data[4..limit]).map(|rel| rel + 4) else { return false; };
     if end < 14 { return false; }
     let ver = &data[end - 8..end];
     if (ver != b"HTTP/1.1") & (ver != b"HTTP/1.0") { return false; }
     if data[end - 9] != b' ' { return false; }
     let prefix = &data[..end - 9];
-    let Some(sp) = prefix.iter().position(|&b| b == b' ') else { return false; };
+    let Some(sp) = crate::simd::find_byte(prefix, b' ') else { return false; };
     let (method, target) = (&prefix[..sp], &prefix[sp + 1..]);
     matches!(method, b"GET" | b"POST" | b"PUT" | b"DELETE" | b"HEAD" | b"OPTIONS" | b"PATCH" | b"CONNECT" | b"TRACE")
         && valid_http_target(method, target)
@@ -569,8 +563,8 @@ pub fn detect_http_protocol(data: &[u8]) -> bool {
 
 #[inline]
 fn valid_http_target(method: &[u8], target: &[u8]) -> bool {
-    if target.is_empty() || !target.iter().all(|&b| (0x21..=0x7e).contains(&b)) { return false; }
-    if method == b"CONNECT" { return target.contains(&b':'); }
+    if target.is_empty() || !crate::simd::all_in_ascii_range(target, 0x21, 0x7e) { return false; }
+    if method == b"CONNECT" { return crate::simd::find_byte(target, b':').is_some(); }
     if target == b"*" { return method == b"OPTIONS"; }
     target[0] == b'/'
         || target.get(..7).is_some_and(|p| p.eq_ignore_ascii_case(b"http://"))

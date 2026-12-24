@@ -89,6 +89,7 @@ struct jf_backend_val {
 	__u16 port; /* network byte order */
 	__u32 weight;
 	struct jf_ip_addr ip;
+	struct jf_ip_addr snat_ip; /* kernel-resolved prefsrc (all-zero = fallback to jf_iface_ip_map) */
 };
 
 struct jf_iface_key {
@@ -201,7 +202,6 @@ struct jf_tc_scratch {
 	struct jf_nat_rev_key rev_key;
 	struct jf_nat_rev_val rev_val;
 	struct bpf_fib_lookup fib;
-	struct bpf_redir_neigh nh;
 	struct jf_backend_val backend;
 };
 

@@ -40,6 +40,7 @@
 | `JUSTFORWARD_REALM_VERSION` / `JUSTFORWARD_REALM_SHA256` | `2.9.6-justforward.3` / 自动校验 | 加固 Realm 版本与可选 SHA-256 覆盖 |
 | `JUSTFORWARD_DATAPLANE_BIN` | 自动探测同目录 / `/usr/local/bin` | 可选 Rust `justforward-dataplane` 路径；设为 `off`/`0`/`false`/`go` 强制使用 Go 协议守卫 |
 | `JUSTFORWARD_DATAPLANE_MAX_TCP_CONNS` | 按宿主机内存自动分级（256–2048） | Rust `justforward-dataplane` 最大并发 TCP 连接上限（范围 `16`–`8192`，防止小内存节点线程/管道膨胀） |
+| `JUSTFORWARD_ENABLE_XDP` | `false`（关闭） | 设为 `1`/`true` 在支持的物理网卡上按需启用原生 `XDP_DRV` UDP 直转快路径；默认关闭以避免部分云主机 VirtIO 网卡驱动重置队列或卸载异常 |
 | `JUSTFORWARD_AGENT_PPROF_ADDR` | 空（关闭） | 可选 Go Agent `pprof` 诊断监听地址（默认仅允许回环地址，如 `127.0.0.1:6060`） |
 | `JUSTFORWARD_AGENT_VERBOSE_LOG` | 空 | 开启 Agent 详细调试日志 |
 | `JUSTFORWARD_INSTANCE_KEY` / `JUSTFORWARD_{ETC,STATE,LOG,RUN}_DIR` | 默认单实例路径 | 多面板实例隔离键与目录覆盖 |

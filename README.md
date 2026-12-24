@@ -12,7 +12,7 @@
 
 ## 核心特性
 
-- **JustForward 自研原生内核转发引擎**（Linux `5.10+`，支持端口转发与多入口 × 多出口专线隧道）：基于内核 TC FullNAT（5 秒 FIB/MAC 缓存、安全校验和合并、`BPF_F_NO_COMMON_LRU`）、**XDP UDP 高 PPS 直转**（绕过 `sk_buff` 分配）与 **Sockmap 零拷贝 TCP**；按主机协议屏蔽、PROXY Protocol 及跨 IPv4/IPv6 需求全自动无感切换内核直通与智能分段，支持双网卡透明路由、五元组源端口复用（兼容小端口 NAT 机）、Per-CPU 无锁计费、统一 EDT 限速与 `exec` 原地升级不断流。
+- **JustForward 自研原生内核转发引擎**（Linux `5.10+`，支持端口转发与多入口 × 多出口专线隧道）：基于内核 TC FullNAT（5 秒 FIB/MAC 缓存、内核路由 `prefsrc` 源地址匹配、安全校验和合并、`BPF_F_NO_COMMON_LRU`）、**Sockmap 零拷贝 TCP** 与可选 **XDP UDP 高 PPS 直转**（`JUSTFORWARD_ENABLE_XDP=1` 按需开启，默认关闭以兼顾云服务器 VirtIO 网卡稳定性）；按主机协议屏蔽、PROXY Protocol v1/v2、跨 IPv4/IPv6 及本机回环落地需求全自动无感切换内核直通与智能分段，支持双网卡/多 IP 策略路由透明转发、宿主防火墙自动放行、五元组源端口复用（兼容小端口 NAT 机）、Per-CPU 无锁计费、统一 EDT 限速与 `exec` 原地升级不断流。
 - **开箱即用的多核与高 BDP 网络调优**：Agent 安装与运行态自动为多队列网卡保留/配置 `root mq` + 每 TX 队列独立无锁 `fq` 子队列（避免全局单锁瓶颈），并按内核能力自动配置 BBR、32 MiB 高 BDP 缓冲窗口、`tcp_slow_start_after_idle=0` 与 `tcp_mtu_probing=1`；不支持的旧内核或受限容器仅在面板置灰禁用原生引擎，不阻断普通或落地主机安装 Agent。
 - **零外部依赖 Rust 高性能数据面（`justforward-dataplane`）**：支持 Linux `SO_REUSEPORT` 多核 Reactor 与 `recvmmsg`/`sendmmsg` 批量 UDP、O(1) 代际 `ConnSlab` 与零堆分配直写快路径、运行时 SIMD（`AVX2`/`SSE2`、`NEON`）加速首包 HTTP/SOCKS/TLS 协议识别与 PROXY Protocol v1/v2，并内置容器内存分档连接/缓冲上限防 OOM。
 - **多引擎隧道与负载均衡**：除 JustForward 原生引擎外，完整集成加固 GOST、加固 Realm、`iptables`、`nftables` 与 `socat`，支持多入口/多出口隧道、链式多跳、主备/轮询/随机/源 IP 哈希负载均衡、实时延迟/测速与故障自动切换。

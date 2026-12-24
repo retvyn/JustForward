@@ -100,9 +100,42 @@ static __always_inline int jf_rewrite_v6(
 	return 0;
 }
 
+static __always_inline void jf_fib_init(
+	struct bpf_fib_lookup *fib,
+	__u8 family,
+	__u8 proto,
+	const struct jf_ip_addr *src_ip,
+	const struct jf_ip_addr *dst_ip,
+	__be16 sport,
+	__be16 dport,
+	__u32 ifindex)
+{
+	__builtin_memset(fib, 0, sizeof(*fib));
+	fib->family = family;
+	fib->l4_protocol = proto;
+	fib->sport = sport;
+	fib->dport = dport;
+	fib->tot_len = 0; /* Critical: disable non-GSO MTU check on GRO super-packets */
+	fib->ifindex = ifindex;
+	if (family == AF_INET) {
+		if (src_ip)
+			fib->ipv4_src = src_ip->v[0];
+		fib->ipv4_dst = dst_ip->v[0];
+	} else {
+		#pragma unroll
+		for (int i = 0; i < 4; i++) {
+			if (src_ip)
+				fib->ipv6_src[i] = src_ip->v[i];
+			fib->ipv6_dst[i] = dst_ip->v[i];
+		}
+	}
+}
+
 /* Resolve FIB and L2 neighbor BEFORE modifying any packet bytes.
  * Sets tot_len = 0 so GRO-coalesced GSO packets never spuriously hit FRAG_NEEDED;
- * the kernel's GSO-aware is_skb_forwardable() enforces true MTU on redirect. */
+ * the kernel's GSO-aware is_skb_forwardable() enforces true MTU on redirect.
+ * Automatically falls back to output-table lookup (BPF_FIB_LOOKUP_OUTPUT, oif=0) when
+ * ingress forwarding or forced oif misses (e.g. dual-NIC policy routing or newly created NICs). */
 static __always_inline int jf_fib_resolve(
 	struct __sk_buff *skb,
 	struct jf_tc_scratch *sc,
@@ -115,30 +148,17 @@ static __always_inline int jf_fib_resolve(
 	__u32 forced_ifindex,
 	__u32 *out_ifindex)
 {
-	__builtin_memset(&sc->fib, 0, sizeof(sc->fib));
-	sc->fib.family = family;
-	sc->fib.l4_protocol = proto;
-	sc->fib.sport = sport;
-	sc->fib.dport = dport;
-	sc->fib.tot_len = 0; /* Critical: disable non-GSO MTU check on GRO super-packets */
-	/* When forced_ifindex is set (explicit egress NIC or symmetric return NIC), use BPF_FIB_LOOKUP_OUTPUT (oif).
-	 * Otherwise use flags=0 with skb->ingress_ifindex (iif) so Linux routes freely across all dual/multi NICs. */
 	__u32 fib_flags = forced_ifindex ? BPF_FIB_LOOKUP_OUTPUT : 0;
-	sc->fib.ifindex = forced_ifindex ? forced_ifindex : skb->ingress_ifindex;
-	if (family == AF_INET) {
-		if (src_ip)
-			sc->fib.ipv4_src = src_ip->v[0];
-		sc->fib.ipv4_dst = dst_ip->v[0];
-	} else {
-		#pragma unroll
-		for (int i = 0; i < 4; i++) {
-			if (src_ip)
-				sc->fib.ipv6_src[i] = src_ip->v[i];
-			sc->fib.ipv6_dst[i] = dst_ip->v[i];
-		}
-	}
+	__u32 init_ifindex = forced_ifindex ? forced_ifindex : skb->ingress_ifindex;
+	jf_fib_init(&sc->fib, family, proto, src_ip, dst_ip, sport, dport, init_ifindex);
 
 	long rc = bpf_fib_lookup(skb, &sc->fib, sizeof(sc->fib), fib_flags);
+	if (rc != BPF_FIB_LKUP_RET_SUCCESS && rc != BPF_FIB_LKUP_RET_NO_NEIGH) {
+		/* Output-table fallback matches userspace connect()/ip route get without requiring IN_DEV_FORWARD
+		 * or failing when an explicit host NIC cannot reach a secondary IX/VPC subnet. */
+		jf_fib_init(&sc->fib, family, proto, src_ip, dst_ip, sport, dport, 0);
+		rc = bpf_fib_lookup(skb, &sc->fib, sizeof(sc->fib), BPF_FIB_LOOKUP_OUTPUT);
+	}
 	if (rc == BPF_FIB_LKUP_RET_SUCCESS) {
 		*out_ifindex = sc->fib.ifindex;
 		jf_pack_fib_macs(sc->macs, sc->fib.dmac, sc->fib.smac);
@@ -146,15 +166,6 @@ static __always_inline int jf_fib_resolve(
 	}
 	if (rc == BPF_FIB_LKUP_RET_NO_NEIGH) {
 		*out_ifindex = sc->fib.ifindex;
-		__builtin_memset(&sc->nh, 0, sizeof(sc->nh));
-		sc->nh.nh_family = family;
-		if (family == AF_INET) {
-			sc->nh.ipv4_nh = sc->fib.ipv4_dst;
-		} else {
-			#pragma unroll
-			for (int i = 0; i < 4; i++)
-				sc->nh.ipv6_nh[i] = sc->fib.ipv6_dst[i];
-		}
 		return JF_FIB_RES_NO_NEIGH;
 	}
 	return JF_FIB_RES_FAIL;
@@ -594,12 +605,17 @@ int jf_tc_ingress(struct __sk_buff *skb)
 	sc->backend_ip = sc->backend.ip;
 	__be16 backend_port = sc->backend.port;
 	__u32 forced_egress = (rule->flags & JF_RULE_FLAG_HAS_EGRESS) ? rule->egress_ifindex : 0;
-	int has_snat = (rule->flags & JF_RULE_FLAG_HAS_SNAT_IP) && !jf_ip_is_zero(&rule->snat_ip);
-	if (has_snat)
+	int has_snat = 0;
+	if ((rule->flags & JF_RULE_FLAG_HAS_SNAT_IP) && !jf_ip_is_zero(&rule->snat_ip)) {
 		sc->snat_ip = rule->snat_ip;
+		has_snat = 1;
+	} else if (!jf_ip_is_zero(&sc->backend.snat_ip)) {
+		sc->snat_ip = sc->backend.snat_ip;
+		has_snat = 1;
+	}
 
-	/* Single FIB lookup for new flow: leave src zero when SNAT IP isn't fixed so multi-NIC routing
-	 * selects egress strictly by destination, then reuse this exact FIB/MAC result for redirect + cache! */
+	/* Single FIB lookup for new flow: pass kernel-resolved prefsrc (snat_ip) when known so
+	 * dual-NIC policy routing (ip rule from <nic_ip>) and multi-IP NICs resolve identically to userspace. */
 	fib_res = jf_fib_resolve(skb, sc, family, proto,
 		has_snat ? &sc->snat_ip : NULL, &sc->backend_ip, sport, backend_port, forced_egress, &out_ifindex);
 	if (fib_res == JF_FIB_RES_FAIL)
@@ -694,7 +710,9 @@ do_rewrite_redirect:;
 			return TC_ACT_SHOT;
 		return bpf_redirect(out_ifindex, 0);
 	}
-	return bpf_redirect_neigh(out_ifindex, &sc->nh, sizeof(sc->nh), 0);
+	/* Pass NULL params so bpf_redirect_neigh resolves nexthop/ARP from the already-rewritten
+	 * L3 header on ALL Linux >= 5.10 kernels (Linux 5.10 rejects non-NULL params with -EINVAL). */
+	return bpf_redirect_neigh(out_ifindex, NULL, 0, 0);
 }
 
 /* Unified TC Egress EDT Rate Limiter (independent bidirectional buckets; 2-insn bypass when unlimited). */

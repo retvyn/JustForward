@@ -2468,11 +2468,11 @@ test("safety: enabling host protocol blocking auto-downgrades JustForward tc_l4 
     });
     try {
       const hbPort = (hbServer.address() as any).port;
-      const sendHb = async (token: string, ip: string) => {
+      const sendHb = async (token: string, ip: string, ipv6?: string) => {
         const env = encryptPayload({
           path: "/api/agent/heartbeat",
           payload: {
-            ip, ipv4: ip, agentVersion: "2.2.210", agentBootId: `boot-${ip}`, forceReconcile: true,
+            ip, ipv4: ip, ...(ipv6 ? { ipv6 } : {}), agentVersion: "2.2.210", agentBootId: `boot-${ip}`, forceReconcile: true,
             forwardTools: { justforward: true, gost: true, realm: true }, forwardToolsCheckedAt: Date.now(),
           },
         }, token);
@@ -2527,6 +2527,76 @@ test("safety: enabling host protocol blocking auto-downgrades JustForward tc_l4 
       const entryRestoredHb = await sendHb("d".repeat(48), "203.0.113.11");
       const entryRestoredAct = (entryRestoredHb.desiredState?.actions || []).find((a: any) => a.op === "apply" && a.ruleId === jfRule.id && a.forwardType === "justforward");
       assert.equal(entryRestoredAct?.portForward?.justforwardTcpMode, "tc_l4", "clearing blockHttp on entry host must auto-upgrade back to tc_l4");
+
+      // Regression 1: host.networkInterface (e.g. public eth0) must NOT be blindly forced onto JustForward tunnel Entry->Exit or Exit->Landing hops!
+      await caller.hosts.update({ id: e1, networkInterface: "eth0" });
+      await caller.hosts.update({ id: h2, networkInterface: "eth0" });
+      const entryIfaceHb = await sendHb("d".repeat(48), "203.0.113.11");
+      const entryIfaceAct = (entryIfaceHb.desiredState?.actions || []).find((a: any) => a.op === "apply" && a.ruleId === jfRule.id && a.forwardType === "justforward");
+      assert.equal(entryIfaceAct?.portForward?.interfaceName || "", "", "JustForward tunnel Entry must not blind-force host.networkInterface onto IX links");
+      const exitIfaceHb = await sendHb("c".repeat(48), "198.51.100.72");
+      const exitIfaceAct = (exitIfaceHb.desiredState?.actions || []).find((a: any) => a.op === "apply" && a.ruleId === expectedExitRuleId && a.forwardType === "justforward");
+      assert.equal(exitIfaceAct?.portForward?.interfaceName || "", "", "JustForward tunnel Exit must not blind-force host.networkInterface onto Exit->Landing");
+
+      // Regression 2: Switching an existing GOST+TCP tunnel to JustForward allocates tunnelExitPort,
+      // and on a dual-stack Exit IX host (IPv4+IPv6) with IPv4 tunnel dial + IPv6 landing, Exit MUST auto-select sockmap!
+      const gostTun = await caller.tunnels.create({
+        name: "Existing-GOST-TCP", mode: "tcp", entryHostIds: [e1], exitHostIds: [h2],
+      });
+      const ssRule = await caller.rules.create({
+        name: "SS2022-IPv6-Landing", hostId: e1, forwardType: "gost", tunnelId: gostTun.id,
+        protocol: "both", sourcePort: 24501, targetIp: "2001:db8:2022::1", targetPort: 8388,
+      });
+      await caller.tunnels.update({ id: gostTun.id, mode: "jf_tc_l4" });
+      const switchedRule = await db.getForwardRuleById(ssRule.id) as any;
+      assert.ok(Number(switchedRule?.tunnelExitPort || 0) > 0 && Number(switchedRule?.tunnelExitPort) !== Number(gostTun.listenPort), "switching GOST+TCP to JustForward must allocate dedicated tunnelExitPort");
+
+      // Make h2 dual-stack (reports both IPv4 + IPv6 while tunnel dials IPv4 198.51.100.72 -> IPv6 landing 2001:db8:2022::1).
+      const dualExitHb = await sendHb("c".repeat(48), "198.51.100.72", "2001:db8:ix::72");
+      const switchedExitRuleId = 0x0040_0000 | ssRule.id;
+      const dualExitAct = (dualExitHb.desiredState?.actions || []).find((a: any) => a.op === "apply" && a.ruleId === switchedExitRuleId && a.forwardType === "justforward");
+      assert.equal(dualExitAct?.portForward?.justforwardTcpMode, "sockmap", "dual-stack Exit receiving IPv4 tunnel traffic for IPv6 landing must auto-switch to sockmap");
+      assert.ok((dualExitHb.guardRules || []).some((g: any) => g.ruleId === switchedExitRuleId && g.protocol === "both" && g.engineMode === "justforward_sockmap"), "dual-stack cross-family Exit must emit both TCP+UDP justforward_sockmap dataplane guard");
+
+      // Regression 3: PROXY Protocol on JustForward tunnels (jf_tc_l4) must be honored (not stripped) and auto-switch Entry + Exit to sockmap.
+      await caller.tunnels.update({ id: jfTun.id, proxyProtocolSend: true, proxyProtocolVersion: 2 });
+      const ppEntryHb = await sendHb("d".repeat(48), "203.0.113.11");
+      const ppEntryAct = (ppEntryHb.desiredState?.actions || []).find((a: any) => a.op === "apply" && a.ruleId === jfRule.id && a.forwardType === "justforward");
+      const ppEntryGuard = (ppEntryHb.guardRules || []).find((g: any) => g.ruleId === jfRule.id && g.engineMode === "justforward_sockmap");
+      assert.equal(ppEntryAct?.portForward?.justforwardTcpMode, "sockmap", "JustForward tunnel with proxyProtocolSend must auto-switch Entry to sockmap");
+      assert.equal(ppEntryGuard?.proxyProtocolSend, true, "Entry justforward_sockmap guard must send PROXY Protocol to Exit");
+      assert.equal(ppEntryGuard?.proxyProtocolVersion, 2, "Entry guard must preserve PROXY Protocol v2");
+      const ppExitHb = await sendHb("c".repeat(48), "198.51.100.72");
+      const ppExitAct = (ppExitHb.desiredState?.actions || []).find((a: any) => a.op === "apply" && a.ruleId === expectedExitRuleId && a.forwardType === "justforward");
+      const ppExitGuard = (ppExitHb.guardRules || []).find((g: any) => g.ruleId === expectedExitRuleId && g.engineMode === "justforward_sockmap");
+      assert.equal(ppExitAct?.portForward?.justforwardTcpMode, "sockmap", "JustForward tunnel with proxyProtocolSend must auto-switch Exit to sockmap");
+      assert.equal(ppExitGuard?.proxyProtocolReceive, true, "Exit guard must receive PROXY Protocol from Entry");
+      assert.equal(ppExitGuard?.proxyProtocolSend, true, "Exit guard must forward PROXY Protocol to landing");
+      await caller.tunnels.update({ id: jfTun.id, proxyProtocolSend: false });
+      const ppOffEntryHb = await sendHb("d".repeat(48), "203.0.113.11");
+      const ppOffEntryAct = (ppOffEntryHb.desiredState?.actions || []).find((a: any) => a.op === "apply" && a.ruleId === jfRule.id && a.forwardType === "justforward");
+      assert.equal(ppOffEntryAct?.portForward?.justforwardTcpMode, "tc_l4", "disabling proxyProtocolSend must auto-upgrade JustForward Entry back to tc_l4");
+
+      // Regression 4: Loopback (127.0.0.1) or host-self IP targets cannot be L2-redirected by TC-BPF (RTN_LOCAL);
+      // both Tunnel Exit and Direct JustForward rules MUST auto-switch to sockmap + userspace UDP ("both").
+      const localExitRule = await caller.rules.create({
+        name: "SS2022-LocalOnExit", hostId: e1, forwardType: "gost", tunnelId: gostTun.id,
+        protocol: "both", sourcePort: 24502, targetIp: "127.0.0.1", targetPort: 8388,
+      });
+      const localDirectRule = await caller.rules.create({
+        name: "Direct-LocalOnEntry", hostId: e1, forwardType: "justforward",
+        protocol: "both", sourcePort: 24503, targetIp: "127.0.0.1", targetPort: 8388,
+      });
+      const localExitHb = await sendHb("c".repeat(48), "198.51.100.72");
+      const localExitRuleId = 0x0040_0000 | localExitRule.id;
+      const localExitAct = (localExitHb.desiredState?.actions || []).find((a: any) => a.op === "apply" && a.ruleId === localExitRuleId && a.forwardType === "justforward");
+      assert.equal(localExitAct?.portForward?.justforwardTcpMode, "sockmap", "Tunnel Exit targeting 127.0.0.1 must auto-switch to sockmap");
+      assert.ok((localExitHb.guardRules || []).some((g: any) => g.ruleId === localExitRuleId && g.protocol === "both" && g.engineMode === "justforward_sockmap"), "Tunnel Exit targeting 127.0.0.1 must emit TCP+UDP sockmap guard");
+
+      const localEntryHb = await sendHb("d".repeat(48), "203.0.113.11");
+      const localDirectAct = (localEntryHb.desiredState?.actions || []).find((a: any) => a.op === "apply" && a.ruleId === localDirectRule.id && a.forwardType === "justforward");
+      assert.equal(localDirectAct?.portForward?.justforwardTcpMode, "sockmap", "Direct JustForward targeting 127.0.0.1 must auto-switch to sockmap");
+      assert.ok((localEntryHb.guardRules || []).some((g: any) => g.ruleId === localDirectRule.id && g.protocol === "both" && g.engineMode === "justforward_sockmap"), "Direct JustForward targeting 127.0.0.1 must emit TCP+UDP sockmap guard");
     } finally {
       await new Promise<void>((r) => hbServer.close(() => r()));
     }

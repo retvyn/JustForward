@@ -13,7 +13,7 @@ func applyJustForwardForward(spec PortForwardSpec) error {
 
 func removeJustForwardForwardForPort(ruleID, port int, proto string) {}
 
-func reconcileJustForwardExitRules(desiredRuleIDs map[int]bool) {}
+func reconcileJustForwardExitRules(desiredRuleIDs map[int]bool) bool { return false }
 
 func justforwardNativeTrafficSnapshot(states []localRuleState) map[string]nativeTrafficSample {
 	return justforwardNativeTrafficSnapshotWithDP(states, nil)
@@ -41,3 +41,11 @@ func justforwardSockmapPaths() (string, string, bool) {
 }
 
 func stopJustForwardEBPFManager(preserveForExecUpgrade bool) {}
+
+func isJustForwardActionReady(a action) bool { return false }
+
+func isJustForwardLocalRuleReady(state localRuleState, r *localRuntimeReadiness) bool { return false }
+
+func activeJustForwardFirewallPorts() []hostFirewallPortSpec {
+	return activeJustForwardTunnelProbeFirewallPorts()
+}

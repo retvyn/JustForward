@@ -147,7 +147,9 @@ func (m *justforwardEBPFManager) ensureLoadedLocked() error {
 	}
 	// Ensure IPv4/IPv6 kernel forwarding is enabled so bpf_fib_lookup never returns BPF_FIB_LKUP_RET_FWD_DISABLED.
 	_ = os.WriteFile("/proc/sys/net/ipv4/ip_forward", []byte("1\n"), 0644)
+	_ = os.WriteFile("/proc/sys/net/ipv4/conf/default/forwarding", []byte("1\n"), 0644)
 	_ = os.WriteFile("/proc/sys/net/ipv6/conf/all/forwarding", []byte("1\n"), 0644)
+	_ = os.WriteFile("/proc/sys/net/ipv6/conf/default/forwarding", []byte("1\n"), 0644)
 	m.syncNatConfigLocked()
 	m.syncInterfacesAndTCFiltersLocked()
 	m.syncLocalPortsBitmapLocked()
@@ -358,6 +360,27 @@ func (m *justforwardEBPFManager) attachInterfaceLocked(linkObj netlink.Link) err
 	return nil
 }
 
+func detachOwnedJustForwardXDPLocked(linkObj netlink.Link) {
+	if linkObj == nil || linkObj.Attrs() == nil {
+		return
+	}
+	xdp := linkObj.Attrs().Xdp
+	if xdp == nil || !xdp.Attached || xdp.ProgId == 0 {
+		return
+	}
+	prog, err := ebpf.NewProgramFromID(ebpf.ProgramID(xdp.ProgId))
+	if err != nil {
+		return
+	}
+	defer prog.Close()
+	info, err := prog.Info()
+	if err != nil || !strings.HasPrefix(info.Name, "jf_xdp") {
+		return
+	}
+	_ = netlink.LinkSetXdpFdWithFlags(linkObj, -1, int(link.XDPDriverMode))
+	_ = netlink.LinkSetXdpFdWithFlags(linkObj, -1, 0)
+}
+
 func (m *justforwardEBPFManager) attachInterfaceXDPLocked(linkObj netlink.Link) {
 	if m.coll == nil || linkObj == nil || linkObj.Attrs() == nil {
 		return
@@ -370,10 +393,14 @@ func (m *justforwardEBPFManager) attachInterfaceXDPLocked(linkObj netlink.Link) 
 	devMap := m.coll.Maps["jf_tx_devmap"]
 	ifIdx := uint32(attrs.Index)
 
-	if !supportsNativeXDPInterfaceType(linkObj.Type()) {
+	if !justforwardXDPEnabled() || !supportsNativeXDPInterfaceType(linkObj.Type()) {
 		if devMap != nil {
 			_ = devMap.Delete(&ifIdx)
 		}
+		// Cleanly detach any stale JustForward XDP program left behind from older versions
+		// (e.g. upgrading from v0.0.8 where XDP was attached unconditionally) without touching third-party XDP programs.
+		detachOwnedJustForwardXDPLocked(linkObj)
+		delete(m.xdpAttachedIfaces, attrs.Index)
 		return
 	}
 	if err := netlink.LinkSetXdpFdWithFlags(linkObj, xdpProg.FD(), int(link.XDPDriverMode)); err != nil {
@@ -642,12 +669,105 @@ probeLoop:
 	}
 	for rid := range affectedRules {
 		if active := m.rules[rid]; active != nil {
-			_ = m.writeRuleMapsLocked(active, active.backends, active.resolvedAddrs, true)
+			_ = m.writeRuleMapsLocked(active, active.backends, active.resolvedAddrs, nil, true)
 		}
 	}
 }
 
-func (m *justforwardEBPFManager) resolveEndpointsForSpec(ctx context.Context, spec PortForwardSpec) ([]jfBPFBackendVal, []string, error) {
+func firstNonLoopbackInterfaceAddr(linkObj netlink.Link, wantV6 bool) net.IP {
+	nlFam := netlink.FAMILY_V4
+	if wantV6 {
+		nlFam = netlink.FAMILY_V6
+	}
+	addrs, err := netlink.AddrList(linkObj, nlFam)
+	if err != nil {
+		return nil
+	}
+	for _, a := range addrs {
+		if a.IP == nil {
+			continue
+		}
+		parsed, ok := netip.AddrFromSlice(a.IP)
+		if !ok {
+			continue
+		}
+		parsed = parsed.Unmap()
+		if parsed.IsLoopback() || parsed.IsLinkLocalUnicast() || parsed.IsMulticast() || parsed.IsUnspecified() {
+			continue
+		}
+		if wantV6 != parsed.Is6() {
+			continue
+		}
+		return net.IP(parsed.AsSlice())
+	}
+	return nil
+}
+
+func extractRouteSnatAndLink(routes []netlink.Route, wantV6 bool) (jfBPFIPAddr, int, bool) {
+	for _, r := range routes {
+		if r.LinkIndex <= 0 {
+			continue
+		}
+		if r.Src != nil {
+			if parsed, ok := netip.AddrFromSlice(r.Src); ok {
+				parsed = parsed.Unmap()
+				if !parsed.IsLoopback() && !parsed.IsUnspecified() && !parsed.IsMulticast() && parsed.Is6() == wantV6 {
+					if ipVal, _, ok := addrToJFIP(parsed); ok {
+						return ipVal, r.LinkIndex, true
+					}
+				}
+			}
+		}
+		return jfBPFIPAddr{}, r.LinkIndex, true
+	}
+	return jfBPFIPAddr{}, 0, false
+}
+
+// resolveKernelRouteForBackend asks the Linux kernel routing table (equivalent to `ip route get`)
+// for the exact source IP (prefsrc) and egress interface to reach `dst`. This guarantees TC-BPF
+// stamps the exact same source IP as userspace sockets on multi-IP NICs, VPC NATs, and dual-NIC IX hosts.
+func resolveKernelRouteForBackend(dst netip.Addr, explicitIface string) (jfBPFIPAddr, int) {
+	if !dst.IsValid() {
+		return jfBPFIPAddr{}, 0
+	}
+	unmapped := dst.Unmap()
+	wantV6 := unmapped.Is6()
+	dstIP := net.IP(unmapped.AsSlice())
+
+	if explicitIface != "" {
+		if routes, err := netlink.RouteGetWithOptions(dstIP, &netlink.RouteGetOptions{Oif: explicitIface}); err == nil {
+			if snat, idx, ok := extractRouteSnatAndLink(routes, wantV6); ok {
+				return snat, idx
+			}
+		}
+		// Policy-routed explicit NIC (e.g. `ip rule from <eth1_ip> table 101`): supply the NIC's own SrcAddr.
+		if l, err := netlink.LinkByName(explicitIface); err == nil {
+			if srcIP := firstNonLoopbackInterfaceAddr(l, wantV6); srcIP != nil {
+				if routes, err := netlink.RouteGetWithOptions(dstIP, &netlink.RouteGetOptions{Oif: explicitIface, SrcAddr: srcIP}); err == nil {
+					if snat, idx, ok := extractRouteSnatAndLink(routes, wantV6); ok {
+						if snat == (jfBPFIPAddr{}) {
+							if p, ok := netip.AddrFromSlice(srcIP); ok {
+								if ipVal, _, ok := addrToJFIP(p.Unmap()); ok {
+									snat = ipVal
+								}
+							}
+						}
+						return snat, idx
+					}
+				}
+			}
+		}
+	}
+
+	if routes, err := netlink.RouteGet(dstIP); err == nil {
+		if snat, idx, ok := extractRouteSnatAndLink(routes, wantV6); ok {
+			return snat, idx
+		}
+	}
+	return jfBPFIPAddr{}, 0
+}
+
+func (m *justforwardEBPFManager) resolveEndpointsForSpec(ctx context.Context, spec PortForwardSpec) ([]jfBPFBackendVal, []string, []int, error) {
 	type rawTarget struct {
 		host string
 		port int
@@ -667,6 +787,8 @@ func (m *justforwardEBPFManager) resolveEndpointsForSpec(ctx context.Context, sp
 
 	backends := make([]jfBPFBackendVal, 0, len(targets))
 	addrs := make([]string, 0, len(targets))
+	var routeIfaces []int
+	seenIface := map[int]bool{}
 	for _, t := range targets {
 		if len(backends) >= jfBPFMaxBackendsPerRule {
 			break
@@ -693,56 +815,47 @@ func (m *justforwardEBPFManager) resolveEndpointsForSpec(ctx context.Context, sp
 		if !ok {
 			continue
 		}
+		snatVal, outIdx := resolveKernelRouteForBackend(resolved, spec.InterfaceName)
+		if outIdx > 0 && !seenIface[outIdx] {
+			seenIface[outIdx] = true
+			routeIfaces = append(routeIfaces, outIdx)
+		}
 		backends = append(backends, jfBPFBackendVal{
 			Family:  fam,
 			Healthy: 1,
 			Port:    htonsU16(uint16(t.port)),
 			Weight:  1,
 			IP:      ipVal,
+			SnatIP:  snatVal,
 		})
 		addrs = append(addrs, net.JoinHostPort(resolved.String(), strconv.Itoa(t.port)))
 	}
 	if len(backends) == 0 {
-		return nil, nil, fmt.Errorf("failed to resolve any backend address for rule %d (%s:%d)", spec.RuleID, spec.TargetHost, spec.TargetPort)
+		return nil, nil, nil, fmt.Errorf("failed to resolve any backend address for rule %d (%s:%d)", spec.RuleID, spec.TargetHost, spec.TargetPort)
 	}
-	return backends, addrs, nil
+	return backends, addrs, routeIfaces, nil
 }
 
 func (m *justforwardEBPFManager) refreshDDNSBackends(ctx context.Context) {
-	type ddnsCandidate struct {
-		ruleID    int
-		spec      PortForwardSpec
-		prevAddrs string
-		prevSig   string
+	type refreshCandidate struct {
+		ruleID  int
+		spec    PortForwardSpec
+		prevSig string
 	}
 	m.mu.Lock()
 	if !m.loaded || m.coll == nil || m.stopping.Load() {
 		m.mu.Unlock()
 		return
 	}
-	var candidates []ddnsCandidate
+	var candidates []refreshCandidate
 	for rid, active := range m.rules {
 		if active == nil {
 			continue
 		}
-		hasHost := net.ParseIP(active.spec.TargetHost) == nil
-		if !hasHost {
-			for _, e := range active.spec.ExtraRemotes {
-				h, _, err := net.SplitHostPort(e)
-				if err == nil && net.ParseIP(cleanForwardHost(h)) == nil {
-					hasHost = true
-					break
-				}
-			}
-		}
-		if !hasHost {
-			continue
-		}
-		candidates = append(candidates, ddnsCandidate{
-			ruleID:    rid,
-			spec:      active.spec,
-			prevAddrs: strings.Join(active.resolvedAddrs, ","),
-			prevSig:   active.configSig,
+		candidates = append(candidates, refreshCandidate{
+			ruleID:  rid,
+			spec:    active.spec,
+			prevSig: active.configSig,
 		})
 	}
 	m.mu.Unlock()
@@ -751,28 +864,39 @@ func (m *justforwardEBPFManager) refreshDDNSBackends(ctx context.Context) {
 		if ctx.Err() != nil || m.stopping.Load() {
 			return
 		}
-		backends, addrs, err := m.resolveEndpointsForSpec(ctx, cand.spec)
-		if err != nil || strings.Join(addrs, ",") == cand.prevAddrs {
+		backends, addrs, routeIfaces, err := m.resolveEndpointsForSpec(ctx, cand.spec)
+		if err != nil {
+			continue
+		}
+		nextSig := justforwardRuleConfigSig(cand.spec, addrs, backends)
+		if nextSig == cand.prevSig {
 			continue
 		}
 		m.mu.Lock()
 		if m.loaded && m.coll != nil && !m.stopping.Load() {
 			if active := m.rules[cand.ruleID]; active != nil && active.configSig == cand.prevSig {
-				_ = m.writeRuleMapsLocked(active, backends, addrs, true)
+				_ = m.writeRuleMapsLocked(active, backends, addrs, routeIfaces, true)
 			}
 		}
 		m.mu.Unlock()
 	}
 }
 
-func justforwardRuleConfigSig(spec PortForwardSpec, addrs []string) string {
-	return fmt.Sprintf("%d|%s|%s|%s|%s|%s|%d|%s",
+func justforwardRuleConfigSig(spec PortForwardSpec, addrs []string, backends []jfBPFBackendVal) string {
+	var snatParts strings.Builder
+	for i, b := range backends {
+		if i > 0 {
+			snatParts.WriteByte(',')
+		}
+		fmt.Fprintf(&snatParts, "%x:%x:%x:%x", b.SnatIP.V[0], b.SnatIP.V[1], b.SnatIP.V[2], b.SnatIP.V[3])
+	}
+	return fmt.Sprintf("%d|%s|%s|%s|%s|%s|%d|%s|%s",
 		spec.ListenPort, spec.Protocol, spec.BindIP, spec.InterfaceName,
 		normalizeJustForwardTCPMode(spec.JustForwardTCPMode),
-		spec.Balance, spec.RateLimitMbps, strings.Join(addrs, ","))
+		spec.Balance, spec.RateLimitMbps, strings.Join(addrs, ","), snatParts.String())
 }
 
-func (m *justforwardEBPFManager) writeRuleMapsLocked(active *justforwardActiveRule, backends []jfBPFBackendVal, addrs []string, forceGenBump bool) error {
+func (m *justforwardEBPFManager) writeRuleMapsLocked(active *justforwardActiveRule, backends []jfBPFBackendVal, addrs []string, routeIfaces []int, forceGenBump bool) error {
 	rulesMap := m.coll.Maps["jf_rules_map"]
 	backendsMap := m.coll.Maps["jf_backends_map"]
 	rateMap := m.coll.Maps["jf_rate_map"]
@@ -780,9 +904,13 @@ func (m *justforwardEBPFManager) writeRuleMapsLocked(active *justforwardActiveRu
 		return errors.New("JustForward BPF maps missing")
 	}
 
-	nextSig := justforwardRuleConfigSig(active.spec, addrs)
+	tcpMode := normalizeJustForwardTCPMode(active.spec.JustForwardTCPMode)
+	wantUDP := active.spec.Protocol == "udp" || active.spec.Protocol == "both"
+	wantTCPL4 := (active.spec.Protocol == "tcp" || active.spec.Protocol == "both") && tcpMode == "tc_l4"
+
+	nextSig := justforwardRuleConfigSig(active.spec, addrs, backends)
 	addrsChanged := strings.Join(addrs, ",") != strings.Join(active.resolvedAddrs, ",")
-	if !forceGenBump && active.configSig == nextSig && len(active.ruleKeys) > 0 {
+	if !forceGenBump && active.configSig == nextSig && (len(active.ruleKeys) > 0 || (!wantUDP && !wantTCPL4)) {
 		// Completely idempotent: do NOT touch jf_rules_map, generation, or jf_rate_map on unchanged reconciles.
 		return nil
 	}
@@ -853,18 +981,40 @@ func (m *justforwardEBPFManager) writeRuleMapsLocked(active *justforwardActiveRu
 		active.lastBpsLimit = bps
 	}
 
-	// Determine egress interface & SNAT IP flags.
+	// Determine egress interface & attach TC hooks to all kernel-selected egress NICs.
 	flags := jfBPFRuleFlagActive
 	if bps > 0 {
 		flags |= jfBPFRuleFlagRateLimited
+	}
+	for _, rIdx := range routeIfaces {
+		if rIdx > 0 {
+			if l, err := netlink.LinkByIndex(rIdx); err == nil && l.Attrs() != nil && l.Attrs().Flags&net.FlagLoopback == 0 {
+				if _, already := m.attachedIfaces[rIdx]; !already {
+					m.explicitIfaces[l.Attrs().Name] = true
+					_ = m.attachInterfaceLocked(l)
+				}
+			}
+		}
 	}
 	var egressIdx uint32
 	if active.spec.InterfaceName != "" {
 		m.explicitIfaces[active.spec.InterfaceName] = true
 		if l, err := netlink.LinkByName(active.spec.InterfaceName); err == nil && l.Attrs() != nil {
-			egressIdx = uint32(l.Attrs().Index)
-			flags |= jfBPFRuleFlagHasEgress
 			_ = m.attachInterfaceLocked(l)
+			candIdx := l.Attrs().Index
+			// Only force egress_ifindex if it matches the kernel route (or RouteGet returned nothing),
+			// preventing a host's default public NIC setting from blackholing IX private-NIC traffic.
+			matchesRoute := len(routeIfaces) == 0
+			for _, rIdx := range routeIfaces {
+				if rIdx == candIdx {
+					matchesRoute = true
+					break
+				}
+			}
+			if matchesRoute {
+				egressIdx = uint32(candIdx)
+				flags |= jfBPFRuleFlagHasEgress
+			}
 		}
 	}
 
@@ -880,10 +1030,7 @@ func (m *justforwardEBPFManager) writeRuleMapsLocked(active *justforwardActiveRu
 		}
 	}
 
-	tcpMode := normalizeJustForwardTCPMode(active.spec.JustForwardTCPMode)
 	lbStrategy := parseJustForwardBalanceStrategy(active.spec.Balance)
-	wantUDP := active.spec.Protocol == "udp" || active.spec.Protocol == "both"
-	wantTCPL4 := (active.spec.Protocol == "tcp" || active.spec.Protocol == "both") && tcpMode == "tc_l4"
 
 	// Match backend family for TC-BPF same-family rules (cross-family UDP falls back to userspace dataplane).
 	families := []uint8{active.backends[0].Family}
@@ -933,9 +1080,9 @@ func (m *justforwardEBPFManager) writeRuleMapsLocked(active *justforwardActiveRu
 }
 
 func applyJustForwardForward(spec PortForwardSpec) error {
-	// Resolve hostnames and refresh host listening port cache outside m.mu so DNS/proc I/O
+	// Resolve hostnames, kernel routes, and refresh host listening port cache outside m.mu so DNS/netlink/proc I/O
 	// never blocks 2s traffic snapshots or concurrent rule syncs.
-	backends, addrs, err := jfEBPFManager.resolveEndpointsForSpec(context.Background(), spec)
+	backends, addrs, routeIfaces, err := jfEBPFManager.resolveEndpointsForSpec(context.Background(), spec)
 	if err != nil {
 		return err
 	}
@@ -966,7 +1113,7 @@ func applyJustForwardForward(spec PortForwardSpec) error {
 	}
 	prevSpec := active.spec
 	active.spec = spec
-	if err := jfEBPFManager.writeRuleMapsLocked(active, backends, addrs, false); err != nil {
+	if err := jfEBPFManager.writeRuleMapsLocked(active, backends, addrs, routeIfaces, false); err != nil {
 		if created {
 			if active.hasBackendSlot {
 				jfEBPFManager.slotPool.free(active.backendStart)
@@ -982,6 +1129,52 @@ func applyJustForwardForward(spec PortForwardSpec) error {
 	return nil
 }
 
+func deleteJustForwardRuleLocked(rulesMap, rateMap *ebpf.Map, id int, active *justforwardActiveRule, proto string) {
+	if active == nil {
+		return
+	}
+	normProto := strings.ToLower(strings.TrimSpace(proto))
+	if normProto == "tcp" || normProto == "udp" {
+		targetBPFProto := jfBPFProtoTCP
+		if normProto == "udp" {
+			targetBPFProto = jfBPFProtoUDP
+		}
+		kept := active.ruleKeys[:0]
+		for _, k := range active.ruleKeys {
+			if k.Proto == targetBPFProto {
+				if rulesMap != nil {
+					_ = rulesMap.Delete(&k)
+				}
+			} else {
+				kept = append(kept, k)
+			}
+		}
+		active.ruleKeys = kept
+		if len(active.ruleKeys) > 0 {
+			active.configSig = ""
+			return
+		}
+		// Keep EDT rate entry if this rule is in sockmap mode and only its non-TCP key was untouched,
+		// or fully delete when removing the entire rule.
+		if normProto == "tcp" && normalizeJustForwardTCPMode(active.spec.JustForwardTCPMode) == "sockmap" && active.spec.Protocol == "both" {
+			return
+		}
+	}
+	for _, k := range active.ruleKeys {
+		if rulesMap != nil {
+			_ = rulesMap.Delete(&k)
+		}
+	}
+	rid := uint32(id)
+	if rateMap != nil {
+		_ = rateMap.Delete(&rid)
+	}
+	if active.hasBackendSlot {
+		jfEBPFManager.slotPool.free(active.backendStart)
+	}
+	delete(jfEBPFManager.rules, id)
+}
+
 func removeJustForwardForwardForPort(ruleID, port int, proto string) {
 	jfEBPFManager.mu.Lock()
 	defer jfEBPFManager.mu.Unlock()
@@ -994,19 +1187,7 @@ func removeJustForwardForwardForPort(ruleID, port int, proto string) {
 
 	if ruleID > 0 {
 		if active, ok := jfEBPFManager.rules[ruleID]; ok && active != nil {
-			for _, k := range active.ruleKeys {
-				if rulesMap != nil {
-					_ = rulesMap.Delete(&k)
-				}
-			}
-			rid := uint32(ruleID)
-			if rateMap != nil {
-				_ = rateMap.Delete(&rid)
-			}
-			if active.hasBackendSlot {
-				jfEBPFManager.slotPool.free(active.backendStart)
-			}
-			delete(jfEBPFManager.rules, ruleID)
+			deleteJustForwardRuleLocked(rulesMap, rateMap, ruleID, active, proto)
 			jfEBPFManager.syncLocalPortsBitmapLocked()
 			jfEBPFManager.syncActivePortsBitmapLocked()
 			return
@@ -1015,17 +1196,7 @@ func removeJustForwardForwardForPort(ruleID, port int, proto string) {
 	if port > 0 && rulesMap != nil {
 		for id, active := range jfEBPFManager.rules {
 			if active != nil && active.spec.ListenPort == port && (proto == "" || proto == "both" || runtimeProtocolsOverlap(active.spec.Protocol, proto)) {
-				for _, k := range active.ruleKeys {
-					_ = rulesMap.Delete(&k)
-				}
-				rid := uint32(id)
-				if rateMap != nil {
-					_ = rateMap.Delete(&rid)
-				}
-				if active.hasBackendSlot {
-					jfEBPFManager.slotPool.free(active.backendStart)
-				}
-				delete(jfEBPFManager.rules, id)
+				deleteJustForwardRuleLocked(rulesMap, rateMap, id, active, proto)
 			}
 		}
 		jfEBPFManager.syncLocalPortsBitmapLocked()
@@ -1033,12 +1204,104 @@ func removeJustForwardForwardForPort(ruleID, port int, proto string) {
 	}
 }
 
-func reconcileJustForwardExitRules(desiredRuleIDs map[int]bool) {
+func isJustForwardActionReady(a action) bool {
+	if a.RuleID <= 0 || !validActionPort(effectiveActionListenPort(a)) {
+		return false
+	}
+	spec, ok, err := resolvePortForwardSpec(a, true)
+	if !ok || err != nil || spec.Tool != "justforward" {
+		return false
+	}
+	wantPort := spec.ListenPort
+	wantProto := normalizeForwardProtocol(spec.Protocol)
+	wantMode := normalizeJustForwardTCPMode(spec.JustForwardTCPMode)
+
+	jfEBPFManager.mu.Lock()
+	loaded := jfEBPFManager.loaded && jfEBPFManager.coll != nil
+	active := jfEBPFManager.rules[a.RuleID]
+	bpfOK := false
+	if loaded && active != nil &&
+		active.spec.ListenPort == wantPort &&
+		normalizeForwardProtocol(active.spec.Protocol) == wantProto &&
+		normalizeJustForwardTCPMode(active.spec.JustForwardTCPMode) == wantMode &&
+		active.spec.TargetHost == spec.TargetHost &&
+		active.spec.TargetPort == spec.TargetPort &&
+		active.spec.BindIP == spec.BindIP &&
+		active.spec.InterfaceName == spec.InterfaceName &&
+		active.spec.Balance == spec.Balance &&
+		active.spec.RateLimitMbps == spec.RateLimitMbps &&
+		strings.Join(active.spec.ExtraRemotes, ",") == strings.Join(spec.ExtraRemotes, ",") {
+		wantBPFKey := wantProto != "tcp" || wantMode == "tc_l4"
+		bpfOK = !wantBPFKey || len(active.ruleKeys) > 0
+	}
+	jfEBPFManager.mu.Unlock()
+	if !bpfOK {
+		return false
+	}
+	if wantMode == "sockmap" && wantProto != "udp" {
+		r := readLocalRuntimeReadinessCached()
+		return protocolGuardRuleStateReady(localRuleState{
+			Port:        strconv.Itoa(wantPort),
+			RuleID:      a.RuleID,
+			ForwardType: "guard",
+			Protocol:    "tcp",
+		}, &r)
+	}
+	return true
+}
+
+func isJustForwardLocalRuleReady(state localRuleState, r *localRuntimeReadiness) bool {
+	port := atoi(state.Port)
+	if state.RuleID <= 0 || !validActionPort(port) {
+		return false
+	}
+	jfEBPFManager.mu.Lock()
+	loaded := jfEBPFManager.loaded && jfEBPFManager.coll != nil
+	active := jfEBPFManager.rules[state.RuleID]
+	var wantMode, wantProto string
+	bpfOK := false
+	if loaded && active != nil && active.spec.ListenPort == port {
+		wantMode = normalizeJustForwardTCPMode(active.spec.JustForwardTCPMode)
+		wantProto = normalizeForwardProtocol(active.spec.Protocol)
+		wantBPFKey := wantProto != "tcp" || wantMode == "tc_l4"
+		bpfOK = !wantBPFKey || len(active.ruleKeys) > 0
+	}
+	jfEBPFManager.mu.Unlock()
+	if !bpfOK {
+		return false
+	}
+	if wantMode == "sockmap" && wantProto != "udp" {
+		return protocolGuardRuleStateReady(localRuleState{
+			Port:        strconv.Itoa(port),
+			RuleID:      state.RuleID,
+			ForwardType: "guard",
+			Protocol:    "tcp",
+		}, r)
+	}
+	return true
+}
+
+func activeJustForwardFirewallPorts() []hostFirewallPortSpec {
+	out := activeJustForwardTunnelProbeFirewallPorts()
+	jfEBPFManager.mu.Lock()
+	defer jfEBPFManager.mu.Unlock()
+	for _, active := range jfEBPFManager.rules {
+		if active == nil || !validActionPort(active.spec.ListenPort) {
+			continue
+		}
+		for _, p := range expandForwardProtocols(active.spec.Protocol) {
+			out = append(out, hostFirewallPortSpec{Proto: p, Port: active.spec.ListenPort})
+		}
+	}
+	return out
+}
+
+func reconcileJustForwardExitRules(desiredRuleIDs map[int]bool) bool {
 	jfEBPFManager.mu.Lock()
 	defer jfEBPFManager.mu.Unlock()
 
 	if !jfEBPFManager.loaded || jfEBPFManager.coll == nil {
-		return
+		return false
 	}
 	rulesMap := jfEBPFManager.coll.Maps["jf_rules_map"]
 	rateMap := jfEBPFManager.coll.Maps["jf_rate_map"]
@@ -1068,6 +1331,7 @@ func reconcileJustForwardExitRules(desiredRuleIDs map[int]bool) {
 		jfEBPFManager.syncLocalPortsBitmapLocked()
 		jfEBPFManager.syncActivePortsBitmapLocked()
 	}
+	return removed
 }
 
 func justforwardNativeTrafficSnapshot(states []localRuleState) map[string]nativeTrafficSample {

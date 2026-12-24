@@ -259,8 +259,9 @@ func syncDesiredState(cfg Config, state *desiredState) []<-chan struct{} {
 			desiredExitRuleIDs[a.RuleID] = true
 		}
 	}
-	reconcileJustForwardTunnelProbes(desiredProbePorts)
-	reconcileJustForwardExitRules(desiredExitRuleIDs)
+	if reconcileJustForwardTunnelProbes(desiredProbePorts) || reconcileJustForwardExitRules(desiredExitRuleIDs) {
+		reconcileHostFirewallPortsIfChanged()
+	}
 	done, seen, pendingJobs := make([]<-chan struct{}, 0, len(state.Actions)), make(map[string]bool, len(state.Actions)), make([]actionJob, 0, len(state.Actions))
 	var adoptedReports []action
 	withLock(&desiredActionRecordMu, func() {
@@ -408,6 +409,9 @@ func canAdoptDesiredAction(a action) bool {
 		lt := strings.TrimSpace(readTunnelForwardTypeByPort(port))
 		return readTunnelIDByPort(port) == a.TunnelID && lt != "" && lt == strings.TrimSpace(a.ForwardType) && desiredActionLocalRuntimeReady(a)
 	}
+	if strings.EqualFold(strings.TrimSpace(a.ForwardType), "justforward") && a.RuleID >= jfExitRuleIDBit {
+		return desiredActionLocalRuntimeReady(a)
+	}
 	lt := readRuleTunnelIDByPort(port)
 	lrid := readRuleIDByPort(port)
 	if lrid == a.RuleID {
@@ -437,6 +441,8 @@ func desiredActionLocalRuntimeReady(a action) bool {
 	case "guard":
 		r := readLocalRuntimeReadinessCached()
 		return protocolGuardRuleStateReady(localRuleState{Port: strconv.Itoa(a.SourcePort), RuleID: a.RuleID, ForwardType: "guard", Protocol: a.Protocol}, &r)
+	case "justforward":
+		return isJustForwardActionReady(a)
 	case "justforward-tunnel-probe":
 		return isJustForwardTunnelProbeListening(a.SourcePort)
 	case "gost", "gost-tunnel", "gost-tunnel-exit", "gost-tunnel-hop":
@@ -858,7 +864,10 @@ func prepareDesiredActionJobsWithOwnerResolver(jobs []actionJob, resolveOwner fu
 		j := &remJobs[i]
 		var rel []int
 		for ri := range sharedJobs {
-			if rt := strings.TrimSpace(sharedJobs[ri].action.ForwardType); strings.TrimSpace(j.action.StatusType) != "runtime" && (rt == sharedRuntimeOwnerForAction(j.action) || rt == sharedRuntimeOwnerForForwardType(prevFTs[i])) {
+			rt := strings.TrimSpace(sharedJobs[ri].action.ForwardType)
+			jft := strings.TrimSpace(j.action.ForwardType)
+			matchesRealmExitRelease := rt == "realm-tunnel-sync" && (jft == "justforward-tunnel-probe" || (jft == "justforward" && j.action.RuleID >= jfExitRuleIDBit))
+			if strings.TrimSpace(j.action.StatusType) != "runtime" && (rt == sharedRuntimeOwnerForAction(j.action) || rt == sharedRuntimeOwnerForForwardType(prevFTs[i]) || matchesRealmExitRelease) {
 				rel = append(rel, ri)
 			}
 		}
@@ -969,7 +978,11 @@ func localForwardTypeForAction(a action) string {
 		return ""
 	}
 	if !s.valid || ft == "" {
-		return mapBool(sharedRuntimeOwnerForAction(a) != "", checkGost(), ft)
+		af := strings.TrimSpace(a.ForwardType)
+		if sharedRuntimeOwnerForAction(a) != "" || af == "justforward" || af == "justforward-tunnel-probe" {
+			return checkGost()
+		}
+		return ft
 	}
 	if ft != strings.TrimSpace(a.ForwardType) || desiredActionLocalRuntimeReady(a) {
 		return ft

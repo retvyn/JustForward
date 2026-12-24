@@ -512,3 +512,171 @@ done
 		t.Fatalf("composite epoch must track Rust dataplane restarts: before=%q after=%q", beforeRestart.epoch, afterRestart.epoch)
 	}
 }
+
+func TestJustForwardSockmapGuardCoexistenceAndFirewall(t *testing.T) {
+	// 1. Verify isJustForwardSockmapAction distinguishes sockmap vs tc_l4.
+	sockmapAct := action{
+		Op: "apply", RuleID: 501, ForwardType: "justforward", Protocol: "both", SourcePort: 24443,
+		PortForward: &PortForwardSpec{RuleID: 501, Tool: "justforward", JustForwardTCPMode: "sockmap", Protocol: "both", ListenPort: 24443, TargetHost: "198.51.100.10", TargetPort: 34443},
+	}
+	tcAct := action{
+		Op: "apply", RuleID: 502, ForwardType: "justforward", Protocol: "both", SourcePort: 24444,
+		PortForward: &PortForwardSpec{RuleID: 502, Tool: "justforward", JustForwardTCPMode: "tc_l4", Protocol: "both", ListenPort: 24444, TargetHost: "198.51.100.10", TargetPort: 34444},
+	}
+	if !isJustForwardSockmapAction(sockmapAct) {
+		t.Fatal("expected sockmapAct to be recognized as JustForward sockmap action")
+	}
+	if isJustForwardSockmapAction(tcAct) {
+		t.Fatal("expected tc_l4 action NOT to be recognized as JustForward sockmap action")
+	}
+
+	// 2. Verify stopObsoleteProtocolGuardsBeforeActions keeps a wanted justforward_sockmap guard alive
+	//    when the companion forwardType="justforward" (justforwardTcpMode="sockmap") apply action is present.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen dummy sockmap port: %v", err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	sockmapAct.SourcePort = port
+	sockmapAct.PortForward.ListenPort = port
+
+	gRule := guardRule{
+		RuleID: 501, ListenPort: port, TargetIP: "198.51.100.10", TargetPort: 34443,
+		BackendPort: 0, BackendForwardType: "justforward", Protocol: "tcp",
+		EngineMode: "justforward_sockmap", Policy: protocolPolicy{BlockHTTP: true},
+	}
+	srv := &protocolGuardServer{rule: gRule, tcpLn: ln, done: make(chan struct{})}
+	id := guardID(gRule)
+	protocolGuardMu.Lock()
+	protocolGuards[id] = srv
+	protocolGuardMu.Unlock()
+	t.Cleanup(func() {
+		stopProtocolGuard(id)
+	})
+
+	stopObsoleteProtocolGuardsBeforeActions([]guardRule{gRule}, []action{sockmapAct})
+	protocolGuardMu.Lock()
+	stillAlive := protocolGuards[id] == srv && !isChannelClosed(srv.done)
+	protocolGuardMu.Unlock()
+	if !stillAlive {
+		t.Fatal("stopObsoleteProtocolGuardsBeforeActions killed active justforward_sockmap guard when companion justforward sockmap action was present")
+	}
+
+	// Switching the same rule back to tc_l4 (without wanting a guard) MUST stop the old sockmap guard.
+	tcSwitch := tcAct
+	tcSwitch.RuleID = 501
+	tcSwitch.SourcePort = port
+	tcSwitch.PortForward.RuleID = 501
+	tcSwitch.PortForward.ListenPort = port
+	stopObsoleteProtocolGuardsBeforeActions(nil, []action{tcSwitch})
+	protocolGuardMu.Lock()
+	stopped := protocolGuards[id] == nil
+	protocolGuardMu.Unlock()
+	if !stopped {
+		t.Fatal("expected sockmap guard to stop when rule switched to tc_l4 with no wanted guard")
+	}
+
+	// 3. Verify XDP defaults to opt-in (false) unless JUSTFORWARD_ENABLE_XDP=1.
+	t.Setenv("JUSTFORWARD_ENABLE_XDP", "")
+	if justforwardXDPEnabled() {
+		t.Fatal("expected JUSTFORWARD_ENABLE_XDP to default to false for safe cloud VPS compatibility")
+	}
+	t.Setenv("JUSTFORWARD_ENABLE_XDP", "1")
+	if !justforwardXDPEnabled() {
+		t.Fatal("expected JUSTFORWARD_ENABLE_XDP=1 to enable XDP")
+	}
+
+	// 4. Verify collectManagedHostFirewallPorts opens JustForward probe & rule ports.
+	pProbe, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("alloc probe port: %v", err)
+	}
+	probePort := pProbe.Addr().(*net.TCPAddr).Port
+	_ = pProbe.Close()
+	if err := ensureJustForwardTunnelProbeListener(probePort); err != nil {
+		t.Fatalf("ensureJustForwardTunnelProbeListener(%d): %v", probePort, err)
+	}
+	t.Cleanup(func() { stopJustForwardTunnelProbeListener(probePort) })
+	fwPorts, _ := collectManagedHostFirewallPorts()
+	foundProbe := false
+	for _, fp := range fwPorts {
+		if fp.Port == probePort && fp.Proto == "tcp" {
+			foundProbe = true
+			break
+		}
+	}
+	if !foundProbe {
+		t.Fatalf("expected collectManagedHostFirewallPorts to include justforward-tunnel-probe port %d, got %+v", probePort, fwPorts)
+	}
+
+	// 5. Verify actionCommandSignature changes when JustForwardTCPMode flips (tc_l4 <-> sockmap).
+	actTC := action{
+		Op: "apply", RuleID: 888, SourcePort: 28888, ForwardType: "justforward", Protocol: "both",
+		TargetIP: "198.51.100.5", TargetPort: 8388,
+		PortForward: &PortForwardSpec{
+			RuleID: 888, Tool: "justforward", JustForwardTCPMode: "tc_l4",
+			Protocol: "both", ListenPort: 28888, TargetHost: "198.51.100.5", TargetPort: 8388,
+		},
+	}
+	actSock := actTC
+	pfSock := *actTC.PortForward
+	pfSock.JustForwardTCPMode = "sockmap"
+	actSock.PortForward = &pfSock
+	if actionCommandSignature(actTC) == actionCommandSignature(actSock) {
+		t.Fatal("actionCommandSignature must distinguish tc_l4 vs sockmap JustForwardTCPMode")
+	}
+
+	// 6. Verify prepareDesiredActionJobsWithOwnerResolver orders gost-runtime-sync & realm-tunnel-sync
+	//    BEFORE justforward / justforward-tunnel-probe on tunnel engine switches (zero port bind race).
+	gostSyncJob := actionJob{
+		action: action{Op: "apply", StatusType: "runtime", ForwardType: "gost-runtime-sync"},
+		done:   make(chan struct{}),
+	}
+	realmSyncJob := actionJob{
+		action: action{Op: "apply", StatusType: "runtime", ForwardType: "realm-tunnel-sync"},
+		done:   make(chan struct{}),
+	}
+	jfProbeJob := actionJob{
+		action: action{Op: "apply", StatusType: "tunnel", TunnelID: 12, SourcePort: 24000, ForwardType: "justforward-tunnel-probe", Protocol: "both"},
+		done:   make(chan struct{}),
+	}
+	jfExitJob := actionJob{
+		action: action{Op: "apply", RuleID: jfExitRuleIDBit | 12, TunnelID: 12, SourcePort: 24001, ForwardType: "justforward", Protocol: "both"},
+		done:   make(chan struct{}),
+	}
+	ordered := prepareDesiredActionJobsWithOwnerResolver(
+		[]actionJob{jfProbeJob, jfExitJob, gostSyncJob, realmSyncJob},
+		func(a action) string {
+			if a.ForwardType == "justforward-tunnel-probe" {
+				return "gost-tunnel-exit"
+			}
+			return ""
+		},
+	)
+	var gotProbe, gotExit *actionJob
+	for i := range ordered {
+		switch ordered[i].action.ForwardType {
+		case "justforward-tunnel-probe":
+			gotProbe = &ordered[i]
+		case "justforward":
+			gotExit = &ordered[i]
+		}
+	}
+	if gotProbe == nil || len(gotProbe.prerequisites) < 2 {
+		t.Fatalf("expected justforward-tunnel-probe to depend on both gost-runtime-sync and realm-tunnel-sync, got %+v", gotProbe)
+	}
+	if gotExit == nil || len(gotExit.prerequisites) < 1 {
+		t.Fatalf("expected justforward exit rule to depend on realm-tunnel-sync, got %+v", gotExit)
+	}
+
+	// 7. Verify reconcileJustForwardTunnelProbes reports whether stale probes were removed.
+	if reconcileJustForwardTunnelProbes(map[int]bool{probePort: true}) {
+		t.Fatal("expected reconcileJustForwardTunnelProbes to return false when desired port matches active probe")
+	}
+	if !reconcileJustForwardTunnelProbes(map[int]bool{}) {
+		t.Fatal("expected reconcileJustForwardTunnelProbes to return true when stale probe is removed")
+	}
+	if isJustForwardTunnelProbeListening(probePort) {
+		t.Fatalf("expected probe port %d stopped after reconcile", probePort)
+	}
+}

@@ -79,6 +79,7 @@ type jfBPFBackendVal struct {
 	Port    uint16 // network byte order
 	Weight  uint32
 	IP      jfBPFIPAddr
+	SnatIP  jfBPFIPAddr
 }
 
 type jfBPFIfaceKey struct {
@@ -336,6 +337,21 @@ func normalizeJustForwardTCPMode(mode string) string {
 		return "tc_l4"
 	}
 	return "sockmap"
+}
+
+func isJustForwardSockmapAction(a action) bool {
+	if !strings.EqualFold(strings.TrimSpace(a.ForwardType), "justforward") {
+		return false
+	}
+	if a.PortForward == nil {
+		return false
+	}
+	return normalizeJustForwardTCPMode(a.PortForward.JustForwardTCPMode) == "sockmap"
+}
+
+func justforwardXDPEnabled() bool {
+	v := strings.ToLower(strings.TrimSpace(os.Getenv("JUSTFORWARD_ENABLE_XDP")))
+	return v == "1" || v == "true" || v == "yes" || v == "on"
 }
 
 func parseJustForwardBalanceStrategy(raw string) uint8 {

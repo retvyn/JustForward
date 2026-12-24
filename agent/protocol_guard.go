@@ -874,12 +874,32 @@ func activeGuardBackends(rules []guardRule) map[string]bool {
 	return out
 }
 func stopObsoleteProtocolGuardsBeforeActions(rules []guardRule, actions []action) {
-	wanted, activeBackends, nonGuarded := map[string]bool{}, activeGuardBackends(rules), map[int]string{}
+	wanted, wantedJFPortProto, activeBackends, nonGuarded := map[string]bool{}, map[int]string{}, activeGuardBackends(rules), map[int]string{}
 	each(rules, func(r guardRule) {
-		doIf(isValidGuardRule(r) && !protocolGuardTargetsOwnListener(r), func() { wanted[guardID(r)] = true })
+		if isValidGuardRule(r) && !protocolGuardTargetsOwnListener(r) {
+			wanted[guardID(r)] = true
+			if strings.EqualFold(strings.TrimSpace(r.EngineMode), "justforward_sockmap") && r.ListenPort > 0 {
+				p := normalizeRuntimeProtocol(r.Protocol)
+				wantedJFPortProto[r.ListenPort] = mapBool(wantedJFPortProto[r.ListenPort] != "" && wantedJFPortProto[r.ListenPort] != p, "both", p)
+			}
+		}
 	})
 	each(actions, func(a action) {
 		if strings.TrimSpace(a.Op) == "apply" && a.SourcePort > 0 && strings.TrimSpace(a.ForwardType) != "guard" && !isGuardedBackendAction(a) {
+			// A JustForward rule in sockmap mode pairs its eBPF UDP/EDT action with a companion
+			// justforward_sockmap guard on the same listen port; never treat it as a competing listener.
+			if isJustForwardSockmapAction(a) {
+				if jp, ok := wantedJFPortProto[a.SourcePort]; ok {
+					ap := normalizeRuntimeProtocol(a.Protocol)
+					if ap == jp || jp == "both" {
+						return
+					}
+					if ap == "both" {
+						nonGuarded[a.SourcePort] = mapBool(jp == "tcp", "udp", "tcp")
+						return
+					}
+				}
+			}
 			p := normalizeRuntimeProtocol(a.Protocol)
 			nonGuarded[a.SourcePort] = mapBool(nonGuarded[a.SourcePort] != "" && nonGuarded[a.SourcePort] != p, "both", p)
 		}
@@ -988,10 +1008,22 @@ func syncProtocolGuardsLocked(cfg Config, rules []guardRule) {
 	reconcileHostFirewallPortsIfChanged()
 }
 func prepareProtocolGuardPort(rule guardRule) {
-	doIf(rule.ListenPort > 0, func() {
-		doIf(mapBool(rule.BackendPort > 0, rule.BackendPort, rule.TargetPort) != rule.ListenPort, func() { cleanupGostRuntimeIfPortBusy(rule.ListenPort, rule.Protocol) })
-		cleanupNonGostBackendsForPort(rule.RuleID, rule.ListenPort, rule.Protocol)
-	})
+	if rule.ListenPort <= 0 {
+		return
+	}
+	if mapBool(rule.BackendPort > 0, rule.BackendPort, rule.TargetPort) != rule.ListenPort {
+		cleanupGostRuntimeIfPortBusy(rule.ListenPort, rule.Protocol)
+	}
+	if strings.EqualFold(strings.TrimSpace(rule.EngineMode), "justforward_sockmap") {
+		// Preserve companion JustForward eBPF UDP rules and EDT rate-limit map entries on this rule/port.
+		removeIptablesForwardForPort(rule.RuleID, rule.ListenPort, rule.Protocol)
+		removeNftablesForwardForPort(rule.RuleID, rule.ListenPort, rule.Protocol)
+		removeRealmForward(rule.ListenPort, rule.Protocol, false)
+		removeSocatForward(rule.ListenPort, rule.Protocol, false)
+		reclaimOrphanedPortProcesses(rule.ListenPort, rule.Protocol, "prepare-jf-sockmap:"+strconv.Itoa(rule.ListenPort))
+		return
+	}
+	cleanupNonGostBackendsForPort(rule.RuleID, rule.ListenPort, rule.Protocol)
 }
 func startProtocolGuard(cfg Config, rule guardRule) {
 	closed := false

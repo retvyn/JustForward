@@ -274,7 +274,7 @@ func collectManagedHostFirewallPorts(extra ...hostFirewallPortSpec) ([]hostFirew
 			if isLoopbackBindHost(r.TargetIP) && validActionPort(r.TargetPort) {
 				add(r.TargetPort, r.Protocol)
 			}
-		case "realm", "socat", "gost", "gost-tunnel", "gost-tunnel-exit", "gost-tunnel-hop", "guard", "":
+		case "realm", "socat", "gost", "gost-tunnel", "gost-tunnel-exit", "gost-tunnel-hop", "guard", "justforward", "justforward-tunnel-probe", "":
 			add(parseStatePort(r.Port), r.Protocol)
 		}
 	}
@@ -343,6 +343,7 @@ func collectManagedHostFirewallPorts(extra ...hostFirewallPortSpec) ([]hostFirew
 			doIf(!supSocat[port], func() { add(port, "both") })
 		}
 	})
+	each(activeJustForwardFirewallPorts(), func(s hostFirewallPortSpec) { add(s.Port, s.Proto) })
 	each(activeLinkSpeedFirewallPorts(), func(s hostFirewallPortSpec) { add(s.Port, s.Proto) })
 	each(extra, func(s hostFirewallPortSpec) { add(s.Port, s.Proto) })
 	out := slices.Collect(maps.Keys(seen))

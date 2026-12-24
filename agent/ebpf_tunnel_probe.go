@@ -184,7 +184,7 @@ func stopJustForwardTunnelProbeListener(port int) {
 	}
 }
 
-func reconcileJustForwardTunnelProbes(desiredPorts map[int]bool) {
+func reconcileJustForwardTunnelProbes(desiredPorts map[int]bool) bool {
 	var stale []*jfTunnelProbeEndpoint
 	jfTunnelProbes.mu.Lock()
 	for port, ep := range jfTunnelProbes.endpoints {
@@ -197,6 +197,7 @@ func reconcileJustForwardTunnelProbes(desiredPorts map[int]bool) {
 	for _, ep := range stale {
 		ep.close()
 	}
+	return len(stale) > 0
 }
 
 func stopAllJustForwardTunnelProbes() {
@@ -210,4 +211,23 @@ func stopAllJustForwardTunnelProbes() {
 	for _, ep := range all {
 		ep.close()
 	}
+}
+
+func activeJustForwardTunnelProbeFirewallPorts() []hostFirewallPortSpec {
+	jfTunnelProbes.mu.Lock()
+	defer jfTunnelProbes.mu.Unlock()
+	if len(jfTunnelProbes.endpoints) == 0 {
+		return nil
+	}
+	out := make([]hostFirewallPortSpec, 0, len(jfTunnelProbes.endpoints)*2)
+	for port, ep := range jfTunnelProbes.endpoints {
+		if ep == nil || !validActionPort(port) {
+			continue
+		}
+		out = append(out, hostFirewallPortSpec{Proto: "tcp", Port: port})
+		if ep.udpPc != nil {
+			out = append(out, hostFirewallPortSpec{Proto: "udp", Port: port})
+		}
+	}
+	return out
 }

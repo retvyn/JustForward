@@ -151,12 +151,16 @@ pub fn set_tcp_keepalive(stream: &TcpStream) {
     }
 }
 
-pub fn start_nonblocking_tcp_connect(addr: SocketAddr) -> io::Result<(TcpStream, bool)> {
+pub fn start_nonblocking_tcp_connect_with<F: FnOnce(RawFd)>(
+    addr: SocketAddr,
+    configure_before_connect: F,
+) -> io::Result<(TcpStream, bool)> {
     let domain = match addr {
         SocketAddr::V4(_) => AF_INET,
         SocketAddr::V6(_) => AF_INET6,
     };
     let guard = OwnedFd(platform::create_nonblocking_cloexec_tcp_socket(domain)?);
+    configure_before_connect(guard.0);
     let rc = match addr {
         SocketAddr::V4(v4) => {
             let sa = make_in4(v4);

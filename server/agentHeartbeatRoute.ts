@@ -37,7 +37,7 @@ import { gostProxyProtocolMetadata, gostTunnelProxyProtocolPlan, planGuardAndBac
 import { formatRealmBalance, isIpHashStrategy, isRealmTunnelMode, needsInternalRealmExitProxy, planRealmTunnelTransport, realmTunnelSupportsUdp, renderRealmTunnelExitToml, type RealmTunnelExitEndpoint } from "./realmTunnelProtocol";
 import { gostTunnelTransportType } from "./tunnelRuntimePlan";
 import { gostExitSelector, shouldUseFastTunnelFailover } from "./tunnelExitStrategy";
-import { selectTunnelDialAddress } from "./tunnelAddressSelection";
+import { defaultTunnelHostAddress, selectTunnelDialAddress } from "./tunnelAddressSelection";
 import { buildTunnelRuleLatencyProbe } from "./ruleLatency";
 import { gateForwardRulesForRuntime } from "./linkAccessView";
 import { selectResolvedTargetIp } from "./dnsTargetResolution";
@@ -61,6 +61,29 @@ import { bumpTopologyEpoch, getHostTopologyEpoch } from "./topologyEpoch";
 const GOST_TUNNEL_MODES = new Set(["tls", "wss", "tcp", "mtls", "mwss", "mtcp"]);
 const JF_EXIT_RULE_ID_BIT = 0x0040_0000;
 const makeJustForwardExitRuleId = (ruleId: number) => JF_EXIT_RULE_ID_BIT | (Math.max(1, Math.floor(ruleId)) & 0x003f_ffff);
+const normalizeIpLower = (raw: unknown): string => {
+  const s = String(raw || "").trim().replace(/^\[|\]$/g, "").toLowerCase();
+  return s.startsWith("::ffff:") && isIP(s.slice(7)) === 4 ? s.slice(7) : s;
+};
+const collectHostSelfIps = (host: any): Set<string> => {
+  const out = new Set<string>();
+  const add = (v: unknown) => { const n = normalizeIpLower(v); if (n && isIP(n) !== 0) out.add(n); };
+  if (!host) return out;
+  for (const k of ["ip", "ipv4", "ipv6", "entryIp", "tunnelEntryIp"]) add(host[k]);
+  for (const rawList of [host.ipv4Addresses, host.ipv6Addresses]) {
+    if (Array.isArray(rawList)) { for (const v of rawList) add(v); continue; }
+    if (typeof rawList === "string" && rawList.trim()) {
+      try { const arr = JSON.parse(rawList); if (Array.isArray(arr)) for (const v of arr) add(v); } catch {}
+    }
+  }
+  return out;
+};
+const isLoopbackOrSelfHostIp = (raw: unknown, selfIps: Set<string>): boolean => {
+  const ip = normalizeIpLower(raw);
+  if (!ip) return false;
+  if (ip === "localhost" || ip === "::1" || ip === "0.0.0.0" || ip === "::" || ip.startsWith("127.")) return true;
+  return selfIps.has(ip);
+};
 const RUNTIME_CONFIG_PATH = "/etc/justforward/runtime/gost.json";
 const TUNNEL_RUNTIME_CONFIG_PATH = "/etc/justforward/runtime/tunnel-gost.json";
 const REALM_TUNNEL_EXIT_CONFIG_PATH = "/etc/justforward/realm/tunnel-exit.toml";
@@ -721,6 +744,7 @@ export function registerAgentHeartbeatRoute(agentRouter: Router) {
       const runningRules: any[] = [], ruleLatencyProbes: any[] = [], tunnelProbes: any[] = [], guardRules: any[] = [], activeRulesForLimits: any[] = [];
       const dnsWatches = new Map<string, { host: string; scope: string; refId?: number }>();
       const hostIface = normalizeNetworkInterface((host as any).networkInterface || "");
+      const localHostSelfIps = collectHostSelfIps(updatedHost);
       const [blockHttp, blockSocks, blockTls] = [runtimeBool((host as any).blockHttp), runtimeBool((host as any).blockSocks), runtimeBool((host as any).blockTls)];
       const localTrafficExcluded = hostTrafficExcluded(hostById.get(logHostId));
       const emittedProbeRids = new Set<number>();
@@ -828,31 +852,39 @@ export function registerAgentHeartbeatRoute(agentRouter: Router) {
             if (!dials.length) continue;
             const hostHasV4 = Boolean(String((updatedHost as any)?.ipv4 || (updatedHost as any)?.ip || "").trim() && !String((updatedHost as any)?.ipv4 || (updatedHost as any)?.ip || "").includes(":"));
             const hostHasV6 = Boolean(String((updatedHost as any)?.ipv6 || "").trim());
-            const jfEntryCrossFamily = dials.some((d) => (isIP(d.resolvedIp) === 6 && hostHasV4 && !hostHasV6) || (isIP(d.resolvedIp) === 4 && hostHasV6 && !hostHasV4));
+            const entryPrimaryFam = isIP(defaultTunnelHostAddress(updatedHost));
+            const jfEntryCrossFamily = dials.some((d) => {
+              const df = isIP(d.resolvedIp);
+              return df !== 0 && ((entryPrimaryFam !== 0 && df !== entryPrimaryFam) || (df === 6 && hostHasV4 && !hostHasV6) || (df === 4 && hostHasV6 && !hostHasV4));
+            });
+            const jfEntryLocalTarget = dials.some((d) => isLoopbackOrSelfHostIp(d.resolvedIp, localHostSelfIps));
             const needInternalExitProxy = targets.length > 1 && isIpHashStrategy(rule.failoverStrategy) && protocol !== "udp";
-            // Auto-select per host: pure kernel TC-BPF L4 passthrough when clean; automatically switches to sockmap whenever protocol blocking, PROXY Protocol, ip_hash internal proxy, or cross-family dial is active (and upgrades back to tc_l4 automatically when cleared).
-            const jfTcpMode = (rHttp || rSocks || rTls || proxyOpts.proxyProtocolReceive || proxyOpts.proxyProtocolSend || needInternalExitProxy || jfEntryCrossFamily)
+            // Auto-select per host: pure kernel TC-BPF L4 passthrough when clean; automatically switches to sockmap whenever protocol blocking, PROXY Protocol, ip_hash internal proxy, local/loopback dial, or cross-family dial is active (and upgrades back to tc_l4 automatically when cleared).
+            const jfTcpMode = (rHttp || rSocks || rTls || proxyOpts.proxyProtocolReceive || proxyOpts.proxyProtocolSend || needInternalExitProxy || jfEntryCrossFamily || jfEntryLocalTarget)
               ? "sockmap"
               : "tc_l4";
             const extraRemotes = dials.slice(1).map((d) => d.addr);
             const entryBalance = String(tunnel.loadBalanceStrategy || "round_robin");
+            // Never blind-force host.networkInterface (usually public eth0) onto dual-NIC Entry->Exit IX links;
+            // only apply an interface explicitly specified on the rule itself.
+            const jfEntryIface = normalizeNetworkInterface(rule.networkInterface || "");
             const jfSpec = buildPortForwardSpec({
               ruleId, tool: "justforward", justforwardTcpMode: jfTcpMode, protocol, listenPort: sourcePort,
               targetHost: dials[0].resolvedIp, targetPort: dials[0].port,
               ...(extraRemotes.length ? { extraRemotes, balance: entryBalance } : {}),
-              interfaceName: ruleIface, rateLimitMbps: scalarMbps(limits),
+              interfaceName: jfEntryIface, rateLimitMbps: scalarMbps(limits),
             });
-            const jfCrossFamilyUdp = protocol !== "tcp" && jfEntryCrossFamily;
+            const jfUserspaceUdp = protocol !== "tcp" && (jfEntryCrossFamily || jfEntryLocalTarget);
             const jfUsesSockmap = protocol !== "udp" && jfTcpMode === "sockmap";
             rawActions.push({
               op: "apply", ruleId, tunnelId, forwardType: "justforward", protocol, sourcePort,
-              targetIp: dials[0].resolvedIp, targetPort: dials[0].port, networkInterface: ruleIface || undefined,
+              targetIp: dials[0].resolvedIp, targetPort: dials[0].port, networkInterface: jfEntryIface || undefined,
               portForward: jfSpec, ...(runtimeBool(rule.isRunning) ? {} : { reportStatus: true }),
             });
             activeRulesForLimits.push(rule);
             runningRules.push({ ruleId, tunnelId, sourcePort, targetIp: effTip, targetPort, protocol, forwardType: "justforward" });
-            if (jfUsesSockmap || jfCrossFamilyUdp) {
-              const dpProto = jfUsesSockmap ? (jfCrossFamilyUdp ? "both" : "tcp") : "udp";
+            if (jfUsesSockmap || jfUserspaceUdp) {
+              const dpProto = jfUsesSockmap ? (jfUserspaceUdp ? "both" : "tcp") : "udp";
               guardRules.push(buildGuardPayload({
                 ruleId, tunnelId, sourcePort, targetIp: dials[0].resolvedIp, targetPort: dials[0].port, backendPort: 0, backendForwardType: "justforward",
                 protocol: dpProto, blockHttp: rHttp, blockSocks: rSocks, blockTls: rTls,
@@ -861,7 +893,7 @@ export function registerAgentHeartbeatRoute(agentRouter: Router) {
                 proxyProtocolVersion: proxyOpts.proxyProtocolVersion,
                 limits, engineMode: "justforward_sockmap",
                 backupTargets: dials.slice(1).map((d) => ({ targetIp: d.resolvedIp, targetPort: d.port })),
-                interfaceName: ruleIface, balance: entryBalance,
+                interfaceName: jfEntryIface, balance: entryBalance,
               }));
             }
             emitTunnelProbe(rule, tunnel, group, exits.map((e) => e.hostId), rawTip || resTip);
@@ -945,9 +977,10 @@ export function registerAgentHeartbeatRoute(agentRouter: Router) {
         const hostHasV4 = Boolean(String((updatedHost as any)?.ipv4 || (updatedHost as any)?.ip || "").trim() && !String((updatedHost as any)?.ipv4 || (updatedHost as any)?.ip || "").includes(":"));
         const hostHasV6 = Boolean(String((updatedHost as any)?.ipv6 || "").trim());
         const jfHasCrossFamilyTarget = isJf && targets.some((t) => (isIP(t.resolvedIp) === 6 && hostHasV4 && !hostHasV6) || (isIP(t.resolvedIp) === 4 && hostHasV6 && !hostHasV4));
-        // Auto-select per host: pure kernel TC-BPF L4 passthrough when clean; automatically switches to sockmap whenever protocol blocking, PROXY Protocol, or cross-family targets are active (and upgrades back automatically when cleared).
+        const jfHasLocalTarget = isJf && targets.some((t) => isLoopbackOrSelfHostIp(t.resolvedIp, localHostSelfIps));
+        // Auto-select per host: pure kernel TC-BPF L4 passthrough when clean; automatically switches to sockmap whenever protocol blocking, PROXY Protocol, local/loopback target, or cross-family targets are active (and upgrades back automatically when cleared).
         const jfTcpMode = isJf
-          ? ((blockHttp || blockSocks || blockTls || proxyOpts.proxyProtocolReceive || proxyOpts.proxyProtocolSend || jfHasCrossFamilyTarget) ? "sockmap" : "tc_l4")
+          ? ((blockHttp || blockSocks || blockTls || proxyOpts.proxyProtocolReceive || proxyOpts.proxyProtocolSend || jfHasCrossFamilyTarget || jfHasLocalTarget) ? "sockmap" : "tc_l4")
           : "sockmap";
         const extraRemotes = (fType === "realm" || isJf) && targets.length > 1 ? targets.slice(1).map((t) => t.addr) : [];
         const useGuard = !isJf && (blockHttp || blockSocks || blockTls) && protocol !== "udp", isProc = fType === "gost" || fType === "realm" || fType === "socat";
@@ -987,16 +1020,16 @@ export function registerAgentHeartbeatRoute(agentRouter: Router) {
             });
           }
         }
-        const jfCrossFamilyUdp = isJf && protocol !== "tcp" && jfHasCrossFamilyTarget;
+        const jfUserspaceUdp = isJf && protocol !== "tcp" && (jfHasCrossFamilyTarget || jfHasLocalTarget);
         const jfUsesSockmap = isJf && protocol !== "udp" && jfTcpMode === "sockmap";
-        const jfNeedsDataplane = jfUsesSockmap || jfCrossFamilyUdp;
+        const jfNeedsDataplane = jfUsesSockmap || jfUserspaceUdp;
         const fgHealth = fgHealthSpec(rule, group), guardOwns = useGuard && !isProc;
         rawActions.push({ op: "apply", ruleId, forwardType: guardOwns ? "guard" : fType, protocol, sourcePort, targetIp: effTip, targetPort, networkInterface: ruleIface || undefined, portForward: guardOwns ? undefined : spec, ...(runtimeBool(rule.isRunning) ? {} : { reportStatus: true }) });
         activeRulesForLimits.push(rule);
         runningRules.push({ ruleId, sourcePort, targetIp: effTip, targetPort, protocol, forwardType: isJf ? "justforward" : (useGuard ? "guard" : fType), ...(fgHealth ? { forwardGroupHealth: fgHealth } : {}) });
         ruleLatencyProbes.push({ ruleId, targetIp: effTip, targetPort, method: normalizeRuleLatencyProbeMethod(rule.latencyProbeMethod || ruleLatencyProbeMethodForRule(rule)), ...(fgHealth ? { forwardGroupHealth: fgHealth } : {}) });
         if (jfNeedsDataplane) {
-          const dpProto = jfUsesSockmap ? (jfCrossFamilyUdp ? "both" : "tcp") : "udp";
+          const dpProto = jfUsesSockmap ? (jfUserspaceUdp ? "both" : "tcp") : "udp";
           guardRules.push(buildGuardPayload({
             ruleId, tunnelId: 0, sourcePort, targetIp: effTip, targetPort, backendPort: 0, backendForwardType: "justforward",
             protocol: dpProto, blockHttp, blockSocks, blockTls,
@@ -1113,30 +1146,38 @@ export function registerAgentHeartbeatRoute(agentRouter: Router) {
               const erProxy = resolveRuleProxyProtocolOptions(er, tunnel);
               const erProxySend = Boolean(erProxy.proxyProtocolSend);
               const erNeedInternalProxy = tgs.length > 1 && isIpHashStrategy(er.failoverStrategy) && erProto !== "udp";
-              const exitCrossFamily = tgs.some((t) => (isIP(t.resolvedIp) === 6 && exitHasV4 && !exitHasV6) || (isIP(t.resolvedIp) === 4 && exitHasV6 && !exitHasV4));
-              // Exit IX host defaults to pure kernel TC-BPF L4 passthrough (zero copy, zero double-billing);
-              // only falls back to sockmap when exit protocol blocking, PROXY Protocol, or cross-family landing is required.
-              const exitTcpMode = (blockHttp || blockSocks || blockTls || erProxySend || erNeedInternalProxy || exitCrossFamily) ? "sockmap" : "tc_l4";
-              const exitUsesSockmap = erProto !== "udp" && exitTcpMode === "sockmap";
-              const exitCrossFamilyUdp = erProto !== "tcp" && exitCrossFamily;
               const exitRuleId = makeJustForwardExitRuleId(Number(er.id));
               const exitBalance = String(er.failoverStrategy || "fallback");
               for (const ep of localExits) {
                 const port = ep.primary ? Number(er.tunnelExitPort || 0) : Number(realmExitMap.get(`${Number(er.id)}:${logHostId}`) || 0);
                 if (port <= 0 || port === ep.listenPort) continue;
+                const rawEpDial = selectTunnelDialAddress(ep.primary ? tunnel : { ...tunnel, connectHost: ep.connectHost }, updatedHost);
+                const resolvedEpDial = rawEpDial && isIP(rawEpDial) === 0 ? ((await resolveTargetIpCached(0, rawEpDial, forceReconcile)) || rawEpDial) : rawEpDial;
+                const epDialFam = isIP(resolvedEpDial);
+                const exitCrossFamily = tgs.some((t) => {
+                  const tf = isIP(t.resolvedIp);
+                  return tf !== 0 && ((epDialFam !== 0 && tf !== epDialFam) || (tf === 6 && exitHasV4 && !exitHasV6) || (tf === 4 && exitHasV6 && !exitHasV4));
+                });
+                const exitLocalTarget = tgs.some((t) => isLoopbackOrSelfHostIp(t.resolvedIp, localHostSelfIps));
+                // Exit IX host defaults to pure kernel TC-BPF L4 passthrough (zero copy, zero double-billing);
+                // only falls back to sockmap when exit protocol blocking, PROXY Protocol, local/loopback landing, or cross-family landing is required.
+                const exitTcpMode = (blockHttp || blockSocks || blockTls || erProxySend || erNeedInternalProxy || exitCrossFamily || exitLocalTarget) ? "sockmap" : "tc_l4";
+                const exitUsesSockmap = erProto !== "udp" && exitTcpMode === "sockmap";
+                const exitUserspaceUdp = erProto !== "tcp" && (exitCrossFamily || exitLocalTarget);
+                // Do not bind Exit->Landing to host.networkInterface so dual-NIC IX hosts route freely to public landing nodes.
                 const exitSpec = buildPortForwardSpec({
                   ruleId: exitRuleId, tool: "justforward", justforwardTcpMode: exitTcpMode, protocol: erProto,
                   listenPort: port, targetHost: tgs[0].resolvedIp, targetPort: tgs[0].port,
                   ...(extras.length ? { extraRemotes: extras, balance: exitBalance } : {}),
-                  interfaceName: hostIface, rateLimitMbps: 0,
+                  interfaceName: "", rateLimitMbps: 0,
                 });
                 rawActions.push({
                   op: "apply", ruleId: exitRuleId, tunnelId: tid, forwardType: "justforward", protocol: erProto,
                   sourcePort: port, targetIp: tgs[0].resolvedIp, targetPort: tgs[0].port,
-                  networkInterface: hostIface || undefined, portForward: exitSpec, reportStatus: false,
+                  portForward: exitSpec, reportStatus: false,
                 });
-                if (exitUsesSockmap || exitCrossFamilyUdp) {
-                  const dpProto = exitUsesSockmap ? (exitCrossFamilyUdp ? "both" : "tcp") : "udp";
+                if (exitUsesSockmap || exitUserspaceUdp) {
+                  const dpProto = exitUsesSockmap ? (exitUserspaceUdp ? "both" : "tcp") : "udp";
                   guardRules.push(buildGuardPayload({
                     ruleId: exitRuleId, tunnelId: tid, sourcePort: port, targetIp: tgs[0].resolvedIp, targetPort: tgs[0].port,
                     backendPort: 0, backendForwardType: "justforward", protocol: dpProto,
@@ -1146,7 +1187,7 @@ export function registerAgentHeartbeatRoute(agentRouter: Router) {
                     proxyProtocolVersion: erProxy.proxyProtocolVersion,
                     limits: { inMbps: 0, outMbps: 0 }, engineMode: "justforward_sockmap",
                     backupTargets: tgs.slice(1).map((t) => ({ targetIp: t.resolvedIp, targetPort: t.port })),
-                    interfaceName: hostIface, balance: exitBalance,
+                    interfaceName: "", balance: exitBalance,
                   }));
                 }
               }

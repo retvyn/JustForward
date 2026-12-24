@@ -5654,3 +5654,40 @@ fn regression_udp_buffers_mmsg_and_reuseport_burst() {
     stop_be.store(true, Ordering::Release);
     be_th.join().unwrap();
 }
+
+#[test]
+fn regression_preconnect_socket_config_and_iface_fallback() {
+    use crate::sys::start_nonblocking_tcp_connect_with;
+    use std::sync::atomic::AtomicBool;
+
+    let ln = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = ln.local_addr().unwrap();
+    let hook_called = AtomicBool::new(false);
+    let (_stream, _connected) = start_nonblocking_tcp_connect_with(addr, |fd| {
+        assert!(fd >= 0, "pre-connect callback must receive valid open socket fd");
+        hook_called.store(true, Ordering::Release);
+    })
+    .unwrap();
+    assert!(hook_called.load(Ordering::Acquire), "pre-connect configure hook must run before connect(2)");
+
+    // Live justforward_sockmap rule with an invalid/unreachable interface_name must still connect
+    // cleanly via routing-table fallback instead of blackholing traffic on dual-NIC hosts.
+    let (be_port, be_stop) = spawn_tcp_echo(b"");
+    let lp = free_tcp_port();
+    let mut rule = base_rule(715, lp, be_port, "tcp", "127.0.0.1");
+    rule.engine_mode = "justforward_sockmap".to_string();
+    rule.interface_name = "nonexistent99".to_string();
+    let mut mgr = GuardManager::new(Arc::new(|_| {}));
+    assert!(mgr.apply(vec![rule]).1.is_none());
+
+    let mut cli = TcpStream::connect(("127.0.0.1", lp)).unwrap();
+    cli.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let ss2022_sample = b"\xAB\xCD\x91\x42ss2022-blake3-aes-128-gcm-test-payload-0123456789abcdef";
+    cli.write_all(ss2022_sample).unwrap();
+    let mut got = vec![0u8; ss2022_sample.len()];
+    cli.read_exact(&mut got).unwrap();
+    assert_eq!(got.as_slice(), ss2022_sample);
+
+    mgr.stop_all();
+    be_stop.store(true, Ordering::Release);
+}

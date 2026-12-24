@@ -12,7 +12,7 @@ use crate::proxy_proto::{
     encode_proxy_protocol_stack, parse_proxy_protocol_slice, ProxyProtocolInfo, PROXY_V2_MAX_PAYLOAD,
 };
 use crate::sys::{
-    set_tcp_keepalive, socket_bytes_readable, start_nonblocking_tcp_connect, take_socket_error,
+    set_tcp_keepalive, socket_bytes_readable, start_nonblocking_tcp_connect_with, take_socket_error,
     WakePipe,
 };
 
@@ -581,13 +581,25 @@ impl EpollProxyState {
             if target_idx < 64 {
                 conn.attempted_mask |= 1u64 << target_idx;
             }
-            let Ok((stream, connected)) = start_nonblocking_tcp_connect(addr) else {
+            let iface = rt.rule.interface_name.trim();
+            let connect_res = start_nonblocking_tcp_connect_with(addr, |fd| {
+                configure_justforward_socket(fd, rt.rule.mark_value, iface, true);
+            })
+            .or_else(|e| {
+                if !iface.is_empty() {
+                    start_nonblocking_tcp_connect_with(addr, |fd| {
+                        configure_justforward_socket(fd, rt.rule.mark_value, "", true);
+                    })
+                } else {
+                    Err(e)
+                }
+            });
+            let Ok((stream, connected)) = connect_res else {
                 rt.targets.mark_failed(target_idx);
                 continue;
             };
             set_tcp_keepalive(&stream);
             let ufd = stream.as_raw_fd();
-            configure_justforward_socket(ufd, rt.rule.mark_value, &rt.rule.interface_name, true);
             conn.upstream_fd = ufd;
             conn.upstream = Some(stream);
             #[cfg(target_os = "linux")]

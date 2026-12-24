@@ -5,7 +5,7 @@ export type EffectiveTunnelProxyProtocolOptions = { entryReceive: boolean; entry
 export type GuardAndBackendProxyProtocolPlan = { backendReceive: boolean; backendSend: boolean; guardReceive: boolean; guardSend: boolean; version: 1 | 2 };
 export type ResolvedRuleProxyProtocolOptions = { proxyProtocolReceive: boolean; proxyProtocolSend: boolean; proxyProtocolExitReceive: boolean; proxyProtocolExitSend: boolean; proxyProtocolVersion: 1 | 2 };
 
-const PROXY_PROTOCOL_TUNNEL_MODES = new Set(["justforward", "tls", "wss", "tcp", "mtls", "mwss", "mtcp", "realm_tcp", "realm_tls", "realm_ws", "realm_wss"]);
+const PROXY_PROTOCOL_TUNNEL_MODES = new Set(["justforward", "jf_tc_l4", "jf_sockmap", "tls", "wss", "tcp", "mtls", "mwss", "mtcp", "realm_tcp", "realm_tls", "realm_ws", "realm_wss"]);
 
 export const isProxyProtocolTunnelMode = (mode: unknown): boolean => PROXY_PROTOCOL_TUNNEL_MODES.has(String(mode || "").trim().toLowerCase());
 

@@ -486,7 +486,7 @@ func localRuntimeStateForHeartbeat() (string, *localRuntimeStatePayload) {
 	for _, st := range rs {
 		if port := atoi(st.Port); port > 0 {
 			ft := strings.TrimSpace(st.ForwardType)
-			ready := (ft == "guard" && protocolGuardRuleStateReady(st, &rd)) || ((ft == "realm" || ft == "socat") && managedRuleServiceListenReady(ft, port, st.Protocol, &rd)) || ((ft == "iptables" || ft == "nftables") && rd.kernelSnapshot != nil && rd.kernelSnapshot.kernelRuleApplyPresent(ft, st.RuleID, port, st.TargetIP, st.TargetPort, st.Protocol)) || (slices.Contains(gostForwardTypes, ft) && rd.gostReadyForPortInScope(port, gostRuntimeListenProtocol(ft, st.Protocol), desiredGostRuntimeScope(ft))) || (!slices.Contains([]string{"guard", "realm", "socat", "iptables", "nftables"}, ft) && !slices.Contains(gostForwardTypes, ft))
+			ready := (ft == "guard" && protocolGuardRuleStateReady(st, &rd)) || (ft == "justforward" && isJustForwardLocalRuleReady(st, &rd)) || ((ft == "realm" || ft == "socat") && managedRuleServiceListenReady(ft, port, st.Protocol, &rd)) || ((ft == "iptables" || ft == "nftables") && rd.kernelSnapshot != nil && rd.kernelSnapshot.kernelRuleApplyPresent(ft, st.RuleID, port, st.TargetIP, st.TargetPort, st.Protocol)) || (slices.Contains(gostForwardTypes, ft) && rd.gostReadyForPortInScope(port, gostRuntimeListenProtocol(ft, st.Protocol), desiredGostRuntimeScope(ft))) || (!slices.Contains([]string{"guard", "justforward", "realm", "socat", "iptables", "nftables"}, ft) && !slices.Contains(gostForwardTypes, ft))
 			rules = append(rules, localRuntimeRuleState{Port: port, RuleID: st.RuleID, TunnelID: st.TunnelID, ForwardType: ft, TargetIP: strings.TrimSpace(st.TargetIP), TargetPort: st.TargetPort, Protocol: strings.TrimSpace(st.Protocol), Ready: ready})
 		}
 	}
@@ -494,7 +494,7 @@ func localRuntimeStateForHeartbeat() (string, *localRuntimeStatePayload) {
 		for _, f := range files {
 			if p, ok := cutAffix(f.Name(), "tunnel_", ".id"); ok {
 				pv, tid, ft := atoi(p), readTunnelIDByPort(p), strings.TrimSpace(readTunnelForwardTypeByPort(p))
-				tunnels = appendIf(tunnels, pv > 0 && tid > 0, localRuntimeTunnelState{Port: pv, TunnelID: tid, ForwardType: ft, Ready: ft != "gost-tunnel" || rd.gostReadyForPortInScope(pv, "tcp", desiredGostTunnelRuntimeScope)})
+				tunnels = appendIf(tunnels, pv > 0 && tid > 0, localRuntimeTunnelState{Port: pv, TunnelID: tid, ForwardType: ft, Ready: (ft != "gost-tunnel" || rd.gostReadyForPortInScope(pv, "tcp", desiredGostTunnelRuntimeScope)) && (ft != "justforward-tunnel-probe" || isJustForwardTunnelProbeListening(pv))})
 			}
 		}
 	}
@@ -919,7 +919,7 @@ func gostRuntimeConfigHasServices(p string) bool {
 func actionCommandSignature(a action) string {
 	h := fnv64aAddField(fnv64aAddField(fnv64aAddInt(fnv64aAddField(fnv64aAddInt(fnv64aAddInt(fnv64aAddInt(fnv64aAddField(fnv64aAddField(fnv64aAddField(fnv64aAddField(fnv64aOffset, a.Op), a.StatusType), a.ForwardType), strings.TrimSpace(a.RuntimeBackendForwardType)), a.RuleID), a.TunnelID), a.SourcePort), strings.TrimSpace(a.TargetIP)), a.TargetPort), normalizeRuntimeProtocol(a.Protocol)), strings.TrimSpace(a.NetworkInterface))
 	if pf := a.PortForward; pf != nil {
-		h = fnv64aAddInt(fnv64aAddField(fnv64aAddField(fnv64aAddBool(fnv64aAddBool(fnv64aAddInt(fnv64aAddInt(fnv64aAddBool(fnv64aAddBool(fnv64aAddField(fnv64aAddField(fnv64aAddField(fnv64aAddInt(fnv64aAddField(fnv64aAddInt(fnv64aAddField(fnv64aAddField(fnv64aAddInt(fnv64aAddByte(h, 'P'), pf.RuleID), pf.Tool), pf.Protocol), pf.ListenPort), pf.TargetHost), pf.TargetPort), pf.Balance), pf.BindIP), pf.InterfaceName), pf.ProxyProtocolReceive), pf.ProxyProtocolSend), pf.ProxyProtocolVersion), pf.RateLimitMbps), pf.TCPFastOpen), pf.ZeroCopy), pf.ListenTransport), pf.RemoteTransport), len(pf.ExtraRemotes))
+		h = fnv64aAddInt(fnv64aAddField(fnv64aAddField(fnv64aAddBool(fnv64aAddBool(fnv64aAddInt(fnv64aAddInt(fnv64aAddBool(fnv64aAddBool(fnv64aAddField(fnv64aAddField(fnv64aAddField(fnv64aAddInt(fnv64aAddField(fnv64aAddInt(fnv64aAddField(fnv64aAddField(fnv64aAddField(fnv64aAddInt(fnv64aAddByte(h, 'P'), pf.RuleID), pf.Tool), pf.JustForwardTCPMode), pf.Protocol), pf.ListenPort), pf.TargetHost), pf.TargetPort), pf.Balance), pf.BindIP), pf.InterfaceName), pf.ProxyProtocolReceive), pf.ProxyProtocolSend), pf.ProxyProtocolVersion), pf.RateLimitMbps), pf.TCPFastOpen), pf.ZeroCopy), pf.ListenTransport), pf.RemoteTransport), len(pf.ExtraRemotes))
 		each(pf.ExtraRemotes, func(r string) { h = fnv64aAddField(h, r) })
 	}
 	for _, s := range a.PortAccessLimits {
@@ -1025,7 +1025,18 @@ func cleanupStaleRuntimeBeforeApply(a action, msg *actionMessage, prev *localAct
 	if lrid <= 0 && lft == "" {
 		return cleanupUnknownPort(a, sp, true, true, true)
 	}
-	doIf(!gb && strings.TrimSpace(a.ForwardType) != "guard", func() { stopProtocolGuardsBlockingPort(sp, a.Protocol) })
+	if !gb && strings.TrimSpace(a.ForwardType) != "guard" {
+		if isJustForwardSockmapAction(a) {
+			isCompetingGuard := func(r guardRule) bool {
+				return r.ListenPort == sp && runtimeProtocolsOverlap(r.Protocol, a.Protocol) &&
+					!(r.RuleID == a.RuleID && strings.EqualFold(strings.TrimSpace(r.EngineMode), "justforward_sockmap"))
+			}
+			rustDataplane.stopGuardsMatching(isCompetingGuard)
+			stopProtocolGuardsMatching(isCompetingGuard)
+		} else {
+			stopProtocolGuardsBlockingPort(sp, a.Protocol)
+		}
+	}
 	if lrid == a.RuleID && (ltid <= 0 || ltid == a.TunnelID) && (lft == "" || desiredActionForwardTypeCompatible(lft, a)) {
 		ct, np := pick(lft == "guard" && gb, a.ForwardType, lft), normalizeRuntimeProtocol(a.Protocol)
 		if hasLocal && normalizeRuntimeProtocol(lp) == "both" && np != "both" {

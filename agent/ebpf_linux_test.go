@@ -226,6 +226,51 @@ func TestLinuxKernelJustForwardEBPFLiveLoadAndMultiBackend(t *testing.T) {
 		t.Fatalf("expected live backend healthy=1 and dead backend healthy=0 after 2 probes, got h0=%d h1=%d", h0, h1)
 	}
 	removeJustForwardForwardForPort(9002, 29002, "tcp")
+
+	// 6. Regression: preparing a companion justforward_sockmap TCP guard MUST NOT delete
+	//    the rule's eBPF UDP forwarding entry, active port bitmap, or EDT rate-limit map!
+	specSockmap := PortForwardSpec{
+		RuleID:             9003,
+		Tool:               "justforward",
+		Protocol:           "both",
+		ListenPort:         29003,
+		TargetHost:         "198.51.100.30",
+		TargetPort:         8388,
+		JustForwardTCPMode: "sockmap",
+		RateLimitMbps:      100,
+	}
+	if err := applyJustForwardForward(specSockmap); err != nil {
+		t.Fatalf("apply sockmap+udp rule 9003 failed: %v", err)
+	}
+	prepareProtocolGuardPort(guardRule{
+		RuleID: 9003, ListenPort: 29003, TargetIP: "198.51.100.30", TargetPort: 8388,
+		BackendPort: 0, BackendForwardType: "justforward", Protocol: "tcp",
+		EngineMode: "justforward_sockmap", Policy: protocolPolicy{BlockHTTP: true},
+	})
+	jfEBPFManager.mu.Lock()
+	r9003 := jfEBPFManager.rules[9003]
+	udpKey := jfBPFRuleKey{Proto: jfBPFProtoUDP, Family: jfBPFAfInet, ListenPort: htonsU16(29003)}
+	var udpVal jfBPFRuleVal
+	udpErr := jfEBPFManager.coll.Maps["jf_rules_map"].Lookup(&udpKey, &udpVal)
+	var rateVal9003 jfBPFRateState
+	rid9003 := uint32(9003)
+	rateErr := jfEBPFManager.coll.Maps["jf_rate_map"].Lookup(&rid9003, &rateVal9003)
+	jfEBPFManager.mu.Unlock()
+	if r9003 == nil || udpErr != nil || udpVal.RuleID != 9003 {
+		t.Fatalf("prepareProtocolGuardPort wiped companion eBPF UDP rule 9003! active=%v udpErr=%v val=%+v", r9003, udpErr, udpVal)
+	}
+	if rateErr != nil || rateVal9003.BpsOut == 0 {
+		t.Fatalf("prepareProtocolGuardPort wiped companion EDT rate map for rule 9003! err=%v val=%+v", rateErr, rateVal9003)
+	}
+	// Proto-scoped removal of TCP only must also preserve the UDP key; full "both" removal clears it.
+	removeJustForwardForwardForPort(9003, 29003, "tcp")
+	jfEBPFManager.mu.Lock()
+	udpErrAfterTcpRm := jfEBPFManager.coll.Maps["jf_rules_map"].Lookup(&udpKey, &udpVal)
+	jfEBPFManager.mu.Unlock()
+	if udpErrAfterTcpRm != nil {
+		t.Fatalf("removeJustForwardForwardForPort(tcp) must preserve UDP rule 9003: %v", udpErrAfterTcpRm)
+	}
+	removeJustForwardForwardForPort(9003, 29003, "both")
 }
 
 func testInternetChecksum(data []byte) uint16 {
@@ -1060,6 +1105,479 @@ func TestLinuxKernelJustForwardTCFullNATLivePacketPlane(t *testing.T) {
 	}
 	if err := <-backendErrCh; err != nil {
 		t.Fatalf("backend netns error: %v", err)
+	}
+}
+
+// TestLinuxKernelJustForwardTwoHopTunnelLivePacketPlane spins up 4 isolated Linux network namespaces
+// modeling the real production topology:
+//
+//	client (10.230.0.2) -> entry dual-NIC (10.230.0.1 / 10.231.0.1, JustForward TC-BPF)
+//	                    -> exit  dual-NIC (10.231.0.2 / 10.232.0.1, JustForward TC-BPF)
+//	                    -> landing        (10.232.0.2:8388, SS2022-like random binary TCP+UDP echo)
+//
+// Verifies end-to-end 2-hop TCP (4 x 128 KiB = 512 KiB) + UDP (50 packets) integrity with zero drops.
+func TestLinuxKernelJustForwardTwoHopTunnelLivePacketPlane(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires root/CAP_BPF/CAP_NET_ADMIN for live 2-hop netns verification")
+	}
+	capRes := probeJustForwardCapability()
+	if !capRes.Supported {
+		t.Skipf("host kernel/environment unsupported: %s", capRes.Reason)
+	}
+
+	clientNSReady := make(chan int, 1)
+	clientStart := make(chan int, 1)
+	clientErrCh := make(chan error, 1)
+
+	exitNSReady := make(chan int, 1)
+	exitStart := make(chan struct{})
+	exitReady := make(chan struct{})
+	exitStop := make(chan struct{})
+	exitErrCh := make(chan error, 1)
+
+	landingNSReady := make(chan int, 1)
+	landingStart := make(chan struct{})
+	landingReady := make(chan struct{})
+	landingStop := make(chan struct{})
+	landingErrCh := make(chan error, 1)
+
+	entryNSReady := make(chan int, 1)
+	entryDone := make(chan error, 1)
+
+	applyInMgr := func(mgr *justforwardEBPFManager, spec PortForwardSpec) error {
+		backends, addrs, routeIfaces, err := mgr.resolveEndpointsForSpec(t.Context(), spec)
+		if err != nil {
+			return err
+		}
+		mgr.mu.Lock()
+		defer mgr.mu.Unlock()
+		if err := mgr.ensureLoadedLocked(); err != nil {
+			return err
+		}
+		active := &justforwardActiveRule{spec: spec}
+		mgr.rules[spec.RuleID] = active
+		if err := mgr.writeRuleMapsLocked(active, backends, addrs, routeIfaces, false); err != nil {
+			return err
+		}
+		mgr.syncLocalPortsBitmapLocked()
+		mgr.syncActivePortsBitmapLocked()
+		return nil
+	}
+	stopMgr := func(mgr *justforwardEBPFManager) {
+		mgr.mu.Lock()
+		defer mgr.mu.Unlock()
+		mgr.stopping.Store(true)
+		if mgr.bgCancel != nil {
+			mgr.bgCancel()
+		}
+		if mgr.stopCh != nil {
+			close(mgr.stopCh)
+			mgr.stopCh = nil
+		}
+		if mgr.coll != nil {
+			mgr.coll.Close()
+			mgr.coll = nil
+		}
+		mgr.loaded = false
+		_ = removeBPFPinnedMaps(mgr.pinDir())
+	}
+
+	runInIsolatedNetNS(landingNSReady, func() error {
+		<-landingStart
+		if lo, err := netlink.LinkByName("lo"); err == nil {
+			_ = netlink.LinkSetUp(lo)
+		}
+		eth, err := netlink.LinkByName("l_eth0")
+		if err != nil {
+			return fmt.Errorf("landing l_eth0: %w", err)
+		}
+		a, _ := netlink.ParseAddr("10.232.0.2/24")
+		if err := netlink.AddrAdd(eth, a); err != nil {
+			return err
+		}
+		if err := netlink.LinkSetUp(eth); err != nil {
+			return err
+		}
+		if err := netlink.RouteAdd(&netlink.Route{LinkIndex: eth.Attrs().Index, Gw: net.ParseIP("10.232.0.1")}); err != nil {
+			return err
+		}
+		udpSrv, err := net.ListenPacket("udp4", "10.232.0.2:8388")
+		if err != nil {
+			return err
+		}
+		defer udpSrv.Close()
+		tcpSrv, err := net.Listen("tcp4", "10.232.0.2:8388")
+		if err != nil {
+			return err
+		}
+		defer tcpSrv.Close()
+		go func() {
+			buf := make([]byte, 65535)
+			for {
+				n, raddr, rerr := udpSrv.ReadFrom(buf)
+				if rerr != nil {
+					return
+				}
+				_, _ = udpSrv.WriteTo(buf[:n], raddr)
+			}
+		}()
+		go func() {
+			for {
+				c, aerr := tcpSrv.Accept()
+				if aerr != nil {
+					return
+				}
+				go func(conn net.Conn) {
+					defer conn.Close()
+					_, _ = io.Copy(conn, conn)
+				}(c)
+			}
+		}()
+		close(landingReady)
+		<-landingStop
+		return nil
+	}, landingErrCh)
+
+	runInIsolatedNetNS(clientNSReady, func() error {
+		myNsFd := <-clientStart
+		if lo, err := netlink.LinkByName("lo"); err == nil {
+			_ = netlink.LinkSetUp(lo)
+		}
+		eth, err := netlink.LinkByName("c2_eth0")
+		if err != nil {
+			return fmt.Errorf("client c2_eth0: %w", err)
+		}
+		a, _ := netlink.ParseAddr("10.230.0.2/24")
+		if err := netlink.AddrAdd(eth, a); err != nil {
+			return err
+		}
+		if err := netlink.LinkSetUp(eth); err != nil {
+			return err
+		}
+		if err := netlink.RouteAdd(&netlink.Route{LinkIndex: eth.Attrs().Index, Gw: net.ParseIP("10.230.0.1")}); err != nil {
+			return err
+		}
+
+		// High-entropy payload mimicking Shadowsocks 2022-blake3-aes-128-gcm traffic.
+		payload := make([]byte, 128*1024)
+		var state uint32 = 0x9e3779b9
+		for i := range payload {
+			state ^= state << 13
+			state ^= state >> 17
+			state ^= state << 5
+			payload[i] = byte(state)
+		}
+
+		// 1. 50 random-entropy UDP packets across 2 hops (Client -> Entry -> Exit -> Landing).
+		uconn, err := net.DialTimeout("udp4", "10.230.0.1:28388", 2*time.Second)
+		if err != nil {
+			return fmt.Errorf("2hop UDP dial: %w", err)
+		}
+		defer uconn.Close()
+		rbuf := make([]byte, 2048)
+		for i := 0; i < 50; i++ {
+			pkt := payload[i*16 : i*16+256]
+			_ = uconn.SetDeadline(time.Now().Add(2 * time.Second))
+			if _, err := uconn.Write(pkt); err != nil {
+				return fmt.Errorf("2hop UDP write %d: %w", i, err)
+			}
+			n, err := uconn.Read(rbuf)
+			if err != nil || !bytes.Equal(rbuf[:n], pkt) {
+				return fmt.Errorf("2hop UDP echo mismatch at %d: n=%d err=%v", i, n, err)
+			}
+		}
+
+		// 2. 4 concurrent 128 KiB random-entropy TCP streams (512 KiB total) across 2 hops.
+		var wg sync.WaitGroup
+		var mu sync.Mutex
+		var firstErr error
+		for s := 0; s < 4; s++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				runtime.LockOSThread()
+				if err := unix.Setns(myNsFd, unix.CLONE_NEWNET); err != nil {
+					mu.Lock()
+					if firstErr == nil {
+						firstErr = err
+					}
+					mu.Unlock()
+					return
+				}
+				conn, err := net.DialTimeout("tcp4", "10.230.0.1:28388", 3*time.Second)
+				if err != nil {
+					mu.Lock()
+					if firstErr == nil {
+						firstErr = fmt.Errorf("2hop TCP stream %d dial: %w", idx, err)
+					}
+					mu.Unlock()
+					return
+				}
+				defer conn.Close()
+				_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+				tc := conn.(*net.TCPConn)
+				wCh := make(chan error, 1)
+				go func() {
+					_, we := tc.Write(payload)
+					_ = tc.CloseWrite()
+					wCh <- we
+				}()
+				got, re := io.ReadAll(tc)
+				we := <-wCh
+				if we != nil || re != nil || !bytes.Equal(got, payload) {
+					mu.Lock()
+					if firstErr == nil {
+						firstErr = fmt.Errorf("2hop TCP stream %d mismatch: wErr=%v rErr=%v len=%d", idx, we, re, len(got))
+					}
+					mu.Unlock()
+				}
+			}(s)
+		}
+		wg.Wait()
+		return firstErr
+	}, clientErrCh)
+
+	landingNsFd := <-landingNSReady
+	clientNsFd := <-clientNSReady
+	if landingNsFd < 0 || clientNsFd < 0 {
+		t.Fatalf("failed to create landing/client netns")
+	}
+
+	exitPinDir := filepath.Join("/sys/fs/bpf", "justforward_test_2hop_exit")
+	entryPinDir := filepath.Join("/sys/fs/bpf", "justforward_test_2hop_entry")
+
+	runInIsolatedNetNS(exitNSReady, func() error {
+		<-exitStart
+		exitMgr := &justforwardEBPFManager{
+			pinRoot:           exitPinDir,
+			attachedIfaces:    map[int]string{},
+			xdpAttachedIfaces: map[int]string{},
+			explicitIfaces:    map[string]bool{},
+			rules:             map[int]*justforwardActiveRule{},
+		}
+		defer stopMgr(exitMgr)
+
+		if lo, err := netlink.LinkByName("lo"); err == nil {
+			_ = netlink.LinkSetUp(lo)
+		}
+		xIn, err := netlink.LinkByName("x_in")
+		if err != nil {
+			return fmt.Errorf("exit x_in: %w", err)
+		}
+		vOut := &netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: "x_out"}, PeerName: "l_eth0"}
+		if err := netlink.LinkAdd(vOut); err != nil {
+			return fmt.Errorf("exit add x_out: %w", err)
+		}
+		peerL, err := netlink.LinkByName("l_eth0")
+		if err != nil {
+			return err
+		}
+		if err := netlink.LinkSetNsFd(peerL, landingNsFd); err != nil {
+			return err
+		}
+		xOut, _ := netlink.LinkByName("x_out")
+		aIn, _ := netlink.ParseAddr("10.231.0.2/24")
+		aOut, _ := netlink.ParseAddr("10.232.0.1/24")
+		_ = netlink.AddrAdd(xIn, aIn)
+		_ = netlink.AddrAdd(xOut, aOut)
+		_ = netlink.LinkSetUp(xIn)
+		_ = netlink.LinkSetUp(xOut)
+
+		close(landingStart)
+		<-landingReady
+
+		exitRuleID := jfExitRuleIDBit | 9400
+		if err := applyInMgr(exitMgr, PortForwardSpec{
+			RuleID:             exitRuleID,
+			Tool:               "justforward",
+			Protocol:           "both",
+			ListenPort:         38388,
+			TargetHost:         "10.232.0.2",
+			TargetPort:         8388,
+			JustForwardTCPMode: "tc_l4",
+		}); err != nil {
+			return fmt.Errorf("exit applyInMgr: %w", err)
+		}
+		close(exitReady)
+		<-exitStop
+		return nil
+	}, exitErrCh)
+
+	exitNsFd := <-exitNSReady
+	if exitNsFd < 0 {
+		t.Fatal("failed to create exit netns")
+	}
+
+	runInIsolatedNetNS(entryNSReady, func() error {
+		entryMgr := &justforwardEBPFManager{
+			pinRoot:           entryPinDir,
+			attachedIfaces:    map[int]string{},
+			xdpAttachedIfaces: map[int]string{},
+			explicitIfaces:    map[string]bool{},
+			rules:             map[int]*justforwardActiveRule{},
+		}
+		defer stopMgr(entryMgr)
+
+		if lo, err := netlink.LinkByName("lo"); err == nil {
+			_ = netlink.LinkSetUp(lo)
+		}
+		vIn := &netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: "e_in"}, PeerName: "c2_eth0"}
+		if err := netlink.LinkAdd(vIn); err != nil {
+			return err
+		}
+		peerC, _ := netlink.LinkByName("c2_eth0")
+		if err := netlink.LinkSetNsFd(peerC, clientNsFd); err != nil {
+			return err
+		}
+		vOut := &netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: "e_out"}, PeerName: "x_in"}
+		if err := netlink.LinkAdd(vOut); err != nil {
+			return err
+		}
+		peerX, _ := netlink.LinkByName("x_in")
+		if err := netlink.LinkSetNsFd(peerX, exitNsFd); err != nil {
+			return err
+		}
+		eIn, _ := netlink.LinkByName("e_in")
+		eOut, _ := netlink.LinkByName("e_out")
+		aIn, _ := netlink.ParseAddr("10.230.0.1/24")
+		aOut, _ := netlink.ParseAddr("10.231.0.1/24")
+		_ = netlink.AddrAdd(eIn, aIn)
+		_ = netlink.AddrAdd(eOut, aOut)
+		_ = netlink.LinkSetUp(eIn)
+		_ = netlink.LinkSetUp(eOut)
+
+		close(exitStart)
+		<-exitReady
+
+		if err := applyInMgr(entryMgr, PortForwardSpec{
+			RuleID:             9400,
+			Tool:               "justforward",
+			Protocol:           "both",
+			ListenPort:         28388,
+			TargetHost:         "10.231.0.2",
+			TargetPort:         38388,
+			JustForwardTCPMode: "tc_l4",
+		}); err != nil {
+			close(exitStop)
+			close(landingStop)
+			return fmt.Errorf("entry applyInMgr: %w", err)
+		}
+
+		clientStart <- clientNsFd
+		err := <-clientErrCh
+		close(exitStop)
+		close(landingStop)
+		return err
+	}, entryDone)
+
+	if fd := <-entryNSReady; fd < 0 {
+		t.Fatal("failed to create entry netns")
+	}
+	if err := <-entryDone; err != nil {
+		t.Fatalf("2-hop JustForward tunnel live packet-plane failed: %v", err)
+	}
+	if err := <-exitErrCh; err != nil {
+		t.Fatalf("exit netns error: %v", err)
+	}
+	if err := <-landingErrCh; err != nil {
+		t.Fatalf("landing netns error: %v", err)
+	}
+}
+
+// TestLinuxKernelJustForwardStaleXDPDetachOnUpgrade simulates upgrading from v0.0.8
+// (which unconditionally attached jf_xdp_udp_ingress on NICs) to v0.0.9 (where XDP is opt-in)
+// and verifies attachInterfaceXDPLocked cleanly detaches stale jf_xdp* programs.
+func TestLinuxKernelJustForwardStaleXDPDetachOnUpgrade(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires root/CAP_BPF/CAP_NET_ADMIN for live XDP detach verification")
+	}
+	capRes := probeJustForwardCapability()
+	if !capRes.Supported {
+		t.Skipf("host kernel/environment unsupported: %s", capRes.Reason)
+	}
+
+	t.Setenv("JUSTFORWARD_ENABLE_XDP", "")
+	nsReady := make(chan int, 1)
+	nsDone := make(chan error, 1)
+	pinDir := filepath.Join("/sys/fs/bpf", "justforward_test_xdp_upgrade")
+
+	runInIsolatedNetNS(nsReady, func() error {
+		mgr := &justforwardEBPFManager{
+			pinRoot:           pinDir,
+			attachedIfaces:    map[int]string{},
+			xdpAttachedIfaces: map[int]string{},
+			explicitIfaces:    map[string]bool{},
+			rules:             map[int]*justforwardActiveRule{},
+		}
+		defer func() {
+			mgr.mu.Lock()
+			mgr.stopping.Store(true)
+			if mgr.bgCancel != nil {
+				mgr.bgCancel()
+			}
+			if mgr.stopCh != nil {
+				close(mgr.stopCh)
+			}
+			if mgr.coll != nil {
+				mgr.coll.Close()
+			}
+			mgr.mu.Unlock()
+			_ = removeBPFPinnedMaps(pinDir)
+		}()
+
+		if lo, err := netlink.LinkByName("lo"); err == nil {
+			_ = netlink.LinkSetUp(lo)
+		}
+		dummy := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "eth_upg0"}}
+		if err := netlink.LinkAdd(dummy); err != nil {
+			return fmt.Errorf("add dummy eth_upg0: %w", err)
+		}
+		l, err := netlink.LinkByName("eth_upg0")
+		if err != nil {
+			return err
+		}
+		_ = netlink.LinkSetUp(l)
+
+		mgr.mu.Lock()
+		if err := mgr.ensureLoadedLocked(); err != nil {
+			mgr.mu.Unlock()
+			return fmt.Errorf("ensureLoadedLocked: %w", err)
+		}
+		xdpProg := mgr.coll.Programs["jf_xdp_udp_ingress"]
+		if xdpProg == nil {
+			mgr.mu.Unlock()
+			return fmt.Errorf("missing jf_xdp_udp_ingress")
+		}
+		// Simulate v0.0.8 having left jf_xdp_udp_ingress attached on the NIC.
+		if err := netlink.LinkSetXdpFdWithFlags(l, xdpProg.FD(), 0); err != nil {
+			mgr.mu.Unlock()
+			return fmt.Errorf("simulate v0.0.8 XDP attach: %w", err)
+		}
+		lBefore, err := netlink.LinkByName("eth_upg0")
+		if err != nil || lBefore.Attrs().Xdp == nil || !lBefore.Attrs().Xdp.Attached {
+			mgr.mu.Unlock()
+			return fmt.Errorf("expected XDP attached before v0.0.9 reconciliation, err=%v", err)
+		}
+
+		// Now run v0.0.9 attachInterfaceXDPLocked with JUSTFORWARD_ENABLE_XDP unset -> MUST detach stale jf_xdp*.
+		mgr.attachInterfaceXDPLocked(lBefore)
+		mgr.mu.Unlock()
+
+		lAfter, err := netlink.LinkByName("eth_upg0")
+		if err != nil {
+			return err
+		}
+		if lAfter.Attrs().Xdp != nil && lAfter.Attrs().Xdp.Attached {
+			return fmt.Errorf("stale v0.0.8 jf_xdp program remained attached after upgrade (progId=%d)", lAfter.Attrs().Xdp.ProgId)
+		}
+		return nil
+	}, nsDone)
+
+	if fd := <-nsReady; fd < 0 {
+		t.Fatal("failed to create netns")
+	}
+	if err := <-nsDone; err != nil {
+		t.Fatalf("stale XDP detach test failed: %v", err)
 	}
 }
 

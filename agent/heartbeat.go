@@ -676,7 +676,11 @@ func heartbeat(cfg Config, forceReconcile ...bool) (heartbeatResult, error) {
 	payload, curStatic, shouldStatic := buildHeartbeatBasePayload(!compactEnabled)
 	payload["panelUrl"], payload["linkSpeedSupported"] = currentPanelURL(cfg), true
 	doIf(len(forceReconcile) > 0 && forceReconcile[0], func() { payload["forceReconcile"] = true })
-	payload["forwardTools"], payload["forwardToolsCheckedAt"] = forwardToolInventory()
+	tools, toolReasons, toolsCheckedAt := forwardToolInventoryWithReasons()
+	payload["forwardTools"], payload["forwardToolsCheckedAt"] = tools, toolsCheckedAt
+	if len(toolReasons) > 0 {
+		payload["forwardToolReasons"] = toolReasons
+	}
 	doIf(len(dnsChanges) > 0, func() { payload["dnsChanged"] = dnsChanges })
 	if sigs := heartbeatStateSignaturePayload(); len(sigs) > 0 {
 		payload["stateSignatures"] = sigs

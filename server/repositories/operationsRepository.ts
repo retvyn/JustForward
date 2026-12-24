@@ -108,6 +108,20 @@ export async function getOperationsOverview(start: number, end: number, userId?:
     const byId = new Map(names.map((r) => [Number(r.id), String(r.name || "").trim()]));
     for (const r of rules) r.name = byId.get(Number(r.id)) || r.name || "";
   }
+  if (resources.length) {
+    const groupIds = resources.map((r) => /^group:(\d+)$/.exec(String(r.id || ""))?.[1]).filter(Boolean).map(Number);
+    const tunnelIds = resources.map((r) => /^tunnel:(\d+)$/.exec(String(r.id || ""))?.[1]).filter(Boolean).map(Number);
+    const [gRows, tRows] = await Promise.all([
+      groupIds.length ? queryRaw<any>(`SELECT ${q("id")}, ${q("name")} FROM ${q("forward_groups")} WHERE ${q("id")} IN (${sqlPlaceholders(groupIds.length)})`, groupIds) : [],
+      tunnelIds.length ? queryRaw<any>(`SELECT ${q("id")}, ${q("name")} FROM ${q("tunnels")} WHERE ${q("id")} IN (${sqlPlaceholders(tunnelIds.length)})`, tunnelIds) : [],
+    ]);
+    const gMap = new Map(gRows.map((g) => [`group:${Number(g.id)}`, String(g.name || "").trim()]));
+    const tMap = new Map(tRows.map((t) => [`tunnel:${Number(t.id)}`, String(t.name || "").trim()]));
+    for (const r of resources) {
+      const k = String(r.id || "");
+      r.name = gMap.get(k) || tMap.get(k) || r.name || "";
+    }
+  }
   return { trend, rules, hosts, resources, users, current, since: coverage[0]?.since ?? null, events, availability: [] as any[] };
 }
 

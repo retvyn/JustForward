@@ -13,13 +13,14 @@ type ProbeExitInput = { id?: unknown; seq?: unknown; hostId?: unknown; listenPor
 
 const GOST_MODES: ReadonlySet<string> = new Set<GostTunnelTransportType>(["tls", "wss", "tcp", "mtls", "mwss", "mtcp"]);
 const REALM_MODES: ReadonlySet<string> = new Set(["realm_tls", "realm_wss", "realm_ws", "realm_tcp"]);
+const JUSTFORWARD_NATIVE_MODES: ReadonlySet<string> = new Set(["jf_sockmap", "jf_tc_l4"]);
 const EXIT_FT: Record<TunnelRuntimeFamily, TunnelRuntimeForwardType> = { justforward: "justforward-tunnel", nginx: "nginx-tunnel-exit", realm: "realm-tunnel", gost: "gost-tunnel" };
 const RULE_FT: Record<TunnelRuntimeFamily, TunnelRuleRuntimeForwardType> = { justforward: "justforward", nginx: "nginx-tunnel", realm: "realm", gost: "gost" };
 
 export const isPassiveJustForwardFirstHopMarker = (i: { isFirstHop?: unknown; tunnelId?: unknown; port?: unknown; local?: { tunnelId?: unknown; port?: unknown; forwardType?: unknown; transportVersion?: unknown; ready?: unknown } | null }) =>
   !!i.isFirstHop && Number(i.tunnelId || 0) > 0 && Number(i.port || 0) > 0 && !!i.local && Number(i.local.tunnelId || 0) === Number(i.tunnelId || 0) && Number(i.local.port || 0) === Number(i.port || 0) && String(i.local.forwardType || "").trim().toLowerCase() === "justforward-tunnel" && i.local.ready === false && String(i.local.transportVersion || "").trim().toLowerCase() === "";
 export const gostTunnelTransportType = (mode: unknown): GostTunnelTransportType => { const m = String(mode || "").trim().toLowerCase(); return GOST_MODES.has(m) ? m as GostTunnelTransportType : "tls"; };
-export const tunnelRuntimeFamily = (t: any): TunnelRuntimeFamily | null => { const m = String(t?.mode || "").trim().toLowerCase(); return m === "justforward" ? "justforward" : m === "nginx_stream" ? "nginx" : REALM_MODES.has(m) ? "realm" : GOST_MODES.has(m) ? "gost" : null; };
+export const tunnelRuntimeFamily = (t: any): TunnelRuntimeFamily | null => { const m = String(t?.mode || "").trim().toLowerCase(); return (m === "justforward" || JUSTFORWARD_NATIVE_MODES.has(m)) ? "justforward" : m === "nginx_stream" ? "nginx" : REALM_MODES.has(m) ? "realm" : GOST_MODES.has(m) ? "gost" : null; };
 export const tunnelExitRuntimeForwardType = (t: any): TunnelRuntimeForwardType | null => { const f = tunnelRuntimeFamily(t); return f ? EXIT_FT[f] : null; };
 export const tunnelHopRuntimeForwardType = (t: any): Exclude<TunnelRuntimeForwardType, "nginx-tunnel-exit"> | null => { const f = tunnelRuntimeFamily(t); return !f || f === "nginx" ? null : EXIT_FT[f] as Exclude<TunnelRuntimeForwardType, "nginx-tunnel-exit">; };
 export const tunnelRuleRuntimeForwardType = (t: any): TunnelRuleRuntimeForwardType | null => { const f = tunnelRuntimeFamily(t); return f ? RULE_FT[f] : null; };

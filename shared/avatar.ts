@@ -20,8 +20,8 @@ export const BUILTIN_AVATARS = [
 ] as const;
 export type BuiltinAvatarId = typeof BUILTIN_AVATARS[number]["id"];
 
-const IDENTICON_BG = "#f0f3f6";
-const PALETTE = ["#2563eb", "#0891b2", "#059669", "#16a34a", "#65a30d", "#d97706", "#ea580c", "#dc2626", "#e11d48", "#db2777", "#9333ea", "#4f46e5"] as const;
+const IDENTICON_BG = "#f2f2f2";
+const PALETTE = ["#171717", "#262626", "#333333", "#404040", "#525252"] as const;
 const IDENTICON_RE = /^identicon:[a-zA-Z0-9_-]{1,64}$/, AVATAAARS_RE = /^avataaars:[a-z0-9_-]{1,80}$/i;
 const MULTIAVATAR_RE = /^multiavatar:[a-z0-9_-]{1,80}$/i, LEGACY_PRESET_RE = /^preset:[a-z0-9_-]{1,80}$/i;
 const IMAGE_DATA_URL_RE = /^data:image\/(png|jpe?g|webp|gif);base64,/i;

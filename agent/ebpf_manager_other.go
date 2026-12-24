@@ -1,0 +1,43 @@
+//go:build !linux
+
+package main
+
+import (
+	"fmt"
+	"strings"
+)
+
+func applyJustForwardForward(spec PortForwardSpec) error {
+	return fmt.Errorf("JustForward native engine requires Linux >= 5.10 (rule=%d)", spec.RuleID)
+}
+
+func removeJustForwardForwardForPort(ruleID, port int, proto string) {}
+
+func reconcileJustForwardExitRules(desiredRuleIDs map[int]bool) {}
+
+func justforwardNativeTrafficSnapshot(states []localRuleState) map[string]nativeTrafficSample {
+	return justforwardNativeTrafficSnapshotWithDP(states, nil)
+}
+
+func justforwardNativeTrafficSnapshotWithDP(states []localRuleState, preFetchedDP map[string]nativeTrafficSample) map[string]nativeTrafficSample {
+	var jfStates []localRuleState
+	for _, s := range states {
+		if strings.EqualFold(strings.TrimSpace(s.ForwardType), "justforward") {
+			jfStates = append(jfStates, s)
+		}
+	}
+	if len(jfStates) == 0 {
+		return nil
+	}
+	dpSamples := preFetchedDP
+	if dpSamples == nil {
+		dpSamples = rustDataplane.trafficSnapshot(jfStates)
+	}
+	return justforwardDPOnlySamples(jfStates, dpSamples)
+}
+
+func justforwardSockmapPaths() (string, string, bool) {
+	return "", "", false
+}
+
+func stopJustForwardEBPFManager(preserveForExecUpgrade bool) {}

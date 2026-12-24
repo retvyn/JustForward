@@ -12,20 +12,21 @@ import (
 )
 
 type wireContractVector struct {
-	Token           string         `json:"token"`
-	Fingerprint     string         `json:"fingerprint"`
-	Method          string         `json:"method"`
-	Path            string         `json:"path"`
-	Body            string         `json:"body"`
-	TS              int64          `json:"ts"`
-	Nonce           string         `json:"nonce"`
-	Challenge       string         `json:"challenge"`
-	V1Sig           string         `json:"v1Sig"`
-	V2Sig           string         `json:"v2Sig"`
-	V1Header        string         `json:"v1Header"`
-	V2Header        string         `json:"v2Header"`
-	Envelope        envelope       `json:"envelope"`
-	GuardRuleSample map[string]any `json:"guardRuleSample"`
+	Token                 string         `json:"token"`
+	Fingerprint           string         `json:"fingerprint"`
+	Method                string         `json:"method"`
+	Path                  string         `json:"path"`
+	Body                  string         `json:"body"`
+	TS                    int64          `json:"ts"`
+	Nonce                 string         `json:"nonce"`
+	Challenge             string         `json:"challenge"`
+	V1Sig                 string         `json:"v1Sig"`
+	V2Sig                 string         `json:"v2Sig"`
+	V1Header              string         `json:"v1Header"`
+	V2Header              string         `json:"v2Header"`
+	Envelope              envelope       `json:"envelope"`
+	GuardRuleSample       map[string]any `json:"guardRuleSample"`
+	JustForwardSpecSample map[string]any `json:"justforwardSpecSample"`
 }
 
 func TestCrossLanguageWireContractTSGo(t *testing.T) {
@@ -72,6 +73,20 @@ func TestCrossLanguageWireContractTSGo(t *testing.T) {
 	}
 	if len(gr.BackupTargets) != 1 || gr.BackupTargets[0].TargetPort != 28444 {
 		t.Fatalf("expected backupTargets preserved across TS<->Go<->Rust contract, got %+v", gr.BackupTargets)
+	}
+
+	// Verify JustForward native PortForwardSpec JSON contract roundtrips cleanly.
+	jfBytes, err := json.Marshal(v.JustForwardSpecSample)
+	if err != nil {
+		t.Fatalf("marshal justforwardSpecSample: %v", err)
+	}
+	var jfSpec PortForwardSpec
+	if err := json.Unmarshal(jfBytes, &jfSpec); err != nil {
+		t.Fatalf("unmarshal justforwardSpecSample: %v", err)
+	}
+	resolved, ok, err := resolvePortForwardSpec(action{ForwardType: "justforward", PortForward: &jfSpec}, true)
+	if err != nil || !ok || resolved.Tool != "justforward" || resolved.JustForwardTCPMode != "tc_l4" || resolved.InterfaceName != "eth1" || resolved.RateLimitMbps != 100 {
+		t.Fatalf("unexpected resolved justforward spec: spec=%+v ok=%v err=%v", resolved, ok, err)
 	}
 }
 

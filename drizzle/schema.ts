@@ -403,7 +403,8 @@ export const forwardRules = table("forward_rules", {
   id: serial("id"),
   hostId: int("hostId").notNull(),
   name: text("name").notNull(),
-  forwardType: varchar("forwardType", { length: 32 }).notNull().default("iptables"), // 'iptables' | 'realm' | 'socat'
+  forwardType: varchar("forwardType", { length: 32 }).notNull().default("iptables"), // 'iptables' | 'nftables' | 'realm' | 'socat' | 'gost' | 'justforward'
+  justforwardTcpMode: varchar("justforwardTcpMode", { length: 16 }).notNull().default("sockmap"), // 'sockmap' | 'tc_l4'
   protocol: varchar("protocol", { length: 16 }).notNull().default("both"), // 'tcp' | 'udp' | 'both'
   gostMode: varchar("gostMode", { length: 32 }).notNull().default("direct"), // 'direct' | 'reverse'
   gostRelayHost: text("gostRelayHost"),
@@ -471,6 +472,7 @@ export const forwardGroups = table("forward_groups", {
   exitStrategy: varchar("exitStrategy", { length: 32 }).notNull().default("round_robin"),
   entryGroupId: int("entryGroupId"),
   forwardType: varchar("forwardType", { length: 32 }).notNull().default("iptables"),
+  justforwardTcpMode: varchar("justforwardTcpMode", { length: 16 }).notNull().default("sockmap"),
   // Failover groups created before group-level runtime inheritance was
   // introduced keep their legacy template-driven child semantics until an
   // administrator explicitly saves the group.

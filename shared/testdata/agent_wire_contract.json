@@ -45,5 +45,21 @@
     "limitIn": 1048576,
     "limitOut": 2097152,
     "rateLimitScope": "rule:42"
+  },
+  "justforwardSpecSample": {
+    "ruleId": 88,
+    "tool": "justforward",
+    "justforwardTcpMode": "tc_l4",
+    "protocol": "both",
+    "listenPort": 24443,
+    "targetHost": "10.88.0.2",
+    "targetPort": 34443,
+    "extraRemotes": ["10.88.0.3:34443"],
+    "balance": "roundrobin: 1, 1",
+    "interfaceName": "eth1",
+    "proxyProtocolReceive": false,
+    "proxyProtocolSend": false,
+    "proxyProtocolVersion": 1,
+    "rateLimitMbps": 100
   }
 }

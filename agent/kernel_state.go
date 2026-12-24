@@ -628,7 +628,12 @@ func handleActionJobWithRuntimeSnapshot(cfg Config, a action, releaseGate func()
 		if ok = cleanupStaleRuntimeBeforeApply(a, msg, prev); ok {
 			cleanupKernelForwardPortBeforeApply(a)
 			ft := strings.ToLower(strings.TrimSpace(a.ForwardType))
-			if slices.Contains(portForwardTools, ft) || (!slices.Contains([]string{"gost-tunnel", "gost-tunnel-exit", "gost-tunnel-hop", "guard"}, ft) && a.PortForward != nil) {
+			if ft == "justforward-tunnel-probe" {
+				if err := ensureJustForwardTunnelProbeListener(a.SourcePort); err != nil {
+					msg.set("%s", err.Error())
+					ok = false
+				}
+			} else if slices.Contains(portForwardTools, ft) || (!slices.Contains([]string{"gost-tunnel", "gost-tunnel-exit", "gost-tunnel-hop", "guard"}, ft) && a.PortForward != nil) {
 				reclaimOrphanedPortProcessesBeforeApply(a)
 				ok = applyPortForwardAction(a, msg) && ok
 			}
@@ -649,7 +654,11 @@ func handleActionJobWithRuntimeSnapshot(cfg Config, a action, releaseGate func()
 	} else {
 		if skipped = shouldSkipRemoveForReassignedPort(a); !skipped {
 			stopFailoverProxy(a.RuleID, a.SourcePort)
-			ok = removePortForwardAction(a, msg) && ok
+			if strings.EqualFold(strings.TrimSpace(a.ForwardType), "justforward-tunnel-probe") {
+				stopJustForwardTunnelProbeListener(a.SourcePort)
+			} else {
+				ok = removePortForwardAction(a, msg) && ok
+			}
 			reclaimOrphanedPortProcesses(a.SourcePort, a.Protocol, "remove-action")
 			cleanupLocalManagedRuleServices(a)
 			doIf(rep && !kern && shouldRemovePortStateForAction(a), func() { removeState(a.SourcePort) })

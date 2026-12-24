@@ -9,7 +9,7 @@ import { mapWithConcurrency } from "./asyncPool";
 import { withKeyedTaskLock } from "./keyedTaskLock";
 import { agentStatusOrderGuard, agentStatusOrderingKey } from "./agentStatusOrdering";
 import { pruneMapEntries, setBoundedMapValue } from "./boundedCache";
-import { isRealmTunnelProtocol } from "../shared/forwardTypes";
+import { isJustForwardTunnelProtocol, isRealmTunnelProtocol } from "../shared/forwardTypes";
 import { realmTunnelSupportsUdp } from "./realmTunnelProtocol";
 import { recordPanelUrlStatus, recordPanelUrlVerification } from "./agentPanelUrlRollout";
 import { agentPanelUrlStatusBodySchema, agentRuleStatusBodySchema, parseAgentBody } from "./agentSchemas";
@@ -84,10 +84,10 @@ async function applyStatus(host: any, payload: any): Promise<ApplyRes> {
   if (statusType === "runtime") {
     const rt = String(payload?.forwardType || "runtime").trim() || "runtime";
     if (shouldLogStatus(`runtime:${rt}:${host.id}`, `running=${!!isRunning}`, !isRunning || !!message)) appendPanelLog(!!isRunning ? "info" : "warn", `[Runtime] status type=${safeLog(rt, 64)} ${hLog} running=${!!isRunning}${msgSuf}`);
-    if (rt === "gost-runtime-sync" || rt === "realm-tunnel-sync") {
+    if (rt === "gost-runtime-sync" || rt === "realm-tunnel-sync" || rt === "justforward-tunnel-sync") {
       try {
-        const isRealm = rt === "realm-tunnel-sync", hostId = Number(host.id);
-        const matchingTunnels = ((await db.getTunnelsByHost(hostId)) as any[]).filter((t) => t?.isEnabled && isRealmTunnelProtocol(t?.mode) === isRealm);
+        const isRealm = rt === "realm-tunnel-sync", isJf = rt === "justforward-tunnel-sync", hostId = Number(host.id);
+        const matchingTunnels = ((await db.getTunnelsByHost(hostId)) as any[]).filter((t) => t?.isEnabled && (isJf ? isJustForwardTunnelProtocol(t?.mode) : isRealm ? isRealmTunnelProtocol(t?.mode) : (!isRealmTunnelProtocol(t?.mode) && !isJustForwardTunnelProtocol(t?.mode))));
         if (matchingTunnels.length > 0) {
           const matchingTids = matchingTunnels.map((t) => Number(t.id)).filter((id) => id > 0);
           const exitsByTid = new Map<number, any[]>();
@@ -188,12 +188,12 @@ async function applyStatus(host: any, payload: any): Promise<ApplyRes> {
   const stale = (k: string, sig: string, line: string): ApplyRes => { if (shouldLogStatus(`rule:${ruleId}:${k}:${host.id}`, sig)) appendPanelLog("info", line); return { status: 200, body: { success: true, ignored: true, stale: true } }; };
   const repPort = Number(payload?.sourcePort || 0), curPort = Number(rule.sourcePort || 0);
   if (repPort > 0 && curPort > 0 && repPort !== curPort) return stale("stale-port", `${repPort}:${curPort}`, `[Rule] status ignored stale listener rule=${ruleId} name=${rName} ${hLog} reportedPort=${repPort} currentPort=${curPort}`);
-  const isRealm = !!rTun && isRealmTunnelProtocol(rTun.mode), repProto = String(payload?.protocol || "").trim().toLowerCase(), curProto = String(rule.protocol || "").trim().toLowerCase();
+  const isRealm = !!rTun && isRealmTunnelProtocol(rTun.mode), isJfTun = !!rTun && isJustForwardTunnelProtocol(rTun.mode), repProto = String(payload?.protocol || "").trim().toLowerCase(), curProto = String(rule.protocol || "").trim().toLowerCase();
   const expProto = isRealm && !realmTunnelSupportsUdp(rTun.mode) && curProto === "both" ? "tcp" : curProto;
   if (repProto && curProto && repProto !== curProto && repProto !== expProto) return stale("stale-protocol", `${repProto}:${curProto}`, `[Rule] status ignored stale protocol rule=${ruleId} name=${rName} ${hLog} reportedProtocol=${repProto} currentProtocol=${curProto}`);
   const repTport = Number(payload?.targetPort || 0), curTport = Number(rule.targetPort || 0);
   let tPortOk = !repTport || !curTport || repTport === curTport;
-  if (!tPortOk && isRealm) tPortOk = (Number(rule.tunnelExitPort || 0) === repTport && repTport > 0) || (await db.getForwardRuleTunnelExitsByRuleIds([ruleId]) as any[]).some((m) => Number(m?.tunnelExitPort || 0) === repTport);
+  if (!tPortOk && (isRealm || isJfTun)) tPortOk = (Number(rule.tunnelExitPort || 0) === repTport && repTport > 0) || (await db.getForwardRuleTunnelExitsByRuleIds([ruleId]) as any[]).some((m) => Number(m?.tunnelExitPort || 0) === repTport);
   if (!tPortOk) return stale("stale-target-port", `${repTport}:${curTport}`, `[Rule] status ignored stale target rule=${ruleId} name=${rName} ${hLog} reportedTargetPort=${repTport} currentTargetPort=${curTport}`);
 
   const wasRun = !!rule.isRunning, now = Date.now(), f = Number(payload?.consecutiveFailures), rAt = Number(payload?.retryNotBefore);

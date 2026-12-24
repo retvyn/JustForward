@@ -188,11 +188,12 @@ export function buildLinkAvailabilityIndex(
       }, now, tr);
     } else if (mode === "port") {
       const eId = Number(group?.entryGroupId || 0), eGrp = eId > 0 ? groupById.get(eId) : null, parallel = eId > 0, nodes = Array.from(mNodes.values());
+      const multiHost = !parallel && nodes.length > 1;
       state = resolveLinkAvailability({
         label: tr("端口转发"), enabled: group?.isEnabled !== false,
-        configurationValid: parallel ? members.length > 0 && mNodes.size === members.length && !!eGrp && eGrp.isEnabled !== false && normMode(eGrp) === "entry" : members.length === 1 && mNodes.size === 1,
-        configurationMessage: parallel ? tr("端口转发需要配置单台主机或有效入口组") : tr("端口转发需要一台所属主机"),
-        hostsLoaded, requiredNodes: parallel ? [] : nodes, alternativeNodeSets: parallel ? [{ label: tr("入口组"), nodes }] : [],
+        configurationValid: parallel ? members.length > 0 && mNodes.size === members.length && !!eGrp && eGrp.isEnabled !== false && normMode(eGrp) === "entry" : members.length > 0 && mNodes.size === members.length,
+        configurationMessage: parallel ? tr("端口转发需要配置入口主机或有效入口组") : tr("端口转发需要至少一台所属主机"),
+        hostsLoaded, requiredNodes: parallel || multiHost ? [] : nodes, alternativeNodeSets: parallel ? [{ label: tr("入口组"), nodes }] : multiHost ? [{ label: tr("入口主机"), nodes }] : [],
       }, now, tr);
     } else {
       const modeLabel = tr(mode === "entry" ? "入口组" : mode === "exit" ? "出口组" : "转发组");

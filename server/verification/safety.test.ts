@@ -15,7 +15,10 @@ import { rowDate, rowEpochSec } from "../repositories/repositoryUtils";
 import { refreshUserForwardEndpoints } from "../routers/helpers";
 import { agentFastLivenessTracker, registerPresenceCapableHost } from "../agentFastLiveness";
 import { getLastAuthenticatedAgentActivity, recordAuthenticatedAgentActivity } from "../agentActivity";
-import { getAgentToolInventory, updateAgentToolInventory } from "../agentToolInventory";
+import { getAgentToolInventory, getAgentToolReasons, updateAgentToolInventory } from "../agentToolInventory";
+import { missingPortForwardToolMessage, portForwardToolPreflight } from "../portForwardToolPreflight";
+import { assertJustForwardRuleConstraints, normalizeProxyProtocolInput, requireMainBackupAllowed } from "../routers/rules.crud";
+import { trafficAccountingHostIds } from "../trafficIngestPipeline";
 import { SelfTestSweepActivity, startSelfTestSweepTimer } from "../selfTestTiming";
 import { agentTokenFingerprint, decryptPayload, encryptPayload, getAgentCryptoCacheStats, rememberEncryptedEnvelope, resetAgentCryptoCaches, signAgentAuthProof, signAgentChallengeAuthProof, verifyAgentAuthProofDetails } from "../agentCrypto";
 import { consumeAgentAuthChallenge, getAgentAuthChallengeStats, issueAgentAuthChallenge, resetAgentAuthChallengesForTests } from "../agentAuthChallenge";
@@ -2260,4 +2263,536 @@ test("safety: Wave 18 users/auth/lookingGlass input bounds, invalid expiresAt re
   await assert.rejects(() => adminCaller.auth.login({ username: "admin", password: "x".repeat(1025) }), /<=1024|too_big|1024/);
   await assert.rejects(() => adminCaller.auth.needsCaptcha({ username: "u".repeat(257) }), /<=256|too_big|256/);
   await assert.rejects(() => adminCaller.lookingGlass.start({ method: "ping6", target: "[fe80::1%eth0]", hostId: 1 }), /不支持的字符/);
+});
+
+test("safety: JustForward native engine preflight, reasons, legacy agent gating, and TCP mode constraints", () => {
+  const hostSupportedId = 990_001;
+  const hostUnsupportedId = 990_002;
+  const hostLegacyId = 990_003;
+  const now = Date.now();
+
+  updateAgentToolInventory(
+    hostSupportedId,
+    { iptables: true, nftables: true, realm: true, socat: true, gost: true, justforward: true },
+    now,
+    now,
+    {},
+  );
+  updateAgentToolInventory(
+    hostUnsupportedId,
+    { iptables: true, nftables: true, realm: true, socat: true, gost: true, justforward: false },
+    now,
+    now,
+    { justforward: "fq qdisc unavailable: operation not permitted" },
+  );
+  // Legacy agent heartbeat without "justforward" key.
+  updateAgentToolInventory(
+    hostLegacyId,
+    { iptables: true, nftables: true, realm: true, socat: true, gost: true },
+    now,
+    now,
+  );
+
+  const supportedHost = { id: hostSupportedId, name: "ix-hk-1", isOnline: true, ipv4: "198.51.100.10", ipv6: "", blockHttp: false, blockSocks: false, blockTls: false };
+  const unsupportedHost = { id: hostUnsupportedId, name: "nat-old-1", isOnline: true, ipv4: "198.51.100.11", ipv6: "", blockHttp: false, blockSocks: false, blockTls: false };
+  const legacyHost = { id: hostLegacyId, name: "legacy-1", isOnline: true, ipv4: "198.51.100.12", ipv6: "", blockHttp: false, blockSocks: false, blockTls: false };
+
+  assert.equal(getAgentToolInventory(hostSupportedId)?.justforward, true);
+  assert.equal(getAgentToolInventory(hostUnsupportedId)?.justforward, false);
+  assert.equal(getAgentToolReasons(hostUnsupportedId)?.justforward, "fq qdisc unavailable: operation not permitted");
+
+  // Supported host passes preflight.
+  const okPreflight = portForwardToolPreflight([supportedHost], "justforward");
+  assert.equal(okPreflight.filter((i) => i.status === "missing").length, 0);
+  assert.equal(missingPortForwardToolMessage(okPreflight, "justforward"), null);
+
+  // Unsupported host fails preflight with exact reason & user-facing "JustForward" name (never "eBPF").
+  const badPreflight = portForwardToolPreflight([unsupportedHost], "justforward");
+  assert.deepEqual(badPreflight.filter((i) => i.status === "missing").map((i) => i.hostId), [hostUnsupportedId]);
+  const badMsg = missingPortForwardToolMessage(badPreflight, "justforward") || "";
+  assert.match(badMsg, /JustForward/);
+  assert.match(badMsg, /fq qdisc unavailable/);
+  assert.doesNotMatch(badMsg, /\beBPF\b/i);
+
+  // Online legacy agent missing justforward key is treated as missing (disabled) rather than unknown.
+  const legacyPreflight = portForwardToolPreflight([legacyHost], "justforward");
+  assert.deepEqual(legacyPreflight.filter((i) => i.status === "missing").map((i) => i.hostId), [hostLegacyId]);
+  const legacyMsg = missingPortForwardToolMessage(legacyPreflight, "justforward") || "";
+  assert.match(legacyMsg, /JustForward/);
+
+  // Multi-target load balancing is allowed for justforward.
+  assert.doesNotThrow(() => requireMainBackupAllowed({ enabled: true, protocol: "both", forwardType: "justforward", isAdmin: true }));
+
+  // PROXY Protocol is allowed on justforward (runtime automatically selects sockmap when active).
+  const sockmapProxy = normalizeProxyProtocolInput(
+    { proxyProtocolReceive: true, proxyProtocolSend: true, proxyProtocolVersion: 2, justforwardTcpMode: "sockmap" },
+    "tcp",
+    "justforward",
+    false,
+  );
+  assert.equal(sockmapProxy.proxyProtocolReceive, true);
+  assert.equal(sockmapProxy.proxyProtocolSend, true);
+  assert.equal(sockmapProxy.proxyProtocolVersion, 2);
+  const autoProxy = normalizeProxyProtocolInput({ proxyProtocolSend: true, justforwardTcpMode: "tc_l4" }, "tcp", "justforward", false);
+  assert.equal(autoProxy.proxyProtocolSend, true);
+
+  // Constraint checks on supportedHost:
+  // 1) JustForward allows protocol blocking, PROXY Protocol, and IPv4/IPv6 cross-family targets (runtime auto-selects sockmap vs tc_l4 per host).
+  assert.doesNotThrow(() => assertJustForwardRuleConstraints({
+    host: { ...supportedHost, blockHttp: true, blockTls: true },
+    forwardType: "justforward",
+    justforwardTcpMode: "tc_l4",
+    protocol: "both",
+    targetIp: "2001:db8::1",
+    proxyProtocolReceive: true,
+    proxyProtocolSend: true,
+    isEnabled: true,
+  }));
+  // 2) Unsupported host fails rule creation when enabled.
+  assert.throws(() => assertJustForwardRuleConstraints({
+    host: unsupportedHost,
+    forwardType: "justforward",
+    justforwardTcpMode: "tc_l4",
+    protocol: "both",
+    targetIp: "198.51.100.20",
+    isEnabled: true,
+  }), /JustForward/);
+  // 3) PROXY Protocol is accepted for JustForward (auto-selects sockmap at runtime).
+  assert.equal(normalizeProxyProtocolInput({ proxyProtocolSend: true, proxyProtocolVersion: 2 }, "both", "justforward").proxyProtocolSend, true);
+});
+
+test("safety: enabling host protocol blocking auto-downgrades JustForward tc_l4 groups & traffic contexts carry group names", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "jf-host-block-downgrade-"));
+  const prevSqlite = ENV.sqlitePath, prevDbType = ENV.databaseType, prevDbCfg = ENV.databaseConfigPath;
+  ENV.sqlitePath = path.join(tmpDir, "jf-downgrade.sqlite");
+  ENV.databaseType = "sqlite";
+  ENV.databaseConfigPath = path.join(tmpDir, "db-config.json");
+  await closeDatabase();
+  try {
+    await connectDatabase();
+    await ensureDatabaseSchema();
+    const adminId = await insertAndGetId("users", {
+      username: "jf_block_admin", password: hashPassword("JfBlock#2026"), role: "admin", accountEnabled: true, canAddRules: true, createdAt: nowDate(), updatedAt: nowDate(),
+    } as any);
+    const h1 = await insertAndGetId("hosts", {
+      userId: adminId, name: "IX-Block-01", ip: "198.51.100.71", ipv4: "198.51.100.71", agentToken: "b".repeat(48),
+      agentVersion: "2.2.210", isOnline: true, lastHeartbeat: nowDate(), createdAt: nowDate(), updatedAt: nowDate(),
+    } as any);
+    const h2 = await insertAndGetId("hosts", {
+      userId: adminId, name: "IX-Block-02", ip: "198.51.100.72", ipv4: "198.51.100.72", agentToken: "c".repeat(48),
+      agentVersion: "2.2.210", isOnline: true, lastHeartbeat: nowDate(), createdAt: nowDate(), updatedAt: nowDate(),
+    } as any);
+    const now = Date.now();
+    updateAgentToolInventory(h1, { justforward: true, gost: true, realm: true }, now, now);
+    updateAgentToolInventory(h2, { justforward: true, gost: true, realm: true }, now, now);
+    const caller = appRouter.createCaller({
+      user: { id: adminId, username: "jf_block_admin", role: "admin", accountEnabled: true, canAddRules: true } as any,
+      authSession: null, authFailureReason: null, req: { headers: {}, protocol: "http" } as any, res: { clearCookie() {} } as any,
+    });
+    const createdGroup = await caller.forwardGroups.create({
+      name: "IX-Dual-L4", groupMode: "port", groupType: "host", protocol: "both",
+      forwardType: "justforward", justforwardTcpMode: "tc_l4",
+      members: [{ memberType: "host", hostId: h1, priority: 0, isEnabled: true }, { memberType: "host", hostId: h2, priority: 1, isEnabled: true }],
+    });
+    const createdRule = await caller.rules.create({
+      name: "IX-LB-Rule", forwardGroupId: createdGroup.id, sourcePort: 31443,
+      targetIp: "192.0.2.41", targetPort: 443, protocol: "both",
+      failoverEnabled: true, failoverStrategy: "round_robin",
+      failoverTargets: [{ targetIp: "192.0.2.42", targetPort: 443 }],
+    });
+
+    // Traffic context must expose group.name for operations resource ranking.
+    const children = await db.getForwardGroupChildRulesForTemplate(createdRule.id) as any[];
+    assert.equal(children.length, 2);
+    const ctxRows = await db.getForwardRuleTrafficContextsByIds(children.map((c) => Number(c.id)));
+    assert.equal(ctxRows.length, 2);
+    assert.equal(ctxRows[0]?.group?.name, "IX-Dual-L4");
+
+    // Partial updateFields must preserve omitted defaulted fields (forwardType, rateLimitMbps, trafficMultiplier).
+    await caller.forwardGroups.updateFields({ id: createdGroup.id, rateLimitMbps: 250, trafficMultiplier: 150 });
+    const groupPatched = await db.getForwardGroupById(createdGroup.id) as any;
+    assert.equal(groupPatched?.forwardType, "justforward");
+    assert.equal(Number(groupPatched?.rateLimitMbps), 250);
+    assert.equal(Number(groupPatched?.trafficMultiplier), 150);
+
+    // Multi-entry + multi-exit JustForward tunnel orchestration, preflight, single-billing & block downgrade.
+    const e1 = await insertAndGetId("hosts", {
+      userId: adminId, name: "JF-Entry-01", ip: "203.0.113.11", ipv4: "203.0.113.11", agentToken: "d".repeat(48),
+      agentVersion: "2.2.210", isOnline: true, lastHeartbeat: nowDate(), createdAt: nowDate(), updatedAt: nowDate(),
+    } as any);
+    const e2 = await insertAndGetId("hosts", {
+      userId: adminId, name: "JF-Entry-02", ip: "203.0.113.12", ipv4: "203.0.113.12", agentToken: "e".repeat(48),
+      agentVersion: "2.2.210", isOnline: true, lastHeartbeat: nowDate(), createdAt: nowDate(), updatedAt: nowDate(),
+    } as any);
+    const badHost = await insertAndGetId("hosts", {
+      userId: adminId, name: "JF-OldKernel", ip: "192.0.2.99", ipv4: "192.0.2.99", agentToken: "f".repeat(48),
+      agentVersion: "2.2.210", isOnline: true, lastHeartbeat: nowDate(), createdAt: nowDate(), updatedAt: nowDate(),
+    } as any);
+    updateAgentToolInventory(e1, { justforward: true, gost: true, realm: true }, now, now);
+    updateAgentToolInventory(e2, { justforward: true, gost: true, realm: true }, now, now);
+    updateAgentToolInventory(badHost, { justforward: false, gost: true, realm: true }, now, now, { justforward: "kernel 4.19 < 5.10" });
+
+    // Reject JustForward tunnel when any exit or entry host lacks capability.
+    await assert.rejects(() => caller.tunnels.create({
+      name: "Bad-JF-Tunnel", mode: "jf_tc_l4", entryHostIds: [e1], exitHostIds: [h1, badHost], loadBalanceStrategy: "round_robin",
+    }), /JF-OldKernel.*4\.19/);
+
+    // Create 2-entry x 2-exit JustForward L4 tunnel.
+    const jfTun = await caller.tunnels.create({
+      name: "Multi-Entry-IX-JF-Tunnel", mode: "jf_tc_l4", entryHostIds: [e1, e2], exitHostIds: [h1, h2],
+      loadBalanceStrategy: "round_robin", networkType: "public",
+    });
+    const jfRule = await caller.rules.create({
+      name: "JF-Tunnel-Rule", forwardType: "gost", tunnelId: jfTun.id, hostId: e1, sourcePort: 32443,
+      targetIp: "192.0.2.41", targetPort: 443, protocol: "both",
+      failoverEnabled: true, failoverStrategy: "round_robin",
+      failoverTargets: [{ targetIp: "192.0.2.42", targetPort: 443 }],
+    });
+    const jfRuleRow = await db.getForwardRuleById(jfRule.id) as any;
+    assert.ok(Number(jfRuleRow?.tunnelExitPort) > 0, "primary exit port must be allocated for JustForward tunnel rule");
+    const extraExitMaps = await db.getForwardRuleTunnelExits(jfRule.id) as any[];
+    assert.equal(extraExitMaps.length, 1, "extra IX exit port must be allocated for second exit host");
+    assert.equal(Number(extraExitMaps[0]?.exitHostId), h2);
+
+    // Single-billing invariant: trafficAccountingHostIds must include ONLY entry hosts [e1, e2], NEVER exit hosts [h1, h2].
+    const jfTunRow = await db.getTunnelById(jfTun.id) as any;
+    const acctHosts = trafficAccountingHostIds(jfRuleRow, jfTunRow, new Set([e1, e2]), new Set([h2]));
+    assert.deepEqual([...acctHosts].sort((a, b) => a - b), [e1, e2].sort((a, b) => a - b));
+
+    // Live encrypted heartbeat verification for Entry (e1) & Exit (h2) of the 2-entry x 2-exit JustForward tunnel!
+    const hbApp = express();
+    hbApp.use(express.json());
+    hbApp.use(agentRouter);
+    const hbServer = await new Promise<http.Server>((resolve) => {
+      const s = hbApp.listen(0, "127.0.0.1", () => resolve(s));
+    });
+    try {
+      const hbPort = (hbServer.address() as any).port;
+      const sendHb = async (token: string, ip: string) => {
+        const env = encryptPayload({
+          path: "/api/agent/heartbeat",
+          payload: {
+            ip, ipv4: ip, agentVersion: "2.2.210", agentBootId: `boot-${ip}`, forceReconcile: true,
+            forwardTools: { justforward: true, gost: true, realm: true }, forwardToolsCheckedAt: Date.now(),
+          },
+        }, token);
+        const res = await fetch(`http://127.0.0.1:${hbPort}/api/sync`, {
+          method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(env),
+        });
+        assert.equal(res.status, 200, `heartbeat HTTP status for ${ip}`);
+        return decryptPayload(await res.json() as any, token, { rememberReplay: false, validateTimestamp: false });
+      };
+
+      const entryHb = await sendHb("d".repeat(48), "203.0.113.11");
+      const entryJfAct = (entryHb.desiredState?.actions || []).find((a: any) => a.op === "apply" && a.ruleId === jfRule.id && a.forwardType === "justforward");
+      assert.ok(entryJfAct, "entry host must receive justforward apply action for tunnel rule");
+      assert.equal(entryJfAct.portForward?.justforwardTcpMode, "tc_l4");
+      assert.equal(entryJfAct.portForward?.balance, "round_robin");
+      assert.equal(entryJfAct.portForward?.extraRemotes?.length, 1, "entry must dial both primary + extra IX exit");
+      assert.ok((entryHb.runningRules || []).some((r: any) => r.ruleId === jfRule.id && r.forwardType === "justforward"), "entry must bill rule");
+
+      const exitHb = await sendHb("c".repeat(48), "198.51.100.72");
+      const exitProbeAct = (exitHb.desiredState?.actions || []).find((a: any) => a.op === "apply" && a.forwardType === "justforward-tunnel-probe" && a.tunnelId === jfTun.id);
+      assert.ok(exitProbeAct && exitProbeAct.sourcePort > 0, "exit host h2 must receive justforward-tunnel-probe listener");
+      const expectedExitRuleId = 0x0040_0000 | jfRule.id;
+      const exitFwdAct = (exitHb.desiredState?.actions || []).find((a: any) => a.op === "apply" && a.ruleId === expectedExitRuleId && a.forwardType === "justforward");
+      assert.ok(exitFwdAct, "exit host h2 must receive isolated exitRuleId justforward action");
+      assert.equal(exitFwdAct.portForward?.justforwardTcpMode, "tc_l4", "exit IX host must default to pure kernel tc_l4");
+      assert.equal(exitFwdAct.portForward?.rateLimitMbps, 0, "exit IX host must not double rate-limit");
+      assert.equal(exitFwdAct.reportStatus, false, "exit synthetic slot must not report rule status");
+      assert.deepEqual(exitFwdAct.portForward?.extraRemotes, ["192.0.2.42:443"], "exit IX host must load-balance across multi-landing targets");
+      assert.equal((exitHb.runningRules || []).some((r: any) => r.ruleId === jfRule.id || r.ruleId === expectedExitRuleId), false, "exit IX host must NEVER double-bill rule in runningRules");
+
+      // Enabling blockHttp on exit IX host h2 must dynamically downgrade h2 -> sockmap at runtime while clean entry e1 stays tc_l4; disabling upgrades h2 back to tc_l4!
+      await caller.hosts.update({ id: h2, blockHttp: true });
+      const exitBlockedHb = await sendHb("c".repeat(48), "198.51.100.72");
+      const exitBlockedAct = (exitBlockedHb.desiredState?.actions || []).find((a: any) => a.op === "apply" && a.ruleId === expectedExitRuleId && a.forwardType === "justforward");
+      assert.equal(exitBlockedAct?.portForward?.justforwardTcpMode, "sockmap", "exit IX host with blockHttp must auto-downgrade to sockmap");
+      assert.ok((exitBlockedHb.guardRules || []).some((g: any) => g.ruleId === expectedExitRuleId && g.blockHttp === true), "exit IX host with blockHttp must receive guardRule");
+      const entryStillCleanHb = await sendHb("d".repeat(48), "203.0.113.11");
+      const entryStillCleanAct = (entryStillCleanHb.desiredState?.actions || []).find((a: any) => a.op === "apply" && a.ruleId === jfRule.id && a.forwardType === "justforward");
+      assert.equal(entryStillCleanAct?.portForward?.justforwardTcpMode, "tc_l4", "clean entry host must remain pure kernel tc_l4");
+
+      await caller.hosts.update({ id: h2, blockHttp: false });
+      const exitRestoredHb = await sendHb("c".repeat(48), "198.51.100.72");
+      const exitRestoredAct = (exitRestoredHb.desiredState?.actions || []).find((a: any) => a.op === "apply" && a.ruleId === expectedExitRuleId && a.forwardType === "justforward");
+      assert.equal(exitRestoredAct?.portForward?.justforwardTcpMode, "tc_l4", "clearing blockHttp on exit IX host must auto-upgrade back to tc_l4");
+
+      // Same automatic downgrade + upgrade on entry host e1!
+      await caller.hosts.update({ id: e1, blockHttp: true });
+      const entryBlockedHb = await sendHb("d".repeat(48), "203.0.113.11");
+      const entryBlockedAct = (entryBlockedHb.desiredState?.actions || []).find((a: any) => a.op === "apply" && a.ruleId === jfRule.id && a.forwardType === "justforward");
+      assert.equal(entryBlockedAct?.portForward?.justforwardTcpMode, "sockmap", "entry host with blockHttp must auto-downgrade to sockmap");
+      await caller.hosts.update({ id: e1, blockHttp: false });
+      const entryRestoredHb = await sendHb("d".repeat(48), "203.0.113.11");
+      const entryRestoredAct = (entryRestoredHb.desiredState?.actions || []).find((a: any) => a.op === "apply" && a.ruleId === jfRule.id && a.forwardType === "justforward");
+      assert.equal(entryRestoredAct?.portForward?.justforwardTcpMode, "tc_l4", "clearing blockHttp on entry host must auto-upgrade back to tc_l4");
+    } finally {
+      await new Promise<void>((r) => hbServer.close(() => r()));
+    }
+  } finally {
+    await closeDatabase();
+    ENV.sqlitePath = prevSqlite;
+    ENV.databaseType = prevDbType;
+    ENV.databaseConfigPath = prevDbCfg;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("safety: install-agent.sh preserves multi-queue mq+fq qdiscs and applies best-effort high-BDP TCP/BBR sysctl tuning", async () => {
+  const { execFile } = await import("node:child_process");
+  const { promisify } = await import("node:util");
+  const execFileAsync = promisify(execFile);
+
+  const scriptPath = path.resolve(process.cwd(), "scripts/install-agent.sh");
+  // 1. Strict POSIX /bin/sh syntax validation.
+  await execFileAsync("sh", ["-n", scriptPath]);
+
+  const scriptSrc = fs.readFileSync(scriptPath, "utf8");
+  const fnStart = scriptSrc.indexOf("\nenable_justforward_fq_qdisc()");
+  assert.ok(fnStart >= 0, "install-agent.sh must define enable_justforward_fq_qdisc");
+  const fnEnd = scriptSrc.indexOf("\nis_pid_running()", fnStart);
+  assert.ok(fnEnd > fnStart, "unable to locate end of enable_justforward_fq_qdisc");
+  const fnBody = scriptSrc.slice(fnStart, fnEnd);
+
+  // Static contract checks for P0-2 (multi-queue mq preservation) and P0-5 (high-BDP TCP tuning).
+  assert.match(fnBody, /queues\/tx-\*/);
+  assert.match(fnBody, /root mq/);
+  assert.match(fnBody, /root fq/);
+  assert.match(fnBody, /net\.core\.default_qdisc = fq/);
+  assert.match(fnBody, /net\.ipv4\.tcp_congestion_control = bbr/);
+  assert.match(fnBody, /net\.core\.rmem_max = 33554432/);
+  assert.match(fnBody, /net\.core\.wmem_max = 33554432/);
+  assert.match(fnBody, /net\.ipv4\.tcp_rmem = 4096 131072 33554432/);
+  assert.match(fnBody, /net\.ipv4\.tcp_wmem = 4096 131072 33554432/);
+  assert.match(fnBody, /net\.ipv4\.tcp_slow_start_after_idle = 0/);
+  assert.match(fnBody, /net\.ipv4\.tcp_mtu_probing = 1/);
+
+  const mainEntryMarker = "\nconfigure_options_and_proxy \"$@\"";
+  const markerIdx = scriptSrc.indexOf(mainEntryMarker);
+  assert.ok(markerIdx > 0, "install-agent.sh must have configure_options_and_proxy entry point");
+  const libSrc = scriptSrc.slice(0, markerIdx);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "jf-install-qdisc-"));
+  try {
+    const libPath = path.join(tmpDir, "install-lib.sh");
+    fs.writeFileSync(libPath, `${libSrc}\n`, "utf8");
+
+    const mkIf = (root: string, name: string, operstate: string, txCount: number, rxCount = 1) => {
+      const ifDir = path.join(root, name);
+      fs.mkdirSync(ifDir, { recursive: true });
+      fs.writeFileSync(path.join(ifDir, "operstate"), `${operstate}\n`, "utf8");
+      if (txCount > 0 || rxCount > 0) {
+        const qDir = path.join(ifDir, "queues");
+        fs.mkdirSync(qDir, { recursive: true });
+        for (let i = 0; i < txCount; i += 1) fs.mkdirSync(path.join(qDir, `tx-${i}`), { recursive: true });
+        for (let i = 0; i < rxCount; i += 1) fs.mkdirSync(path.join(qDir, `rx-${i}`), { recursive: true });
+      }
+    };
+
+    // 2. Full scenario: BBR supported + multi-queue (eth0 -> mq), multi-queue fallback (ens3 -> mq fails -> fq),
+    // single-queue (eth1 -> fq), virtual without queues/ (wg0 -> fq), down/excluded interfaces skipped.
+    const case1Dir = path.join(tmpDir, "case-bbr-mq");
+    const bin1 = path.join(case1Dir, "bin");
+    const sysctlDir1 = path.join(case1Dir, "sysctl.d");
+    const sysNet1 = path.join(case1Dir, "sys-net");
+    const availCc1 = path.join(case1Dir, "tcp_available_congestion_control");
+    const timelineLog1 = path.join(case1Dir, "timeline.log");
+    fs.mkdirSync(bin1, { recursive: true });
+    fs.mkdirSync(sysctlDir1, { recursive: true });
+    fs.mkdirSync(sysNet1, { recursive: true });
+    fs.writeFileSync(availCc1, "reno cubic bbr\n", "utf8");
+
+    mkIf(sysNet1, "eth0", "up", 4, 4);
+    mkIf(sysNet1, "ens3", "up", 2, 2);
+    mkIf(sysNet1, "eth1", "up", 1, 1);
+    mkIf(sysNet1, "wg0", "unknown", 0, 0);
+    mkIf(sysNet1, "eth2", "down", 4, 4);
+    mkIf(sysNet1, "lo", "unknown", 4, 4);
+    mkIf(sysNet1, "docker0", "up", 4, 4);
+    mkIf(sysNet1, "veth9abc", "up", 4, 4);
+    mkIf(sysNet1, "br-1234", "up", 4, 4);
+    fs.writeFileSync(path.join(sysNet1, "bonding_masters"), "\n", "utf8");
+
+    fs.writeFileSync(
+      path.join(bin1, "modprobe"),
+      `#!/bin/sh\nprintf 'modprobe %s\\n' "$*" >> "${timelineLog1}"\nexit 0\n`,
+      { mode: 0o755 },
+    );
+    fs.writeFileSync(
+      path.join(bin1, "sysctl"),
+      `#!/bin/sh\nprintf 'sysctl %s\\n' "$*" >> "${timelineLog1}"\nexit 0\n`,
+      { mode: 0o755 },
+    );
+    fs.writeFileSync(
+      path.join(bin1, "tc"),
+      [
+        "#!/bin/sh",
+        `printf 'tc %s\\n' "$*" >> "${timelineLog1}"`,
+        'if [ "${4:-}" = "ens3" ] && [ "${6:-}" = "mq" ]; then exit 2; fi',
+        "exit 0",
+      ].join("\n") + "\n",
+      { mode: 0o755 },
+    );
+
+    const run1 = await execFileAsync(
+      "sh",
+      [
+        "-eu",
+        "-c",
+        `. "${libPath}"
+         JUSTFORWARD_SYSCTL_D_DIR="${sysctlDir1}"
+         JUSTFORWARD_PROC_TCP_AVAIL_CC="${availCc1}"
+         JUSTFORWARD_SYS_CLASS_NET="${sysNet1}"
+         enable_justforward_fq_qdisc`,
+      ],
+      { env: { PATH: `${bin1}:${process.env.PATH || "/usr/local/bin:/usr/bin:/bin"}` } },
+    );
+    assert.equal(run1.stderr, "", "expected clean stderr on multi-queue/BBR run");
+
+    const timeline1 = fs.readFileSync(timelineLog1, "utf8").trim().split("\n");
+    const defaultQdiscIdx = timeline1.indexOf("sysctl -w net.core.default_qdisc=fq");
+    const bbrIdx = timeline1.indexOf("sysctl -w net.ipv4.tcp_congestion_control=bbr");
+    const firstTcIdx = timeline1.findIndex((line) => line.startsWith("tc "));
+    assert.ok(timeline1.includes("modprobe tcp_bbr"), "modprobe tcp_bbr must run best-effort");
+    assert.ok(defaultQdiscIdx >= 0, "default_qdisc=fq must be applied live");
+    assert.ok(bbrIdx > defaultQdiscIdx, "default_qdisc=fq must be applied before bbr");
+    assert.ok(firstTcIdx > defaultQdiscIdx, "default_qdisc=fq must be applied before touching tc qdiscs");
+    for (const expectedSysctl of [
+      "sysctl -w net.core.rmem_max=33554432",
+      "sysctl -w net.core.wmem_max=33554432",
+      "sysctl -w net.ipv4.tcp_rmem=4096 131072 33554432",
+      "sysctl -w net.ipv4.tcp_wmem=4096 131072 33554432",
+      "sysctl -w net.ipv4.tcp_slow_start_after_idle=0",
+      "sysctl -w net.ipv4.tcp_mtu_probing=1",
+    ]) {
+      assert.ok(timeline1.includes(expectedSysctl), `missing live sysctl call: ${expectedSysctl}`);
+    }
+
+    const tcCalls1 = timeline1.filter((line) => line.startsWith("tc "));
+    assert.ok(tcCalls1.includes("tc qdisc replace dev eth0 root mq"), "multi-queue eth0 must preserve root mq");
+    assert.equal(tcCalls1.includes("tc qdisc replace dev eth0 root fq"), false, "multi-queue eth0 must NOT collapse to root fq");
+    assert.ok(tcCalls1.includes("tc qdisc replace dev ens3 root mq"), "multi-queue ens3 must attempt root mq first");
+    assert.ok(tcCalls1.includes("tc qdisc replace dev ens3 root fq"), "multi-queue ens3 must fall back to root fq when mq fails");
+    assert.ok(
+      tcCalls1.indexOf("tc qdisc replace dev ens3 root mq") < tcCalls1.indexOf("tc qdisc replace dev ens3 root fq"),
+      "ens3 fallback to root fq must happen after root mq fails",
+    );
+    assert.ok(tcCalls1.includes("tc qdisc replace dev eth1 root fq"), "single-queue eth1 must use root fq");
+    assert.equal(tcCalls1.includes("tc qdisc replace dev eth1 root mq"), false, "single-queue eth1 must not request root mq");
+    assert.ok(tcCalls1.includes("tc qdisc replace dev wg0 root fq"), "0-queue virtual wg0 must use root fq");
+    for (const skipped of ["eth2", "lo", "docker0", "veth9abc", "br-1234", "bonding_masters"]) {
+      assert.equal(tcCalls1.some((line) => line.includes(`dev ${skipped} `)), false, `interface ${skipped} must be skipped`);
+    }
+
+    const conf1 = fs.readFileSync(path.join(sysctlDir1, "99-justforward-engine.conf"), "utf8").trim().split("\n");
+    for (const expectedLine of [
+      "net.core.default_qdisc = fq",
+      "net.ipv4.tcp_congestion_control = bbr",
+      "net.core.rmem_max = 33554432",
+      "net.core.wmem_max = 33554432",
+      "net.ipv4.tcp_rmem = 4096 131072 33554432",
+      "net.ipv4.tcp_wmem = 4096 131072 33554432",
+      "net.ipv4.tcp_slow_start_after_idle = 0",
+      "net.ipv4.tcp_mtu_probing = 1",
+    ]) {
+      assert.ok(conf1.includes(expectedLine), `99-justforward-engine.conf missing line: ${expectedLine}`);
+    }
+
+    // 3. Old/restricted kernel without BBR (including `bbr2` false-positive token):
+    // must NOT persist net.ipv4.tcp_congestion_control = bbr and must still persist remaining tuning cleanly.
+    const case2Dir = path.join(tmpDir, "case-no-bbr");
+    const bin2 = path.join(case2Dir, "bin");
+    const sysctlDir2 = path.join(case2Dir, "sysctl.d");
+    const sysNet2 = path.join(case2Dir, "sys-net");
+    const availCc2 = path.join(case2Dir, "tcp_available_congestion_control");
+    fs.mkdirSync(bin2, { recursive: true });
+    fs.mkdirSync(sysctlDir2, { recursive: true });
+    fs.mkdirSync(sysNet2, { recursive: true });
+    fs.writeFileSync(availCc2, "reno cubic bbr2\n", "utf8");
+    fs.writeFileSync(path.join(bin2, "modprobe"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+    fs.writeFileSync(
+      path.join(bin2, "sysctl"),
+      '#!/bin/sh\ncase "$*" in *tcp_congestion_control=bbr*) exit 1 ;; esac\nexit 0\n',
+      { mode: 0o755 },
+    );
+    fs.writeFileSync(path.join(bin2, "tc"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+
+    await execFileAsync(
+      "sh",
+      [
+        "-eu",
+        "-c",
+        `. "${libPath}"
+         JUSTFORWARD_SYSCTL_D_DIR="${sysctlDir2}"
+         JUSTFORWARD_PROC_TCP_AVAIL_CC="${availCc2}"
+         JUSTFORWARD_SYS_CLASS_NET="${sysNet2}"
+         enable_justforward_fq_qdisc`,
+      ],
+      { env: { PATH: `${bin2}:${process.env.PATH || "/usr/local/bin:/usr/bin:/bin"}` } },
+    );
+
+    const conf2 = fs.readFileSync(path.join(sysctlDir2, "99-justforward-engine.conf"), "utf8");
+    assert.doesNotMatch(conf2, /tcp_congestion_control/, "unsupported kernel must not persist bbr sysctl");
+    assert.match(conf2, /^net\.core\.default_qdisc = fq$/m);
+    assert.match(conf2, /^net\.core\.rmem_max = 33554432$/m);
+    assert.match(conf2, /^net\.ipv4\.tcp_mtu_probing = 1$/m);
+
+    // 4. Fully locked-down container: all modprobe/sysctl/tc fail and sysctl.d is absent -> must exit 0.
+    const case3Dir = path.join(tmpDir, "case-restricted-container");
+    const bin3 = path.join(case3Dir, "bin");
+    const sysNet3 = path.join(case3Dir, "sys-net");
+    fs.mkdirSync(bin3, { recursive: true });
+    fs.mkdirSync(sysNet3, { recursive: true });
+    mkIf(sysNet3, "eth0", "up", 4, 4);
+    mkIf(sysNet3, "eth1", "up", 1, 1);
+    for (const tool of ["modprobe", "sysctl", "tc"]) {
+      fs.writeFileSync(path.join(bin3, tool), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+    }
+
+    await execFileAsync(
+      "sh",
+      [
+        "-eu",
+        "-c",
+        `. "${libPath}"
+         JUSTFORWARD_SYSCTL_D_DIR="${path.join(case3Dir, "nonexistent-sysctl.d")}"
+         JUSTFORWARD_PROC_TCP_AVAIL_CC="${path.join(case3Dir, "missing-avail-cc")}"
+         JUSTFORWARD_SYS_CLASS_NET="${sysNet3}"
+         enable_justforward_fq_qdisc`,
+      ],
+      { env: { PATH: `${bin3}:${process.env.PATH || "/usr/local/bin:/usr/bin:/bin"}` } },
+    );
+
+    // 5. Kernel autoload fallback: tcp_available_congestion_control absent, sysctl -w bbr succeeds -> persists bbr.
+    const case4Dir = path.join(tmpDir, "case-bbr-autoload");
+    const bin4 = path.join(case4Dir, "bin");
+    const sysctlDir4 = path.join(case4Dir, "sysctl.d");
+    const sysNet4 = path.join(case4Dir, "sys-net");
+    fs.mkdirSync(bin4, { recursive: true });
+    fs.mkdirSync(sysctlDir4, { recursive: true });
+    fs.mkdirSync(sysNet4, { recursive: true });
+    fs.writeFileSync(path.join(bin4, "modprobe"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+    fs.writeFileSync(path.join(bin4, "sysctl"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    fs.writeFileSync(path.join(bin4, "tc"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+
+    await execFileAsync(
+      "sh",
+      [
+        "-eu",
+        "-c",
+        `. "${libPath}"
+         JUSTFORWARD_SYSCTL_D_DIR="${sysctlDir4}"
+         JUSTFORWARD_PROC_TCP_AVAIL_CC="${path.join(case4Dir, "missing-avail-cc")}"
+         JUSTFORWARD_SYS_CLASS_NET="${sysNet4}"
+         enable_justforward_fq_qdisc`,
+      ],
+      { env: { PATH: `${bin4}:${process.env.PATH || "/usr/local/bin:/usr/bin:/bin"}` } },
+    );
+
+    const conf4 = fs.readFileSync(path.join(sysctlDir4, "99-justforward-engine.conf"), "utf8");
+    assert.match(conf4, /^net\.ipv4\.tcp_congestion_control = bbr$/m, "successful sysctl -w bbr test must persist bbr");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

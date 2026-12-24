@@ -598,6 +598,12 @@ type guardRule struct {
 	LimitIn              int64               `json:"limitIn"`
 	LimitOut             int64               `json:"limitOut"`
 	RateLimitScope       string              `json:"rateLimitScope"`
+	EngineMode           string              `json:"engineMode,omitempty"`
+	SockhashMapPath      string              `json:"sockhashMapPath,omitempty"`
+	SockMetaMapPath      string              `json:"sockMetaMapPath,omitempty"`
+	MarkValue            uint32              `json:"markValue,omitempty"`
+	InterfaceName        string              `json:"interfaceName,omitempty"`
+	Balance              string              `json:"balance,omitempty"`
 }
 
 func (g *guardRule) UnmarshalJSON(data []byte) error {
@@ -979,6 +985,8 @@ func runAgentLoop(cfg Config) string {
 			}
 		}
 		stopRustDataplane()
+		stopAllJustForwardTunnelProbes()
+		stopJustForwardEBPFManager(getReexec() != "")
 		stopAllProtocolGuards()
 		stopAllFailoverProxies()
 		shutdownIperf3Server("Agent 进程关闭")

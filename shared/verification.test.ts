@@ -25,10 +25,12 @@ import { getNetworkTestHeadlineLatencyMs, networkTestSummary } from "./networkTe
 import { forwardGroupRouteMembers, forwardGroupSelfTestSource } from "./forwardGroup";
 import { forwardGroupDdnsHostValue, normalizeForwardGroupRecordType, splitForwardGroupDdnsValues } from "./forwardGroupDdns";
 import {
-  DEFAULT_FORWARD_PROTOCOL_SETTINGS, FORWARD_TYPES, TUNNEL_PROTOCOLS, formatForwardRuleProtocol,
+  DEFAULT_FORWARD_PROTOCOL_SETTINGS, FORWARD_TYPES, FORWARD_TYPE_LABELS, JUSTFORWARD_TCP_MODES,
+  JUSTFORWARD_TUNNEL_PROTOCOLS, TUNNEL_ENGINES, TUNNEL_PROTOCOLS, formatForwardRuleProtocol,
   formatTunnelProtocolShort, forwardRuleProtocols, getTunnelEngineByMode, isForwardProtocolEnabled,
-  isForwardRuleProtocolTcpEnabled, isForwardRuleProtocolUdpEnabled, normalizeForwardProtocolSettings,
-  normalizeForwardRuleProtocol,
+  isForwardRuleProtocolTcpEnabled, isForwardRuleProtocolUdpEnabled, isJustForwardTunnelProtocol,
+  justForwardTunnelTcpMode, normalizeForwardProtocolSettings, normalizeForwardRuleProtocol,
+  normalizeJustForwardTcpMode,
 } from "./forwardTypes";
 import {
   AGENT_INSTALLER_RAW_URL, applyGithubAccelerator, buildAgentInstallerCommand, buildDockerComposePanelCommand,
@@ -173,6 +175,9 @@ test("linkAvailability: probe freshness/skew precedence, ICMP-blocked online ava
       { id: 20, groupMode: "chain", isEnabled: true, members: [{ id: 1, tunnelId: 10, isEnabled: true }, { id: 2, hostId: 3, isEnabled: true }] },
       { id: 21, groupMode: "entry", isEnabled: true, domain: "in.example.com", recordType: "A", chinaHealthCheckEnabled: true, members: [{ id: 5, hostId: 1, isEnabled: true, chinaHealthStatus: "healthy" }, { id: 6, hostId: 2, isEnabled: true, chinaHealthStatus: "unhealthy" }] },
       { id: 22, groupMode: "port", isEnabled: true, members: [{ id: 7, hostId: 1, isEnabled: true }] },
+      { id: 23, groupMode: "port", isEnabled: true, members: [{ id: 8, hostId: 1, isEnabled: true }, { id: 9, hostId: 3, isEnabled: true }] },
+      { id: 24, groupMode: "port", isEnabled: true, members: [{ id: 10, hostId: 1, isEnabled: true }, { id: 11, hostId: 2, isEnabled: true }] },
+      { id: 25, groupMode: "port", isEnabled: true, members: [{ id: 12, hostId: 2, isEnabled: true }] },
     ],
   });
   assert.equal(idx.tunnelAvailabilityById.get(10)?.status, "degraded");
@@ -182,6 +187,14 @@ test("linkAvailability: probe freshness/skew precedence, ICMP-blocked online ava
   assert.equal(idx.groupAvailabilityById.get(21)?.status, "available");
   assert.deepEqual([...(idx.groupAvailabilityById.get(21)?.usableMemberIds || [])], [5]);
   assert.equal(idx.groupAvailabilityById.get(22)?.status, "available");
+  // Multi-host port-forward groups must be available when all hosts online, degraded when partial online, unavailable when offline
+  assert.equal(idx.groupAvailabilityById.get(23)?.status, "available");
+  assert.equal(idx.groupAvailabilityById.get(23)?.available, true);
+  assert.deepEqual([...(idx.groupAvailabilityById.get(23)?.usableMemberIds || [])], [8, 9]);
+  assert.equal(idx.groupAvailabilityById.get(24)?.status, "degraded");
+  assert.equal(idx.groupAvailabilityById.get(24)?.available, true);
+  assert.deepEqual([...(idx.groupAvailabilityById.get(24)?.usableMemberIds || [])], [10]);
+  assert.equal(idx.groupAvailabilityById.get(25)?.status, "unavailable");
 });
 
 test("latencyProbe, agentDtos & networkTestSummary: UDP connect-probe policy, ratio math & output parsing", () => {
@@ -246,11 +259,27 @@ test("forwardGroup & forwardTypes: chain order immutability, failover active pri
   assert.deepEqual(splitForwardGroupDdnsValues("1.1.1.1, 2001:db8::1, 1.1.1.1"), ["1.1.1.1", "2001:db8::1"]);
   assert.equal(forwardGroupDdnsHostValue({ ip: "1.1.1.1", ipv6: "2001:db8::1" }, "BOTH"), "1.1.1.1,2001:db8::1");
 
-  assert.deepEqual([...FORWARD_TYPES], ["iptables", "nftables", "realm", "socat", "gost"]);
-  assert.equal(TUNNEL_PROTOCOLS.length, 10);
+  assert.deepEqual([...FORWARD_TYPES], ["iptables", "nftables", "realm", "socat", "gost", "justforward"]);
+  assert.equal(FORWARD_TYPE_LABELS.justforward, "JustForward");
+  assert.deepEqual([...JUSTFORWARD_TCP_MODES], ["sockmap", "tc_l4"]);
+  assert.equal(normalizeJustForwardTcpMode("tc_l4"), "tc_l4");
+  assert.equal(normalizeJustForwardTcpMode("TC_L4"), "tc_l4");
+  assert.equal(normalizeJustForwardTcpMode("sockmap"), "sockmap");
+  assert.equal(normalizeJustForwardTcpMode("unknown"), "sockmap");
+  assert.deepEqual([...TUNNEL_ENGINES], ["gost", "realm", "justforward"]);
+  assert.deepEqual([...JUSTFORWARD_TUNNEL_PROTOCOLS], ["jf_tc_l4"]);
+  assert.equal(TUNNEL_PROTOCOLS.length, 11);
   assert.equal(getTunnelEngineByMode("realm_wss"), "realm");
+  assert.equal(getTunnelEngineByMode("jf_sockmap"), "justforward");
+  assert.equal(getTunnelEngineByMode("jf_tc_l4"), "justforward");
   assert.equal(getTunnelEngineByMode("mtls"), "gost");
+  assert.equal(isJustForwardTunnelProtocol("jf_tc_l4"), true);
+  assert.equal(isJustForwardTunnelProtocol("jf_sockmap"), true);
+  assert.equal(justForwardTunnelTcpMode("jf_tc_l4"), "tc_l4");
+  assert.equal(justForwardTunnelTcpMode("jf_sockmap"), "sockmap");
   assert.equal(formatTunnelProtocolShort("realm_ws"), "WS");
+  assert.equal(formatTunnelProtocolShort("jf_sockmap"), "JustForward");
+  assert.equal(formatTunnelProtocolShort("jf_tc_l4"), "JustForward");
   assert.equal(formatForwardRuleProtocol("TCP+UDP"), "TCP + UDP");
   assertProperty("l4-protocol-consistency", arb.oneOf("tcp", "udp", "both", "TCP+UDP", "udp_tcp", "TCP/UDP", "bad", ""), (p) => {
     const list = forwardRuleProtocols(p);

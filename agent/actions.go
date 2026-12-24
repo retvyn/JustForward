@@ -246,6 +246,21 @@ func syncDesiredState(cfg Config, state *desiredState) []<-chan struct{} {
 	}
 	kernelSnap := newKernelForwardSnapshot()
 	primeDesiredRuntimeReadyCacheForActions(state.Actions)
+	desiredProbePorts := make(map[int]bool)
+	desiredExitRuleIDs := make(map[int]bool)
+	for _, a := range state.Actions {
+		if strings.TrimSpace(a.Op) != "apply" {
+			continue
+		}
+		ft := strings.ToLower(strings.TrimSpace(a.ForwardType))
+		if ft == "justforward-tunnel-probe" && validActionPort(a.SourcePort) {
+			desiredProbePorts[a.SourcePort] = true
+		} else if ft == "justforward" && a.RuleID >= jfExitRuleIDBit {
+			desiredExitRuleIDs[a.RuleID] = true
+		}
+	}
+	reconcileJustForwardTunnelProbes(desiredProbePorts)
+	reconcileJustForwardExitRules(desiredExitRuleIDs)
 	done, seen, pendingJobs := make([]<-chan struct{}, 0, len(state.Actions)), make(map[string]bool, len(state.Actions)), make([]actionJob, 0, len(state.Actions))
 	var adoptedReports []action
 	withLock(&desiredActionRecordMu, func() {
@@ -422,6 +437,8 @@ func desiredActionLocalRuntimeReady(a action) bool {
 	case "guard":
 		r := readLocalRuntimeReadinessCached()
 		return protocolGuardRuleStateReady(localRuleState{Port: strconv.Itoa(a.SourcePort), RuleID: a.RuleID, ForwardType: "guard", Protocol: a.Protocol}, &r)
+	case "justforward-tunnel-probe":
+		return isJustForwardTunnelProbeListening(a.SourcePort)
 	case "gost", "gost-tunnel", "gost-tunnel-exit", "gost-tunnel-hop":
 		return desiredGostRuntimeReady(lp, a.Protocol, a.ForwardType)
 	default:

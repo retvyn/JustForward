@@ -94,7 +94,7 @@ async function withTrafficAccountingUserLocks<T>(userIds: number[], task: () => 
 export function trafficAccountingHostIds(rule: any, tunnel: any | null, entryHostIds: Set<number> | undefined, extraExitHostIds: Set<number> | undefined) {
   if (!tunnel) return new Set([Number(rule.hostId || 0)]);
   const family = tunnelRuntimeFamily(tunnel);
-  if (isJustForwardTunnel(tunnel) || family === "gost" || family === "realm") {
+  if (isJustForwardTunnel(tunnel) || family === "justforward" || family === "gost" || family === "realm") {
     return entryHostIds && entryHostIds.size > 0 ? new Set(entryHostIds) : new Set([Number(tunnel.entryHostId || 0)]);
   }
   const ids = new Set<number>([Number(tunnel.exitHostId || 0)]);

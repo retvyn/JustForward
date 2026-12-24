@@ -175,10 +175,10 @@ export async function getForwardRuleTrafficContextsByIds(ruleIds: number[]) {
     forwardGroupId: forwardRules.forwardGroupId, forwardGroupRuleId: forwardRules.forwardGroupRuleId, forwardGroupMemberId: forwardRules.forwardGroupMemberId,
     userId: forwardRules.userId, isEnabled: forwardRules.isEnabled, isRunning: forwardRules.isRunning, pendingDelete: forwardRules.pendingDelete,
     trafficLimit: forwardRules.trafficLimit, quotaUsedIn: forwardRules.quotaUsedIn, adminManaged: forwardRules.adminManaged, rateLimitMbps: forwardRules.rateLimitMbps,
-    expiresAt: forwardRules.expiresAt, ruleLimitReason: forwardRules.ruleLimitReason, trafficTunnelId: tunnels.id, trafficTunnelEntryHostId: tunnels.entryHostId,
+    expiresAt: forwardRules.expiresAt, ruleLimitReason: forwardRules.ruleLimitReason, trafficTunnelId: tunnels.id, trafficTunnelName: tunnels.name, trafficTunnelEntryHostId: tunnels.entryHostId,
     trafficTunnelEntryGroupId: tunnels.entryGroupId, trafficTunnelExitHostId: tunnels.exitHostId, trafficTunnelMode: tunnels.mode,
     trafficTunnelMultiplier: tunnels.trafficMultiplier, trafficTunnelLoadBalanceEnabled: tunnels.loadBalanceEnabled, trafficTunnelLoadBalanceStrategy: tunnels.loadBalanceStrategy,
-    trafficGroupId: forwardGroups.id, trafficGroupMode: forwardGroups.groupMode, trafficGroupMultiplier: forwardGroups.trafficMultiplier,
+    trafficGroupId: forwardGroups.id, trafficGroupName: forwardGroups.name, trafficGroupMode: forwardGroups.groupMode, trafficGroupMultiplier: forwardGroups.trafficMultiplier,
   }).from(forwardRules).leftJoin(tunnels, eq(tunnels.id, forwardRules.tunnelId)).leftJoin(forwardGroups, eq(forwardGroups.id, forwardRules.forwardGroupId)).where(inArray(forwardRules.id, c)));
   const parentRows = await chunkedQuery<number, any>(uniquePositiveIds(rows.map((r) => r.forwardGroupRuleId)), (c) =>
     db.select({ id: forwardRules.id, userId: forwardRules.userId, name: forwardRules.name, sourcePort: forwardRules.sourcePort, groupId: forwardRules.forwardGroupId, isTemplate: forwardRules.isForwardGroupTemplate }).from(forwardRules).where(inArray(forwardRules.id, c)));
@@ -192,8 +192,8 @@ export async function getForwardRuleTrafficContextsByIds(ruleIds: number[]) {
     return {
       logicalRuleName: matchP ? p.name : r.name,
       rule: { id: r.id, name: r.name, sourcePort: r.sourcePort, quotaSourcePort: matchP ? p.sourcePort : r.sourcePort, hostId: r.hostId, tunnelId: r.tunnelId, forwardGroupId: r.forwardGroupId, forwardGroupRuleId: r.forwardGroupRuleId, forwardGroupMemberId: r.forwardGroupMemberId, userId: matchP ? p.userId : Number(r.userId), isEnabled: r.isEnabled, isRunning: r.isRunning, pendingDelete: r.pendingDelete, trafficLimit: r.trafficLimit, quotaUsedIn: r.quotaUsedIn, adminManaged: r.adminManaged, rateLimitMbps: r.rateLimitMbps, expiresAt: r.expiresAt, ruleLimitReason: r.ruleLimitReason },
-      tunnel: Number(r.trafficTunnelId || 0) > 0 ? { id: r.trafficTunnelId, entryHostId: r.trafficTunnelEntryHostId, entryGroupId: r.trafficTunnelEntryGroupId, exitHostId: r.trafficTunnelExitHostId, mode: r.trafficTunnelMode, trafficMultiplier: r.trafficTunnelMultiplier, loadBalanceEnabled: r.trafficTunnelLoadBalanceEnabled, loadBalanceStrategy: r.trafficTunnelLoadBalanceStrategy } : null,
-      group: Number(r.trafficGroupId || 0) > 0 ? { id: r.trafficGroupId, groupMode: r.trafficGroupMode, trafficMultiplier: r.trafficGroupMultiplier, members: membersByGroup.get(Number(r.trafficGroupId)) || [] } : null,
+      tunnel: Number(r.trafficTunnelId || 0) > 0 ? { id: r.trafficTunnelId, name: r.trafficTunnelName || "", entryHostId: r.trafficTunnelEntryHostId, entryGroupId: r.trafficTunnelEntryGroupId, exitHostId: r.trafficTunnelExitHostId, mode: r.trafficTunnelMode, trafficMultiplier: r.trafficTunnelMultiplier, loadBalanceEnabled: r.trafficTunnelLoadBalanceEnabled, loadBalanceStrategy: r.trafficTunnelLoadBalanceStrategy } : null,
+      group: Number(r.trafficGroupId || 0) > 0 ? { id: r.trafficGroupId, name: r.trafficGroupName || "", groupMode: r.trafficGroupMode, trafficMultiplier: r.trafficGroupMultiplier, members: membersByGroup.get(Number(r.trafficGroupId)) || [] } : null,
     };
   });
 }

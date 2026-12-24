@@ -10,6 +10,7 @@ import { latencyHistoryWindowInput, resolveLatencyHistoryWindow } from "../laten
 import { createForwardGroupFromInput, deleteForwardGroupWithImpact, getForwardGroupDeleteImpact, runForwardGroupChainSelfTest, updateForwardGroupFromInput } from "../services/forwardGroupService";
 import { withKeyedTaskLock } from "../keyedTaskLock";
 import { EXIT_GROUP_STRATEGIES } from "../../shared/exitStrategy";
+import { FORWARD_TYPES, JUSTFORWARD_TCP_MODES } from "../../shared/forwardTypes";
 import { MAX_FORWARD_GROUP_MEMBERS } from "../../shared/forwardGroup";
 import { portForwardToolPreflight } from "../portForwardToolPreflight";
 import { appendPanelLog } from "../_core/panelLogger";
@@ -18,11 +19,12 @@ import { buildForwardGroupAvailabilitySummaryIndex, publicLinkAvailabilitySummar
 
 const forwardGroupQueryCache = createQueryCache(300);
 registerDatabaseCloseHook(() => forwardGroupQueryCache.clear());
-const forwardTypeSchema = z.enum(["iptables", "nftables", "realm", "socat", "gost"]);
+const forwardTypeSchema = z.enum(FORWARD_TYPES);
+const justforwardTcpModeSchema = z.enum(JUSTFORWARD_TCP_MODES);
 const memberSchema = z.object({ memberType: z.enum(["host", "tunnel"]), hostId: z.number().nullable().optional(), tunnelId: z.number().nullable().optional(), connectHost: z.string().max(253).nullable().optional(), priority: z.number().int().min(0).optional(), isEnabled: z.boolean().optional() });
 const baseSchema = z.object({
   name: z.string().min(1).max(128), remark: z.string().max(255).nullable().optional(), groupMode: z.literal("port").default("port"), exitStrategy: z.enum(EXIT_GROUP_STRATEGIES).optional().default("round_robin"),
-  entryGroupId: z.null().optional(), groupType: z.literal("host").default("host"), protocol: z.enum(["tcp", "udp", "both"]).optional().default("both"), forwardType: forwardTypeSchema.optional().default("iptables"),
+  entryGroupId: z.null().optional(), groupType: z.literal("host").default("host"), protocol: z.enum(["tcp", "udp", "both"]).optional().default("both"), forwardType: forwardTypeSchema.optional().default("iptables"), justforwardTcpMode: justforwardTcpModeSchema.optional().default("sockmap"),
   proxyProtocolReceive: z.boolean().optional(), proxyProtocolSend: z.boolean().optional(), proxyProtocolExitReceive: z.boolean().optional(), proxyProtocolExitSend: z.boolean().optional(), proxyProtocolVersion: z.number().int().min(1).max(2).optional(),
   tcpFastOpen: z.boolean().optional(), zeroCopy: z.boolean().optional(), udpOverTcp: z.boolean().optional(), udpOverTcpPort: z.number().int().min(0).max(65535).nullable().optional(),
   failoverEnabled: z.boolean().optional(), failoverStrategy: z.enum(["fallback", "round_robin", "random", "ip_hash"]).optional(),
@@ -33,6 +35,21 @@ const baseSchema = z.object({
   chinaHealthCheckEnabled: z.boolean().default(false), chinaHealthCheckTarget: z.string().max(253).nullable().optional(), autoFailback: z.boolean().default(false), isEnabled: z.boolean().default(true),
   members: z.array(memberSchema).min(1, "请至少选择 1 台入口主机").max(MAX_FORWARD_GROUP_MEMBERS, `端口转发最多支持 ${MAX_FORWARD_GROUP_MEMBERS} 台入口主机`),
 });
+// Partial patch schema without .default() so omitted fields never overwrite existing persisted values.
+const updateFieldsSchema = z.object({
+  id: z.number().int().positive(),
+  name: z.string().min(1).max(128).optional(), remark: z.string().max(255).nullable().optional(), groupMode: z.literal("port").optional(), exitStrategy: z.enum(EXIT_GROUP_STRATEGIES).optional(),
+  entryGroupId: z.null().optional(), groupType: z.literal("host").optional(), protocol: z.enum(["tcp", "udp", "both"]).optional(), forwardType: forwardTypeSchema.optional(), justforwardTcpMode: justforwardTcpModeSchema.optional(),
+  proxyProtocolReceive: z.boolean().optional(), proxyProtocolSend: z.boolean().optional(), proxyProtocolExitReceive: z.boolean().optional(), proxyProtocolExitSend: z.boolean().optional(), proxyProtocolVersion: z.number().int().min(1).max(2).optional(),
+  tcpFastOpen: z.boolean().optional(), zeroCopy: z.boolean().optional(), udpOverTcp: z.boolean().optional(), udpOverTcpPort: z.number().int().min(0).max(65535).nullable().optional(),
+  failoverEnabled: z.boolean().optional(), failoverStrategy: z.enum(["fallback", "round_robin", "random", "ip_hash"]).optional(),
+  failoverTargets: z.array(z.object({ targetIp: z.string().min(1).max(253), targetPort: z.number().int().min(1).max(65535) })).max(10).optional(),
+  domain: z.string().max(255).nullable().optional(), recordType: z.enum(["A", "AAAA", "BOTH", "CNAME"]).optional(), failoverSeconds: z.number().int().min(10).max(3600).optional(), recoverSeconds: z.number().int().min(10).max(3600).optional(),
+  rateLimitMbps: z.number().int().min(0).max(1_000_000).optional(), trafficMultiplier: z.number().int().min(1).max(5000).optional(),
+  portRangeStart: z.number().int().min(1).max(65535).nullable().optional(), portRangeEnd: z.number().int().min(1).max(65535).nullable().optional(),
+  chinaHealthCheckEnabled: z.boolean().optional(), chinaHealthCheckTarget: z.string().max(253).nullable().optional(), autoFailback: z.boolean().optional(), isEnabled: z.boolean().optional(),
+  members: z.array(memberSchema).min(1, "请至少选择 1 台入口主机").max(MAX_FORWARD_GROUP_MEMBERS, `端口转发最多支持 ${MAX_FORWARD_GROUP_MEMBERS} 台入口主机`).optional(),
+}).strict();
 
 async function assertGroupAccess(groupId: number, user: { id: number; role: string }, opts: { allowNull?: boolean; silentUnauthorized?: boolean } = {}) {
   const group = await db.getForwardGroupById(groupId) as any;
@@ -113,11 +130,12 @@ export const forwardGroupsRouter = router({
   events: adminProcedure.input(z.object({ groupId: z.number(), limit: z.number().int().min(1).max(200).default(50) })).query(({ input }) => db.getForwardGroupEvents(input.groupId, input.limit)),
   create: adminProcedure.input(baseSchema).mutation(async ({ input, ctx }) => ({ id: await createForwardGroupFromInput(input, ctx.user.id) })),
   update: adminProcedure.input(baseSchema.extend({ id: z.number() })).mutation(({ input }) => withGroupLock(input.id, async () => { const group = await updateForwardGroupFromInput(input.id, input); forwardGroupQueryCache.clear(); return { success: true, group }; })),
-  updateFields: adminProcedure.input(baseSchema.partial().extend({ id: z.number().int().positive() }).strict()).mutation(({ input }) => withGroupLock(input.id, async () => {
+  updateFields: adminProcedure.input(updateFieldsSchema).mutation(({ input }) => withGroupLock(input.id, async () => {
     const ex = await db.getForwardGroupById(input.id) as any; if (!ex) throw new Error("转发资源不存在");
     const cur = Object.fromEntries(Object.keys(baseSchema.shape).filter((k) => ex[k] !== undefined && ex[k] !== null).map((k) => [k, ex[k]]));
     if (cur.failoverTargets !== undefined) cur.failoverTargets = parseForwardGroupFailoverTargets(cur.failoverTargets);
-    const group = await updateForwardGroupFromInput(input.id, baseSchema.parse({ ...cur, ...input }));
+    const patch = Object.fromEntries(Object.entries(input).filter(([k, v]) => k !== "id" && v !== undefined));
+    const group = await updateForwardGroupFromInput(input.id, baseSchema.parse({ ...cur, ...patch }));
     forwardGroupQueryCache.clear(); return { success: true, group };
   })),
   toggle: adminProcedure.input(z.object({ id: z.number().int().positive(), isEnabled: z.boolean() })).mutation(({ input }) => withGroupLock(input.id, () => db.setForwardGroupEnabled(input.id, input.isEnabled))),

@@ -756,11 +756,13 @@ func guardRoutingSignature(r guardRule) string {
 	for _, b := range r.BackupTargets {
 		fmt.Fprintf(&backups, "|%s:%d", strings.Trim(strings.TrimSpace(b.TargetIP), "[]"), b.TargetPort)
 	}
-	return fmt.Sprintf("%d|%d|%d|%s|%s|%d|%d|%s|%s|%v|%v|%v|%v|%v|%d%s",
+	return fmt.Sprintf("%d|%d|%d|%s|%s|%d|%d|%s|%s|%v|%v|%v|%v|%v|%d|%s|%s|%s|%d|%s|%s%s",
 		r.RuleID, r.TunnelID, r.ListenPort, strings.Trim(strings.TrimSpace(r.BindAddress), "[]"),
 		r.TargetIP, r.TargetPort, r.BackendPort, strings.TrimSpace(r.BackendForwardType),
 		normalizeRuntimeProtocol(r.Protocol), r.Policy.BlockHTTP, r.Policy.BlockSocks, r.Policy.BlockTLS,
-		r.ProxyProtocolReceive, r.ProxyProtocolSend, normalizeProxyProtocolVersion(r.ProxyProtocolVersion), backups.String())
+		r.ProxyProtocolReceive, r.ProxyProtocolSend, normalizeProxyProtocolVersion(r.ProxyProtocolVersion),
+		strings.TrimSpace(r.EngineMode), strings.TrimSpace(r.SockhashMapPath), strings.TrimSpace(r.SockMetaMapPath),
+		r.MarkValue, strings.TrimSpace(r.InterfaceName), strings.TrimSpace(r.Balance), backups.String())
 }
 func guardTCPEnabled(r guardRule) bool { return normalizeRuntimeProtocol(r.Protocol) != "udp" }
 func guardUDPEnabled(r guardRule) bool { return normalizeRuntimeProtocol(r.Protocol) != "tcp" }

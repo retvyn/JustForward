@@ -26,6 +26,7 @@ import (
 type PortForwardSpec struct {
 	RuleID               int      `json:"ruleId"`
 	Tool                 string   `json:"tool"`
+	JustForwardTCPMode   string   `json:"justforwardTcpMode,omitempty"`
 	Protocol             string   `json:"protocol"`
 	ListenPort           int      `json:"listenPort"`
 	TargetHost           string   `json:"targetHost"`
@@ -82,7 +83,7 @@ var (
 	forwardExecCommand              = runDirectCommand
 	realmTunnelExitConfigPath       = "/etc/justforward/realm/tunnel-exit.toml"
 	teardownManagedDirs             = []string{managedRuntimeConfigDir, managedRealmConfigDir, "/run/justforward-agent"}
-	portForwardTools                = []string{"iptables", "nftables", "realm", "socat", "gost"}
+	portForwardTools                = []string{"iptables", "nftables", "realm", "socat", "gost", "justforward"}
 	processSupervisor               = &managedProcessSupervisor{processes: map[string]*supervisedProcess{}, opMu: map[string]*supervisedOpLock{}, onRestart: map[string]func(){}}
 	hostSupportsIPv6Fn              = func() bool {
 		if runtime.GOOS != "linux" {
@@ -172,6 +173,9 @@ func resolvePortForwardSpec(a action, reqTarget bool) (PortForwardSpec, bool, er
 		return cmp.Or(errIf(host == "", "targetHost is required"), errIf(strings.ContainsAny(host, " \t\r\n;|$`&<>\"'\\"), "invalid targetHost %q", host), errIf((tool == "iptables" || tool == "nftables") && ip == nil, "%s requires numeric IP targetHost, got %q", tool, host), errIf(ip == nil && (len(host) > 253 || !validForwardHostPattern.MatchString(host)), "invalid targetHost %q", host))
 	}
 	s.Tool, s.Protocol, s.BindIP, s.TargetHost, s.ProxyProtocolVersion, s.InterfaceName, s.ListenTransport, s.RemoteTransport, s.Balance = strings.ToLower(strings.TrimSpace(s.Tool)), normalizeForwardProtocol(s.Protocol), canonicalForwardIP(s.BindIP), canonicalForwardIP(s.TargetHost), cmp.Or(s.ProxyProtocolVersion, 1), strings.TrimSpace(s.InterfaceName), strings.TrimSpace(s.ListenTransport), strings.TrimSpace(s.RemoteTransport), strings.TrimSpace(s.Balance)
+	if s.Tool == "justforward" {
+		s.JustForwardTCPMode = normalizeJustForwardTCPMode(s.JustForwardTCPMode)
+	}
 	if err := cmp.Or(errIf(!slices.Contains(portForwardTools, s.Tool), "unsupported port forward tool %q", s.Tool), errIf(!validActionPort(s.ListenPort), "invalid listenPort %d", s.ListenPort), errIf(s.BindIP != "" && net.ParseIP(s.BindIP) == nil, "invalid bindIp %q", s.BindIP), errIf(s.ProxyProtocolVersion != 1 && s.ProxyProtocolVersion != 2, "invalid proxyProtocolVersion %d", s.ProxyProtocolVersion), errIf(s.RateLimitMbps < 0, "invalid rateLimitMbps %d", s.RateLimitMbps), errIf(s.InterfaceName != "" && !validForwardInterfacePattern.MatchString(s.InterfaceName), "invalid interfaceName %q", s.InterfaceName), errIf(s.ListenTransport != "" && !validRealmTransportPattern.MatchString(s.ListenTransport), "invalid listenTransport %q", s.ListenTransport), errIf(s.RemoteTransport != "" && !validRealmTransportPattern.MatchString(s.RemoteTransport), "invalid remoteTransport %q", s.RemoteTransport), errIf(s.Balance != "" && !validRealmBalancePattern.MatchString(s.Balance), "invalid balance %q", s.Balance)); err != nil {
 		return s, true, err
 	}
@@ -539,7 +543,7 @@ func applyPortForwardAction(a action, msg *actionMessage) bool {
 		cleanupNonGostBackendsForPort(spec.RuleID, spec.ListenPort, spec.Protocol)
 		return true
 	}
-	err = map[string]func(PortForwardSpec) error{"iptables": applyIptablesForward, "nftables": applyNftablesForward, "realm": applyRealmForward, "socat": applySocatForward}[spec.Tool](spec)
+	err = map[string]func(PortForwardSpec) error{"iptables": applyIptablesForward, "nftables": applyNftablesForward, "realm": applyRealmForward, "socat": applySocatForward, "justforward": applyJustForwardForward}[spec.Tool](spec)
 	doIf(err != nil, func() { msg.set("%s apply failed: %v", spec.Tool, err) })
 	return err == nil
 }
@@ -573,6 +577,7 @@ func cleanupNonGostBackendsForPort(id, port int, proto string) {
 	}
 	removeIptablesForwardForPort(id, port, proto)
 	removeNftablesForwardForPort(id, port, proto)
+	removeJustForwardForwardForPort(id, port, proto)
 	removeRealmForward(port, proto, false)
 	removeSocatForward(port, proto, false)
 	reclaimOrphanedPortProcesses(port, proto, "cleanup-non-gost:"+strconv.Itoa(port))

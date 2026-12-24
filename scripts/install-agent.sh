@@ -1202,6 +1202,117 @@ enable_ip_forwarding_sysctl() {
   fi
 }
 
+enable_justforward_fq_qdisc() {
+  # Best-effort fq qdisc, multi-queue mq preservation, and high-BDP TCP sysctl tuning
+  # for JustForward native engine EDT pacing and cross-border links.
+  # Failure never blocks installation on ordinary/exit/container hosts; the Agent runtime probe
+  # reports true capability so unsupported hosts simply have JustForward disabled in the panel.
+  _ejfq_sysctl="$(command -v sysctl 2>/dev/null || true)"
+  if [ -z "$_ejfq_sysctl" ]; then
+    if [ -x /sbin/sysctl ]; then _ejfq_sysctl="/sbin/sysctl"
+    elif [ -x /usr/sbin/sysctl ]; then _ejfq_sysctl="/usr/sbin/sysctl"; fi
+  fi
+  _ejfq_modprobe="$(command -v modprobe 2>/dev/null || true)"
+  if [ -z "$_ejfq_modprobe" ]; then
+    if [ -x /sbin/modprobe ]; then _ejfq_modprobe="/sbin/modprobe"
+    elif [ -x /usr/sbin/modprobe ]; then _ejfq_modprobe="/usr/sbin/modprobe"; fi
+  fi
+  _ejfq_sysctl_dir="${JUSTFORWARD_SYSCTL_D_DIR:-/etc/sysctl.d}"
+  _ejfq_avail_cc_path="${JUSTFORWARD_PROC_TCP_AVAIL_CC:-/proc/sys/net/ipv4/tcp_available_congestion_control}"
+  _ejfq_sys_net="${JUSTFORWARD_SYS_CLASS_NET:-/sys/class/net}"
+
+  # Load tcp_bbr kernel module when available (best-effort; ignored if built-in or unsupported).
+  if [ -n "$_ejfq_modprobe" ]; then
+    "$_ejfq_modprobe" tcp_bbr >/dev/null 2>&1 || true
+  fi
+
+  # Apply default_qdisc=fq FIRST so newly attached mq TX queues and BBR sockets inherit fq pacing.
+  if [ -n "$_ejfq_sysctl" ]; then
+    "$_ejfq_sysctl" -w net.core.default_qdisc=fq >/dev/null 2>&1 || true
+  fi
+
+  # Verify BBR support before persisting net.ipv4.tcp_congestion_control = bbr.
+  _ejfq_bbr_ok="false"
+  if [ -r "$_ejfq_avail_cc_path" ]; then
+    _ejfq_avail_cc="$(tr '\r\n\t' '   ' < "$_ejfq_avail_cc_path" 2>/dev/null || true)"
+    case " ${_ejfq_avail_cc} " in
+      *" bbr "*) _ejfq_bbr_ok="true" ;;
+    esac
+  fi
+  if [ -n "$_ejfq_sysctl" ]; then
+    if [ "$_ejfq_bbr_ok" = "true" ]; then
+      "$_ejfq_sysctl" -w net.ipv4.tcp_congestion_control=bbr >/dev/null 2>&1 || true
+    elif "$_ejfq_sysctl" -w net.ipv4.tcp_congestion_control=bbr >/dev/null 2>&1; then
+      _ejfq_bbr_ok="true"
+    fi
+  fi
+
+  # Persist kernel tuning before touching interface qdiscs (only include bbr when supported).
+  if [ -d "$_ejfq_sysctl_dir" ] && [ -w "$_ejfq_sysctl_dir" ]; then
+    (
+      {
+        printf '%s\n' \
+          "# Managed by JustForward Agent installer for native engine EDT pacing and high-BDP TCP tuning" \
+          "net.core.default_qdisc = fq"
+        if [ "$_ejfq_bbr_ok" = "true" ]; then
+          printf '%s\n' "net.ipv4.tcp_congestion_control = bbr"
+        fi
+        printf '%s\n' \
+          "net.core.rmem_max = 33554432" \
+          "net.core.wmem_max = 33554432" \
+          "net.ipv4.tcp_rmem = 4096 131072 33554432" \
+          "net.ipv4.tcp_wmem = 4096 131072 33554432" \
+          "net.ipv4.tcp_slow_start_after_idle = 0" \
+          "net.ipv4.tcp_mtu_probing = 1"
+      } > "${_ejfq_sysctl_dir}/99-justforward-engine.conf"
+    ) 2>/dev/null || true
+  fi
+
+  # Apply high-BDP TCP sysctl tuning live (best-effort per key so partial support still applies).
+  if [ -n "$_ejfq_sysctl" ]; then
+    "$_ejfq_sysctl" -w net.core.rmem_max=33554432 >/dev/null 2>&1 || true
+    "$_ejfq_sysctl" -w net.core.wmem_max=33554432 >/dev/null 2>&1 || true
+    "$_ejfq_sysctl" -w "net.ipv4.tcp_rmem=4096 131072 33554432" >/dev/null 2>&1 || true
+    "$_ejfq_sysctl" -w "net.ipv4.tcp_wmem=4096 131072 33554432" >/dev/null 2>&1 || true
+    "$_ejfq_sysctl" -w net.ipv4.tcp_slow_start_after_idle=0 >/dev/null 2>&1 || true
+    "$_ejfq_sysctl" -w net.ipv4.tcp_mtu_probing=1 >/dev/null 2>&1 || true
+  fi
+
+  _ejfq_tc="$(command -v tc 2>/dev/null || true)"
+  if [ -z "$_ejfq_tc" ]; then
+    if [ -x /sbin/tc ]; then _ejfq_tc="/sbin/tc"
+    elif [ -x /usr/sbin/tc ]; then _ejfq_tc="/usr/sbin/tc"; fi
+  fi
+  if [ -n "$_ejfq_tc" ] && [ -d "$_ejfq_sys_net" ]; then
+    for _ejfq_path in "$_ejfq_sys_net"/*; do
+      [ -d "$_ejfq_path" ] || continue
+      _ejfq_if="${_ejfq_path##*/}"
+      case "$_ejfq_if" in
+        lo|docker*|veth*|br-*|virbr*|cni*|kube-*|flannel*|cali*|podman*|lxc*|incus*) continue ;;
+      esac
+      _ejfq_state=""
+      [ -r "${_ejfq_path}/operstate" ] && _ejfq_state="$(tr -d '[:space:]' < "${_ejfq_path}/operstate" 2>/dev/null || true)"
+      if [ "$_ejfq_state" = "up" ] || [ "$_ejfq_state" = "unknown" ]; then
+        _ejfq_txq_count=0
+        if [ -d "${_ejfq_path}/queues" ]; then
+          for _ejfq_txq in "${_ejfq_path}"/queues/tx-*; do
+            [ -d "$_ejfq_txq" ] || continue
+            _ejfq_txq_count=$((_ejfq_txq_count + 1))
+          done
+        fi
+        if [ "$_ejfq_txq_count" -gt 1 ]; then
+          if ! "$_ejfq_tc" qdisc replace dev "$_ejfq_if" root mq >/dev/null 2>&1; then
+            "$_ejfq_tc" qdisc replace dev "$_ejfq_if" root fq >/dev/null 2>&1 || true
+          fi
+        else
+          "$_ejfq_tc" qdisc replace dev "$_ejfq_if" root fq >/dev/null 2>&1 || true
+        fi
+      fi
+    done
+  fi
+  return 0
+}
+
 is_pid_running() {
   _ipr_pid="${1:-}"
   case "$_ipr_pid" in ''|*[!0-9]*) return 1 ;; esac
@@ -1619,7 +1730,7 @@ do_install() {
     echo "[信息] 检测到同一面板地址 (${_di_canon}) 存在重复实例槽位 ${_di_dup}，正在合并清理..."
     activate_slot "$_di_dup"; uninstall_active_slot
   done
-  activate_slot "$_di_target"; refresh_slot_proxy_env || exit 1; install_deps; enable_ip_forwarding_sysctl; read_existing_config
+  activate_slot "$_di_target"; refresh_slot_proxy_env || exit 1; install_deps; enable_ip_forwarding_sysctl; enable_justforward_fq_qdisc; read_existing_config
   _di_pp="$(canonical_panel_url "${EXISTING_PANEL_URL:-}")"; _di_pt="${EXISTING_TOKEN:-}"; _di_changed="false"
   if [ -n "$_di_pt" ] || [ -n "$_di_pp" ]; then
     [ "$_di_pt" != "$_di_token" ] || [ "$_di_pp" != "$PANEL_URL" ] && _di_changed="true"

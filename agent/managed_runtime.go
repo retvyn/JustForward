@@ -630,7 +630,7 @@ func protectedActionMatchesPort(prot map[string]bool, port, proto string) bool {
 }
 func countingRuleModeForForwardType(ft string) countingRuleMode {
 	switch trafficCounterFamilyForForwardType(ft) {
-	case trafficCounterFamilyNone, trafficCounterFamilyNativeNFT:
+	case trafficCounterFamilyNone, trafficCounterFamilyNativeNFT, trafficCounterFamilyNativeJustForward:
 		return countingRuleNone
 	case trafficCounterFamilyIptables:
 		return countingRuleKernel

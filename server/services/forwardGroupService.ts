@@ -5,7 +5,7 @@ import { invalidateAgentDesiredStateCache } from "../agentHeartbeatRoute";
 import { clearForwardGroupAutoHopLatencyState } from "../forwardGroupAutoLatencyState";
 import { randomUUID } from "node:crypto";
 import { normalizeTrafficMultiplier } from "../../shared/trafficMultiplier";
-import { FORWARD_TYPES, normalizeForwardRuleProtocol, type ForwardRuleProtocol, type ForwardType } from "../../shared/forwardTypes";
+import { FORWARD_TYPES, normalizeForwardRuleProtocol, normalizeJustForwardTcpMode, type ForwardRuleProtocol, type ForwardType, type JustForwardTcpMode } from "../../shared/forwardTypes";
 import type { ExitGroupStrategy } from "../../shared/exitStrategy";
 import { portForwardToolPreflight, missingPortForwardToolMessage } from "../portForwardToolPreflight";
 import { MAX_FORWARD_GROUP_MEMBERS } from "../../shared/forwardGroup";
@@ -16,7 +16,7 @@ export type ForwardGroupType = "host" | "tunnel";
 export type ForwardGroupMemberRequest = { memberType: ForwardGroupType; hostId?: number | null; tunnelId?: number | null; connectHost?: string | null; priority?: number; isEnabled?: boolean };
 export type ForwardGroupInput = {
   name: string; remark?: string | null; groupMode?: ForwardGroupMode; exitStrategy?: ExitGroupStrategy; entryGroupId?: number | null; groupType: ForwardGroupType;
-  protocol?: ForwardRuleProtocol; forwardType?: ForwardType; proxyProtocolReceive?: boolean; proxyProtocolSend?: boolean; proxyProtocolExitReceive?: boolean;
+  protocol?: ForwardRuleProtocol; forwardType?: ForwardType; justforwardTcpMode?: JustForwardTcpMode; proxyProtocolReceive?: boolean; proxyProtocolSend?: boolean; proxyProtocolExitReceive?: boolean;
   proxyProtocolExitSend?: boolean; proxyProtocolVersion?: number; tcpFastOpen?: boolean; zeroCopy?: boolean; udpOverTcp?: boolean; udpOverTcpPort?: number | null;
   failoverEnabled?: boolean; failoverStrategy?: "fallback" | "round_robin" | "random" | "ip_hash"; failoverTargets?: Array<{ targetIp?: string; targetPort?: number }>;
   domain?: string | null; recordType?: "A" | "AAAA" | "BOTH" | "CNAME"; failoverSeconds: number; recoverSeconds: number; rateLimitMbps?: number;
@@ -47,8 +47,9 @@ async function normalizeForwardGroupInput(input: ForwardGroupInput, userId?: num
   if (input.entryGroupId) throw new Error("端口转发不支持入口组，请直接选择入口主机");
   const members = normalizeForwardGroupMembers("port", "host", input.members), { portRangeStart, portRangeEnd } = normalizePortRange(input.portRangeStart, input.portRangeEnd);
   const protocol = normalizeForwardRuleProtocol(input.protocol, "both");
-  if (input.forwardType && !(FORWARD_TYPES as readonly string[]).includes(input.forwardType)) throw new Error("不支持的转发方式，仅支持 iptables、nftables、realm、socat、gost");
+  if (input.forwardType && !(FORWARD_TYPES as readonly string[]).includes(input.forwardType)) throw new Error("不支持的转发方式，仅支持 JustForward、iptables、nftables、realm、socat、gost");
   const forwardType: ForwardType = (input.forwardType as ForwardType | undefined) || "iptables";
+  const justforwardTcpMode: JustForwardTcpMode = normalizeJustForwardTcpMode(input.justforwardTcpMode);
   const memberHostIds = Array.from(new Set(members.map((m) => Number(m.hostId)).filter((id) => Number.isInteger(id) && id > 0)));
   const hostById = new Map<number, any>((memberHostIds.length ? await db.getHostsByIds(memberHostIds) as any[] : []).map((h) => [Number(h.id), h]));
   const selectedHosts = members.map((m) => hostById.get(Number(m.hostId)));
@@ -61,10 +62,10 @@ async function normalizeForwardGroupInput(input: ForwardGroupInput, userId?: num
   }));
   if (effectivePolicy.denyAll) throw new Error(portRangeStart != null && portRangeEnd != null ? `端口范围 ${portRangeStart}-${portRangeEnd} 与所选入口主机的共同允许端口无交集` : "所选入口主机之间没有共同可用的端口区间");
   if (input.isEnabled !== false) { const msg = missingPortForwardToolMessage(portForwardToolPreflight(validHosts, forwardType), forwardType); if (msg) throw new Error(msg); }
-  const ppOk = protocol !== "udp" && (forwardType === "gost" || forwardType === "realm");
+  const ppOk = protocol !== "udp" && (forwardType === "gost" || forwardType === "realm" || forwardType === "justforward");
   const commonData = {
     name: input.name, remark: input.remark?.trim() || null, groupMode: "port" as const, exitStrategy: "round_robin" as const, entryGroupId: null, groupType: "host" as const,
-    protocol, forwardType, failoverRuntimeInheritanceEnabled: true, proxyProtocolReceive: ppOk && !!input.proxyProtocolReceive, proxyProtocolSend: ppOk && !!input.proxyProtocolSend,
+    protocol, forwardType, justforwardTcpMode, failoverRuntimeInheritanceEnabled: true, proxyProtocolReceive: ppOk && !!input.proxyProtocolReceive, proxyProtocolSend: ppOk && !!input.proxyProtocolSend,
     proxyProtocolExitReceive: false, proxyProtocolExitSend: false, proxyProtocolVersion: ppOk && Number(input.proxyProtocolVersion) === 2 ? 2 : 1,
     tcpFastOpen: false, zeroCopy: false, udpOverTcp: false, udpOverTcpPort: null, failoverEnabled: false, failoverStrategy: "fallback", failoverTargets: null,
     domain: null, recordType: "A" as const, rateLimitMbps: Math.max(0, Math.floor(Number(input.rateLimitMbps) || 0)), trafficMultiplier: normalizeTrafficMultiplier(input.trafficMultiplier),

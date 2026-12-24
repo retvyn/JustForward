@@ -1087,6 +1087,21 @@ func (c *rustDataplaneClient) syncGuardsLocked(cfg Config, readyRules, allDesire
 	if emptyIdle {
 		return slices.Collect(maps.Values(prevSnap)), nil
 	}
+	enrichedRules := make([]guardRule, len(readyRules))
+	for i, r := range readyRules {
+		if strings.EqualFold(strings.TrimSpace(r.EngineMode), "justforward_sockmap") {
+			if shPath, metaPath, ok := justforwardSockmapPaths(); ok {
+				r.SockhashMapPath = shPath
+				r.SockMetaMapPath = metaPath
+			}
+			if r.MarkValue == 0 && r.RuleID > 0 {
+				r.MarkValue = justforwardRuleMark(uint32(r.RuleID))
+			}
+		}
+		enrichedRules[i] = r
+	}
+	readyRules = enrichedRules
+
 	stoppedGo := stopProtocolGuardsMatching(func(guardRule) bool { return true })
 	match, seen := c.processAlive.Load() && len(stoppedGo) == 0 && len(readyRules) == len(prevSnap), map[string]bool{}
 	for _, r := range readyRules {
@@ -1150,7 +1165,10 @@ func (c *rustDataplaneClient) isRuleReady(state localRuleState, readiness *local
 	return ok, ok && (!guardTCPEnabled(guardRule{Protocol: state.Protocol}) || guardTCPEnabled(rule)) && (!guardUDPEnabled(guardRule{Protocol: state.Protocol}) || guardUDPEnabled(rule)) && protocolGuardBackendReady(rule, readiness)
 }
 func (c *rustDataplaneClient) trafficSnapshot(states []localRuleState) map[string]nativeTrafficSample {
-	isG := func(s localRuleState) bool { return strings.EqualFold(strings.TrimSpace(s.ForwardType), "guard") }
+	isG := func(s localRuleState) bool {
+		ft := strings.TrimSpace(s.ForwardType)
+		return strings.EqualFold(ft, "guard") || strings.EqualFold(ft, "justforward")
+	}
 	if !c.live() || !slices.ContainsFunc(states, isG) {
 		return nil
 	}
@@ -1161,8 +1179,11 @@ func (c *rustDataplaneClient) trafficSnapshot(states []localRuleState) map[strin
 	byID, out := make(map[string]rustDataplaneGuardStat, len(resp.Guards)), make(map[string]nativeTrafficSample, len(resp.Guards))
 	each(resp.Guards, func(g rustDataplaneGuardStat) { byID[gid(g.RuleID, g.Port)] = g })
 	for _, st := range states {
-		if g, ok := byID[gid(st.RuleID, parseStatePort(st.Port))]; isG(st) && ok && strings.TrimSpace(g.Epoch) != "" && normalizeRuntimeProtocol(g.Protocol) == normalizeRuntimeProtocol(st.Protocol) {
-			out[st.Port] = nativeTrafficSample{counters: trafficCounters{In: g.In, Out: g.Out, Connections: g.Conns}, epoch: fmt.Sprintf("%x", sha256.Sum256([]byte(strings.TrimSpace(g.Epoch)))), source: trafficSourceGuardNative}
+		if g, ok := byID[gid(st.RuleID, parseStatePort(st.Port))]; isG(st) && ok && strings.TrimSpace(g.Epoch) != "" {
+			isJF := strings.EqualFold(strings.TrimSpace(st.ForwardType), "justforward")
+			if isJF || normalizeRuntimeProtocol(g.Protocol) == normalizeRuntimeProtocol(st.Protocol) {
+				out[st.Port] = nativeTrafficSample{counters: trafficCounters{In: g.In, Out: g.Out, Connections: g.Conns}, epoch: fmt.Sprintf("%x", sha256.Sum256([]byte(strings.TrimSpace(g.Epoch)))), source: trafficSourceGuardNative}
+			}
 		}
 	}
 	return out

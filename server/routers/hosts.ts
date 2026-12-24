@@ -42,7 +42,7 @@ import { deleteHostWithImpact, getHostDeletionImpact, prepareHostDeletion } from
 import { normalizeHostIp, hostAddressOptions } from "../../shared/hostAddresses";
 import { mergeAgentReportedAddress } from "../agentAddressState";
 import { getAgentConnectionStats } from "../agentConnectionStats";
-import { getAgentToolInventory } from "../agentToolInventory";
+import { getAgentToolInventory, getAgentToolReasons } from "../agentToolInventory";
 import { getConfiguredPanelUrl, resolvePanelUrl } from "../agentPanelUrl";
 import { uniquePositiveIds } from "../repositories/repositoryUtils";
 import { buildAgentInstallerCommand, githubDownloadCandidates, type GithubAcceleratorConfig } from "../../shared/githubAccelerator";
@@ -202,8 +202,8 @@ async function getVisibleHostsForUser(user: { id: number; role: string }, schedu
   if (scheduleGeo) scheduleHostGeoRefresh(rows);
   return user.role === "admin" ? rows : db.orderVisibleHostsForUser(rows, user.id);
 }
-const compactHost = (h: any, isAdmin = false) => { const { agentToken, geoCountryCodeOverride, ...rest } = hostGeoForDisplay(h || {}); return { ...rest, ...(isAdmin ? { geoCountryCodeOverride } : {}), connectionStats: getAgentConnectionStats(Number(h?.id)), forwardTools: getAgentToolInventory(Number(h?.id)) }; };
-const compactStatus = (h: any) => ({ id: Number(h?.id || 0), isOnline: !!h?.isOnline, lastHeartbeat: h?.lastHeartbeat || null, connectionStats: getAgentConnectionStats(Number(h?.id)), forwardTools: getAgentToolInventory(Number(h?.id)), agentVersion: h?.agentVersion || null, agentUpgradeRequested: !!h?.agentUpgradeRequested, agentUpgradeTargetVersion: h?.agentUpgradeTargetVersion || null, agentUpgradeRequestedAt: h?.agentUpgradeRequestedAt || null, trafficLimit: Number(h?.trafficLimit || 0), trafficMeasureMode: String(h?.trafficMeasureMode || "both"), trafficFailoverEnabled: !!h?.trafficFailoverEnabled, trafficFailoverExcluded: !!h?.trafficFailoverExcluded, trafficAutoReset: !!h?.trafficAutoReset, trafficResetDay: Number(h?.trafficResetDay || 1), updatedAt: h?.updatedAt || null });
+const compactHost = (h: any, isAdmin = false) => { const { agentToken, geoCountryCodeOverride, ...rest } = hostGeoForDisplay(h || {}); return { ...rest, ...(isAdmin ? { geoCountryCodeOverride } : {}), connectionStats: getAgentConnectionStats(Number(h?.id)), forwardTools: getAgentToolInventory(Number(h?.id)), forwardToolReasons: getAgentToolReasons(Number(h?.id)) }; };
+const compactStatus = (h: any) => ({ id: Number(h?.id || 0), isOnline: !!h?.isOnline, lastHeartbeat: h?.lastHeartbeat || null, connectionStats: getAgentConnectionStats(Number(h?.id)), forwardTools: getAgentToolInventory(Number(h?.id)), forwardToolReasons: getAgentToolReasons(Number(h?.id)), agentVersion: h?.agentVersion || null, agentUpgradeRequested: !!h?.agentUpgradeRequested, agentUpgradeTargetVersion: h?.agentUpgradeTargetVersion || null, agentUpgradeRequestedAt: h?.agentUpgradeRequestedAt || null, trafficLimit: Number(h?.trafficLimit || 0), trafficMeasureMode: String(h?.trafficMeasureMode || "both"), trafficFailoverEnabled: !!h?.trafficFailoverEnabled, trafficFailoverExcluded: !!h?.trafficFailoverExcluded, trafficAutoReset: !!h?.trafficAutoReset, trafficResetDay: Number(h?.trafficResetDay || 1), updatedAt: h?.updatedAt || null });
 const compactMetric = (row: any, isOnline = true) => { const sp = hostNetworkSpeed(row, undefined, { isOnline }); return { hostId: Number(row?.hostId || 0), cpuUsage: row?.cpuUsage ?? null, memoryUsage: row?.memoryUsage ?? null, memoryUsed: row?.memoryUsed ?? null, networkSpeedIn: sp.in == null ? null : Math.round(sp.in), networkSpeedOut: sp.out == null ? null : Math.round(sp.out), networkIn: row?.networkIn == null ? null : Math.max(0, Number(row.networkIn) || 0), networkOut: row?.networkOut == null ? null : Math.max(0, Number(row.networkOut) || 0), networkSampleAgeMs: hostNetworkSampleAgeMs(row), networkRecordedAt: row?.networkRecordedAt || null, uptime: row?.uptime ?? null, recordedAt: row?.recordedAt || null }; };
 const requireHost = async (id: number) => { const h = await db.getHostById(id); if (!h) throw new Error("主机不存在"); return h; };
 const resolveUpgradeVersions = (targetIn?: string | null) => { const targetVersion = normalizeVersion(targetIn || AGENT_VERSION); if (!isReleaseSemver(targetVersion)) throw new TRPCError({ code: "PRECONDITION_FAILED", message: DEV_AGENT_UPGRADE_MSG }); return { targetVersion, releaseVersion: targetIn ? targetVersion : (isReleaseSemver(APP_VERSION) ? normalizeVersion(APP_VERSION) : targetVersion) }; };
@@ -220,7 +220,7 @@ export const hostsRouter = router({
     try {
       const hosts = await db.getHostOptions(scope.ownerUserId, scope.allowedHostIds, scope.sortUserId) as any[];
       scheduleHostGeoRefresh(hosts);
-      return hosts.map((h) => { const { geoCountryCodeOverride, ...display } = hostGeoForDisplay(h); return display; });
+      return hosts.map((h) => { const { geoCountryCodeOverride, ...display } = hostGeoForDisplay(h); return { ...display, forwardTools: getAgentToolInventory(Number(h?.id)), forwardToolReasons: getAgentToolReasons(Number(h?.id)) }; });
     } catch (err) {
       console.warn(`[Hosts] options projection failed user=${ctx.user.id}; falling back to list query:`, err instanceof Error ? err.message : String(err));
       const visible = await getVisibleHostsForUser(ctx.user, false); scheduleHostGeoRefresh(visible);
@@ -341,7 +341,9 @@ export const hostsRouter = router({
       if (disabled > 0) console.info(`[HostPolicy] disabled out-of-range rules host=${id} count=${disabled} range=${pStart ?? "-"}-${pEnd ?? "-"}`);
       await refreshHostPolicyRuntime(id, "host-port-policy-updated");
     }
-    if (protoChanged) await refreshHostPolicyRuntime(id, "host-protocol-policy-updated");
+    if (protoChanged) {
+      await refreshHostPolicyRuntime(id, "host-protocol-policy-updated");
+    }
     return { success: true };
   }),
   prepareDelete: adminProcedure.input(z.object({ id: z.number().int().positive() })).mutation(async ({ input }) => { await requireHost(input.id); return prepareHostDeletion(input.id); }),

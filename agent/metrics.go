@@ -46,6 +46,7 @@ const (
 	trafficConnectionSourceConntrack, trafficConnectionSourceProcessNFT                  = "conntrack-snapshot-v1", "process-nft-v1"
 	trafficConnectionSourceProcessIptables, trafficSourceGostNative                      = "process-iptables-v1", "gost-native-v1"
 	trafficSourceGuardNative                                                             = "guard-native-v1"
+	trafficSourceJustForwardNative                                                       = "justforward-native-v1"
 	tcpingSteadyReportEvery, tcpingTunnelReportEvery, tcpingHealthReportEvery            = 5 * time.Minute, time.Minute, time.Minute
 	tcpingReportStateTTL, forwardGroupHealthDecisionTTL                                  = 30 * time.Minute, 30 * time.Minute
 )
@@ -98,7 +99,9 @@ const (
 	trafficCounterFamilyNone trafficCounterFamily = iota
 	trafficCounterFamilyIptables
 	trafficCounterFamilyNativeNFT
+	trafficCounterFamilyNativeJustForward
 	trafficCounterFamilyProcess
+	trafficCounterFamilyCount
 )
 
 type trafficDiagnosticsSnapshot struct {
@@ -256,7 +259,7 @@ func (l *agentStateLock) Close() error {
 
 // Traffic source & counter accounting helpers.
 func isNativeTrafficSource(s string) bool {
-	return s == trafficSourceGostNative || s == trafficSourceGuardNative
+	return s == trafficSourceGostNative || s == trafficSourceGuardNative || s == trafficSourceJustForwardNative
 }
 func isPersistentProcessConnectionSource(s string) bool {
 	return s == trafficConnectionSourceProcessNFT || s == trafficConnectionSourceProcessIptables
@@ -302,7 +305,9 @@ func clearFreshProcessConnectionCounter(port string, ruleID int) {
 func trafficCounterFamilyForForwardType(ft string) trafficCounterFamily {
 	n := strings.ToLower(strings.TrimSpace(ft))
 	switch {
-	case n == "justforward" || strings.HasPrefix(n, "justforward-") || n == "gost-tunnel" || strings.HasPrefix(n, "gost-tunnel-"):
+	case n == "justforward":
+		return trafficCounterFamilyNativeJustForward
+	case strings.HasPrefix(n, "justforward-") || n == "gost-tunnel" || strings.HasPrefix(n, "gost-tunnel-"):
 		return trafficCounterFamilyNone
 	case n == "nftables":
 		return trafficCounterFamilyNativeNFT
@@ -471,6 +476,10 @@ func gostNativeTrafficSnapshot(states []localRuleState) map[string]nativeTraffic
 	return nil
 }
 func guardNativeTrafficSnapshot(states []localRuleState) map[string]nativeTrafficSample {
+	return guardNativeTrafficSnapshotWithDP(states, nil)
+}
+
+func guardNativeTrafficSnapshotWithDP(states []localRuleState, preFetchedDP map[string]nativeTrafficSample) map[string]nativeTrafficSample {
 	guardCount := 0
 	for _, s := range states {
 		if strings.EqualFold(strings.TrimSpace(s.ForwardType), "guard") {
@@ -480,14 +489,18 @@ func guardNativeTrafficSnapshot(states []localRuleState) map[string]nativeTraffi
 	if guardCount == 0 {
 		return nil
 	}
-	out := rustDataplane.trafficSnapshot(states)
-	if out == nil {
-		out = make(map[string]nativeTrafficSample, guardCount)
+	dpSamples := preFetchedDP
+	if dpSamples == nil {
+		dpSamples = rustDataplane.trafficSnapshot(states)
 	}
+	out := make(map[string]nativeTrafficSample, guardCount)
 	var keyBuf [32]byte
 	protocolGuardMu.Lock()
 	for _, st := range states {
 		if strings.EqualFold(strings.TrimSpace(st.ForwardType), "guard") {
+			if dp, ok := dpSamples[st.Port]; ok {
+				out[st.Port] = dp
+			}
 			key := strconv.AppendInt(keyBuf[:0], int64(st.RuleID), 10)
 			key = append(key, ':')
 			key = strconv.AppendInt(key, int64(parseStatePort(st.Port)), 10)
@@ -498,6 +511,35 @@ func guardNativeTrafficSnapshot(states []localRuleState) map[string]nativeTraffi
 	}
 	protocolGuardMu.Unlock()
 	return out
+}
+
+func collectNativeTrafficSamples(states []localRuleState) map[string]nativeTrafficSample {
+	nativeSamples := gostNativeTrafficSnapshot(states)
+	// Fetch Rust dataplane snapshot at most once per cycle even when guard and justforward rules coexist.
+	dpSamples := rustDataplane.trafficSnapshot(states)
+	if dpSamples == nil {
+		dpSamples = map[string]nativeTrafficSample{}
+	}
+	guardSamples := guardNativeTrafficSnapshotWithDP(states, dpSamples)
+	jfSamples := justforwardNativeTrafficSnapshotWithDP(states, dpSamples)
+	if len(nativeSamples) == 0 {
+		nativeSamples = guardSamples
+	} else if len(guardSamples) > 0 {
+		for port, sample := range guardSamples {
+			if _, covered := nativeSamples[port]; !covered {
+				nativeSamples[port] = sample
+			}
+		}
+	}
+	if len(jfSamples) > 0 {
+		if nativeSamples == nil {
+			nativeSamples = map[string]nativeTrafficSample{}
+		}
+		for port, sample := range jfSamples {
+			nativeSamples[port] = sample
+		}
+	}
+	return nativeSamples
 }
 
 // Durable traffic persistence.
@@ -850,23 +892,16 @@ func collectTraffic(cfg Config) time.Duration {
 	defer trafficLocalSnapshotRunning.Store(false)
 	stats, baselines := make([]trafficRuleStat, 0, len(states)), make([]persistedTrafficBaseline, 0, len(states))
 	if len(states) > 0 {
-		nativeSamples := gostNativeTrafficSnapshot(states)
-		guardSamples := guardNativeTrafficSnapshot(states)
-		if len(nativeSamples) == 0 {
-			nativeSamples = guardSamples
-		} else if len(guardSamples) > 0 {
-			for port, sample := range guardSamples {
-				if _, covered := nativeSamples[port]; !covered {
-					nativeSamples[port] = sample
-				}
-			}
-		}
-		var need [4]bool
+		nativeSamples := collectNativeTrafficSamples(states)
+		var need [trafficCounterFamilyCount]bool
 		needKernel := false
 		for _, s := range states {
 			if _, covered := nativeSamples[s.Port]; !covered {
-				need[trafficCounterFamilyForForwardType(s.ForwardType)] = true
-				needKernel = true
+				f := trafficCounterFamilyForForwardType(s.ForwardType)
+				need[f] = true
+				if f != trafficCounterFamilyNativeJustForward {
+					needKernel = true
+				}
 			}
 		}
 		var (

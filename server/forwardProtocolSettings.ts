@@ -1,4 +1,4 @@
-import { FORWARD_PROTOCOL_LABELS, FORWARD_TYPES, TUNNEL_PROTOCOLS, type ForwardProtocolKey, type ForwardProtocolSettings, normalizeForwardProtocolSettings } from "../shared/forwardTypes";
+import { FORWARD_PROTOCOL_LABELS, FORWARD_TYPES, isJustForwardTunnelProtocol, TUNNEL_PROTOCOLS, type ForwardProtocolKey, type ForwardProtocolSettings, normalizeForwardProtocolSettings } from "../shared/forwardTypes";
 import { getSetting } from "./repositories/settingsRepository";
 import { getTunnelById } from "./repositories/tunnelRepository";
 
@@ -13,11 +13,12 @@ export const getForwardProtocolSettings = async (): Promise<ForwardProtocolSetti
 
 export function getTunnelProtocolKey(tunnel: any): ForwardProtocolKey | null {
   const mode = String(tunnel?.mode || "").toLowerCase();
+  if (isJustForwardTunnelProtocol(mode)) return "jf_tc_l4";
   return (TUNNEL_PROTOCOLS as readonly string[]).includes(mode) ? mode as ForwardProtocolKey : null;
 }
 
 export function getRuleProtocolKey(rule: any, tunnel?: any | null): ForwardProtocolKey | null {
-  if ((rule?.forwardType === "gost" || rule?.forwardType === "realm") && rule?.tunnelId && tunnel) return getTunnelProtocolKey(tunnel);
+  if ((rule?.forwardType === "gost" || rule?.forwardType === "realm" || rule?.forwardType === "justforward") && rule?.tunnelId && tunnel) return getTunnelProtocolKey(tunnel);
   const ft = String(rule?.forwardType || "").toLowerCase();
   return (FORWARD_TYPES as readonly string[]).includes(ft) ? ft as ForwardProtocolKey : null;
 }

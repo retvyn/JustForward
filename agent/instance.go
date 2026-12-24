@@ -99,6 +99,7 @@ var (
 	forwardToolInventoryCache                                    struct {
 		sync.Mutex
 		tools     map[string]bool
+		reasons   map[string]string
 		checkedAt time.Time
 	}
 	publicIPv4AddressesCache, publicIPv6AddressesCache []string
@@ -644,6 +645,11 @@ func resolveIptablesExecutable(ipv6 bool) (string, bool) {
 }
 
 func forwardToolInventory() (map[string]bool, int64) {
+	tools, _, checkedAt := forwardToolInventoryWithReasons()
+	return tools, checkedAt
+}
+
+func forwardToolInventoryWithReasons() (map[string]bool, map[string]string, int64) {
 	forwardToolInventoryCache.Lock()
 	defer forwardToolInventoryCache.Unlock()
 	if forwardToolInventoryCache.tools == nil || time.Since(forwardToolInventoryCache.checkedAt) >= 30*time.Second {
@@ -652,24 +658,31 @@ func forwardToolInventory() (map[string]bool, int64) {
 		_, hasSocat := resolveExecutableWithFallback(exec.LookPath, isExecutableFile, "socat", "/usr/bin/socat")
 		_, hasGostCmd := resolveExecutableWithFallback(exec.LookPath, isExecutableFile, "gost")
 		lx := runtime.GOOS == "linux"
+		jfCap := probeJustForwardCapability()
 		tools := map[string]bool{
-			"iptables": lx && hasIpt, "nftables": lx && hasNft,
-			"realm": lx && (isExecutableFile(realmBinaryPath) || isExecutableFile("/usr/local/bin/realm")),
-			"socat": lx && hasSocat,
-			"gost":  lx && (isExecutableFile(runtimeBinaryPath) || isExecutableFile("/usr/local/bin/justforward-runtime") || isExecutableFile("/usr/local/bin/gost") || hasGostCmd),
+			"iptables":    lx && hasIpt,
+			"nftables":    lx && hasNft,
+			"realm":       lx && (isExecutableFile(realmBinaryPath) || isExecutableFile("/usr/local/bin/realm")),
+			"socat":       lx && hasSocat,
+			"gost":        lx && (isExecutableFile(runtimeBinaryPath) || isExecutableFile("/usr/local/bin/justforward-runtime") || isExecutableFile("/usr/local/bin/gost") || hasGostCmd),
+			"justforward": lx && jfCap.Supported,
 		}
-		if !maps.Equal(tools, forwardToolInventoryCache.tools) {
+		reasons := map[string]string{}
+		if !tools["justforward"] && strings.TrimSpace(jfCap.Reason) != "" {
+			reasons["justforward"] = strings.TrimSpace(jfCap.Reason)
+		}
+		if !maps.Equal(tools, forwardToolInventoryCache.tools) || !maps.Equal(reasons, forwardToolInventoryCache.reasons) {
 			var av, ms []string
 			for k, v := range tools {
 				av, ms = appendIf(av, v, k), appendIf(ms, !v, k)
 			}
 			slices.Sort(av)
 			slices.Sort(ms)
-			logf("forward tool inventory available=%s missing=%s platform=%s", strings.Join(av, ","), strings.Join(ms, ","), runtime.GOOS)
+			logf("forward tool inventory available=%s missing=%s platform=%s justforwardReason=%q", strings.Join(av, ","), strings.Join(ms, ","), runtime.GOOS, reasons["justforward"])
 		}
-		forwardToolInventoryCache.tools, forwardToolInventoryCache.checkedAt = tools, time.Now()
+		forwardToolInventoryCache.tools, forwardToolInventoryCache.reasons, forwardToolInventoryCache.checkedAt = tools, reasons, time.Now()
 	}
-	return maps.Clone(forwardToolInventoryCache.tools), forwardToolInventoryCache.checkedAt.UnixMilli()
+	return maps.Clone(forwardToolInventoryCache.tools), maps.Clone(forwardToolInventoryCache.reasons), forwardToolInventoryCache.checkedAt.UnixMilli()
 }
 
 func publicIPv4Literal(value string) string {

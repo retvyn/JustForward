@@ -10,7 +10,7 @@ import {
   signAgentAuthProof,
   signAgentChallengeAuthProof,
 } from "../agentCrypto";
-import { buildPortForwardSpec } from "../agentActionCommands";
+import { buildPortForwardSpec, countingRuleModeForForwardType } from "../agentActionCommands";
 import {
   AGENT_UPGRADE_REQUEST_TTL_MS,
   evaluateCanaryUpgradeGate,
@@ -75,6 +75,15 @@ test("cross-language contract: buildPortForwardSpec defaults proxyProtocolVersio
   assert.equal(defaulted.proxyProtocolVersion, 1);
   const explicitV2 = buildPortForwardSpec({ ruleId: 2, tool: "gost", listenPort: 8081, targetHost: "1.1.1.1", targetPort: 443, proxyProtocolVersion: 2 });
   assert.equal(explicitV2.proxyProtocolVersion, 2);
+  const jfDefault = buildPortForwardSpec({ ruleId: 87, tool: "justforward", listenPort: 24442, targetHost: "10.88.0.2", targetPort: 34442 });
+  assert.equal(jfDefault.tool, "justforward");
+  assert.equal(jfDefault.justforwardTcpMode, "sockmap");
+  assert.equal(countingRuleModeForForwardType("justforward"), "none");
+  const jfSample = buildPortForwardSpec(vector.justforwardSpecSample);
+  assert.equal(jfSample.tool, "justforward");
+  assert.equal(jfSample.justforwardTcpMode, "tc_l4");
+  assert.equal(jfSample.interfaceName, "eth1");
+  assert.equal(jfSample.rateLimitMbps, 100);
 });
 
 test("golden config snapshots: Realm exit TOML & GOST exit selector", () => {

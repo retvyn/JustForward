@@ -1,5 +1,5 @@
 {
   "extends": "../../tsconfig.json",
   "compilerOptions": { "allowJs": true, "checkJs": false },
-  "include": ["server.ts", "agent-server.ts"]
+  "include": ["server.ts"]
 }

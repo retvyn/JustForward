@@ -1,11 +1,12 @@
-# ---------- 0. Shared Debian stable-slim Node.js 26 base ----------
-FROM debian:stable-slim AS node-base
+# ---------- 0. Shared Debian bookworm-slim Node.js 26 base ----------
+FROM debian:bookworm-slim AS node-base
 ARG TARGETARCH
 ARG NODE_VERSION=26.15.0
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends ca-certificates curl xz-utils libatomic1 \
+  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl xz-utils libatomic1 \
+  && apt-get clean \
   && rm -rf /var/lib/apt/lists/* \
   && case "${TARGETARCH}" in \
        amd64) NODE_ARCH="x64";   NODE_SHA256="8cca2e7a67e8e7d21ba7929638b18c5ad1c77a3229c1105b687dd1522b7c3fc6" ;; \
@@ -19,7 +20,7 @@ RUN apt-get update \
   && node -v
 
 # ---------- 1. Build stage: install dependencies and build frontend/backend ----------
-FROM --platform=$BUILDPLATFORM debian:stable-slim AS builder
+FROM --platform=$BUILDPLATFORM debian:bookworm-slim AS builder
 ARG BUILDARCH
 ARG NODE_VERSION=26.15.0
 ARG PNPM_VERSION=12.28.0
@@ -27,7 +28,8 @@ WORKDIR /app
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends ca-certificates curl xz-utils libatomic1 git \
+  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl xz-utils libatomic1 git \
+  && apt-get clean \
   && rm -rf /var/lib/apt/lists/* \
   && case "${BUILDARCH}" in \
        amd64) NODE_ARCH="x64";   NODE_SHA256="8cca2e7a67e8e7d21ba7929638b18c5ad1c77a3229c1105b687dd1522b7c3fc6" ;; \
@@ -39,6 +41,7 @@ RUN apt-get update \
   && tar -xJf /tmp/node.tar.xz -C /usr/local --strip-components=1 \
   && rm -f /tmp/node.tar.xz \
   && npm install -g "pnpm@${PNPM_VERSION}" \
+  && npm cache clean --force \
   && node -v && pnpm -v
 
 COPY package.json pnpm-lock.yaml* pnpm-workspace.yaml* ./
@@ -52,8 +55,8 @@ RUN JUSTFORWARD_VERSION="${JUSTFORWARD_VERSION}" \
     pnpm build \
   && rm -rf dist/*.map client/dist/.vite
 
-# ---------- 2. Runtime image (debian:stable-slim) ----------
-FROM debian:stable-slim AS runner
+# ---------- 2. Runtime image (debian:bookworm-slim) ----------
+FROM debian:bookworm-slim AS runner
 WORKDIR /app
 ARG JUSTFORWARD_VERSION=dev
 ARG JUSTFORWARD_AGENT_VERSION=${JUSTFORWARD_VERSION}
@@ -74,9 +77,9 @@ LABEL org.opencontainers.image.title="JustForward Panel" \
       org.justforward.version=$JUSTFORWARD_VERSION
 
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends tini ca-certificates curl openssl libatomic1 libstdc++6 \
+  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends tini ca-certificates curl openssl libatomic1 libstdc++6 \
   && apt-get clean \
-  && rm -rf /var/lib/apt/lists/* \
+  && rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/* \
   && groupadd --system --gid 10001 justforward \
   && useradd --system --uid 10001 --gid justforward --home-dir /app --no-create-home --shell /usr/sbin/nologin justforward \
   && setpriv --version >/dev/null \
@@ -84,8 +87,7 @@ RUN apt-get update \
   && chown -R justforward:justforward /data
 
 COPY --from=node-base /usr/local/bin/node /usr/local/bin/node
-COPY --from=builder /app/scripts/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
-RUN chmod 0755 /usr/local/bin/docker-entrypoint.sh
+COPY --from=builder --chmod=0755 /app/scripts/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 
 VOLUME ["/data"]
 

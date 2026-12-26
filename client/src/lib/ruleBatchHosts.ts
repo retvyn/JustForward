@@ -2,77 +2,33 @@ import { t } from "@/i18n";
 import { forwardGroupRouteMembers } from "@shared/forwardGroup";
 
 export type RuleBatchHost = { id: number; name: string; address: string };
-export type RuleBatchHostContext = {
-  hostById: ReadonlyMap<number, any>;
-  tunnelById: ReadonlyMap<number, any>;
-  forwardGroupById: ReadonlyMap<number, any>;
-};
+type Ctx = { hostById: ReadonlyMap<number, any>; tunnelById: ReadonlyMap<number, any>; forwardGroupById: ReadonlyMap<number, any> };
 
-/** Listening/entry hosts only: exit and relay machines are not rule owners. */
-export function getRuleBatchEntryHosts(rule: any, context: RuleBatchHostContext): RuleBatchHost[] {
+export function getRuleBatchEntryHosts(rule: any, ctx: Ctx): RuleBatchHost[] {
   const result = new Map<number, RuleBatchHost>();
-  const addHost = (value: unknown, nested?: any) => {
-    const id = Number(value);
-    if (!Number.isInteger(id) || id <= 0) return;
-    // Shared resources may expose a permitted display summary without granting
-    // access to hosts.options. Never fetch extra host details to fill this in.
-    const host = context.hostById.get(id) || (Number(nested?.id) === id ? nested : null);
-    if (!host && result.has(id)) return;
-    result.set(id, {
-      id, name: String(host?.name || t("主机 #{0}", [id])),
-      address: String(host?.entryIp || (host?.ddnsEnabled && host?.ddnsDomain) || host?.ipv4 || host?.ip || host?.ipv6 || ""),
-    });
+  const addHost = (val: unknown, nested?: any) => {
+    const id = Number(val); if (!Number.isInteger(id) || id <= 0) return;
+    const h = ctx.hostById.get(id) || (Number(nested?.id) === id ? nested : null);
+    if (!h && result.has(id)) return;
+    result.set(id, { id, name: String(h?.name || t("主机 #{0}", [id])), address: String(h?.entryIp || (h?.ddnsEnabled && h?.ddnsDomain) || h?.ipv4 || h?.ip || h?.ipv6 || "") });
   };
-  const entryGroup = (resource: any) => Number(resource?.entryGroupId) > 0
-    ? context.forwardGroupById.get(Number(resource.entryGroupId)) || resource.entryGroup
-    : null;
-  const tunnelHost = (tunnel: any, id: number) => Number(tunnel?.entryHost?.id) === id
-    ? tunnel.entryHost : tunnel?.hopHosts?.find((host: any) => Number(host.id) === id);
-  const addEntryGroup = (group: any, tunnel?: any) => {
-    for (const member of forwardGroupRouteMembers(group)) {
-      if (member.memberType !== "tunnel") addHost(member.hostId, member.host || tunnelHost(tunnel, Number(member.hostId)));
-    }
-  };
-  const addTunnel = (tunnel: any) => {
-    const entries = entryGroup(tunnel);
-    if (entries) { addEntryGroup(entries, tunnel); return; }
-    const id = Number(tunnel?.entryHostId || tunnel?.hopHostIds?.[0]);
-    addHost(id, tunnelHost(tunnel, id));
-  };
-  const group = context.forwardGroupById.get(Number(rule?.forwardGroupId));
-  if (group) {
-    const entries = entryGroup(group);
-    if (entries) {
-      addEntryGroup(entries);
-    } else {
-      const members = forwardGroupRouteMembers(group);
-      // Without an external entry group, only the first node of a serial
-      // chain accepts client traffic; failover members are alternative entries.
-      for (const member of group.groupMode === "chain" ? members.slice(0, 1) : members) {
-        if (Number(member.tunnelId) > 0) addTunnel(context.tunnelById.get(Number(member.tunnelId)) || member.tunnel);
-        else addHost(member.hostId, member.host);
-      }
-    }
-  } else if (Number(rule?.tunnelId) > 0) {
-    const tunnel = context.tunnelById.get(Number(rule.tunnelId));
-    if (tunnel) addTunnel(tunnel);
-    else addHost(rule.hostId);
-  } else {
-    addHost(rule?.hostId, rule?.host);
-  }
+  const entryGrp = (r: any) => (Number(r?.entryGroupId) > 0 ? ctx.forwardGroupById.get(Number(r.entryGroupId)) || r.entryGroup : null);
+  const tunHost = (tun: any, id: number) => (Number(tun?.entryHost?.id) === id ? tun.entryHost : tun?.hopHosts?.find((h: any) => Number(h.id) === id));
+  const addEntryGrp = (g: any, tun?: any) => { for (const m of forwardGroupRouteMembers(g)) if (m.memberType !== "tunnel") addHost(m.hostId, m.host || tunHost(tun, Number(m.hostId))); };
+  const addTun = (tun: any) => { const eg = entryGrp(tun); if (eg) return addEntryGrp(eg, tun); const id = Number(tun?.entryHostId || tun?.hopHostIds?.[0]); addHost(id, tunHost(tun, id)); };
+  const g = ctx.forwardGroupById.get(Number(rule?.forwardGroupId));
+  if (g) {
+    const eg = entryGrp(g);
+    if (eg) addEntryGrp(eg);
+    else for (const m of g.groupMode === "chain" ? forwardGroupRouteMembers(g).slice(0, 1) : forwardGroupRouteMembers(g)) Number(m.tunnelId) > 0 ? addTun(ctx.tunnelById.get(Number(m.tunnelId)) || m.tunnel) : addHost(m.hostId, m.host);
+  } else if (Number(rule?.tunnelId) > 0) { const tun = ctx.tunnelById.get(Number(rule.tunnelId)); tun ? addTun(tun) : addHost(rule.hostId); }
+  else addHost(rule?.hostId, rule?.host);
   return [...result.values()];
 }
-
-export function matchesRuleBatchHost(hosts: readonly RuleBatchHost[], hostId: string) {
-  return hostId === "all" || hosts.some(host => host.id === Number(hostId));
-}
-
-export function ruleBatchHostLabel(host: RuleBatchHost) {
-  return host.address ? `${host.name} · ${host.address}` : host.name;
-}
-
+export const matchesRuleBatchHost = (hosts: readonly RuleBatchHost[], hostId: string) => hostId === "all" || hosts.some((h) => h.id === Number(hostId));
+export const ruleBatchHostLabel = (h: RuleBatchHost) => (h.address ? `${h.name} · ${h.address}` : h.name);
 export function ruleBatchHostOptions(index: ReadonlyMap<number, readonly RuleBatchHost[]>): RuleBatchHost[] {
-  const hosts = new Map<number, RuleBatchHost>();
-  for (const entries of index.values()) for (const host of entries) hosts.set(host.id, host);
-  return [...hosts.values()].sort((left, right) => left.name.localeCompare(right.name) || left.id - right.id);
+  const map = new Map<number, RuleBatchHost>();
+  for (const list of index.values()) for (const h of list) map.set(h.id, h);
+  return [...map.values()].sort((a, b) => a.name.localeCompare(b.name) || a.id - b.id);
 }

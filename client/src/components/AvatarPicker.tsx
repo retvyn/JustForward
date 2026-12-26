@@ -1,9 +1,7 @@
 import { getLanguage, t as translateText } from "@/i18n";
 import { useRef, type ChangeEvent, type ReactNode } from "react";
 import { ShuffleIcon, SpinnerGapIcon, UploadSimpleIcon } from "@phosphor-icons/react";
-import { Button } from "@/components/ui/button";
-import { IconSwitch } from "@/components/ui/icon-switch";
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { Button, IconSwitch, Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui";
 import { UserAvatar } from "@/components/UserAvatar";
 import { BUILTIN_AVATARS, builtinAvatarPath, builtinAvatarValue, fileToImageDataUrl, migrateLegacyAvatarValue, randomBuiltinAvatarValue } from "@/lib/avatar";
 import { cn } from "@/lib/utils";

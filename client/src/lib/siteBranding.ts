@@ -27,3 +27,9 @@ export function saveSiteBranding(input: { siteTitle?: unknown; siteName?: unknow
   if (scope) try { window.localStorage.setItem(PREFIX + scope, JSON.stringify({ version: 1, scope, ...value })); } catch {}
   return value;
 }
+export const JUSTFORWARD_LOGO = { viewBox: "0 0 120 120", radius: 24, body: "M24 24 H64 L100 60 L64 96 H42 L78 60 L58 40 H24 Z", chevron: "M24 52 H52 L60 60 L34 86 H24 Z" } as const;
+export function defaultLogoSvg(primary = "#171717") {
+  const fill = (primary.trim() || "#171717").replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  const fg = /^#(fff|ffffff|ededed|fafafa|f5f5f5)$/i.test(fill) ? "#0a0a0a" : "#fafafa";
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${JUSTFORWARD_LOGO.viewBox}" width="120" height="120" fill="none"><rect width="120" height="120" rx="${JUSTFORWARD_LOGO.radius}" fill="${fill}"/><path d="${JUSTFORWARD_LOGO.body}" fill="${fg}"/><path d="${JUSTFORWARD_LOGO.chevron}" fill="${fg}" fill-opacity="0.78"/></svg>`;
+}

@@ -8,6 +8,7 @@ mod ratelimit;
 mod simd;
 mod sys;
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::undocumented_unsafe_blocks)]
 mod tests;
 
 use std::io::{self, BufRead, BufReader, Write};
@@ -16,13 +17,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use guard::{EventEmitter, GuardManager};
-use protocol::{format_ack, format_stats, parse_command, Command};
+use protocol::{extract_request_id, format_ack, format_stats, parse_command, Command};
 use sys::{StdioPipeReader, WakePipe};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub(crate) const MAX_STDIO_LINE_BYTES: usize = 4 * 1024 * 1024;
-const STDIO_RAW_LINE_INIT_CAP: usize = 4096;
-const STDIO_RAW_LINE_SHRINK_THRESHOLD: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BoundedLine {
@@ -45,19 +44,15 @@ pub(crate) fn read_bounded_line<R: BufRead>(
             Err(e) => return Err(e),
         };
         if available.is_empty() {
-            return if overflow {
-                Ok(BoundedLine::TooLong)
+            return Ok(if overflow {
+                BoundedLine::TooLong
             } else if buf.is_empty() {
-                Ok(BoundedLine::Eof)
+                BoundedLine::Eof
             } else {
-                Ok(BoundedLine::Line)
-            };
+                BoundedLine::Line
+            });
         }
         let nl = simd::find_byte(available, b'\n');
-        let consume_len = match nl {
-            Some(pos) => pos + 1,
-            None => available.len(),
-        };
         let content_len = nl.unwrap_or(available.len());
         if !overflow {
             if buf.len().saturating_add(content_len) > max_bytes {
@@ -67,6 +62,7 @@ pub(crate) fn read_bounded_line<R: BufRead>(
                 buf.extend_from_slice(&available[..content_len]);
             }
         }
+        let consume_len = nl.map_or(available.len(), |p| p + 1);
         reader.consume(consume_len);
         if nl.is_some() {
             return Ok(if overflow { BoundedLine::TooLong } else { BoundedLine::Line });
@@ -83,13 +79,12 @@ pub(crate) fn write_ndjson_bytes<W: Write>(out: &mut W, mut data: &[u8]) -> io::
             Err(e) => return Err(e),
         }
     }
-    loop {
-        match out.flush() {
-            Ok(()) => return Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
+    while let Err(e) = out.flush() {
+        if e.kind() != io::ErrorKind::Interrupted {
+            return Err(e);
         }
     }
+    Ok(())
 }
 
 pub(crate) fn make_stdio_emitter<W: Write + Send + 'static>(
@@ -106,27 +101,13 @@ pub(crate) fn make_stdio_emitter<W: Write + Send + 'static>(
             line.push('\n');
         }
         let mut guard = ratelimit::lock_unpoison(&out);
-        if stdout_broken.load(Ordering::Acquire) {
-            return;
-        }
-        if write_ndjson_bytes(&mut *guard, line.as_bytes()).is_err() {
+        if !stdout_broken.load(Ordering::Acquire) && write_ndjson_bytes(&mut *guard, line.as_bytes()).is_err() {
             stdout_broken.store(true, Ordering::Release);
             if let Some(ref w) = wake {
                 w.wake();
             }
         }
     })
-}
-
-#[cfg(test)]
-pub(crate) fn run_stdio_loop_with_limit<R: BufRead>(
-    reader: R,
-    guards: &mut GuardManager,
-    emit_line: &EventEmitter,
-    max_line_bytes: usize,
-) {
-    let broken = AtomicBool::new(false);
-    run_stdio_loop_with_limit_and_stop(reader, guards, emit_line, max_line_bytes, &broken);
 }
 
 pub(crate) fn run_stdio_loop_with_limit_and_stop<R: BufRead>(
@@ -136,23 +117,15 @@ pub(crate) fn run_stdio_loop_with_limit_and_stop<R: BufRead>(
     max_line_bytes: usize,
     stdout_broken: &AtomicBool,
 ) {
-    let mut active_guards: Vec<String> = Vec::new();
-    let mut raw_line = Vec::with_capacity(STDIO_RAW_LINE_INIT_CAP);
-    let mut stopped = false;
-    loop {
-        if raw_line.capacity() > STDIO_RAW_LINE_SHRINK_THRESHOLD {
-            raw_line = Vec::with_capacity(STDIO_RAW_LINE_INIT_CAP);
-        }
-        if stdout_broken.load(Ordering::Acquire) {
-            break;
+    let (mut active_guards, mut raw_line, mut stopped) = (Vec::new(), Vec::with_capacity(4096), false);
+    while !stdout_broken.load(Ordering::Acquire) {
+        if raw_line.capacity() > 64 * 1024 {
+            raw_line = Vec::with_capacity(4096);
         }
         match read_bounded_line(&mut reader, &mut raw_line, max_line_bytes) {
             Ok(BoundedLine::Eof) | Err(_) => break,
             Ok(BoundedLine::TooLong) => {
-                (emit_line)(format_ack(0, false, &active_guards, Some("command line too large")));
-                if stdout_broken.load(Ordering::Acquire) {
-                    break;
-                }
+                emit_line(format_ack(0, false, &active_guards, Some("command line too large")));
                 continue;
             }
             Ok(BoundedLine::Line) => {}
@@ -161,40 +134,28 @@ pub(crate) fn run_stdio_loop_with_limit_and_stop<R: BufRead>(
             break;
         }
         let Ok(line) = std::str::from_utf8(&raw_line) else {
-            (emit_line)(format_ack(0, false, &active_guards, Some("invalid utf8 command line")));
-            if stdout_broken.load(Ordering::Acquire) {
-                break;
-            }
+            emit_line(format_ack(0, false, &active_guards, Some("invalid utf8 command line")));
             continue;
         };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let mut should_exit = false;
         match parse_command(trimmed) {
             Ok(Command::Apply { id, guards: specs }) => {
                 let (active, err) = guards.apply(specs);
                 active_guards = active;
-                (emit_line)(format_ack(id, err.is_none(), &active_guards, err.as_deref()));
+                emit_line(format_ack(id, err.is_none(), &active_guards, err.as_deref()));
             }
-            Ok(Command::Ping { id }) => {
-                (emit_line)(format_ack(id, true, &active_guards, None));
-            }
-            Ok(Command::Snapshot { id }) => {
-                let stats = guards.snapshot();
-                (emit_line)(format_stats(id, &stats));
-            }
+            Ok(Command::Ping { id }) => emit_line(format_ack(id, true, &active_guards, None)),
+            Ok(Command::Snapshot { id }) => emit_line(format_stats(id, &guards.snapshot())),
             Ok(Command::Shutdown { id }) => {
                 guards.stop_all();
                 stopped = true;
-                (emit_line)(format_ack(id, true, &[], None));
-                should_exit = true;
+                emit_line(format_ack(id, true, &[], None));
+                break;
             }
-            Err(e) => (emit_line)(format_ack(0, false, &active_guards, Some(&e))),
-        }
-        if should_exit || stdout_broken.load(Ordering::Acquire) {
-            break;
+            Err(e) => emit_line(format_ack(extract_request_id(trimmed), false, &active_guards, Some(&e))),
         }
     }
     if !stopped {
@@ -203,41 +164,37 @@ pub(crate) fn run_stdio_loop_with_limit_and_stop<R: BufRead>(
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().collect();
-    if args.iter().any(|a| a == "--version" || a == "-v") {
-        println!("justforward-dataplane {}", VERSION);
-        return;
+    let (mut stdio, mut version, mut help) = (false, false, false);
+    for a in std::env::args().skip(1) {
+        match a.as_str() {
+            "--version" | "-v" => version = true,
+            "--help" | "-h" => help = true,
+            "--stdio" => stdio = true,
+            _ => {}
+        }
     }
-    if args.iter().any(|a| a == "--help" || a == "-h") {
-        println!("Usage: justforward-dataplane [--stdio | --version]");
-        return;
+    if version {
+        return println!("justforward-dataplane {}", VERSION);
     }
-    if !args.iter().any(|a| a == "--stdio") {
-        eprintln!("Usage: justforward-dataplane [--stdio | --version]");
+    if help || !stdio {
+        let usage = "Usage: justforward-dataplane [--stdio | --version]";
+        if help {
+            return println!("{}", usage);
+        }
+        eprintln!("{}", usage);
         std::process::exit(2);
     }
-
-    let stdout_broken = Arc::new(AtomicBool::new(false));
-    let stdio_wake = WakePipe::new().ok().map(Arc::new);
-    let emit_line = make_stdio_emitter(io::stdout(), Arc::clone(&stdout_broken), stdio_wake.clone());
-
+    let (stdout_broken, stdio_wake) = (Arc::new(AtomicBool::new(false)), WakePipe::new().ok().map(Arc::new));
+    let emit_line = make_stdio_emitter(io::stdout(), stdout_broken.clone(), stdio_wake.clone());
     let mut guards = GuardManager::new(emit_line.clone());
     if let Some(wake) = stdio_wake {
-        let stdin_fd = io::stdin().as_raw_fd();
-        let stdout_fd = io::stdout().as_raw_fd();
         let reader = BufReader::new(StdioPipeReader::new(
-            stdin_fd,
-            stdout_fd,
-            Arc::clone(&stdout_broken),
+            io::stdin().as_raw_fd(),
+            io::stdout().as_raw_fd(),
+            stdout_broken.clone(),
             wake,
         ));
-        run_stdio_loop_with_limit_and_stop(
-            reader,
-            &mut guards,
-            &emit_line,
-            MAX_STDIO_LINE_BYTES,
-            &stdout_broken,
-        );
+        run_stdio_loop_with_limit_and_stop(reader, &mut guards, &emit_line, MAX_STDIO_LINE_BYTES, &stdout_broken);
     } else {
         run_stdio_loop_with_limit_and_stop(
             io::stdin().lock(),

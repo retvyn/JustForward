@@ -1,0 +1,569 @@
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1 +1 @@
+-#![feature(impl_trait_in_assoc_type)]
++#![allow(async_fn_in_trait)]
+@@ -4 +3,0 @@ use std::io::Result;
+-use std::future::Future;
+@@ -13,4 +12 @@ pub trait AsyncConnect<S: IOStream> {
+-    type ConnectFut<'a>: Future<Output = Result<Self::Stream>>
+-    where
+-        Self: 'a;
+-    fn connect<'a>(&'a self, stream: S, buf: &'a mut [u8]) -> Self::ConnectFut<'a>;
++    async fn connect(&self, stream: S, buf: &mut [u8]) -> Result<Self::Stream>;
+@@ -21,4 +17 @@ pub trait AsyncAccept<S: IOStream> {
+-    type AcceptFut<'a>: Future<Output = Result<Self::Stream>>
+-    where
+-        Self: 'a;
+-    fn accept<'a>(&'a self, stream: S, buf: &'a mut [u8]) -> Self::AcceptFut<'a>;
++    async fn accept(&self, stream: S, buf: &mut [u8]) -> Result<Self::Stream>;
+@@ -29 +21,0 @@ pub mod opt;
+-pub mod trick;
+--- a/src/mix.rs
++++ b/src/mix.rs
+@@ -2 +1,0 @@ use std::io::Result;
+-use std::future::Future;
+@@ -36,0 +36,9 @@ impl MixConnect {
++    pub fn try_new_shared(conf: MixClientConf) -> std::result::Result<Self, String> {
++        let MixClientConf { ws, tls } = conf;
++        match (ws, tls) {
++            (None, None) => Ok(Self::Plain(NopConnect {})),
++            (Some(ws), None) => Ok(Self::Ws(WsConnect::new(NopConnect {}, ws))),
++            (None, Some(tls)) => Ok(Self::Tls(TlsConnect::try_new_shared(NopConnect {}, tls)?)),
++            (Some(ws), Some(tls)) => Ok(Self::Wss(WsConnect::new(TlsConnect::try_new_shared(NopConnect {}, tls)?, ws))),
++        }
++    }
+@@ -55,6 +63 @@ impl<S: IOStream> AsyncConnect<S> for MixConnect {
+-    type ConnectFut<'a>
+-        = impl Future<Output = Result<Self::Stream>> + 'a
+-    where
+-        Self: 'a;
+-
+-    fn connect<'a>(&'a self, stream: S, buf: &'a mut [u8]) -> Self::ConnectFut<'a> {
++    async fn connect(&self, stream: S, buf: &mut [u8]) -> Result<Self::Stream> {
+@@ -63,8 +66,5 @@ impl<S: IOStream> AsyncConnect<S> for MixConnect {
+-
+-        async move {
+-            match self {
+-                Plain(cc) => cc.connect(stream, buf).await.map(MixS::Plain),
+-                Ws(cc) => cc.connect(stream, buf).await.map(MixS::Ws),
+-                Tls(cc) => cc.connect(stream, buf).await.map(MixS::Tls),
+-                Wss(cc) => cc.connect(stream, buf).await.map(MixS::Wss),
+-            }
++        match self {
++            Plain(cc) => cc.connect(stream, buf).await.map(MixS::Plain),
++            Ws(cc) => cc.connect(stream, buf).await.map(MixS::Ws),
++            Tls(cc) => cc.connect(stream, buf).await.map(MixS::Tls),
++            Wss(cc) => cc.connect(stream, buf).await.map(MixS::Wss),
+@@ -101,0 +102,12 @@ impl MixAccept {
++    pub fn try_new_shared(conf: MixServerConf) -> std::result::Result<Self, String> {
++        let MixServerConf { ws, tls } = conf;
++        match (ws, tls) {
++            (None, None) => Ok(Self::Plain(NopAccept {})),
++            (Some(ws), None) => Ok(Self::Ws(WsAccept::new(NopAccept {}, ws))),
++            (None, Some(tls)) => Ok(Self::Tls(TlsAccept::try_new_shared(NopAccept {}, tls)?)),
++            (Some(ws), Some(tls)) => Ok(Self::Wss(WsAccept::new(TlsAccept::try_new_shared(NopAccept {}, tls)?, ws))),
++        }
++    }
++    pub fn cert_generation(&self) -> Option<u64> {
++        match self { Self::Plain(_) | Self::Ws(_) => None, Self::Tls(t) => Some(t.cert_generation()), Self::Wss(w) => Some(w.inner().cert_generation()) }
++    }
+@@ -119,6 +131 @@ impl<S: IOStream> AsyncAccept<S> for MixAccept {
+-    type AcceptFut<'a>
+-        = impl Future<Output = Result<Self::Stream>> + 'a
+-    where
+-        Self: 'a;
+-
+-    fn accept<'a>(&'a self, stream: S, buf: &'a mut [u8]) -> Self::AcceptFut<'a> {
++    async fn accept(&self, stream: S, buf: &mut [u8]) -> Result<Self::Stream> {
+@@ -127,8 +134,5 @@ impl<S: IOStream> AsyncAccept<S> for MixAccept {
+-
+-        async move {
+-            match self {
+-                Plain(ac) => ac.accept(stream, buf).await.map(MixS::Plain),
+-                Ws(ac) => ac.accept(stream, buf).await.map(MixS::Ws),
+-                Tls(ac) => ac.accept(stream, buf).await.map(MixS::Tls),
+-                Wss(ac) => ac.accept(stream, buf).await.map(MixS::Wss),
+-            }
++        match self {
++            Plain(ac) => ac.accept(stream, buf).await.map(MixS::Plain),
++            Ws(ac) => ac.accept(stream, buf).await.map(MixS::Ws),
++            Tls(ac) => ac.accept(stream, buf).await.map(MixS::Tls),
++            Wss(ac) => ac.accept(stream, buf).await.map(MixS::Wss),
+@@ -143 +147 @@ mod stream {
+-    use std::io::Result;
++    use std::io::{IoSlice, Result};
+@@ -165,0 +170,6 @@ mod stream {
++    fn poll_read_ws<IO: AsyncRead + AsyncWrite + Unpin, R: lightws::role::RoleHelper + Unpin>(x: &mut lightws::stream::Stream<IO, R, lightws::stream::Guarded>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<Result<()>> {
++        let before = buf.filled().len();
++        let res = Pin::new(&mut *x).poll_read(cx, buf);
++        if x.has_pending_pong() { if let Poll::Ready(Err(e)) = x.poll_flush_pong(cx) { if buf.filled().len() == before { return Poll::Ready(Err(e)); } } }
++        res
++    }
+@@ -192 +202 @@ mod stream {
+-                    call_each!(self || Plain, Ws, Tls, Wss, || poll_read, cx, buf)
++                    match self.get_mut() { Plain(x) => Pin::new(x).poll_read(cx, buf), Tls(x) => Pin::new(x).poll_read(cx, buf), Ws(x) => poll_read_ws(x, cx, buf), Wss(x) => poll_read_ws(x, cx, buf) }
+@@ -209,0 +220,2 @@ mod stream {
++                fn poll_write_vectored(self: Pin<&mut Self>, cx: &mut Context<'_>, bufs: &[IoSlice<'_>]) -> Poll<Result<usize>> { use $stream::*; call_each!(self || Plain, Ws, Tls, Wss, || poll_write_vectored, cx, bufs) }
++                fn is_write_vectored(&self) -> bool { use $stream::*; match self { Plain(x) => x.is_write_vectored(), Ws(x) => x.is_write_vectored(), Tls(x) => x.is_write_vectored(), Wss(x) => x.is_write_vectored() } }
+@@ -289,0 +302 @@ mod test {
++        crate::tls::install_provider();
+@@ -299,0 +313 @@ mod test {
++                ktls: false,
+@@ -312,0 +327 @@ mod test {
++        crate::tls::install_provider();
+@@ -322,0 +338 @@ mod test {
++                ktls: false,
+--- a/src/nop.rs
++++ b/src/nop.rs
+@@ -2 +1,0 @@ use std::io::Result;
+-use std::future::Future;
+@@ -27,6 +26 @@ where
+-    type ConnectFut<'a>
+-        = impl Future<Output = Result<Self::Stream>>
+-    where
+-        Self: 'a;
+-
+-    fn connect(&self, stream: S, _: &mut [u8]) -> Self::ConnectFut<'_> { async move { Ok(stream) } }
++    async fn connect(&self, stream: S, _: &mut [u8]) -> Result<Self::Stream> { Ok(stream) }
+@@ -41,6 +35 @@ where
+-    type AcceptFut<'a>
+-        = impl Future<Output = Result<Self::Stream>>
+-    where
+-        Self: 'a;
+-
+-    fn accept(&self, stream: S, _: &mut [u8]) -> Self::AcceptFut<'_> { async move { Ok(stream) } }
++    async fn accept(&self, stream: S, _: &mut [u8]) -> Result<Self::Stream> { Ok(stream) }
+--- a/src/opt.rs
++++ b/src/opt.rs
+@@ -35,0 +36,16 @@ pub use get_opt;
++#[cfg(feature = "tls")]
++fn parse_ktls_flag(s: &str) -> bool {
++    let mut it = s.split(';').map(str::trim);
++    if it.clone().any(|kv| kv.eq_ignore_ascii_case("no-ktls") || kv.eq_ignore_ascii_case("noktls")) {
++        return false;
++    }
++    if let Some(v) = it.clone().find_map(|kv| {
++        let (k, v) = kv.split_once('=')?;
++        k.trim().eq_ignore_ascii_case("ktls").then_some(v.trim())
++    }) {
++        return matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "on" | "yes");
++    }
++    // Opt-in only: defaults to false (proven userspace tokio-rustls).
++    it.any(|kv| kv.eq_ignore_ascii_case("ktls"))
++}
++
+@@ -37 +53 @@ pub use get_opt;
+-pub fn get_ws_conf(s: &str) -> Option<WsConf> {
++pub fn try_get_ws_conf(s: &str) -> Result<Option<WsConf>, String> {
+@@ -41 +57 @@ pub fn get_ws_conf(s: &str) -> Option<WsConf> {
+-        return None;
++        return Ok(None);
+@@ -48,4 +64 @@ pub fn get_ws_conf(s: &str) -> Option<WsConf> {
+-        Some(WsConf {
+-            host: String::from(host),
+-            path: String::from(path),
+-        })
++        Ok(Some(WsConf { host: String::from(host), path: String::from(path) }))
+@@ -53 +66 @@ pub fn get_ws_conf(s: &str) -> Option<WsConf> {
+-        panic!("ws: require host and path")
++        Err("ws: require host and path".to_string())
+@@ -56,0 +70,5 @@ pub fn get_ws_conf(s: &str) -> Option<WsConf> {
++#[cfg(feature = "ws")]
++pub fn get_ws_conf(s: &str) -> Option<WsConf> {
++    try_get_ws_conf(s).unwrap_or_else(|e| panic!("{e}"))
++}
++
+@@ -58 +76 @@ pub fn get_ws_conf(s: &str) -> Option<WsConf> {
+-pub fn get_tls_client_conf(s: &str) -> Option<TlsClientConf> {
++pub fn try_get_tls_client_conf(s: &str) -> Result<Option<TlsClientConf>, String> {
+@@ -62 +80 @@ pub fn get_tls_client_conf(s: &str) -> Option<TlsClientConf> {
+-        return None;
++        return Ok(None);
+@@ -68,0 +87 @@ pub fn get_tls_client_conf(s: &str) -> Option<TlsClientConf> {
++    let ktls = parse_ktls_flag(s);
+@@ -78,6 +97 @@ pub fn get_tls_client_conf(s: &str) -> Option<TlsClientConf> {
+-        Some(TlsClientConf {
+-            sni: String::from(sni),
+-            alpn,
+-            insecure,
+-            early_data,
+-        })
++        Ok(Some(TlsClientConf { sni: String::from(sni), alpn, insecure, early_data, ktls }))
+@@ -85 +99 @@ pub fn get_tls_client_conf(s: &str) -> Option<TlsClientConf> {
+-        panic!("tls: require sni")
++        Err("tls: require sni".to_string())
+@@ -90 +104,6 @@ pub fn get_tls_client_conf(s: &str) -> Option<TlsClientConf> {
+-pub fn get_tls_server_conf(s: &str) -> Option<TlsServerConf> {
++pub fn get_tls_client_conf(s: &str) -> Option<TlsClientConf> {
++    try_get_tls_client_conf(s).unwrap_or_else(|e| panic!("{e}"))
++}
++
++#[cfg(feature = "tls")]
++pub fn try_get_tls_server_conf(s: &str) -> Result<Option<TlsServerConf>, String> {
+@@ -94 +113 @@ pub fn get_tls_server_conf(s: &str) -> Option<TlsServerConf> {
+-        return None;
++        return Ok(None);
+@@ -100,0 +120 @@ pub fn get_tls_server_conf(s: &str) -> Option<TlsServerConf> {
++    let ktls = parse_ktls_flag(s);
+@@ -103 +123 @@ pub fn get_tls_server_conf(s: &str) -> Option<TlsServerConf> {
+-        Some(TlsServerConf {
++        Ok(Some(TlsServerConf {
+@@ -108 +128,2 @@ pub fn get_tls_server_conf(s: &str) -> Option<TlsServerConf> {
+-        })
++            ktls,
++        }))
+@@ -110 +131 @@ pub fn get_tls_server_conf(s: &str) -> Option<TlsServerConf> {
+-        panic!("tls: require cert and key or servername")
++        Err("tls: require cert and key or servername".to_string())
+@@ -113,0 +135,5 @@ pub fn get_tls_server_conf(s: &str) -> Option<TlsServerConf> {
++#[cfg(feature = "tls")]
++pub fn get_tls_server_conf(s: &str) -> Option<TlsServerConf> {
++    try_get_tls_server_conf(s).unwrap_or_else(|e| panic!("{e}"))
++}
++
+@@ -177,0 +204 @@ mod test {
++                        ktls: false,
+@@ -218,0 +246 @@ mod test {
++                        ktls: false,
+@@ -262,0 +291,10 @@ mod test {
++
++    #[test]
++    #[cfg(feature = "tls")]
++    fn ktls_opt_in_table() {
++        for (s, exp) in [("tls;sni=a.b", false), ("tls;sni=a.b;ktls", true), ("tls;sni=a.b;ktls=true", true), ("tls;sni=a.b;ktls=1", true), ("tls;sni=a.b;ktls=false", false), ("tls;sni=a.b;ktls=0", false), ("tls;sni=a.b;ktls;no-ktls", false)] {
++            assert_eq!(try_get_tls_client_conf(s).unwrap().unwrap().ktls, exp, "{s}");
++        }
++        assert!(!try_get_tls_server_conf("tls;servername=a.b").unwrap().unwrap().ktls && try_get_tls_server_conf("tls;servername=a.b;ktls").unwrap().unwrap().ktls);
++        assert!(try_get_tls_client_conf("tls").is_err() && try_get_tls_server_conf("tls").is_err());
++    }
+--- a/src/tls.rs
++++ b/src/tls.rs
+@@ -2 +1,0 @@ use std::io::Result;
+-use std::future::Future;
+@@ -8 +7,2 @@ use super::{IOStream, AsyncAccept, AsyncConnect};
+-use tokio_rustls::rustls;
++pub use tokio_rustls;
++pub use tokio_rustls::rustls;
+@@ -20,3 +20,2 @@ pub fn install_provider() {
+-        rustls::crypto::ring::default_provider()
+-            .install_default()
+-            .expect("failed to install ring provider")
++        #[allow(deprecated)]
++        let _ = rustls::crypto::ring::default_provider().install_default();
+@@ -25,6 +24,2 @@ pub fn install_provider() {
+-    #[cfg(feature = "tls-awslc")]
+-    {
+-        rustls::crypto::aws_lc_rs::default_provider()
+-            .install_default()
+-            .expect("failed to install aws_lc_rs provider")
+-    }
++    #[cfg(all(feature = "tls-awslc", not(feature = "tls-ring")))]
++    { let _ = rustls::crypto::aws_lc_rs::default_provider().install_default(); }
+@@ -39,0 +35 @@ pub struct TlsClientConf {
++    pub ktls: bool,
+@@ -47,0 +44 @@ impl Display for TlsClientConf {
++            if cursor + b.len() + 3 >= alpn.len() { break; }
+@@ -57 +54 @@ impl Display for TlsClientConf {
+-        let alpn = std::str::from_utf8(&alpn[..cursor + 1]).unwrap();
++        let alpn = std::str::from_utf8(&alpn[..cursor + 1]).unwrap_or("[]");
+@@ -61,2 +58,2 @@ impl Display for TlsClientConf {
+-            "sni: {}, alpn: {}, insecure: {}, early_data: {}",
+-            self.sni, alpn, self.insecure, self.early_data
++            "sni: {}, alpn: {}, insecure: {}, early_data: {}, ktls: {}",
++            self.sni, alpn, self.insecure, self.early_data, self.ktls
+@@ -71,0 +69 @@ pub struct TlsConnect<T> {
++    ktls: bool,
+@@ -88,0 +87 @@ where
++            .field("ktls", &self.ktls)
+@@ -99,0 +99 @@ impl<T> TlsConnect<T> {
++            ktls,
+@@ -114,0 +115 @@ impl<T> TlsConnect<T> {
++        conf.enable_secret_extraction = ktls && !early_data;
+@@ -120,0 +122 @@ impl<T> TlsConnect<T> {
++            ktls: ktls && !early_data,
+@@ -123,0 +126,13 @@ impl<T> TlsConnect<T> {
++    pub fn try_new_shared(conn: T, conf: TlsClientConf) -> std::result::Result<Self, String> {
++        let TlsClientConf { sni, alpn, insecure, early_data, ktls } = conf;
++        let sni = ServerName::try_from(sni).map_err(|e| format!("invalid TLS client SNI: {e}"))?;
++        let mut conf = ClientConfig::builder().dangerous().with_custom_certificate_verifier(utils::try_new_verifier(insecure)?).with_no_client_auth();
++        conf.enable_early_data = early_data;
++        conf.enable_secret_extraction = ktls && !early_data;
++        conf.alpn_protocols = alpn;
++        Ok(Self { conn, sni, cc: Arc::new(conf).into(), ktls: ktls && !early_data })
++    }
++    #[inline] pub fn connector(&self) -> &TlsConnector { &self.cc }
++    #[inline] pub fn sni(&self) -> &ServerName<'static> { &self.sni }
++    #[inline] pub fn ktls_enabled(&self) -> bool { self.ktls }
++
+@@ -130,0 +146 @@ impl<T> TlsConnect<T> {
++            ktls,
+@@ -140,0 +157 @@ impl<T> TlsConnect<T> {
++        conf.enable_secret_extraction = ktls && !early_data;
+@@ -146,0 +164 @@ impl<T> TlsConnect<T> {
++            ktls: ktls && !early_data,
+@@ -158,11 +176,3 @@ where
+-    type ConnectFut<'a>
+-        = impl Future<Output = Result<Self::Stream>> + 'a
+-    where
+-        Self: 'a;
+-
+-    fn connect<'a>(&'a self, stream: S, buf: &'a mut [u8]) -> Self::ConnectFut<'a> {
+-        async move {
+-            let sni = self.sni.clone();
+-            let stream = self.conn.connect(stream, buf).await?;
+-            self.cc.connect(sni, stream).await
+-        }
++    async fn connect(&self, stream: S, buf: &mut [u8]) -> Result<Self::Stream> {
++        let stream = self.conn.connect(stream, buf).await?;
++        self.cc.connect(self.sni.clone(), stream).await
+@@ -178,0 +189 @@ pub struct TlsServerConf {
++    pub ktls: bool,
+@@ -185,2 +196,2 @@ impl Display for TlsServerConf {
+-            "cert: {}, key: {}, oscp: {}, server_name: {}",
+-            self.crt, self.key, self.ocsp, self.server_name
++            "cert: {}, key: {}, ocsp: {}, server_name: {}, ktls: {}",
++            self.crt, self.key, self.ocsp, self.server_name, self.ktls
+@@ -194,0 +206,2 @@ pub struct TlsAccept<T> {
++    ktls: bool,
++    cert_generation: u64,
+@@ -209 +222 @@ where
+-        f.debug_struct("TlsAccept").field("lis", &self.lis).finish()
++        f.debug_struct("TlsAccept").field("lis", &self.lis).field("ktls", &self.ktls).finish()
+@@ -219,0 +233 @@ impl<T> TlsAccept<T> {
++            ktls,
+@@ -239 +253 @@ impl<T> TlsAccept<T> {
+-        let conf = ServerConfig::builder()
++        let mut conf = ServerConfig::builder()
+@@ -242,0 +257 @@ impl<T> TlsAccept<T> {
++        conf.enable_secret_extraction = ktls;
+@@ -246,0 +262,2 @@ impl<T> TlsAccept<T> {
++            ktls,
++            cert_generation: utils::next_cert_generation(),
+@@ -249,0 +267,18 @@ impl<T> TlsAccept<T> {
++    pub fn try_new_shared(lis: T, conf: TlsServerConf) -> std::result::Result<Self, String> {
++        let TlsServerConf { crt, key, ocsp, server_name, ktls } = conf;
++        let cert_resolver = if !crt.is_empty() && !key.is_empty() {
++            utils::try_new_crt_key_resolver(crt, key, ocsp)?
++        } else if !server_name.is_empty() {
++            utils::try_new_self_signed_resolver(server_name)?
++        } else {
++            return Err("no certificate/private key or server_name supplied".into());
++        };
++        let cert_generation = cert_resolver.generation();
++        let mut conf = ServerConfig::builder().with_no_client_auth().with_cert_resolver(cert_resolver);
++        conf.enable_secret_extraction = ktls;
++        Ok(Self { lis, ac: Arc::new(conf).into(), ktls, cert_generation })
++    }
++    #[inline] pub fn acceptor(&self) -> &TlsAcceptor { &self.ac }
++    #[inline] pub fn ktls_enabled(&self) -> bool { self.ktls }
++    #[inline] pub fn cert_generation(&self) -> u64 { self.cert_generation }
++
+@@ -256,0 +292 @@ impl<T> TlsAccept<T> {
++            ktls,
+@@ -273 +309,2 @@ impl<T> TlsAccept<T> {
+-        let conf = ServerConfig::builder()
++        let cert_generation = cert_resolver.generation();
++        let mut conf = ServerConfig::builder()
+@@ -275,0 +313 @@ impl<T> TlsAccept<T> {
++        conf.enable_secret_extraction = ktls;
+@@ -279,0 +318,2 @@ impl<T> TlsAccept<T> {
++            ktls,
++            cert_generation,
+@@ -291,10 +331,3 @@ where
+-    type AcceptFut<'a>
+-        = impl Future<Output = Result<Self::Stream>> + 'a
+-    where
+-        Self: 'a;
+-
+-    fn accept<'a>(&'a self, stream: S, buf: &'a mut [u8]) -> Self::AcceptFut<'a> {
+-        async move {
+-            let stream = self.lis.accept(stream, buf).await?;
+-            self.ac.accept(stream).await
+-        }
++    async fn accept(&self, stream: S, buf: &mut [u8]) -> Result<Self::Stream> {
++        let stream = self.lis.accept(stream, buf).await?;
++        self.ac.accept(stream).await
+@@ -311,0 +345 @@ mod utils {
++        use webpki_roots::TLS_SERVER_ROOTS;
+@@ -320,2 +354 @@ mod utils {
+-            use webpki_roots::TLS_SERVER_ROOTS;
+-            RootCertStore {
++                RootCertStore {
+@@ -395,0 +429,8 @@ mod utils {
++        pub fn try_new_verifier(insecure: bool) -> std::result::Result<Arc<dyn ServerCertVerifier>, String> {
++            if insecure { return Ok(new_insecure_verifier()); }
++            static CELL: std::sync::OnceLock<Arc<WebPkiServerVerifier>> = std::sync::OnceLock::new();
++            if let Some(v) = CELL.get() { return Ok(v.clone()); }
++            let built = WebPkiServerVerifier::builder(Arc::new(firefox_roots())).build().map_err(|e| format!("failed to build WebPkiServerVerifier: {e}"))?;
++            Ok(CELL.get_or_init(|| built).clone())
++        }
++
+@@ -406 +447,2 @@ mod utils {
+-        use std::io::{BufReader, Result};
++        use std::io::{BufReader, Cursor, Read, Result};
++        use std::sync::atomic::{AtomicU64, Ordering};
+@@ -417 +458,0 @@ mod utils {
+-        use webpki_roots::TLS_SERVER_ROOTS;
+@@ -481 +522,2 @@ mod utils {
+-        pub struct AlwaysResolvesChain(Arc<sign::CertifiedKey>);
++        pub struct AlwaysResolvesChain(Arc<sign::CertifiedKey>, u64);
++        impl AlwaysResolvesChain { #[inline] pub fn generation(&self) -> u64 { self.1 } }
+@@ -494,11 +536 @@ mod utils {
+-            #[cfg(feature = "tls-awslc")]
+-            use rustls::crypto::aws_lc_rs as crypto;
+-            #[cfg(all(feature = "tls-ring", not(feature = "tls-awslc")))]
+-            use rustls::crypto::ring as crypto;
+-
+-            let key = crypto::sign::any_supported_type(priv_key).expect("invalid key");
+-            Arc::new(AlwaysResolvesChain(Arc::new(sign::CertifiedKey {
+-                cert,
+-                key,
+-                ocsp,
+-            })))
++            try_new_resolver(cert, priv_key, ocsp).unwrap_or_else(|e| panic!("{e}"))
+@@ -559,0 +592,94 @@ mod utils {
++
++        static CERT_GENERATION: AtomicU64 = AtomicU64::new(1);
++        const MAX_TLS_FILE_BYTES: usize = 1024 * 1024;
++        const MAX_CERT_CACHE: usize = 256;
++        pub fn next_cert_generation() -> u64 { CERT_GENERATION.fetch_add(1, Ordering::Relaxed) }
++
++        fn read_limited(path: &str) -> std::result::Result<Vec<u8>, String> {
++            let file = File::open(path).map_err(|e| format!("open {path}: {e}"))?;
++            if file.metadata().map_err(|e| format!("stat {path}: {e}"))?.len() > MAX_TLS_FILE_BYTES as u64 {
++                return Err(format!("TLS file {path} exceeds {MAX_TLS_FILE_BYTES} byte limit"));
++            }
++            let mut out = Vec::new();
++            file.take(MAX_TLS_FILE_BYTES as u64 + 1).read_to_end(&mut out).map_err(|e| format!("read {path}: {e}"))?;
++            if out.len() > MAX_TLS_FILE_BYTES { return Err(format!("TLS file {path} exceeds {MAX_TLS_FILE_BYTES} byte limit")); }
++            Ok(out)
++        }
++
++        pub fn try_new_resolver(cert: Vec<CertificateDer<'static>>, priv_key: &PrivateKeyDer, ocsp: Option<Vec<u8>>) -> std::result::Result<Arc<AlwaysResolvesChain>, String> {
++            #[cfg(feature = "tls-ring")] use rustls::crypto::ring as crypto;
++            #[cfg(all(feature = "tls-awslc", not(feature = "tls-ring")))] use rustls::crypto::aws_lc_rs as crypto;
++            if cert.is_empty() { return Err("certificate chain is empty".into()); }
++            let key = crypto::sign::any_supported_type(priv_key).map_err(|e| format!("invalid TLS key: {e}"))?;
++            let ck = sign::CertifiedKey { cert, key, ocsp };
++            ck.end_entity_cert().map_err(|e| format!("invalid TLS cert: {e}"))?;
++            ck.keys_match().map_err(|e| format!("TLS cert/key mismatch: {e}"))?;
++            Ok(Arc::new(AlwaysResolvesChain(Arc::new(ck), next_cert_generation())))
++        }
++
++        pub fn try_new_self_signed_resolver(server_name: String) -> std::result::Result<Arc<AlwaysResolvesChain>, String> {
++            lazy_static! { static ref STORE: Mutex<Vec<(String, Arc<AlwaysResolvesChain>)>> = Mutex::new(Vec::new()); }
++            if let Some(x) = STORE.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(s, _)| *s == server_name) { return Ok(x.1.clone()); }
++            let rcgen::CertifiedKey { cert, signing_key } = rcgen::generate_simple_self_signed(vec![server_name.clone()]).map_err(|e| format!("self-signed cert {server_name}: {e}"))?;
++            let r = try_new_resolver(vec![cert.der().to_owned()], &Der::from(signing_key.serialize_der()).into(), None)?;
++            let mut s = STORE.lock().unwrap_or_else(|e| e.into_inner());
++            if let Some(x) = s.iter().find(|(n, _)| *n == server_name) { return Ok(x.1.clone()); }
++            if s.len() >= MAX_CERT_CACHE { s.remove(0); }
++            s.push((server_name, r.clone()));
++            Ok(r)
++        }
++
++        pub fn try_new_crt_key_resolver(crt: String, key: String, ocsp: String) -> std::result::Result<Arc<AlwaysResolvesChain>, String> {
++            type Entry = ((Vec<u8>, Vec<u8>, Option<Vec<u8>>), Arc<AlwaysResolvesChain>);
++            lazy_static! { static ref STORE: Mutex<Vec<Entry>> = Mutex::new(Vec::new()); }
++            let (cb, kb) = (read_limited(&crt)?, read_limited(&key)?);
++            let ob = if ocsp.is_empty() { None } else { Some(read_limited(&ocsp)?) };
++            let cache_key = (cb, kb, ob);
++            if let Some(x) = STORE.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(k, _)| *k == cache_key) { return Ok(x.1.clone()); }
++            let mut certs = Vec::new();
++            let mut cur = Cursor::new(&cache_key.0);
++            while let Ok(Some(item)) = rustls_pemfile::read_one(&mut cur) { if let Item::X509Certificate(c) = item { certs.push(c); } }
++            if certs.is_empty() && !cache_key.0.is_empty() { certs.push(CertificateDer::from(cache_key.0.clone())); }
++            let mut kcur = Cursor::new(&cache_key.1);
++            let mut priv_key = None;
++            while let Ok(Some(item)) = rustls_pemfile::read_one(&mut kcur) {
++                priv_key = Some(match item { Item::Pkcs1Key(k) => k.into(), Item::Pkcs8Key(k) => k.into(), Item::Sec1Key(k) => k.into(), _ => continue });
++                break;
++            }
++            let priv_key = match priv_key { Some(k) => k, None if !cache_key.1.is_empty() => Der::from(cache_key.1.clone()).into(), None => return Err("private key file is empty".into()) };
++            let r = try_new_resolver(certs, &priv_key, cache_key.2.clone())?;
++            let mut s = STORE.lock().unwrap_or_else(|e| e.into_inner());
++            if let Some(x) = s.iter().find(|(k, _)| *k == cache_key) { return Ok(x.1.clone()); }
++            if s.len() >= MAX_CERT_CACHE { s.remove(0); }
++            s.push((cache_key, r.clone()));
++            Ok(r)
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::nop::{NopAccept, NopConnect};
++
++    #[test]
++    fn cert_mismatch_renewal_oversize_and_verifier() {
++        install_provider();
++        let dir = std::env::temp_dir().join(format!("kaminari-tls-t-{}", std::process::id()));
++        let _ = std::fs::remove_dir_all(&dir); std::fs::create_dir_all(&dir).unwrap();
++        let (ck1, ck2) = (rcgen::generate_simple_self_signed(vec!["a.ex".into()]).unwrap(), rcgen::generate_simple_self_signed(vec!["b.ex".into()]).unwrap());
++        let (crt, key, big) = (dir.join("s.crt"), dir.join("s.key"), dir.join("big.crt"));
++        let mk = |c: &std::path::Path, k: &std::path::Path| TlsServerConf { crt: c.to_string_lossy().into(), key: k.to_string_lossy().into(), ocsp: String::new(), server_name: String::new(), ktls: false };
++        std::fs::write(&crt, ck1.cert.pem()).unwrap(); std::fs::write(&key, ck2.signing_key.serialize_pem()).unwrap();
++        assert!(TlsAccept::try_new_shared(NopAccept {}, mk(&crt, &key)).is_err());
++        std::fs::write(&key, ck1.signing_key.serialize_pem()).unwrap();
++        let ac1 = TlsAccept::try_new_shared(NopAccept {}, mk(&crt, &key)).unwrap();
++        assert_eq!(ac1.cert_generation(), TlsAccept::try_new_shared(NopAccept {}, mk(&crt, &key)).unwrap().cert_generation());
++        std::fs::write(&crt, ck2.cert.pem()).unwrap(); std::fs::write(&key, ck2.signing_key.serialize_pem()).unwrap();
++        assert_ne!(ac1.cert_generation(), TlsAccept::try_new_shared(NopAccept {}, mk(&crt, &key)).unwrap().cert_generation());
++        std::fs::write(&big, vec![b'A'; 1024 * 1024 + 64]).unwrap();
++        assert!(TlsAccept::try_new_shared(NopAccept {}, mk(&big, &key)).unwrap_err().contains("exceeds"));
++        let _ = std::fs::remove_dir_all(&dir);
++        for insecure in [false, true] {
++            assert!(!TlsConnect::try_new_shared(NopConnect {}, TlsClientConf { sni: "example.com".into(), alpn: vec![], insecure, early_data: false, ktls: false }).unwrap().ktls_enabled());
++        }
+@@ -561,0 +688 @@ mod utils {
++
+--- a/src/ws.rs
++++ b/src/ws.rs
+@@ -2 +1,0 @@ use std::io::Result;
+-use std::future::Future;
+@@ -107,18 +106,3 @@ where
+-    type ConnectFut<'a>
+-        = impl Future<Output = Result<Self::Stream>> + 'a
+-    where
+-        Self: 'a;
+-
+-    fn connect<'a>(&'a self, stream: S, buf: &'a mut [u8]) -> Self::ConnectFut<'a> {
+-        async move {
+-            let stream = self.conn.connect(stream, buf).await?;
+-            let stream = Endpoint::<_, M::ClientType>::connect_async(
+-                stream,
+-                buf,
+-                &self.conf.host,
+-                &self.conf.path,
+-            )
+-            .await?
+-            .guard();
+-            Ok(stream)
+-        }
++    async fn connect(&self, stream: S, buf: &mut [u8]) -> Result<Self::Stream> {
++        let stream = self.conn.connect(stream, buf).await?;
++        Ok(Endpoint::<_, M::ClientType>::connect_async(stream, buf, &self.conf.host, &self.conf.path).await?.guard())
+@@ -144,0 +129 @@ impl<T> WsAccept<T> {
++    #[inline] pub fn inner(&self) -> &T { &self.lis }
+@@ -154,16 +139,3 @@ where
+-    type AcceptFut<'a>
+-        = impl Future<Output = Result<Self::Stream>> + 'a
+-    where
+-        Self: 'a;
+-
+-    fn accept<'a>(&'a self, stream: S, buf: &'a mut [u8]) -> Self::AcceptFut<'a> {
+-        async move {
+-            let stream = self.lis.accept(stream, buf).await?;
+-
+-            let stream =
+-                Endpoint::<_, Server>::accept_async(stream, buf, &self.conf.host, &self.conf.path)
+-                    .await?
+-                    .guard();
+-
+-            Ok(stream)
+-        }
++    async fn accept(&self, stream: S, buf: &mut [u8]) -> Result<Self::Stream> {
++        let stream = self.lis.accept(stream, buf).await?;
++        Ok(Endpoint::<_, Server>::accept_async(stream, buf, &self.conf.host, &self.conf.path).await?.guard())

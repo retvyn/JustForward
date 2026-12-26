@@ -1,17 +1,8 @@
 import { t } from "./index";
-import { isPaymentCryptoError } from "../../../shared/paymentErrors";
 
 const messageAliases: Readonly<Record<string, string>> = {
-  "User not found": "用户不存在",
-  "renewal order requires a plan": "续费订单需要选择套餐",
-  "subscription does not exist or is not owned by this user": "订阅不存在或不属于当前用户",
-  "renewal plan does not match the target subscription": "续费套餐与当前订阅不一致",
-  "cancelled subscriptions cannot be renewed": "已取消的订阅不能续费",
-  "administrator-assigned subscriptions must be renewed by an administrator": "管理员分配的订阅需由管理员续费",
   "Database unavailable": "数据库暂时不可用，请稍后重试",
   "PASSWORD_CHANGE_REQUIRED": "请先修改初始默认密码后再继续操作",
-  "SETUP_LOCKED": "检测到已有面板的初始化锁，无法直接重新初始化",
-  "SETUP_MIGRATION_RUNNING": "当前有数据库迁移任务正在进行，请等待完成后重试",
   "Forward group does not exist": "转发组不存在",
   "Forward group entry port must be 1-65535": "转发组入口端口必须在 1-65535 之间",
   "Forward group has no members": "转发组没有成员",
@@ -28,7 +19,6 @@ const messageAliases: Readonly<Record<string, string>> = {
 const PATTERNS: ReadonlyArray<[RegExp, (m: RegExpExecArray) => string]> = [
   [/^LOGIN_RATE_LIMITED:(\d+)$/, (m) => t("登录尝试过于频繁，请 {0} 分钟后重试", [Math.max(1, Number(m[1]))])],
   [/^自测超时：Agent 未在(\d+)秒内上报结果，请检查 Agent 是否在线或已升级到最新版本$/, (m) => t("自测超时：Agent 未在 {0} 秒内上报结果，请检查 Agent 是否在线或已升级到最新版本", [m[1]])],
-  [/^(最低|最高)支付金额为 (\d+(?:\.\d+)?)$/, (m) => t(m[1] === "最低" ? "最低支付金额为 {0}" : "最高支付金额为 {0}", [m[2]])],
   [/^Entry agent port (\d+) is already used$/, (m) => t("入口主机端口 {0} 已被占用", [m[1]])],
   [/^Port forwarding chain requires (\d+)-(\d+) enabled hosts$/, (m) => t("转发链需要配置 {0}-{1} 台已启用主机", [m[1], m[2]])],
   [/^入口主机 (.+) 的端口 (\d+) 已被主机上的其他服务或 Agent 占用$/, (m) => t("入口主机 {0} 的端口 {1} 已被主机上的其他服务或 Agent 占用", [m[1], m[2]])],
@@ -50,7 +40,6 @@ export function translateNotificationText(message: string): string {
 }
 
 export function translateErrorNotificationText(message: string): string {
-  if (isPaymentCryptoError(message)) return t("密钥或证书无法解析，请检查格式或联系管理员查看日志。");
   if (/^(?:fetch failed|Failed to fetch|NetworkError when attempting to fetch resource\.|Load failed)$/.test(message)) return t("网络请求失败，请检查连接后重试。");
   const gh = /^GitHub API 请求失败(?:：(.*))?$/.exec(message);
   if (gh) return gh[1]?.trim() ? t("GitHub API 请求失败：{0}", [gh[1].trim()]) : t("GitHub API 请求失败");

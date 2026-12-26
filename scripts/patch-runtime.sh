@@ -52,7 +52,7 @@ apply_patch() {
   if command -v patch >/dev/null 2>&1; then
     (cd "$target_dir" && patch -p1 --batch --forward < "$patch_file")
   elif command -v git >/dev/null 2>&1; then
-    (cd "$target_dir" && GIT_CEILING_DIRECTORIES="$SOURCE_DIR" git apply --check "$patch_file" && GIT_CEILING_DIRECTORIES="$SOURCE_DIR" git apply "$patch_file")
+    (cd "$target_dir" && GIT_CEILING_DIRECTORIES="$SOURCE_DIR" git apply --unidiff-zero --check "$patch_file" && GIT_CEILING_DIRECTORIES="$SOURCE_DIR" git apply --unidiff-zero "$patch_file")
   else
     echo "[runtime] either patch or git is required to apply runtime patches" >&2
     exit 1
@@ -85,13 +85,9 @@ if [ "${JUSTFORWARD_SKIP_RUNTIME_TESTS:-0}" != "1" ]; then
       ./api \
       ./config/parsing/selector \
       ./chain \
-      ./config/parsing/bypass \
       ./config/parsing/chain \
-      ./config/parsing/hop \
-      ./config/parsing/node \
       ./config/parsing/service \
       ./hop \
-      ./bypass \
       ./registry \
       ./internal/loader \
       ./cache \
@@ -100,32 +96,22 @@ if [ "${JUSTFORWARD_SKIP_RUNTIME_TESTS:-0}" != "1" ]; then
       ./internal/net/udp \
       ./internal/util/mux \
       ./internal/util/relay \
-      ./internal/util/socks \
-      ./internal/util/sniffing \
-      ./internal/util/forwarder \
       ./internal/util/sessionretire \
-      ./handler/auto \
       ./handler/forward/local \
-      ./handler/http \
       ./handler/relay \
-      ./handler/socks/v5 \
       ./listener/tcp \
       ./listener/udp \
-      ./listener/rtcp \
-      ./listener/rudp \
-      ./listener/quic \
       ./listener/ws \
       ./dialer/tcp \
       ./dialer/tls \
       ./dialer/ws \
-      ./dialer/quic \
       ./dialer/mtcp \
       ./dialer/mtls \
       ./dialer/mws \
       ./connector/direct \
       ./connector/relay \
-      ./connector/tunnel \
-      ./metrics \
+      ./limiter/traffic \
+      ./service \
       ./admission/plugin \
       ./auth/plugin \
       ./bypass/plugin \

@@ -22,7 +22,6 @@ export const writeCachedHostMetrics = (hostId: number | string, metrics: any[]) 
   writeJsonCache(key, top);
 };
 export const resetHostMetricsCacheDedupForTests = () => { HOST_METRICS_CACHE_SIGNATURES.clear(); };
-export const metricUsageIndicatorClass = (isOnline: boolean) => (isOnline ? "bg-primary" : "bg-[var(--ink-faint)]");
 export const formatNetworkSpeed = (v: number | null) => v === null ? "--/s" : `${formatBytes(v).replace(" ", "\u00a0")}/s`;
 export const metricBytesOrNull = (v: unknown) => { const n = v == null ? Number.NaN : Number(v); return Number.isFinite(n) ? Math.max(0, n) : null; };
 export function formatUptime(seconds: number | null | undefined): string {
@@ -46,26 +45,12 @@ export function isAgentUpgradeTimedOut(host: any) {
   const ts = new Date(host.agentUpgradeRequestedAt).getTime();
   return Number.isFinite(ts) && Date.now() - ts > AGENT_UPGRADE_TIMEOUT_MS;
 }
-export function hostPrimaryAddressLines(host: any) {
-  const entryIp = String(host?.entryIp || "").trim(); if (entryIp) return [{ label: translateText("入口"), value: entryIp }];
-  if (host?.ipv4) return [{ label: "IPv4", value: host.ipv4 }];
-  const ip = String(host?.ip || "").trim(); if (ip && ip !== "unknown" && !ip.includes(":")) return [{ label: "IP", value: host.ip }];
-  return host?.ipv6 ? [{ label: "IPv6", value: host.ipv6 }] : [{ label: "IP", value: "-" }];
+export function hostPrimaryAddressText(host: any) {
+  const entryIp = String(host?.entryIp || "").trim();
+  if (entryIp) return entryIp;
+  if (host?.ipv4) return `IPv4 ${host.ipv4}`;
+  const ip = String(host?.ip || "").trim();
+  if (ip && ip !== "unknown" && !ip.includes(":")) return `IP ${host.ip}`;
+  return host?.ipv6 ? `IPv6 ${host.ipv6}` : "-";
 }
-export function hostAddressText(host: any) {
-  const parts = [host?.ipv4 ? `IPv4 ${host.ipv4}` : "", host?.ipv6 ? `IPv6 ${host.ipv6}` : ""].filter(Boolean);
-  if (!parts.length && host?.ip && host.ip !== "unknown") parts.push(`IP ${host.ip}`);
-  return parts.join("  /  ") || "-";
-}
-export const hostPrimaryAddressText = (host: any) => String(host?.entryIp || "").trim() || hostPrimaryAddressLines(host).map((r) => `${r.label} ${r.value}`).join("  /  ") || "-";
 export const hostRegionText = (host: any) => [host?.geoCountryName || host?.geoCountryCode, host?.geoRegion].map((v) => String(v || "").trim()).filter(Boolean).join(" / ");
-
-export function HostRegionBadge({ host, compact = false }: { host: any; compact?: boolean }) {
-  const cc = String(host?.geoCountryCode || "").trim().toLowerCase(), code = /^[a-z]{2}$/.test(cc) ? cc.toUpperCase() : "", region = hostRegionText(host), hasGeo = !!(code || region);
-  return (
-    <span className={`inline-flex min-w-0 max-w-full shrink items-center gap-1 text-muted-foreground ${hasGeo ? "" : "opacity-70"} ${compact ? "text-[11px]" : "text-xs"}`} title={hasGeo ? [code, region].filter(Boolean).join(" ") : translateText("地区获取中")}>
-      {code && <span className="inline-flex shrink-0 items-center justify-center rounded-[2px] border border-border bg-secondary bg-clip-padding px-1 font-mono text-[10px] leading-4 text-foreground tabular-nums [text-box:trim-both_cap_alphabetic]">{code}</span>}
-      <span className="min-w-0 truncate">{region || translateText("地区获取中")}</span>
-    </span>
-  );
-}

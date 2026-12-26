@@ -1,8 +1,9 @@
 ------------------------- MODULE AgentReconciliation -------------------------
 (*
  * TLA+ specification for JustForward Agent desired-state reconciliation,
- * dual-backend port ownership handoff (GOST / Realm / Go-Guard / Rust-Dataplane),
- * and unexpected Rust dataplane crash fallback.
+ * subset-modeled dual-backend port ownership handoff (GOST / Realm / Go-Guard /
+ * Rust-Dataplane), mid-handoff PanelPush guarding, unexpected Rust dataplane
+ * crash fallback, and deadlock-free terminal stuttering.
  *
  * Models: agent/actions.go, agent/protocol_guard.go, agent/runtime_sync.go
  *)
@@ -10,94 +11,114 @@ EXTENDS Naturals, FiniteSets
 
 CONSTANTS
   Ports,        \* e.g., {8080, 8081}
-  MaxGen        \* e.g., 3
+  MaxGen        \* e.g., 2
 
-Backends == {"none", "gost", "realm", "go_guard", "rust_dataplane"}
-Protos   == {"none", "tcp", "udp", "both"}
+ActiveBackends == {"gost", "realm", "go_guard", "rust_dataplane"}
+Backends       == {"none"} \cup ActiveBackends
+Protos         == {"none", "tcp", "udp", "both"}
 
 VARIABLES
   desiredBackend,   \* [Ports -> Backends]
   desiredProto,     \* [Ports -> Protos]
   desiredGen,       \* [Ports -> 0..MaxGen]
   appliedGen,       \* [Ports -> 0..MaxGen]
-  activeTcpOwner,   \* [Ports -> Backends]
-  activeUdpOwner,   \* [Ports -> Backends]
+  activeTcpOwners,  \* [Ports -> SUBSET ActiveBackends]
+  activeUdpOwners,  \* [Ports -> SUBSET ActiveBackends]
   dataplaneAlive,   \* BOOLEAN
   dataplaneEnabled, \* BOOLEAN
   handoffLock       \* [Ports -> BOOLEAN]
 
 vars == <<desiredBackend, desiredProto, desiredGen, appliedGen,
-          activeTcpOwner, activeUdpOwner, dataplaneAlive, dataplaneEnabled, handoffLock>>
+          activeTcpOwners, activeUdpOwners, dataplaneAlive, dataplaneEnabled, handoffLock>>
 
 UsesTcp(p) == p \in {"tcp", "both"}
 UsesUdp(p) == p \in {"udp", "both"}
+
+EffectiveBackend(b, enabled, alive) ==
+  IF b = "rust_dataplane" /\ (~enabled \/ ~alive)
+  THEN "go_guard"
+  ELSE b
 
 Init ==
   /\ desiredBackend   = [p \in Ports |-> "none"]
   /\ desiredProto     = [p \in Ports |-> "none"]
   /\ desiredGen       = [p \in Ports |-> 0]
   /\ appliedGen       = [p \in Ports |-> 0]
-  /\ activeTcpOwner   = [p \in Ports |-> "none"]
-  /\ activeUdpOwner   = [p \in Ports |-> "none"]
+  /\ activeTcpOwners  = [p \in Ports |-> {}]
+  /\ activeUdpOwners  = [p \in Ports |-> {}]
   /\ dataplaneAlive   = TRUE
   /\ dataplaneEnabled = TRUE
   /\ handoffLock      = [p \in Ports |-> FALSE]
 
-\* Panel pushes a newer desired state generation for port p
+\* Panel pushes a newer desired state generation for port p.
+\* Guarded by ~handoffLock[p] so desiredBackend/desiredProto cannot mutate
+\* between BeginHandoff and FinishHandoff (prevents dual-owner bind races).
 PanelPush(p, b, pr) ==
+  /\ ~handoffLock[p]
   /\ desiredGen[p] < MaxGen
   /\ (b = "none") <=> (pr = "none")
+  /\ (b # desiredBackend[p] \/ pr # desiredProto[p])
   /\ (b = "rust_dataplane") => dataplaneEnabled
   /\ desiredBackend' = [desiredBackend EXCEPT ![p] = b]
   /\ desiredProto'   = [desiredProto   EXCEPT ![p] = pr]
   /\ desiredGen'     = [desiredGen     EXCEPT ![p] = @ + 1]
-  /\ UNCHANGED <<appliedGen, activeTcpOwner, activeUdpOwner, dataplaneAlive, dataplaneEnabled, handoffLock>>
+  /\ UNCHANGED <<appliedGen, activeTcpOwners, activeUdpOwners, dataplaneAlive, dataplaneEnabled, handoffLock>>
 
-\* Agent acquires serial port lock and stops previous conflicting owner before binding new owner
+\* Agent acquires serial port lock and stops conflicting owners before binding new owner.
 BeginHandoff(p) ==
   /\ ~handoffLock[p]
   /\ appliedGen[p] < desiredGen[p]
-  /\ handoffLock' = [handoffLock EXCEPT ![p] = TRUE]
-  \* Surgical stop: release conflicting TCP/UDP lanes before new backend binds
-  /\ activeTcpOwner' = [activeTcpOwner EXCEPT ![p] =
-       IF desiredBackend[p] = "none" \/ ~UsesTcp(desiredProto[p]) \/ @ # desiredBackend[p]
-       THEN "none" ELSE @]
-  /\ activeUdpOwner' = [activeUdpOwner EXCEPT ![p] =
-       IF desiredBackend[p] = "none" \/ ~UsesUdp(desiredProto[p]) \/ @ # desiredBackend[p]
-       THEN "none" ELSE @]
+  /\ LET effB == EffectiveBackend(desiredBackend[p], dataplaneEnabled, dataplaneAlive)
+     IN
+     /\ handoffLock' = [handoffLock EXCEPT ![p] = TRUE]
+     /\ activeTcpOwners' = [activeTcpOwners EXCEPT ![p] =
+          IF effB = "none" \/ ~UsesTcp(desiredProto[p])
+          THEN {}
+          ELSE @ \cap {effB}]
+     /\ activeUdpOwners' = [activeUdpOwners EXCEPT ![p] =
+          IF effB = "none" \/ ~UsesUdp(desiredProto[p])
+          THEN {}
+          ELSE @ \cap {effB}]
   /\ UNCHANGED <<desiredBackend, desiredProto, desiredGen, appliedGen, dataplaneAlive, dataplaneEnabled>>
 
-\* Agent completes binding desired backend (or falls back to go_guard if rust_dataplane died)
+\* Agent binds desired backend into kernel port table via set union (exposes any unstopped conflicting owner!).
 FinishHandoff(p) ==
   /\ handoffLock[p]
-  /\ LET effBackend ==
-           IF desiredBackend[p] = "rust_dataplane" /\ (~dataplaneEnabled \/ ~dataplaneAlive)
-           THEN "go_guard" ELSE desiredBackend[p]
+  /\ LET effB == EffectiveBackend(desiredBackend[p], dataplaneEnabled, dataplaneAlive)
      IN
-     /\ activeTcpOwner' = [activeTcpOwner EXCEPT ![p] =
-          IF UsesTcp(desiredProto[p]) THEN effBackend ELSE "none"]
-     /\ activeUdpOwner' = [activeUdpOwner EXCEPT ![p] =
-          IF UsesUdp(desiredProto[p]) THEN effBackend ELSE "none"]
+     /\ activeTcpOwners' = [activeTcpOwners EXCEPT ![p] =
+          IF effB # "none" /\ UsesTcp(desiredProto[p]) THEN @ \cup {effB} ELSE @]
+     /\ activeUdpOwners' = [activeUdpOwners EXCEPT ![p] =
+          IF effB # "none" /\ UsesUdp(desiredProto[p]) THEN @ \cup {effB} ELSE @]
      /\ appliedGen'     = [appliedGen EXCEPT ![p] = desiredGen[p]]
      /\ handoffLock'    = [handoffLock EXCEPT ![p] = FALSE]
   /\ UNCHANGED <<desiredBackend, desiredProto, desiredGen, dataplaneAlive, dataplaneEnabled>>
 
-\* Unexpected Rust dataplane crash: disables dataplane and schedules fallback reconciliation to go_guard
+\* Unexpected Rust dataplane crash: removes rust_dataplane ownership and schedules go_guard fallback
 DataplaneCrash ==
   /\ dataplaneAlive
   /\ dataplaneAlive'   = FALSE
   /\ dataplaneEnabled' = FALSE
-  /\ activeTcpOwner'   = [p \in Ports |-> IF activeTcpOwner[p] = "rust_dataplane" THEN "none" ELSE activeTcpOwner[p]]
-  /\ activeUdpOwner'   = [p \in Ports |-> IF activeUdpOwner[p] = "rust_dataplane" THEN "none" ELSE activeUdpOwner[p]]
-  /\ appliedGen'       = [p \in Ports |-> IF desiredBackend[p] = "rust_dataplane" /\ desiredGen[p] > 0
-                                          THEN desiredGen[p] - 1 ELSE appliedGen[p]]
+  /\ activeTcpOwners'  = [p \in Ports |-> activeTcpOwners[p] \ {"rust_dataplane"}]
+  /\ activeUdpOwners'  = [p \in Ports |-> activeUdpOwners[p] \ {"rust_dataplane"}]
+  /\ appliedGen'       = [p \in Ports |->
+       IF desiredBackend[p] = "rust_dataplane" /\ desiredGen[p] > 0 /\ ~handoffLock[p] /\ appliedGen[p] = desiredGen[p]
+       THEN desiredGen[p] - 1
+       ELSE appliedGen[p]]
   /\ UNCHANGED <<desiredBackend, desiredProto, desiredGen, handoffLock>>
+
+\* Explicit terminal stuttering step so TLC & BFS have ZERO deadlocks once all generations converge & crash settled
+Done ==
+  /\ ~dataplaneAlive
+  /\ \A p \in Ports : ~handoffLock[p] /\ desiredGen[p] = MaxGen /\ appliedGen[p] = MaxGen
+  /\ UNCHANGED vars
 
 Next ==
   \/ \E p \in Ports, b \in Backends, pr \in Protos : PanelPush(p, b, pr)
   \/ \E p \in Ports : BeginHandoff(p)
   \/ \E p \in Ports : FinishHandoff(p)
   \/ DataplaneCrash
+  \/ Done
 
 Spec == Init /\ [][Next]_vars /\ WF_vars(\E p \in Ports : BeginHandoff(p) \/ FinishHandoff(p))
 
@@ -106,25 +127,34 @@ Spec == Init /\ [][Next]_vars /\ WF_vars(\E p \in Ports : BeginHandoff(p) \/ Fin
 TypeOK ==
   /\ desiredBackend   \in [Ports -> Backends]
   /\ desiredProto     \in [Ports -> Protos]
-  /\ activeTcpOwner   \in [Ports -> Backends]
-  /\ activeUdpOwner   \in [Ports -> Backends]
+  /\ desiredGen       \in [Ports -> 0..MaxGen]
+  /\ appliedGen       \in [Ports -> 0..MaxGen]
+  /\ activeTcpOwners  \in [Ports -> SUBSET ActiveBackends]
+  /\ activeUdpOwners  \in [Ports -> SUBSET ActiveBackends]
+  /\ dataplaneAlive   \in BOOLEAN
+  /\ dataplaneEnabled \in BOOLEAN
   /\ handoffLock      \in [Ports -> BOOLEAN]
 
-\* 1. A dead dataplane never holds any active TCP or UDP listener ownership
+\* 1. Strict mutual exclusion: at most ONE active backend may own any TCP or UDP lane on any port
+SingleOwnerPerLane ==
+  \A p \in Ports :
+    Cardinality(activeTcpOwners[p]) <= 1 /\ Cardinality(activeUdpOwners[p]) <= 1
+
+\* 2. A dead dataplane never holds any active TCP or UDP listener ownership
 DeadDataplaneOwnsNothing ==
   ~dataplaneAlive => \A p \in Ports :
-    activeTcpOwner[p] # "rust_dataplane" /\ activeUdpOwner[p] # "rust_dataplane"
+    "rust_dataplane" \notin activeTcpOwners[p] /\ "rust_dataplane" \notin activeUdpOwners[p]
 
-\* 2. Once reconciled (no handoff in flight and appliedGen == desiredGen), no orphan TCP/UDP lane exists
+\* 3. Once reconciled (no handoff in flight and appliedGen == desiredGen), no orphan TCP/UDP lane exists
 NoOrphanLanesWhenConverged ==
   \A p \in Ports :
     (~handoffLock[p] /\ appliedGen[p] = desiredGen[p]) =>
-      /\ (~UsesTcp(desiredProto[p]) => activeTcpOwner[p] = "none")
-      /\ (~UsesUdp(desiredProto[p]) => activeUdpOwner[p] = "none")
-      /\ (UsesTcp(desiredProto[p]) => activeTcpOwner[p] # "none")
-      /\ (UsesUdp(desiredProto[p]) => activeUdpOwner[p] # "none")
+      /\ (~UsesTcp(desiredProto[p]) => activeTcpOwners[p] = {})
+      /\ (~UsesUdp(desiredProto[p]) => activeUdpOwners[p] = {})
+      /\ (UsesTcp(desiredProto[p])  => activeTcpOwners[p] = {EffectiveBackend(desiredBackend[p], dataplaneEnabled, dataplaneAlive)})
+      /\ (UsesUdp(desiredProto[p])  => activeUdpOwners[p] = {EffectiveBackend(desiredBackend[p], dataplaneEnabled, dataplaneAlive)})
 
-\* 3. Monotonic generation invariant: appliedGen never exceeds desiredGen
+\* 4. Monotonic generation invariant: appliedGen never exceeds desiredGen
 AppliedBoundedByDesired ==
   \A p \in Ports : appliedGen[p] <= desiredGen[p]
 

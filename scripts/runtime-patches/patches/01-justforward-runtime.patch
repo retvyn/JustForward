@@ -1,0 +1,4310 @@
+--- a/api/api.go
++++ b/api/api.go
+@@ -64,0 +65 @@ func Register(r *gin.Engine, opts *Options) {
++	config.GET("/service-stats", getServiceStats)
+--- a/api/config_chain.go
++++ b/api/config_chain.go
+@@ -207,3 +207 @@ func updateChain(ctx *gin.Context) {
+-	registry.ChainRegistry().Unregister(name)
+-
+-	if err := registry.ChainRegistry().Register(name, v); err != nil {
++	if err := registry.ReplaceChain(name, v); err != nil {
+@@ -262 +260 @@ func deleteChain(ctx *gin.Context) {
+-	registry.ChainRegistry().Unregister(name)
++	registry.RetireChain(name)
+--- a/api/config_service.go
++++ b/api/config_service.go
+@@ -8,0 +9 @@ import (
++	"github.com/go-gost/core/observer/stats"
+@@ -29,0 +31,55 @@ type serviceList struct {
++type serviceStatsEntry struct {
++	Name     string `json:"name"`
++	Addr     string `json:"addr"`
++	Metadata struct {
++		EnableStats  bool `json:"enableStats"`
++		ResetTraffic bool `json:"observer.resetTraffic,omitempty"`
++	} `json:"metadata"`
++	Listener struct {
++		Type string `json:"type"`
++	} `json:"listener"`
++	Status *config.ServiceStatus `json:"status,omitempty"`
++}
++
++func metadataBool(md map[string]any, key string) bool {
++	switch x := md[key].(type) {
++	case bool: return x
++	case string: s := strings.TrimSpace(x); return strings.EqualFold(s, "true") || s == "1"
++	case int: return x != 0
++	case int64: return x != 0
++	case float64: return x != 0
++	default: return false
++	}
++}
++
++func getServiceStats(ctx *gin.Context) {
++	entries := []serviceStatsEntry{}
++	config.OnRead(func(c *config.Config) {
++		entries = make([]serviceStatsEntry, 0, len(c.Services))
++		for _, svc := range c.Services {
++			if svc == nil { continue }
++			e := serviceStatsEntry{Name: svc.Name, Addr: svc.Addr}
++			e.Metadata.EnableStats = metadataBool(svc.Metadata, "enableStats")
++			e.Metadata.ResetTraffic = metadataBool(svc.Metadata, "observer.resetTraffic")
++			if svc.Listener != nil { e.Listener.Type = svc.Listener.Type }
++			entries = append(entries, e)
++		}
++	})
++	reg := registry.ServiceRegistry()
++	for i := range entries {
++		ss, _ := reg.Get(entries[i].Name).(serviceStatus)
++		if ss == nil { continue }
++		status := ss.Status()
++		if status == nil { continue }
++		stEntry := &config.ServiceStatus{CreateTime: status.CreateTime().Unix(), State: string(status.State())}
++		if st := status.Stats(); st != nil {
++			stEntry.Stats = &config.ServiceStats{
++				TotalConns: st.Get(stats.KindTotalConns), CurrentConns: st.Get(stats.KindCurrentConns),
++				TotalErrs: st.Get(stats.KindTotalErrs), InputBytes: st.Get(stats.KindInputBytes), OutputBytes: st.Get(stats.KindOutputBytes),
++			}
++		}
++		entries[i].Status = stEntry
++	}
++	ctx.JSON(http.StatusOK, struct{ Services []serviceStatsEntry `json:"services"` }{Services: entries})
++}
++
+--- a/api/service/service.go
++++ b/api/service/service.go
+@@ -6,0 +7,2 @@ import (
++	"sync"
++	"time"
+@@ -39,0 +42,6 @@ func AutherOption(auther auth.Authenticator) Option {
++const (
++	defaultReadHeaderTimeout = 15 * time.Second
++	defaultIdleTimeout       = 30 * time.Second
++	defaultMaxHeaderBytes    = 64 << 10
++)
++
+@@ -41,3 +49,4 @@ type server struct {
+-	s      *http.Server
+-	ln     net.Listener
+-	cclose chan struct{}
++	s         *http.Server
++	ln        net.Listener
++	cclose    chan struct{}
++	closeOnce sync.Once
+@@ -73 +82,4 @@ func NewService(network, addr string, opts ...Option) (service.Service, error) {
+-			Handler: r,
++			Handler:           r,
++			ReadHeaderTimeout: defaultReadHeaderTimeout,
++			IdleTimeout:       defaultIdleTimeout,
++			MaxHeaderBytes:    defaultMaxHeaderBytes,
+@@ -88,0 +101,3 @@ func (s *server) Close() error {
++	s.closeOnce.Do(func() {
++		close(s.cclose)
++	})
+--- a/auth/auth.go
++++ b/auth/auth.go
+@@ -117,0 +118 @@ type authenticator struct {
++	closeOnce  sync.Once
+@@ -139,0 +141,7 @@ func NewAuthenticator(opts ...Option) auth.Authenticator {
++	if options.fileLoader == nil && options.redisLoader == nil && options.httpLoader == nil {
++		_ = p.reload(ctx)
++		if options.period <= 0 {
++			return p
++		}
++	}
++
+@@ -383,9 +391,2 @@ func (p *authenticator) Close() error {
+-	p.cancelFunc()
+-	if p.options.fileLoader != nil {
+-		p.options.fileLoader.Close()
+-	}
+-	if p.options.redisLoader != nil {
+-		p.options.redisLoader.Close()
+-	}
+-	if p.options.httpLoader != nil {
+-		p.options.httpLoader.Close()
++	if p == nil {
++		return nil
+@@ -392,0 +394,17 @@ func (p *authenticator) Close() error {
++	p.closeOnce.Do(func() {
++		if p.cancelFunc != nil {
++			p.cancelFunc()
++		}
++		if p.options.fileLoader != nil {
++			p.options.fileLoader.Close()
++		}
++		if p.options.redisLoader != nil {
++			p.options.redisLoader.Close()
++		}
++		if p.options.httpLoader != nil {
++			p.options.httpLoader.Close()
++		}
++		p.mu.Lock()
++		clear(p.kvs)
++		p.mu.Unlock()
++	})
+--- a/chain/chain.go
++++ b/chain/chain.go
+@@ -32,0 +33 @@ import (
++	"errors"
+@@ -33,0 +35 @@ import (
++	"sync"
+@@ -73,5 +75,8 @@ type Chain struct {
+-	name     string
+-	hops     []hop.Hop
+-	marker   selector.Marker
+-	metadata metadata.Metadata
+-	logger   logger.Logger
++	name      string
++	hops      []hop.Hop
++	ownedHops []hop.Hop
++	marker    selector.Marker
++	metadata  metadata.Metadata
++	logger    logger.Logger
++	closeOnce sync.Once
++	closeErr  error
+@@ -99 +104 @@ func NewChain(name string, opts ...ChainOption) *Chain {
+-func (c *Chain) AddHop(hop hop.Hop) {
++func (c *Chain) AddHop(hop hop.Hop, owned ...bool) {
+@@ -100,0 +106,7 @@ func (c *Chain) AddHop(hop hop.Hop) {
++	isOwned := true
++	if len(owned) > 0 {
++		isOwned = owned[0]
++	}
++	if isOwned {
++		c.ownedHops = append(c.ownedHops, hop)
++	}
+@@ -117,0 +130,16 @@ func (c *Chain) Name() string {
++// Retire gracefully drains resources owned by a chain that has been replaced.
++func (c *Chain) Retire() {
++	if c == nil {
++		return
++	}
++	for _, h := range c.ownedHops {
++		if retirer, ok := h.(interface{ Retire() }); ok {
++			retirer.Retire()
++			continue
++		}
++		if closer, ok := h.(io.Closer); ok {
++			_ = closer.Close()
++		}
++	}
++}
++
+@@ -121,4 +149,2 @@ func (c *Chain) Close() error {
+-	for _, h := range c.hops {
+-		if closer, ok := h.(io.Closer); ok {
+-			closer.Close()
+-		}
++	if c == nil {
++		return nil
+@@ -126 +152,10 @@ func (c *Chain) Close() error {
+-	return nil
++	c.closeOnce.Do(func() {
++		var errs []error
++		for _, h := range c.ownedHops {
++			if closer, ok := h.(io.Closer); ok {
++				errs = append(errs, closer.Close())
++			}
++		}
++		c.closeErr = errors.Join(errs...)
++	})
++	return c.closeErr
+--- a/chain/route.go
++++ b/chain/route.go
+@@ -7,0 +8 @@ import (
++	"strings"
+@@ -169 +170,6 @@ func (r *chainRoute) Dial(ctx context.Context, network, address string, opts ...
+-	cc, err := r.getNode(len(r.Nodes())-1).Options().Transport.Connect(ctx, conn, network, address)
++	lastNode := r.getNode(len(r.Nodes()) - 1)
++	if lastNode == nil || lastNode.Options() == nil || lastNode.Options().Transport == nil {
++		r.resetChainSuccess(lastNode)
++		return conn, nil
++	}
++	cc, err := lastNode.Options().Transport.Connect(ctx, conn, network, address)
+@@ -173,0 +180,5 @@ func (r *chainRoute) Dial(ctx context.Context, network, address string, opts ...
++		if isDownstreamUnreachable(err) {
++			r.resetChainSuccess(lastNode)
++		} else {
++			r.markChainFailure(lastNode)
++		}
+@@ -175,0 +187 @@ func (r *chainRoute) Dial(ctx context.Context, network, address string, opts ...
++	r.resetChainSuccess(lastNode)
+@@ -196 +208,8 @@ func (r *chainRoute) Bind(ctx context.Context, network, address string, opts ...
+-	ln, err := r.getNode(len(r.Nodes())-1).Options().Transport.Bind(ctx,
++	lastNode := r.getNode(len(r.Nodes()) - 1)
++	if lastNode == nil || lastNode.Options() == nil || lastNode.Options().Transport == nil {
++		if conn != nil {
++			conn.Close()
++		}
++		return nil, fmt.Errorf("chain bind transport unavailable")
++	}
++	ln, err := lastNode.Options().Transport.Bind(ctx,
+@@ -205 +224,4 @@ func (r *chainRoute) Bind(ctx context.Context, network, address string, opts ...
+-		conn.Close()
++		if conn != nil {
++			conn.Close()
++		}
++		r.markChainFailure(lastNode)
+@@ -207,0 +230 @@ func (r *chainRoute) Bind(ctx context.Context, network, address string, opts ...
++	r.resetChainSuccess(lastNode)
+@@ -211,0 +235,51 @@ func (r *chainRoute) Bind(ctx context.Context, network, address string, opts ...
++func isDownstreamUnreachable(err error) bool {
++	if err == nil {
++		return false
++	}
++	msg := strings.ToLower(err.Error())
++	return strings.Contains(msg, "network unreachable") || strings.Contains(msg, "host unreachable") || strings.Contains(msg, "connection refused") || strings.Contains(msg, "no route to host") || strings.Contains(msg, "forbidden") || strings.Contains(msg, "not allowed") || strings.Contains(msg, "service unavailable")
++}
++
++func (r *chainRoute) markChainFailure(node *chain.Node) {
++	if node != nil {
++		if marker := node.Marker(); marker != nil {
++			marker.Mark()
++		}
++	}
++	if r == nil || r.options.Chain == nil {
++		return
++	}
++	if m, ok := r.options.Chain.(selector.Markable); ok && m != nil {
++		if marker := m.Marker(); marker != nil {
++			marker.Mark()
++		}
++	}
++	var name, nodeName string
++	if cn, _ := r.options.Chain.(chainNamer); cn != nil {
++		name = cn.Name()
++	}
++	if node != nil {
++		nodeName = node.Name
++	}
++	if v := xmetrics.GetCounter(xmetrics.MetricChainErrorsCounter,
++		metrics.Labels{"chain": name, "node": nodeName}); v != nil {
++		v.Inc()
++	}
++}
++
++func (r *chainRoute) resetChainSuccess(node *chain.Node) {
++	if node != nil {
++		if marker := node.Marker(); marker != nil {
++			marker.Reset()
++		}
++	}
++	if r == nil || r.options.Chain == nil {
++		return
++	}
++	if m, ok := r.options.Chain.(selector.Markable); ok && m != nil {
++		if marker := m.Marker(); marker != nil {
++			marker.Reset()
++		}
++	}
++}
++
+@@ -214,0 +289,4 @@ func (r *chainRoute) connect(ctx context.Context, logger logger.Logger) (conn ne
++	failedNode := node
++	if node == nil || node.Options() == nil || node.Options().Transport == nil {
++		return nil, fmt.Errorf("chain node transport unavailable")
++	}
+@@ -217,2 +295 @@ func (r *chainRoute) connect(ctx context.Context, logger logger.Logger) (conn ne
+-		if r.options.Chain != nil {
+-			var marker selector.Marker
++		if err != nil && r.options.Chain != nil {
+@@ -220 +297,3 @@ func (r *chainRoute) connect(ctx context.Context, logger logger.Logger) (conn ne
+-				marker = m.Marker()
++				if marker := m.Marker(); marker != nil {
++					marker.Mark()
++				}
+@@ -222 +301 @@ func (r *chainRoute) connect(ctx context.Context, logger logger.Logger) (conn ne
+-			var name string
++			var name, nodeName string
+@@ -226,10 +305,2 @@ func (r *chainRoute) connect(ctx context.Context, logger logger.Logger) (conn ne
+-			// chain error
+-			if err != nil {
+-				if marker != nil {
+-					marker.Mark()
+-				}
+-				if v := xmetrics.GetCounter(xmetrics.MetricChainErrorsCounter,
+-					metrics.Labels{"chain": name, "node": node.Name}); v != nil {
+-					v.Inc()
+-				}
+-				return
++			if failedNode != nil {
++				nodeName = failedNode.Name
+@@ -237,3 +308,3 @@ func (r *chainRoute) connect(ctx context.Context, logger logger.Logger) (conn ne
+-
+-			if marker != nil {
+-				marker.Reset()
++			if v := xmetrics.GetCounter(xmetrics.MetricChainErrorsCounter,
++				metrics.Labels{"chain": name, "node": nodeName}); v != nil {
++				v.Inc()
+@@ -300,3 +370,0 @@ func (r *chainRoute) connect(ctx context.Context, logger logger.Logger) (conn ne
+-	if marker != nil {
+-		marker.Reset()
+-	}
+@@ -320,3 +388,3 @@ func (r *chainRoute) connect(ctx context.Context, logger logger.Logger) (conn ne
+-	for _, node := range r.nodes[1:] {
+-		marker := node.Marker()
+-		addr, err = xnet.Resolve(ctx, network, node.Addr, node.Options().Resolver, node.Options().HostMapper, logger)
++	for _, nextNode := range r.nodes[1:] {
++		marker := nextNode.Marker()
++		addr, err = xnet.Resolve(ctx, network, nextNode.Addr, nextNode.Options().Resolver, nextNode.Options().HostMapper, logger)
+@@ -324,0 +393 @@ func (r *chainRoute) connect(ctx context.Context, logger logger.Logger) (conn ne
++			failedNode = nextNode
+@@ -336,2 +405,13 @@ func (r *chainRoute) connect(ctx context.Context, logger logger.Logger) (conn ne
+-			if marker != nil {
+-				marker.Mark()
++			if isDownstreamUnreachable(err) {
++				if pm := preNode.Marker(); pm != nil {
++					pm.Reset()
++				}
++				failedNode = nextNode
++				if marker != nil {
++					marker.Mark()
++				}
++			} else {
++				failedNode = preNode
++				if pm := preNode.Marker(); pm != nil {
++					pm.Mark()
++				}
+@@ -340,0 +421,10 @@ func (r *chainRoute) connect(ctx context.Context, logger logger.Logger) (conn ne
++		if pm := preNode.Marker(); pm != nil {
++			pm.Reset()
++		}
++		if nextNode == nil || nextNode.Options() == nil || nextNode.Options().Transport == nil {
++			cc.Close()
++			cn.Close()
++			failedNode = nextNode
++			err = fmt.Errorf("chain hop transport unavailable")
++			return
++		}
+@@ -342 +432 @@ func (r *chainRoute) connect(ctx context.Context, logger logger.Logger) (conn ne
+-		cc2, err = node.Options().Transport.Handshake(ctx, cc)
++		cc2, err = nextNode.Options().Transport.Handshake(ctx, cc)
+@@ -348,0 +439 @@ func (r *chainRoute) connect(ctx context.Context, logger logger.Logger) (conn ne
++			failedNode = nextNode
+@@ -355,3 +445,0 @@ func (r *chainRoute) connect(ctx context.Context, logger logger.Logger) (conn ne
+-		if marker != nil {
+-			marker.Reset()
+-		}
+@@ -360 +448 @@ func (r *chainRoute) connect(ctx context.Context, logger logger.Logger) (conn ne
+-		preNode = node
++		preNode = nextNode
+--- a/chain/router.go
++++ b/chain/router.go
+@@ -24 +24,2 @@ type Router struct {
+-	options chain.RouterOptions
++	options      chain.RouterOptions
++	requireChain bool
+@@ -45,0 +47,7 @@ func NewRouter(opts ...chain.RouterOption) *Router {
++// WithRequiredChain disables direct fallback when an explicitly required chain
++// is absent or selects no route. Configure it before serving requests.
++func (r *Router) WithRequiredChain() *Router {
++	r.requireChain = true
++	return r
++}
++
+@@ -116,0 +125 @@ func (r *Router) dial(ctx context.Context, network, address string, log logger.L
++	var triedNodes map[*chain.Node]struct{}
+@@ -144 +153,26 @@ func (r *Router) dial(ctx context.Context, network, address string, log logger.L
+-				route = r.options.Chain.Route(ctx, network, ipAddr, chain.WithHostRouteOption(address))
++				routeCtx := ctx
++				if len(triedNodes) > 0 {
++					routeCtx = ictx.ContextWithTriedNodes(ctx, triedNodes)
++				}
++				route = r.options.Chain.Route(routeCtx, network, ipAddr, chain.WithHostRouteOption(address))
++			}
++
++			if r.requireChain && (route == nil || len(route.Nodes()) == 0) {
++				err = ErrEmptyRoute
++				return
++			}
++
++			var routeNodes []*chain.Node
++			var preFailCounts []int64
++			if i+1 < count && route != nil {
++				routeNodes = route.Nodes()
++				if len(routeNodes) > 1 {
++					preFailCounts = make([]int64, len(routeNodes))
++					for idx, n := range routeNodes {
++						if n != nil {
++							if m := n.Marker(); m != nil {
++								preFailCounts[idx] = m.Count()
++							}
++						}
++					}
++				}
+@@ -194,0 +229,23 @@ func (r *Router) dial(ctx context.Context, network, address string, log logger.L
++			if i+1 < count && len(routeNodes) > 0 {
++				if triedNodes == nil {
++					triedNodes = make(map[*chain.Node]struct{}, count)
++				}
++				if len(routeNodes) == 1 {
++					if routeNodes[0] != nil {
++						triedNodes[routeNodes[0]] = struct{}{}
++					}
++				} else {
++					markedAny := false
++					for idx, n := range routeNodes {
++						if n != nil {
++							if m := n.Marker(); m != nil && m.Count() > preFailCounts[idx] {
++								triedNodes[n] = struct{}{}
++								markedAny = true
++							}
++						}
++					}
++					if !markedAny && routeNodes[len(routeNodes)-1] != nil {
++						triedNodes[routeNodes[len(routeNodes)-1]] = struct{}{}
++					}
++				}
++			}
+@@ -227,0 +285,5 @@ func (r *Router) Bind(ctx context.Context, network, address string, opts ...chai
++			if r.requireChain && r.options.Chain == nil {
++				err = ErrEmptyRoute
++				return
++			}
++
+--- a/chain/transport.go
++++ b/chain/transport.go
+@@ -4,0 +5,2 @@ import (
++	"errors"
++	"io"
+@@ -72,0 +75,3 @@ func (tr *Transport) Connect(ctx context.Context, conn net.Conn, network, addres
++	if tr == nil || tr.connector == nil {
++		return conn, nil
++	}
+@@ -113,0 +119,29 @@ func (tr *Transport) Copy() chain.Transporter {
++
++// Retire prevents long-lived dialer sessions owned by an obsolete chain from
++// accepting new streams while allowing existing streams to drain.
++func (tr *Transport) Retire() {
++	if tr == nil {
++		return
++	}
++	if retirer, ok := tr.dialer.(interface{ Retire() }); ok {
++		retirer.Retire()
++	}
++	if retirer, ok := tr.connector.(interface{ Retire() }); ok {
++		retirer.Retire()
++	}
++}
++
++// Close immediately releases transport-owned dialer and connector resources.
++func (tr *Transport) Close() error {
++	if tr == nil {
++		return nil
++	}
++	var errs []error
++	if closer, ok := tr.dialer.(io.Closer); ok {
++		errs = append(errs, closer.Close())
++	}
++	if closer, ok := tr.connector.(io.Closer); ok {
++		errs = append(errs, closer.Close())
++	}
++	return errors.Join(errs...)
++}
+--- a/config/parsing/chain/parse.go
++++ b/config/parsing/chain/parse.go
+@@ -17 +17,3 @@ import (
+-// ParseHop. Returns nil with no error when cfg is nil.
++// ParseHop. A hop is inline when it declares nodes, a plugin, or a runtime
++// loader (file, Redis, or HTTP); a name-only entry is a registry reference.
++// Returns nil with no error when cfg is nil.
+@@ -44,0 +47 @@ func ParseChain(cfg *config.ChainConfig, log logger.Logger) (chain.Chainer, erro
++		owned := false
+@@ -46 +49 @@ func ParseChain(cfg *config.ChainConfig, log logger.Logger) (chain.Chainer, erro
+-		if ch.Nodes != nil || ch.Plugin != nil {
++		if ch.Nodes != nil || ch.Plugin != nil || ch.File != nil || ch.Redis != nil || ch.HTTP != nil {
+@@ -49,0 +53 @@ func ParseChain(cfg *config.ChainConfig, log logger.Logger) (chain.Chainer, erro
++			owned = true
+@@ -54 +58 @@ func ParseChain(cfg *config.ChainConfig, log logger.Logger) (chain.Chainer, erro
+-			c.AddHop(hop)
++			c.AddHop(hop, owned)
+--- a/config/parsing/service/parse.go
++++ b/config/parsing/service/parse.go
+@@ -215,0 +216,2 @@ func ParseService(cfg *config.ServiceConfig) (service.Service, error) {
++	var ln listener.Listener
++	lnInitialized := false
+@@ -221,0 +224,3 @@ func ParseService(cfg *config.ServiceConfig) (service.Service, error) {
++			if lnInitialized && ln != nil {
++				ln.Close()
++			}
+@@ -281 +285,0 @@ func ParseService(cfg *config.ServiceConfig) (service.Service, error) {
+-	var ln listener.Listener
+@@ -295,0 +300 @@ func ParseService(cfg *config.ServiceConfig) (service.Service, error) {
++	lnInitialized = true
+@@ -409,0 +415,3 @@ func ParseService(cfg *config.ServiceConfig) (service.Service, error) {
++		if mdutil.GetBool(metadata.NewMetadata(cfg.Handler.Metadata), "chain.strict") {
++			hRouter.WithRequiredChain()
++		}
+--- a/connector/relay/connector.go
++++ b/connector/relay/connector.go
+@@ -52,3 +52,3 @@ func (c *relayConnector) Connect(ctx context.Context, conn net.Conn, network, ad
+-	if c.md.connectTimeout > 0 {
+-		conn.SetDeadline(time.Now().Add(c.md.connectTimeout))
+-		defer conn.SetDeadline(time.Time{})
++	timeout := c.md.connectTimeout
++	if timeout <= 0 {
++		timeout = defaultConnectTimeout
+@@ -55,0 +56,6 @@ func (c *relayConnector) Connect(ctx context.Context, conn net.Conn, network, ad
++	deadline := time.Now().Add(timeout)
++	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
++		deadline = d
++	}
++	conn.SetDeadline(deadline)
++	defer conn.SetDeadline(time.Time{})
+--- a/connector/relay/metadata.go
++++ b/connector/relay/metadata.go
+@@ -10,0 +11,4 @@ import (
++const (
++	defaultConnectTimeout = 15 * time.Second
++)
++
+@@ -23,0 +28,3 @@ func (c *relayConnector) parseMetadata(md mdata.Metadata) (err error) {
++	if c.md.connectTimeout <= 0 {
++		c.md.connectTimeout = defaultConnectTimeout
++	}
+--- a/dialer/mtcp/dialer.go
++++ b/dialer/mtcp/dialer.go
+@@ -6,2 +5,0 @@ import (
+-	"sync"
+-	"time"
+@@ -12,3 +9,0 @@ import (
+-	xctx "github.com/go-gost/x/ctx"
+-	xnet "github.com/go-gost/x/internal/net"
+-	"github.com/go-gost/x/internal/net/proxyproto"
+@@ -15,0 +11 @@ import (
++	xlogger "github.com/go-gost/x/logger"
+@@ -24,5 +20,4 @@ type mtcpDialer struct {
+-	sessions     map[string]*muxSession
+-	sessionMutex sync.Mutex
+-	logger       logger.Logger
+-	md           metadata
+-	options      dialer.Options
++	pool    *mux.DialerPool
++	logger  logger.Logger
++	md      metadata
++	options dialer.Options
+@@ -34 +29,6 @@ func NewDialer(opts ...dialer.Option) dialer.Dialer {
+-		opt(&options)
++		if opt != nil {
++			opt(&options)
++		}
++	}
++	if options.Logger == nil {
++		options.Logger = xlogger.Nop()
+@@ -38,3 +38,3 @@ func NewDialer(opts ...dialer.Option) dialer.Dialer {
+-		sessions: make(map[string]*muxSession),
+-		logger:   options.Logger,
+-		options:  options,
++		pool:    mux.NewDialerPool(options.Logger),
++		logger:  options.Logger,
++		options: options,
+@@ -48 +47,0 @@ func (d *mtcpDialer) Init(md md.Metadata) (err error) {
+-
+@@ -57,47 +56,3 @@ func (d *mtcpDialer) Multiplex() bool {
+-func (d *mtcpDialer) Dial(ctx context.Context, addr string, opts ...dialer.DialOption) (conn net.Conn, err error) {
+-	d.sessionMutex.Lock()
+-	defer d.sessionMutex.Unlock()
+-
+-	session, ok := d.sessions[addr]
+-	if session != nil && session.IsClosed() {
+-		// A session still waiting for its handshake is not dead: its conn
+-		// belongs to the request that dialed it, whose Handshake either
+-		// builds the session on it or closes it. Only an established
+-		// session's base conn is closed here.
+-		if session.session != nil {
+-			session.Close()
+-			if session.conn != nil {
+-				session.conn.Close() // base conn would otherwise leak (and hold a p2p tunnel open)
+-			}
+-		}
+-		delete(d.sessions, addr)
+-		ok = false
+-	}
+-	if !ok {
+-		var options dialer.DialOptions
+-		for _, opt := range opts {
+-			opt(&options)
+-		}
+-
+-		conn, err = options.Dialer.Dial(ctx, "tcp", addr)
+-		if err != nil {
+-			return
+-		}
+-
+-		if d.md.keepalive {
+-			xnet.ApplyKeepalive(conn, net.KeepAliveConfig{
+-				Enable:   true,
+-				Idle:     d.md.keepaliveIdle,
+-				Interval: d.md.keepaliveInterval,
+-				Count:    d.md.keepaliveCount,
+-			})
+-		}
+-
+-		conn = proxyproto.WrapClientConn(
+-			d.options.ProxyProtocol,
+-			xctx.SrcAddrFromContext(ctx),
+-			xctx.DstAddrFromContext(ctx),
+-			conn)
+-
+-		session = &muxSession{conn: conn}
+-		d.sessions[addr] = session
++func (d *mtcpDialer) Dial(ctx context.Context, addr string, opts ...dialer.DialOption) (net.Conn, error) {
++	if d == nil {
++		return nil, net.ErrClosed
+@@ -105,2 +60,12 @@ func (d *mtcpDialer) Dial(ctx context.Context, addr string, opts ...dialer.DialO
+-
+-	return session.conn, err
++	return d.pool.Dial(ctx, addr, mux.DialConfig{
++		Protocol:  "mtcp",
++		MPTCP:     d.md.mptcp,
++		Keepalive: d.md.keepalive,
++		KeepaliveConfig: net.KeepAliveConfig{
++			Enable:   true,
++			Idle:     d.md.keepaliveIdle,
++			Interval: d.md.keepaliveInterval,
++			Count:    d.md.keepaliveCount,
++		},
++		ProxyProtocol: d.options.ProxyProtocol,
++	}, opts...)
+@@ -111,24 +76,2 @@ func (d *mtcpDialer) Handshake(ctx context.Context, conn net.Conn, options ...di
+-	opts := &dialer.HandshakeOptions{}
+-	for _, option := range options {
+-		option(opts)
+-	}
+-
+-	d.sessionMutex.Lock()
+-	defer d.sessionMutex.Unlock()
+-
+-	if d.md.handshakeTimeout > 0 {
+-		conn.SetDeadline(time.Now().Add(d.md.handshakeTimeout))
+-		defer conn.SetDeadline(time.Time{})
+-	}
+-
+-	session, ok := d.sessions[opts.Addr]
+-	if session != nil && session.conn != conn {
+-		// Another Dial registered a conn of its own while this one waited
+-		// for the lock. If it has become a live session, use that and drop
+-		// this conn; otherwise build the session on this conn, and the other
+-		// request's Handshake will find it here and use it.
+-		if session.IsClosed() {
+-			ok = false
+-		} else {
+-			conn.Close()
+-		}
++	if d == nil {
++		return nil, net.ErrClosed
+@@ -135,0 +79,2 @@ func (d *mtcpDialer) Handshake(ctx context.Context, conn net.Conn, options ...di
++	return d.pool.Handshake(ctx, conn, "mtcp", d.md.handshakeTimeout, d.initSession, options...)
++}
+@@ -137,12 +82,2 @@ func (d *mtcpDialer) Handshake(ctx context.Context, conn net.Conn, options ...di
+-	if !ok || session.session == nil {
+-		s, err := d.initSession(ctx, conn)
+-		if err != nil {
+-			d.logger.Error(err)
+-			conn.Close()
+-			delete(d.sessions, opts.Addr)
+-			return nil, err
+-		}
+-		session = s
+-		d.sessions[opts.Addr] = session
+-	}
+-	cc, err := session.GetConn()
++func (d *mtcpDialer) initSession(_ context.Context, conn net.Conn, _ *dialer.HandshakeOptions) (net.Conn, mux.Session, error) {
++	session, err := mux.ClientSession(conn, d.md.muxCfg)
+@@ -150,3 +85 @@ func (d *mtcpDialer) Handshake(ctx context.Context, conn net.Conn, options ...di
+-		session.Close()
+-		delete(d.sessions, opts.Addr)
+-		return nil, err
++		return nil, nil, err
+@@ -153,0 +87,2 @@ func (d *mtcpDialer) Handshake(ctx context.Context, conn net.Conn, options ...di
++	return conn, session, nil
++}
+@@ -155 +90,4 @@ func (d *mtcpDialer) Handshake(ctx context.Context, conn net.Conn, options ...di
+-	return cc, nil
++func (d *mtcpDialer) Retire() {
++	if d != nil {
++		d.pool.Retire()
++	}
+@@ -158,5 +96,3 @@ func (d *mtcpDialer) Handshake(ctx context.Context, conn net.Conn, options ...di
+-func (d *mtcpDialer) initSession(ctx context.Context, conn net.Conn) (*muxSession, error) {
+-	// stream multiplex
+-	session, err := mux.ClientSession(conn, d.md.muxCfg)
+-	if err != nil {
+-		return nil, err
++func (d *mtcpDialer) Close() error {
++	if d == nil {
++		return nil
+@@ -164 +100 @@ func (d *mtcpDialer) initSession(ctx context.Context, conn net.Conn) (*muxSessio
+-	return &muxSession{conn: conn, session: session}, nil
++	return d.pool.Close()
+--- a/dialer/mtcp/metadata.go
++++ b/dialer/mtcp/metadata.go
+@@ -13,0 +14 @@ type metadata struct {
++	mptcp            bool
+@@ -22,0 +24 @@ func (d *mtcpDialer) parseMetadata(md mdata.Metadata) (err error) {
++	d.md.mptcp = mdutil.GetBool(md, "mptcp")
+@@ -38,0 +41,2 @@ func (d *mtcpDialer) parseMetadata(md mdata.Metadata) (err error) {
++		OpenTimeout:       mdutil.GetDuration(md, "mux.openTimeout"),
++		StallWindow:       mdutil.GetDuration(md, "mux.stallWindow"),
+--- a/dialer/mtls/dialer.go
++++ b/dialer/mtls/dialer.go
+@@ -7,2 +6,0 @@ import (
+-	"sync"
+-	"time"
+@@ -13,3 +10,0 @@ import (
+-	xctx "github.com/go-gost/x/ctx"
+-	xnet "github.com/go-gost/x/internal/net"
+-	"github.com/go-gost/x/internal/net/proxyproto"
+@@ -16,0 +12 @@ import (
++	xlogger "github.com/go-gost/x/logger"
+@@ -25,5 +21,4 @@ type mtlsDialer struct {
+-	sessions     map[string]*muxSession
+-	sessionMutex sync.Mutex
+-	logger       logger.Logger
+-	md           metadata
+-	options      dialer.Options
++	pool    *mux.DialerPool
++	logger  logger.Logger
++	md      metadata
++	options dialer.Options
+@@ -35 +30,6 @@ func NewDialer(opts ...dialer.Option) dialer.Dialer {
+-		opt(&options)
++		if opt != nil {
++			opt(&options)
++		}
++	}
++	if options.Logger == nil {
++		options.Logger = xlogger.Nop()
+@@ -39,3 +39,3 @@ func NewDialer(opts ...dialer.Option) dialer.Dialer {
+-		sessions: make(map[string]*muxSession),
+-		logger:   options.Logger,
+-		options:  options,
++		pool:    mux.NewDialerPool(options.Logger),
++		logger:  options.Logger,
++		options: options,
+@@ -49,2 +49,5 @@ func (d *mtlsDialer) Init(md md.Metadata) (err error) {
+-
+-	return d.md.ech.Init(d.logger, d.options.TLSConfig)
++	log := d.logger
++	if log == nil {
++		log = xlogger.Nop()
++	}
++	return d.md.ech.Init(log, d.options.TLSConfig)
+@@ -58,18 +61,3 @@ func (d *mtlsDialer) Multiplex() bool {
+-func (d *mtlsDialer) Dial(ctx context.Context, addr string, opts ...dialer.DialOption) (conn net.Conn, err error) {
+-	d.sessionMutex.Lock()
+-	defer d.sessionMutex.Unlock()
+-
+-	session, ok := d.sessions[addr]
+-	if session != nil && session.IsClosed() {
+-		// A session still waiting for its handshake is not dead: its conn
+-		// belongs to the request that dialed it, whose Handshake either
+-		// builds the session on it or closes it. Only an established
+-		// session's base conn is closed here.
+-		if session.session != nil {
+-			session.Close()
+-			if session.conn != nil {
+-				session.conn.Close() // base conn would otherwise leak (and hold a p2p tunnel open)
+-			}
+-		}
+-		delete(d.sessions, addr)
+-		ok = false
++func (d *mtlsDialer) Dial(ctx context.Context, addr string, opts ...dialer.DialOption) (net.Conn, error) {
++	if d == nil {
++		return nil, net.ErrClosed
+@@ -77,31 +65,12 @@ func (d *mtlsDialer) Dial(ctx context.Context, addr string, opts ...dialer.DialO
+-	if !ok {
+-		var options dialer.DialOptions
+-		for _, opt := range opts {
+-			opt(&options)
+-		}
+-
+-		conn, err = options.Dialer.Dial(ctx, "tcp", addr)
+-		if err != nil {
+-			return
+-		}
+-
+-		if d.md.keepalive {
+-			xnet.ApplyKeepalive(conn, net.KeepAliveConfig{
+-				Enable:   true,
+-				Idle:     d.md.keepaliveIdle,
+-				Interval: d.md.keepaliveInterval,
+-				Count:    d.md.keepaliveCount,
+-			})
+-		}
+-
+-		conn = proxyproto.WrapClientConn(
+-			d.options.ProxyProtocol,
+-			xctx.SrcAddrFromContext(ctx),
+-			xctx.DstAddrFromContext(ctx),
+-			conn)
+-
+-		session = &muxSession{conn: conn}
+-		d.sessions[addr] = session
+-	}
+-
+-	return session.conn, err
++	return d.pool.Dial(ctx, addr, mux.DialConfig{
++		Protocol:  "mtls",
++		MPTCP:     d.md.mptcp,
++		Keepalive: d.md.keepalive,
++		KeepaliveConfig: net.KeepAliveConfig{
++			Enable:   true,
++			Idle:     d.md.keepaliveIdle,
++			Interval: d.md.keepaliveInterval,
++			Count:    d.md.keepaliveCount,
++		},
++		ProxyProtocol: d.options.ProxyProtocol,
++	}, opts...)
+@@ -112,24 +81,2 @@ func (d *mtlsDialer) Handshake(ctx context.Context, conn net.Conn, options ...di
+-	opts := &dialer.HandshakeOptions{}
+-	for _, option := range options {
+-		option(opts)
+-	}
+-
+-	d.sessionMutex.Lock()
+-	defer d.sessionMutex.Unlock()
+-
+-	if d.md.handshakeTimeout > 0 {
+-		conn.SetDeadline(time.Now().Add(d.md.handshakeTimeout))
+-		defer conn.SetDeadline(time.Time{})
+-	}
+-
+-	session, ok := d.sessions[opts.Addr]
+-	if session != nil && session.conn != conn {
+-		// Another Dial registered a conn of its own while this one waited
+-		// for the lock. If it has become a live session, use that and drop
+-		// this conn; otherwise build the session on this conn, and the other
+-		// request's Handshake will find it here and use it.
+-		if session.IsClosed() {
+-			ok = false
+-		} else {
+-			conn.Close()
+-		}
++	if d == nil {
++		return nil, net.ErrClosed
+@@ -136,0 +84,2 @@ func (d *mtlsDialer) Handshake(ctx context.Context, conn net.Conn, options ...di
++	return d.pool.Handshake(ctx, conn, "mtls", d.md.handshakeTimeout, d.initSession, options...)
++}
+@@ -138,16 +87,4 @@ func (d *mtlsDialer) Handshake(ctx context.Context, conn net.Conn, options ...di
+-	if !ok || session.session == nil {
+-		s, err := d.initSession(ctx, conn)
+-		if err != nil {
+-			d.logger.Error(err)
+-			conn.Close()
+-			delete(d.sessions, opts.Addr)
+-			return nil, err
+-		}
+-		session = s
+-		d.sessions[opts.Addr] = session
+-	}
+-	cc, err := session.GetConn()
+-	if err != nil {
+-		session.Close()
+-		delete(d.sessions, opts.Addr)
+-		return nil, err
++func (d *mtlsDialer) initSession(ctx context.Context, conn net.Conn, _ *dialer.HandshakeOptions) (net.Conn, mux.Session, error) {
++	hsTimeout := d.md.handshakeTimeout
++	if hsTimeout <= 0 {
++		hsTimeout = defaultHandshakeTimeout
+@@ -154,0 +92,2 @@ func (d *mtlsDialer) Handshake(ctx context.Context, conn net.Conn, options ...di
++	hsCtx, cancel := context.WithTimeout(ctx, hsTimeout)
++	defer cancel()
+@@ -156,4 +94,0 @@ func (d *mtlsDialer) Handshake(ctx context.Context, conn net.Conn, options ...di
+-	return cc, nil
+-}
+-
+-func (d *mtlsDialer) initSession(ctx context.Context, conn net.Conn) (*muxSession, error) {
+@@ -164 +99 @@ func (d *mtlsDialer) initSession(ctx context.Context, conn net.Conn) (*muxSessio
+-	cfg, err := d.md.ech.Apply(ctx, d.options.TLSConfig, serverName)
++	cfg, err := d.md.ech.Apply(hsCtx, d.options.TLSConfig, serverName)
+@@ -166 +101 @@ func (d *mtlsDialer) initSession(ctx context.Context, conn net.Conn) (*muxSessio
+-		return nil, err
++		return nil, nil, err
+@@ -170 +105 @@ func (d *mtlsDialer) initSession(ctx context.Context, conn net.Conn) (*muxSessio
+-	if err := tlsConn.HandshakeContext(ctx); err != nil {
++	if err := tlsConn.HandshakeContext(hsCtx); err != nil {
+@@ -172 +107 @@ func (d *mtlsDialer) initSession(ctx context.Context, conn net.Conn) (*muxSessio
+-			return nil, rerr
++			return nil, nil, rerr
+@@ -174 +109 @@ func (d *mtlsDialer) initSession(ctx context.Context, conn net.Conn) (*muxSessio
+-		return nil, err
++		return nil, nil, err
+@@ -176 +110,0 @@ func (d *mtlsDialer) initSession(ctx context.Context, conn net.Conn) (*muxSessio
+-	conn = tlsConn
+@@ -178,2 +112 @@ func (d *mtlsDialer) initSession(ctx context.Context, conn net.Conn) (*muxSessio
+-	// stream multiplex
+-	session, err := mux.ClientSession(conn, d.md.muxCfg)
++	session, err := mux.ClientSession(tlsConn, d.md.muxCfg)
+@@ -181 +114,14 @@ func (d *mtlsDialer) initSession(ctx context.Context, conn net.Conn) (*muxSessio
+-		return nil, err
++		return nil, nil, err
++	}
++	return tlsConn, session, nil
++}
++
++func (d *mtlsDialer) Retire() {
++	if d != nil {
++		d.pool.Retire()
++	}
++}
++
++func (d *mtlsDialer) Close() error {
++	if d == nil {
++		return nil
+@@ -183 +129 @@ func (d *mtlsDialer) initSession(ctx context.Context, conn net.Conn) (*muxSessio
+-	return &muxSession{conn: conn, session: session}, nil
++	return d.pool.Close()
+--- a/dialer/mtls/metadata.go
++++ b/dialer/mtls/metadata.go
+@@ -11,0 +12,4 @@ import (
++const (
++	defaultHandshakeTimeout = 15 * time.Second
++)
++
+@@ -14,0 +19 @@ type metadata struct {
++	mptcp            bool
+@@ -25,0 +31,4 @@ func (d *mtlsDialer) parseMetadata(md mdata.Metadata) (err error) {
++	if d.md.handshakeTimeout <= 0 {
++		d.md.handshakeTimeout = defaultHandshakeTimeout
++	}
++	d.md.mptcp = mdutil.GetBool(md, "mptcp")
+@@ -41,0 +51,2 @@ func (d *mtlsDialer) parseMetadata(md mdata.Metadata) (err error) {
++		OpenTimeout:       mdutil.GetDuration(md, "mux.openTimeout"),
++		StallWindow:       mdutil.GetDuration(md, "mux.stallWindow"),
+--- a/dialer/mws/dialer.go
++++ b/dialer/mws/dialer.go
+@@ -7 +6,0 @@ import (
+-	"sync"
+@@ -13,3 +11,0 @@ import (
+-	xctx "github.com/go-gost/x/ctx"
+-	xnet "github.com/go-gost/x/internal/net"
+-	"github.com/go-gost/x/internal/net/proxyproto"
+@@ -17,0 +14 @@ import (
++	xlogger "github.com/go-gost/x/logger"
+@@ -28,5 +25,4 @@ type mwsDialer struct {
+-	sessions     map[string]*muxSession
+-	sessionMutex sync.Mutex
+-	tlsEnabled   bool
+-	md           metadata
+-	options      dialer.Options
++	pool       *mux.DialerPool
++	tlsEnabled bool
++	md         metadata
++	options    dialer.Options
+@@ -36,9 +32 @@ func NewDialer(opts ...dialer.Option) dialer.Dialer {
+-	options := dialer.Options{}
+-	for _, opt := range opts {
+-		opt(&options)
+-	}
+-
+-	return &mwsDialer{
+-		sessions: make(map[string]*muxSession),
+-		options:  options,
+-	}
++	return newMWSDialer(false, opts...)
+@@ -47,0 +36,4 @@ func NewTLSDialer(opts ...dialer.Option) dialer.Dialer {
++	return newMWSDialer(true, opts...)
++}
++
++func newMWSDialer(tlsEnabled bool, opts ...dialer.Option) dialer.Dialer {
+@@ -50 +42,6 @@ func NewTLSDialer(opts ...dialer.Option) dialer.Dialer {
+-		opt(&options)
++		if opt != nil {
++			opt(&options)
++		}
++	}
++	if options.Logger == nil {
++		options.Logger = xlogger.Nop()
+@@ -52 +48,0 @@ func NewTLSDialer(opts ...dialer.Option) dialer.Dialer {
+-
+@@ -54,2 +50,2 @@ func NewTLSDialer(opts ...dialer.Option) dialer.Dialer {
+-		tlsEnabled: true,
+-		sessions:   make(map[string]*muxSession),
++		pool:       mux.NewDialerPool(options.Logger),
++		tlsEnabled: tlsEnabled,
+@@ -58,0 +55 @@ func NewTLSDialer(opts ...dialer.Option) dialer.Dialer {
++
+@@ -63 +59,0 @@ func (d *mwsDialer) Init(md md.Metadata) (err error) {
+-
+@@ -67 +63,5 @@ func (d *mwsDialer) Init(md md.Metadata) (err error) {
+-	return d.md.ech.Init(d.options.Logger, d.options.TLSConfig)
++	log := d.options.Logger
++	if log == nil {
++		log = xlogger.Nop()
++	}
++	return d.md.ech.Init(log, d.options.TLSConfig)
+@@ -75,50 +75,16 @@ func (d *mwsDialer) Multiplex() bool {
+-func (d *mwsDialer) Dial(ctx context.Context, addr string, opts ...dialer.DialOption) (conn net.Conn, err error) {
+-	d.sessionMutex.Lock()
+-	defer d.sessionMutex.Unlock()
+-
+-	session, ok := d.sessions[addr]
+-	if session != nil && session.IsClosed() {
+-		// A session still waiting for its handshake is not dead: its conn
+-		// belongs to the request that dialed it, whose Handshake either
+-		// builds the session on it or closes it. Only an established
+-		// session's base conn is closed here.
+-		if session.session != nil {
+-			session.Close()
+-			if session.conn != nil {
+-				session.conn.Close() // base conn would otherwise leak (and hold a p2p tunnel open)
+-			}
+-		}
+-		delete(d.sessions, addr)
+-		ok = false
+-	}
+-	if !ok {
+-		var options dialer.DialOptions
+-		for _, opt := range opts {
+-			opt(&options)
+-		}
+-
+-		conn, err = options.Dialer.Dial(ctx, "tcp", addr)
+-		if err != nil {
+-			return
+-		}
+-
+-		if d.md.tcpKeepalive {
+-			xnet.ApplyKeepalive(conn, net.KeepAliveConfig{
+-				Enable:   true,
+-				Idle:     d.md.tcpKeepaliveIdle,
+-				Interval: d.md.tcpKeepaliveInterval,
+-				Count:    d.md.tcpKeepaliveCount,
+-			})
+-		}
+-
+-		conn = proxyproto.WrapClientConn(
+-			d.options.ProxyProtocol,
+-			xctx.SrcAddrFromContext(ctx),
+-			xctx.DstAddrFromContext(ctx),
+-			conn)
+-
+-		session = &muxSession{conn: conn}
+-		d.sessions[addr] = session
+-	}
+-
+-	return session.conn, err
++func (d *mwsDialer) Dial(ctx context.Context, addr string, opts ...dialer.DialOption) (net.Conn, error) {
++	if d == nil {
++		return nil, net.ErrClosed
++	}
++	return d.pool.Dial(ctx, addr, mux.DialConfig{
++		Protocol:  "mws",
++		MPTCP:     d.md.mptcp,
++		Keepalive: d.md.tcpKeepalive,
++		KeepaliveConfig: net.KeepAliveConfig{
++			Enable:   true,
++			Idle:     d.md.tcpKeepaliveIdle,
++			Interval: d.md.tcpKeepaliveInterval,
++			Count:    d.md.tcpKeepaliveCount,
++		},
++		ProxyProtocol: d.options.ProxyProtocol,
++	}, opts...)
+@@ -129,24 +95,2 @@ func (d *mwsDialer) Handshake(ctx context.Context, conn net.Conn, options ...dia
+-	opts := &dialer.HandshakeOptions{}
+-	for _, option := range options {
+-		option(opts)
+-	}
+-
+-	log := d.options.Logger.WithFields(map[string]any{
+-		"local":  conn.LocalAddr().String(),
+-		"remote": conn.RemoteAddr().String(),
+-	})
+-
+-	d.sessionMutex.Lock()
+-	defer d.sessionMutex.Unlock()
+-
+-	session, ok := d.sessions[opts.Addr]
+-	if session != nil && session.conn != conn {
+-		// Another Dial registered a conn of its own while this one waited
+-		// for the lock. If it has become a live session, use that and drop
+-		// this conn; otherwise build the session on this conn, and the other
+-		// request's Handshake will find it here and use it.
+-		if session.IsClosed() {
+-			ok = false
+-		} else {
+-			conn.Close()
+-		}
++	if d == nil {
++		return nil, net.ErrClosed
+@@ -154,25 +98 @@ func (d *mwsDialer) Handshake(ctx context.Context, conn net.Conn, options ...dia
+-
+-	if !ok || session.session == nil {
+-		host := d.md.host
+-		if host == "" {
+-			host = opts.Addr
+-		}
+-		s, err := d.initSession(ctx, host, conn, log, opts.Addr)
+-		if err != nil {
+-			log.Error(err)
+-			conn.Close()
+-			delete(d.sessions, opts.Addr)
+-			return nil, err
+-		}
+-		session = s
+-		d.sessions[opts.Addr] = session
+-	}
+-	cc, err := session.GetConn()
+-	if err != nil {
+-		log.Error(err)
+-		session.Close()
+-		delete(d.sessions, opts.Addr)
+-		return nil, err
+-	}
+-
+-	return cc, nil
++	return d.pool.Handshake(ctx, conn, "mws", 0, d.initSession, options...)
+@@ -181,5 +101,19 @@ func (d *mwsDialer) Handshake(ctx context.Context, conn net.Conn, options ...dia
+-func (d *mwsDialer) initSession(ctx context.Context, host string, conn net.Conn, log logger.Logger, optAddr string) (*muxSession, error) {
+-	dialer := websocket.Dialer{
+-		HandshakeTimeout:  d.md.handshakeTimeout,
+-		ReadBufferSize:    d.md.readBufferSize,
+-		WriteBufferSize:   d.md.writeBufferSize,
++func (d *mwsDialer) initSession(ctx context.Context, conn net.Conn, opts *dialer.HandshakeOptions) (net.Conn, mux.Session, error) {
++	hsTimeout := d.md.handshakeTimeout
++	if hsTimeout <= 0 {
++		hsTimeout = defaultHandshakeTimeout
++	}
++	hsCtx, cancel := context.WithTimeout(ctx, hsTimeout)
++	defer cancel()
++
++	host := d.md.host
++	if host == "" {
++		host = opts.Addr
++	}
++	readBufSize := ws_util.BufferSize(d.md.readBufferSize, ws_util.DefaultReadBufferSize)
++	writeBufSize := ws_util.BufferSize(d.md.writeBufferSize, ws_util.DefaultWriteBufferSize)
++	wsDialer := websocket.Dialer{
++		HandshakeTimeout:  hsTimeout,
++		ReadBufferSize:    readBufSize,
++		WriteBufferSize:   writeBufSize,
++		WriteBufferPool:   ws_util.WriteBufferPool(writeBufSize),
+@@ -192 +126 @@ func (d *mwsDialer) initSession(ctx context.Context, host string, conn net.Conn,
+-	url := url.URL{Scheme: "ws", Host: host, Path: d.md.path}
++	u := url.URL{Scheme: "ws", Host: host, Path: d.md.path}
+@@ -194 +128 @@ func (d *mwsDialer) initSession(ctx context.Context, host string, conn net.Conn,
+-		url.Scheme = "wss"
++		u.Scheme = "wss"
+@@ -199 +133 @@ func (d *mwsDialer) initSession(ctx context.Context, host string, conn net.Conn,
+-		cfg, err := d.md.ech.Apply(ctx, d.options.TLSConfig, serverName)
++		cfg, err := d.md.ech.Apply(hsCtx, d.options.TLSConfig, serverName)
+@@ -201 +135 @@ func (d *mwsDialer) initSession(ctx context.Context, host string, conn net.Conn,
+-			return nil, err
++			return nil, nil, err
+@@ -203 +137 @@ func (d *mwsDialer) initSession(ctx context.Context, host string, conn net.Conn,
+-		dialer.TLSClientConfig = cfg
++		wsDialer.TLSClientConfig = cfg
+@@ -206,3 +140,7 @@ func (d *mwsDialer) initSession(ctx context.Context, host string, conn net.Conn,
+-	if d.md.handshakeTimeout > 0 {
+-		conn.SetReadDeadline(time.Now().Add(d.md.handshakeTimeout))
+-	}
++	_ = conn.SetDeadline(time.Now().Add(hsTimeout))
++	deadlineCleared := false
++	defer func() {
++		if !deadlineCleared {
++			_ = conn.SetDeadline(time.Time{})
++		}
++	}()
+@@ -210 +148 @@ func (d *mwsDialer) initSession(ctx context.Context, host string, conn net.Conn,
+-	c, resp, err := dialer.DialContext(ctx, url.String(), d.md.header)
++	c, resp, err := wsDialer.DialContext(hsCtx, u.String(), d.md.header)
+@@ -211,0 +150,3 @@ func (d *mwsDialer) initSession(ctx context.Context, host string, conn net.Conn,
++		if resp != nil && resp.Body != nil {
++			resp.Body.Close()
++		}
+@@ -218 +159 @@ func (d *mwsDialer) initSession(ctx context.Context, host string, conn net.Conn,
+-				return nil, rerr
++				return nil, nil, rerr
+@@ -221 +162 @@ func (d *mwsDialer) initSession(ctx context.Context, host string, conn net.Conn,
+-		return nil, err
++		return nil, nil, err
+@@ -223,4 +164,2 @@ func (d *mwsDialer) initSession(ctx context.Context, host string, conn net.Conn,
+-	resp.Body.Close()
+-
+-	if d.md.handshakeTimeout > 0 {
+-		conn.SetReadDeadline(time.Time{})
++	if resp != nil && resp.Body != nil {
++		resp.Body.Close()
+@@ -229 +168,2 @@ func (d *mwsDialer) initSession(ctx context.Context, host string, conn net.Conn,
+-	cc := ws_util.Conn(c)
++	_ = conn.SetDeadline(time.Time{})
++	deadlineCleared = true
+@@ -231,3 +171,7 @@ func (d *mwsDialer) initSession(ctx context.Context, host string, conn net.Conn,
+-	if d.md.keepaliveInterval > 0 {
+-		log.Debugf("keepalive is enabled, ttl: %v", d.md.keepaliveInterval)
+-		c.SetReadDeadline(time.Now().Add(d.md.keepaliveInterval * 2))
++	cc := ws_util.Conn(c)
++	interval := d.md.keepaliveInterval
++	if interval > 0 {
++		if d.options.Logger != nil && d.options.Logger.IsLevelEnabled(logger.DebugLevel) {
++			d.options.Logger.Debugf("keepalive is enabled, ttl: %v", interval)
++		}
++		c.SetReadDeadline(time.Now().Add(interval * 2))
+@@ -235 +179 @@ func (d *mwsDialer) initSession(ctx context.Context, host string, conn net.Conn,
+-			c.SetReadDeadline(time.Now().Add(d.md.keepaliveInterval * 2))
++			c.SetReadDeadline(time.Now().Add(interval * 2))
+@@ -238 +181,0 @@ func (d *mwsDialer) initSession(ctx context.Context, host string, conn net.Conn,
+-		go d.keepAlive(cc, optAddr)
+@@ -241 +183,0 @@ func (d *mwsDialer) initSession(ctx context.Context, host string, conn net.Conn,
+-	// stream multiplex
+@@ -244,2 +186 @@ func (d *mwsDialer) initSession(ctx context.Context, host string, conn net.Conn,
+-		log.Error(err)
+-		return nil, err
++		return nil, nil, err
+@@ -247 +188,4 @@ func (d *mwsDialer) initSession(ctx context.Context, host string, conn net.Conn,
+-	return &muxSession{conn: cc, session: session}, nil
++	if interval > 0 {
++		go d.keepAlive(cc, opts.Addr, session, interval)
++	}
++	return cc, session, nil
+@@ -250,2 +194,5 @@ func (d *mwsDialer) initSession(ctx context.Context, host string, conn net.Conn,
+-func (d *mwsDialer) keepAlive(conn ws_util.WebsocketConn, optAddr string) {
+-	ticker := time.NewTicker(d.md.keepaliveInterval)
++func (d *mwsDialer) keepAlive(conn ws_util.WebsocketConn, optAddr string, session mux.Session, interval time.Duration) {
++	if conn == nil || interval <= 0 {
++		return
++	}
++	ticker := time.NewTicker(interval)
+@@ -255 +202,6 @@ func (d *mwsDialer) keepAlive(conn ws_util.WebsocketConn, optAddr string) {
+-		d.options.Logger.Debug("send ping")
++		if session != nil && session.IsClosed() {
++			return
++		}
++		if d.options.Logger != nil && d.options.Logger.IsLevelEnabled(logger.DebugLevel) {
++			d.options.Logger.Debug("send ping")
++		}
+@@ -258,4 +210 @@ func (d *mwsDialer) keepAlive(conn ws_util.WebsocketConn, optAddr string) {
+-
+-			d.sessionMutex.Lock()
+-			delete(d.sessions, optAddr)
+-			d.sessionMutex.Unlock()
++			d.pool.ForgetByConn(optAddr, conn)
+@@ -267,0 +217,13 @@ func (d *mwsDialer) keepAlive(conn ws_util.WebsocketConn, optAddr string) {
++
++func (d *mwsDialer) Retire() {
++	if d != nil {
++		d.pool.Retire()
++	}
++}
++
++func (d *mwsDialer) Close() error {
++	if d == nil {
++		return nil
++	}
++	return d.pool.Close()
++}
+--- a/dialer/mws/metadata.go
++++ b/dialer/mws/metadata.go
+@@ -14,2 +14,3 @@ const (
+-	defaultPath            = "/ws"
+-	defaultKeepalivePeriod = 15 * time.Second
++	defaultPath             = "/ws"
++	defaultKeepalivePeriod  = 15 * time.Second
++	defaultHandshakeTimeout = 15 * time.Second
+@@ -30,0 +32 @@ type metadata struct {
++	mptcp             bool
+@@ -56,0 +59,2 @@ func (d *mwsDialer) parseMetadata(md mdata.Metadata) (err error) {
++		OpenTimeout:       mdutil.GetDuration(md, "mux.openTimeout"),
++		StallWindow:       mdutil.GetDuration(md, "mux.stallWindow"),
+@@ -59,0 +64,3 @@ func (d *mwsDialer) parseMetadata(md mdata.Metadata) (err error) {
++	if d.md.handshakeTimeout <= 0 {
++		d.md.handshakeTimeout = defaultHandshakeTimeout
++	}
+@@ -72,0 +80 @@ func (d *mwsDialer) parseMetadata(md mdata.Metadata) (err error) {
++	d.md.keepaliveInterval = 0
+@@ -79,0 +88 @@ func (d *mwsDialer) parseMetadata(md mdata.Metadata) (err error) {
++	d.md.mptcp = mdutil.GetBool(md, "mptcp")
+--- a/dialer/tcp/dialer.go
++++ b/dialer/tcp/dialer.go
+@@ -10,0 +11,2 @@ import (
++	ictx "github.com/go-gost/x/internal/ctx"
++	xnet "github.com/go-gost/x/internal/net"
+@@ -46,0 +49 @@ func (d *tcpDialer) Dial(ctx context.Context, addr string, opts ...dialer.DialOp
++	ctx = ictx.ContextWithMPTCP(ctx, d.md.mptcp)
+@@ -54,8 +57,6 @@ func (d *tcpDialer) Dial(ctx context.Context, addr string, opts ...dialer.DialOp
+-		if tc, ok := conn.(*net.TCPConn); ok {
+-			tc.SetKeepAliveConfig(net.KeepAliveConfig{
+-				Enable:   true,
+-				Idle:     d.md.keepaliveIdle,
+-				Interval: d.md.keepaliveInterval,
+-				Count:    d.md.keepaliveCount,
+-			})
+-		}
++		xnet.ApplyKeepalive(conn, net.KeepAliveConfig{
++			Enable:   true,
++			Idle:     d.md.keepaliveIdle,
++			Interval: d.md.keepaliveInterval,
++			Count:    d.md.keepaliveCount,
++		})
+--- a/dialer/tcp/metadata.go
++++ b/dialer/tcp/metadata.go
+@@ -19,0 +20 @@ type metadata struct {
++	mptcp       bool
+@@ -27,0 +29 @@ func (d *tcpDialer) parseMetadata(md md.Metadata) (err error) {
++	d.md.mptcp = mdutil.GetBool(md, "mptcp")
+--- a/dialer/tls/dialer.go
++++ b/dialer/tls/dialer.go
+@@ -7 +6,0 @@ import (
+-	"time"
+@@ -12,0 +12 @@ import (
++	ictx "github.com/go-gost/x/internal/ctx"
+@@ -53,0 +54 @@ func (d *tlsDialer) Dial(ctx context.Context, addr string, opts ...dialer.DialOp
++	ctx = ictx.ContextWithMPTCP(ctx, d.md.mptcp)
+@@ -83,3 +84,3 @@ func (d *tlsDialer) Handshake(ctx context.Context, conn net.Conn, options ...dia
+-	if d.md.handshakeTimeout > 0 {
+-		conn.SetDeadline(time.Now().Add(d.md.handshakeTimeout))
+-		defer conn.SetDeadline(time.Time{})
++	hsTimeout := d.md.handshakeTimeout
++	if hsTimeout <= 0 {
++		hsTimeout = defaultHandshakeTimeout
+@@ -86,0 +88,2 @@ func (d *tlsDialer) Handshake(ctx context.Context, conn net.Conn, options ...dia
++	hsCtx, cancel := context.WithTimeout(ctx, hsTimeout)
++	defer cancel()
+@@ -94 +97 @@ func (d *tlsDialer) Handshake(ctx context.Context, conn net.Conn, options ...dia
+-	cfg, err := d.md.ech.Apply(ctx, cfg, serverName)
++	cfg, err := d.md.ech.Apply(hsCtx, cfg, serverName)
+@@ -103 +106 @@ func (d *tlsDialer) Handshake(ctx context.Context, conn net.Conn, options ...dia
+-	if err := tlsConn.HandshakeContext(ctx); err != nil {
++	if err := tlsConn.HandshakeContext(hsCtx); err != nil {
+--- a/dialer/tls/metadata.go
++++ b/dialer/tls/metadata.go
+@@ -10,0 +11,4 @@ import (
++const (
++	defaultHandshakeTimeout = 15 * time.Second
++)
++
+@@ -12,0 +17 @@ type metadata struct {
++	mptcp            bool
+@@ -27,0 +33,4 @@ func (d *tlsDialer) parseMetadata(md mdata.Metadata) (err error) {
++	if d.md.handshakeTimeout <= 0 {
++		d.md.handshakeTimeout = defaultHandshakeTimeout
++	}
++	d.md.mptcp = mdutil.GetBool(md, "mptcp")
+--- a/dialer/ws/dialer.go
++++ b/dialer/ws/dialer.go
+@@ -6,0 +7 @@ import (
++	"sync"
+@@ -11,0 +13 @@ import (
++	ictx "github.com/go-gost/x/internal/ctx"
+@@ -69,0 +72 @@ func (d *wsDialer) Dial(ctx context.Context, addr string, opts ...dialer.DialOpt
++	ctx = ictx.ContextWithMPTCP(ctx, d.md.mptcp)
+@@ -102,3 +105,3 @@ func (d *wsDialer) Handshake(ctx context.Context, conn net.Conn, options ...dial
+-	if d.md.handshakeTimeout > 0 {
+-		conn.SetReadDeadline(time.Now().Add(d.md.handshakeTimeout))
+-		defer conn.SetReadDeadline(time.Time{})
++	hsTimeout := d.md.handshakeTimeout
++	if hsTimeout <= 0 {
++		hsTimeout = defaultHandshakeTimeout
+@@ -105,0 +109,9 @@ func (d *wsDialer) Handshake(ctx context.Context, conn net.Conn, options ...dial
++	hsCtx, cancel := context.WithTimeout(ctx, hsTimeout)
++	defer cancel()
++	conn.SetDeadline(time.Now().Add(hsTimeout))
++	deadlineCleared := false
++	defer func() {
++		if !deadlineCleared {
++			conn.SetDeadline(time.Time{})
++		}
++	}()
+@@ -111,0 +124,2 @@ func (d *wsDialer) Handshake(ctx context.Context, conn net.Conn, options ...dial
++	readBufSize := ws_util.BufferSize(d.md.readBufferSize, ws_util.DefaultReadBufferSize)
++	writeBufSize := ws_util.BufferSize(d.md.writeBufferSize, ws_util.DefaultWriteBufferSize)
+@@ -113,3 +127,4 @@ func (d *wsDialer) Handshake(ctx context.Context, conn net.Conn, options ...dial
+-		HandshakeTimeout:  d.md.handshakeTimeout,
+-		ReadBufferSize:    d.md.readBufferSize,
+-		WriteBufferSize:   d.md.writeBufferSize,
++		HandshakeTimeout:  hsTimeout,
++		ReadBufferSize:    readBufSize,
++		WriteBufferSize:   writeBufSize,
++		WriteBufferPool:   ws_util.WriteBufferPool(writeBufSize),
+@@ -129 +144 @@ func (d *wsDialer) Handshake(ctx context.Context, conn net.Conn, options ...dial
+-		cfg, err := d.md.ech.Apply(ctx, d.options.TLSConfig, serverName)
++		cfg, err := d.md.ech.Apply(hsCtx, d.options.TLSConfig, serverName)
+@@ -137 +152 @@ func (d *wsDialer) Handshake(ctx context.Context, conn net.Conn, options ...dial
+-	c, resp, err := dialer.DialContext(ctx, url.String(), d.md.header)
++	c, resp, err := dialer.DialContext(hsCtx, url.String(), d.md.header)
+@@ -138,0 +154,3 @@ func (d *wsDialer) Handshake(ctx context.Context, conn net.Conn, options ...dial
++		if resp != nil && resp.Body != nil {
++			resp.Body.Close()
++		}
+@@ -151 +169,5 @@ func (d *wsDialer) Handshake(ctx context.Context, conn net.Conn, options ...dial
+-	resp.Body.Close()
++	if resp != nil && resp.Body != nil {
++		resp.Body.Close()
++	}
++	conn.SetDeadline(time.Time{})
++	deadlineCleared = true
+@@ -155,3 +177,3 @@ func (d *wsDialer) Handshake(ctx context.Context, conn net.Conn, options ...dial
+-	if d.md.keepaliveInterval > 0 {
+-		d.options.Logger.Debugf("keepalive is enabled, ttl: %v", d.md.keepaliveInterval)
+-		c.SetReadDeadline(time.Now().Add(d.md.keepaliveInterval * 2))
++	if interval := d.md.keepaliveInterval; interval > 0 {
++		d.options.Logger.Debugf("keepalive is enabled, ttl: %v", interval)
++		c.SetReadDeadline(time.Now().Add(interval * 2))
+@@ -159,2 +181 @@ func (d *wsDialer) Handshake(ctx context.Context, conn net.Conn, options ...dial
+-			c.SetReadDeadline(time.Now().Add(d.md.keepaliveInterval * 2))
+-			d.options.Logger.Debugf("pong: set read deadline: %v", d.md.keepaliveInterval*2)
++			c.SetReadDeadline(time.Now().Add(interval * 2))
+@@ -163 +184,3 @@ func (d *wsDialer) Handshake(ctx context.Context, conn net.Conn, options ...dial
+-		go d.keepalive(cc)
++		kc := &keepaliveConn{WebsocketConn: cc, done: make(chan struct{})}
++		go d.keepalive(kc, interval, kc.done)
++		return kc, nil
+@@ -169,2 +192,20 @@ func (d *wsDialer) Handshake(ctx context.Context, conn net.Conn, options ...dial
+-func (d *wsDialer) keepalive(conn ws_util.WebsocketConn) {
+-	ticker := time.NewTicker(d.md.keepaliveInterval)
++type keepaliveConn struct {
++	ws_util.WebsocketConn
++	done      chan struct{}
++	closeOnce sync.Once
++}
++
++func (c *keepaliveConn) Close() error {
++	c.closeOnce.Do(func() { close(c.done) })
++	return c.WebsocketConn.Close()
++}
++
++func (c *keepaliveConn) Context() context.Context {
++	if cc, ok := c.WebsocketConn.(xctx.Context); ok {
++		return cc.Context()
++	}
++	return context.Background()
++}
++
++func (d *wsDialer) keepalive(conn ws_util.WebsocketConn, interval time.Duration, done <-chan struct{}) {
++	ticker := time.NewTicker(interval)
+@@ -173,2 +214,6 @@ func (d *wsDialer) keepalive(conn ws_util.WebsocketConn) {
+-	for range ticker.C {
+-		d.options.Logger.Debug("send ping")
++	for {
++		select {
++		case <-done:
++			return
++		case <-ticker.C:
++		}
+@@ -177 +221,0 @@ func (d *wsDialer) keepalive(conn ws_util.WebsocketConn) {
+-			// d.options.Logger.Error(err)
+--- a/dialer/ws/metadata.go
++++ b/dialer/ws/metadata.go
+@@ -13,2 +13,3 @@ const (
+-	defaultPath            = "/ws"
+-	defaultKeepalivePeriod = 15 * time.Second
++	defaultPath             = "/ws"
++	defaultKeepalivePeriod  = 15 * time.Second
++	defaultHandshakeTimeout = 15 * time.Second
+@@ -28,0 +30 @@ type metadata struct {
++	mptcp             bool
+@@ -46,0 +49,3 @@ func (d *wsDialer) parseMetadata(md mdata.Metadata) (err error) {
++	if d.md.handshakeTimeout <= 0 {
++		d.md.handshakeTimeout = defaultHandshakeTimeout
++	}
+@@ -59,0 +65 @@ func (d *wsDialer) parseMetadata(md mdata.Metadata) (err error) {
++	d.md.keepaliveInterval = 0
+@@ -66,0 +73 @@ func (d *wsDialer) parseMetadata(md mdata.Metadata) (err error) {
++	d.md.mptcp = mdutil.GetBool(md, "mptcp")
+--- a/handler/forward/local/forward.go
++++ b/handler/forward/local/forward.go
+@@ -38,5 +38,3 @@ func (h *forwardHandler) dialTarget(ctx context.Context, conn net.Conn, ro *xrec
+-	target := &chain.Node{}
+-	if curHop := h.getHop(); curHop != nil {
+-		target = curHop.Select(ctx,
+-			hop.ProtocolSelectOption(proto),
+-		)
++	maxTries := h.md.maxTries
++	if maxTries <= 0 {
++		maxTries = 1
+@@ -44,14 +42,10 @@ func (h *forwardHandler) dialTarget(ctx context.Context, conn net.Conn, ro *xrec
+-	if target == nil {
+-		log.Error(errNodeNotAvailable)
+-		return nil, errNodeNotAvailable
+-	}
+-	ro.Node = target.Name
+-	addr := target.Addr
+-	if opts := target.Options(); opts != nil {
+-		if opts.Network != "" {
+-			network = opts.Network
+-		}
+-	}
+-	if network != "unix" {
+-		if _, _, err := net.SplitHostPort(addr); err != nil {
+-			addr += ":0"
++	tried := make(map[string]struct{}, maxTries)
++	var triedNodes map[*chain.Node]struct{}
++	var lastErr error
++
++	for attempt := 1; attempt <= maxTries; attempt++ {
++		if err := ctx.Err(); err != nil {
++			if lastErr != nil {
++				return nil, lastErr
++			}
++			return nil, err
+@@ -59 +52,0 @@ func (h *forwardHandler) dialTarget(ctx context.Context, conn net.Conn, ro *xrec
+-	}
+@@ -61,2 +54,17 @@ func (h *forwardHandler) dialTarget(ctx context.Context, conn net.Conn, ro *xrec
+-	ro.Network = network
+-	ro.Host = addr
++		target := &chain.Node{}
++		if curHop := h.getHop(); curHop != nil {
++			selectCtx := ctx
++			if len(triedNodes) > 0 {
++				selectCtx = ictx.ContextWithTriedNodes(ctx, triedNodes)
++			}
++			target = curHop.Select(selectCtx,
++				hop.ProtocolSelectOption(proto),
++			)
++		}
++		if target == nil {
++			log.Error(errNodeNotAvailable)
++			if lastErr != nil {
++				return nil, lastErr
++			}
++			return nil, errNodeNotAvailable
++		}
+@@ -64,5 +72,12 @@ func (h *forwardHandler) dialTarget(ctx context.Context, conn net.Conn, ro *xrec
+-	log = log.WithFields(map[string]any{
+-		"node":    target.Name,
+-		"dst":     addr,
+-		"network": network,
+-	})
++		attemptNetwork := network
++		addr := target.Addr
++		if opts := target.Options(); opts != nil {
++			if opts.Network != "" {
++				attemptNetwork = opts.Network
++			}
++		}
++		if attemptNetwork != "unix" {
++			if _, _, err := net.SplitHostPort(addr); err != nil {
++				addr += ":0"
++			}
++		}
+@@ -70 +85,23 @@ func (h *forwardHandler) dialTarget(ctx context.Context, conn net.Conn, ro *xrec
+-	log.Debugf("%s >> %s", conn.RemoteAddr(), addr)
++		// The selector may return a target that was already tried, for
++		// example the hop's last-resort candidate when every node is marked
++		// failed. Dialing it again cannot help, so stop here.
++		key := target.Name + "\x00" + addr
++		if _, ok := tried[key]; ok {
++			break
++		}
++		tried[key] = struct{}{}
++
++		ro.Node = target.Name
++		ro.Network = attemptNetwork
++		ro.Host = addr
++
++		debugLog := log.IsLevelEnabled(logger.DebugLevel)
++		attemptLog := log
++		if debugLog {
++			attemptLog = log.WithFields(map[string]any{
++				"node":    target.Name,
++				"dst":     addr,
++				"network": attemptNetwork,
++			})
++			attemptLog.Debugf("%s >> %s", conn.RemoteAddr(), addr)
++		}
+@@ -72,7 +109,29 @@ func (h *forwardHandler) dialTarget(ctx context.Context, conn net.Conn, ro *xrec
+-	var buf bytes.Buffer
+-	cc, err := h.options.Router.Dial(ictx.ContextWithBuffer(ctx, &buf), network, addr)
+-	ro.Route = buf.String()
+-	if err != nil {
+-		log.Error(err)
+-		// TODO: the router itself may be failed due to the failed node in the router,
+-		// the dead marker may be a wrong operation.
++		var buf bytes.Buffer
++		cc, err := h.options.Router.Dial(ictx.ContextWithBuffer(ctx, &buf), attemptNetwork, addr)
++		ro.Route = buf.String()
++		if err != nil {
++			lastErr = err
++			if !debugLog {
++				attemptLog = log.WithFields(map[string]any{
++					"node":    target.Name,
++					"dst":     addr,
++					"network": attemptNetwork,
++				})
++			}
++			attemptLog.Error(err)
++			if ctx.Err() != nil {
++				break
++			}
++			// TODO: the router itself may be failed due to the failed node in the router,
++			// the dead marker may be a wrong operation.
++			if marker := target.Marker(); marker != nil {
++				marker.Mark()
++			}
++			if attempt < maxTries {
++				if triedNodes == nil {
++					triedNodes = make(map[*chain.Node]struct{}, maxTries)
++				}
++				triedNodes[target] = struct{}{}
++			}
++			continue
++		}
+@@ -80 +139 @@ func (h *forwardHandler) dialTarget(ctx context.Context, conn net.Conn, ro *xrec
+-			marker.Mark()
++			marker.Reset()
+@@ -82,4 +141,25 @@ func (h *forwardHandler) dialTarget(ctx context.Context, conn net.Conn, ro *xrec
+-		return nil, err
+-	}
+-	if marker := target.Marker(); marker != nil {
+-		marker.Reset()
++
++		cc = proxyproto.WrapClientConn(
++			h.md.proxyProtocol,
++			xctx.SrcAddrFromContext(ctx),
++			xctx.DstAddrFromContext(ctx),
++			cc)
++
++		var srcAddrStr, dstAddrStr string
++		if addr := cc.LocalAddr(); addr != nil {
++			srcAddrStr = addr.String()
++		}
++		if addr := cc.RemoteAddr(); addr != nil {
++			dstAddrStr = addr.String()
++		}
++		if debugLog {
++			attemptLog = attemptLog.WithFields(map[string]any{"src": srcAddrStr, "dst": dstAddrStr})
++		}
++		ro.SrcAddr = srcAddrStr
++		ro.DstAddr = dstAddrStr
++
++		return &dialResult{
++			cc:     cc,
++			log:    attemptLog,
++			target: target,
++		}, nil
+@@ -88,15 +168,4 @@ func (h *forwardHandler) dialTarget(ctx context.Context, conn net.Conn, ro *xrec
+-	cc = proxyproto.WrapClientConn(
+-		h.md.proxyProtocol,
+-		xctx.SrcAddrFromContext(ctx),
+-		xctx.DstAddrFromContext(ctx),
+-		cc)
+-
+-	log = log.WithFields(map[string]any{"src": cc.LocalAddr().String(), "dst": cc.RemoteAddr().String()})
+-	ro.SrcAddr = cc.LocalAddr().String()
+-	ro.DstAddr = cc.RemoteAddr().String()
+-
+-	return &dialResult{
+-		cc:     cc,
+-		log:    log,
+-		target: target,
+-	}, nil
++	if lastErr != nil {
++		return nil, lastErr
++	}
++	return nil, errNodeNotAvailable
+@@ -143,2 +212,6 @@ func (h *forwardHandler) handleRawForwarding(ctx context.Context, conn net.Conn,
+-	t := time.Now()
+-	log.Infof("%s <-> %s", conn.RemoteAddr(), dr.target.Addr)
++	infoLog := log.IsLevelEnabled(logger.InfoLevel)
++	var t time.Time
++	if infoLog {
++		t = time.Now()
++		log.Infof("%s <-> %s", conn.RemoteAddr(), dr.target.Addr)
++	}
+@@ -148,3 +221,5 @@ func (h *forwardHandler) handleRawForwarding(ctx context.Context, conn net.Conn,
+-	log.WithFields(map[string]any{
+-		"duration": time.Since(t),
+-	}).Infof("%s >-< %s", conn.RemoteAddr(), dr.target.Addr)
++	if infoLog {
++		log.WithFields(map[string]any{
++			"duration": time.Since(t),
++		}).Infof("%s >-< %s", conn.RemoteAddr(), dr.target.Addr)
++	}
+--- a/handler/forward/local/handler.go
++++ b/handler/forward/local/handler.go
+@@ -66,0 +67 @@ import (
++	"errors"
+@@ -76,0 +78 @@ import (
++	"github.com/go-gost/core/logger"
+@@ -85,0 +88 @@ import (
++	xlogger "github.com/go-gost/x/logger"
+@@ -99,7 +102,9 @@ type forwardHandler struct {
+-	hop      hop.Hop
+-	hopMu    sync.Mutex
+-	md       metadata
+-	options  handler.Options
+-	recorder recorder.RecorderObject
+-	certPool tls_util.CertPool
+-	sniffer  *SnifferBuilder
++	hop       hop.Hop
++	hopMu     sync.RWMutex
++	closed    bool
++	closeOnce sync.Once
++	md        metadata
++	options   handler.Options
++	recorder  recorder.RecorderObject
++	certPool  tls_util.CertPool
++	sniffer   *SnifferBuilder
+@@ -113 +118,6 @@ func NewHandler(opts ...handler.Option) handler.Handler {
+-		opt(&options)
++		if opt != nil {
++			opt(&options)
++		}
++	}
++	if options.Logger == nil {
++		options.Logger = xlogger.Nop()
+@@ -155,0 +166,3 @@ func (h *forwardHandler) Forward(hop hop.Hop) {
++	if h == nil {
++		return
++	}
+@@ -157 +170,3 @@ func (h *forwardHandler) Forward(hop hop.Hop) {
+-	h.hop = hop
++	if !h.closed {
++		h.hop = hop
++	}
+@@ -162,2 +177,5 @@ func (h *forwardHandler) getHop() hop.Hop {
+-	h.hopMu.Lock()
+-	defer h.hopMu.Unlock()
++	if h == nil {
++		return nil
++	}
++	h.hopMu.RLock()
++	defer h.hopMu.RUnlock()
+@@ -166,0 +185,15 @@ func (h *forwardHandler) getHop() hop.Hop {
++// Close releases the handler's hop reference idempotently without closing shared
++// registry-owned hops.
++func (h *forwardHandler) Close() error {
++	if h == nil {
++		return nil
++	}
++	h.closeOnce.Do(func() {
++		h.hopMu.Lock()
++		h.closed = true
++		h.hop = nil
++		h.hopMu.Unlock()
++	})
++	return nil
++}
++
+@@ -171,0 +205,3 @@ func (h *forwardHandler) Handle(ctx context.Context, conn net.Conn, opts ...hand
++	if conn == nil {
++		return errors.New("nil connection")
++	}
+@@ -176,0 +213,6 @@ func (h *forwardHandler) Handle(ctx context.Context, conn net.Conn, opts ...hand
++	log := h.options.Logger
++	if log == nil {
++		log = xlogger.Nop()
++	}
++	infoLog := log.IsLevelEnabled(logger.InfoLevel)
++	needConnStats := h.recorder.Recorder != nil || infoLog
+@@ -178,8 +220,10 @@ func (h *forwardHandler) Handle(ctx context.Context, conn net.Conn, opts ...hand
+-	log := h.options.Logger.WithFields(map[string]any{
+-		"network": ro.Network,
+-		"remote":  conn.RemoteAddr().String(),
+-		"local":   conn.LocalAddr().String(),
+-		"client":  ro.ClientAddr,
+-		"sid":     ro.SID,
+-	})
+-	log.Infof("%s <> %s", conn.RemoteAddr(), conn.LocalAddr())
++	if infoLog {
++		log = log.WithFields(map[string]any{
++			"network": ro.Network,
++			"remote":  ro.RemoteAddr,
++			"local":   ro.LocalAddr,
++			"client":  ro.ClientAddr,
++			"sid":     ro.SID,
++		})
++		log.Infof("%s <> %s", ro.RemoteAddr, ro.LocalAddr)
++	}
+@@ -187,2 +231,3 @@ func (h *forwardHandler) Handle(ctx context.Context, conn net.Conn, opts ...hand
+-	pStats := xstats.Stats{}
+-	conn = stats_wrapper.WrapConn(conn, &pStats)
++	if needConnStats {
++		pStats := xstats.Stats{}
++		conn = stats_wrapper.WrapConn(conn, &pStats)
+@@ -190,10 +235,10 @@ func (h *forwardHandler) Handle(ctx context.Context, conn net.Conn, opts ...hand
+-	defer func() {
+-		if err != nil {
+-			ro.Err = err.Error()
+-		}
+-		ro.InputBytes = pStats.Get(stats.KindInputBytes)
+-		ro.OutputBytes = pStats.Get(stats.KindOutputBytes)
+-		ro.Duration = time.Since(start)
+-		if err := ro.Record(ctx, h.recorder.Recorder); err != nil {
+-			log.Errorf("record: %v", err)
+-		}
++		defer func() {
++			if err != nil {
++				ro.Err = err.Error()
++			}
++			ro.InputBytes = pStats.Get(stats.KindInputBytes)
++			ro.OutputBytes = pStats.Get(stats.KindOutputBytes)
++			ro.Duration = time.Since(start)
++			if err := ro.Record(ctx, h.recorder.Recorder); err != nil {
++				log.Errorf("record: %v", err)
++			}
+@@ -201,6 +246,9 @@ func (h *forwardHandler) Handle(ctx context.Context, conn net.Conn, opts ...hand
+-		log.WithFields(map[string]any{
+-			"duration":    time.Since(start),
+-			"inputBytes":  ro.InputBytes,
+-			"outputBytes": ro.OutputBytes,
+-		}).Infof("%s >< %s", conn.RemoteAddr(), conn.LocalAddr())
+-	}()
++			if infoLog {
++				log.WithFields(map[string]any{
++					"duration":    time.Since(start),
++					"inputBytes":  ro.InputBytes,
++					"outputBytes": ro.OutputBytes,
++				}).Infof("%s >< %s", ro.RemoteAddr, ro.LocalAddr)
++			}
++		}()
++	}
+--- a/handler/forward/local/metadata.go
++++ b/handler/forward/local/metadata.go
+@@ -41,0 +42,8 @@ type metadata struct {
++
++	// maxTries is the maximum number of target selection attempts when a
++	// dial fails. The first attempt is the initial selection; values above 1
++	// enable failover to the next candidate within the same client
++	// connection. A failed target is marked so the selector skips it on the
++	// next attempt and on subsequent connections.
++	// Default: 1 (no retry).
++	maxTries int
+@@ -70 +78,8 @@ func (h *forwardHandler) parseMetadata(md mdata.Metadata) (err error) {
+-		h.md.certificate = tlsCert.Leaf
++		if tlsCert.Leaf != nil {
++			h.md.certificate = tlsCert.Leaf
++		} else if len(tlsCert.Certificate) > 0 {
++			h.md.certificate, err = x509.ParseCertificate(tlsCert.Certificate[0])
++			if err != nil {
++				return err
++			}
++		}
+@@ -75,0 +91,5 @@ func (h *forwardHandler) parseMetadata(md mdata.Metadata) (err error) {
++	h.md.maxTries = mdutil.GetInt(md, "maxTries")
++	if h.md.maxTries <= 0 {
++		h.md.maxTries = 1
++	}
++
+--- a/handler/relay/conn.go
++++ b/handler/relay/conn.go
+@@ -4,0 +5 @@ import (
++	"context"
+@@ -9,0 +11,3 @@ import (
++	"sync"
++
++	xio "github.com/go-gost/x/internal/io"
+@@ -23,0 +28 @@ type tcpConn struct {
++	wmu  sync.Mutex
+@@ -32,0 +38 @@ func (c *tcpConn) Write(b []byte) (n int, err error) {
++	c.wmu.Lock()
+@@ -34 +40 @@ func (c *tcpConn) Write(b []byte) (n int, err error) {
+-		c.wbuf.Write(b) // append data after the cached header
++		c.wbuf.Write(b)
+@@ -35,0 +42 @@ func (c *tcpConn) Write(b []byte) (n int, err error) {
++		c.wmu.Unlock()
+@@ -37,0 +45 @@ func (c *tcpConn) Write(b []byte) (n int, err error) {
++	c.wmu.Unlock()
+@@ -41,0 +50,31 @@ func (c *tcpConn) Write(b []byte) (n int, err error) {
++func (c *tcpConn) UnwrapSpliceConn(_ context.Context) (net.Conn, func(int64), func(int64), bool) {
++	if c == nil || !c.wmu.TryLock() {
++		return nil, nil, nil, false
++	}
++	empty := c.wbuf.Len() == 0
++	c.wmu.Unlock()
++	if !empty {
++		return nil, nil, nil, false
++	}
++	return c.Conn, nil, nil, true
++}
++
++func (c *tcpConn) CloseRead() error {
++	if sc, ok := c.Conn.(xio.CloseRead); ok {
++		return sc.CloseRead()
++	}
++	return xio.ErrUnsupported
++}
++
++func (c *tcpConn) CloseWrite() error {
++	c.wmu.Lock()
++	if c.wbuf.Len() > 0 {
++		_, _ = c.wbuf.WriteTo(c.Conn)
++	}
++	c.wmu.Unlock()
++	if sc, ok := c.Conn.(xio.CloseWrite); ok {
++		return sc.CloseWrite()
++	}
++	return xio.ErrUnsupported
++}
++
+@@ -64,0 +104 @@ type udpConn struct {
++	wmu  sync.Mutex
+--- a/handler/relay/connect.go
++++ b/handler/relay/connect.go
+@@ -71,5 +71,8 @@ func (h *relayHandler) handleConnect(ctx context.Context, conn net.Conn, network
+-	log = log.WithFields(map[string]any{
+-		"dst":  address,
+-		"cmd":  "connect",
+-		"host": address,
+-	})
++	infoLog := log.IsLevelEnabled(logger.InfoLevel)
++	if infoLog {
++		log = log.WithFields(map[string]any{
++			"dst":  address,
++			"cmd":  "connect",
++			"host": address,
++		})
++	}
+@@ -81 +84,3 @@ func (h *relayHandler) handleConnect(ctx context.Context, conn net.Conn, network
+-	{
++	// Skip wrapping when neither client limiter nor observer is configured so TCP
++	// connections stay unwrapped for Linux zero-copy splice(2) without extra allocs.
++	if h.limiter != nil || h.options.Observer != nil {
+@@ -83,11 +88,14 @@ func (h *relayHandler) handleConnect(ctx context.Context, conn net.Conn, network
+-		rw := traffic_wrapper.WrapReadWriter(
+-			h.limiter,
+-			conn,
+-			string(clientID),
+-			limiter.ScopeOption(limiter.ScopeClient),
+-			limiter.ServiceOption(h.options.Service),
+-			limiter.NetworkOption(network),
+-			limiter.AddrOption(address),
+-			limiter.ClientOption(string(clientID)),
+-			limiter.SrcOption(conn.RemoteAddr().String()),
+-		)
++		rw := io.ReadWriter(conn)
++		if h.limiter != nil {
++			rw = traffic_wrapper.WrapReadWriter(
++				h.limiter,
++				rw,
++				string(clientID),
++				limiter.ScopeOption(limiter.ScopeClient),
++				limiter.ServiceOption(h.options.Service),
++				limiter.NetworkOption(network),
++				limiter.AddrOption(address),
++				limiter.ClientOption(string(clientID)),
++				limiter.SrcOption(conn.RemoteAddr().String()),
++			)
++		}
+@@ -112 +120 @@ func (h *relayHandler) handleConnect(ctx context.Context, conn net.Conn, network
+-		resp.WriteTo(conn)
++		h.writeResponse(conn, &resp)
+@@ -122 +130 @@ func (h *relayHandler) handleConnect(ctx context.Context, conn net.Conn, network
+-		resp.WriteTo(conn)
++		h.writeResponse(conn, &resp)
+@@ -153 +161 @@ func (h *relayHandler) handleConnect(ctx context.Context, conn net.Conn, network
+-		resp.WriteTo(conn)
++		h.writeResponse(conn, &resp)
+@@ -158 +166,3 @@ func (h *relayHandler) handleConnect(ctx context.Context, conn net.Conn, network
+-	log = log.WithFields(map[string]any{"src": cc.LocalAddr().String(), "dst": cc.RemoteAddr().String()})
++	if infoLog {
++		log = log.WithFields(map[string]any{"src": cc.LocalAddr().String(), "dst": cc.RemoteAddr().String()})
++	}
+@@ -164 +174 @@ func (h *relayHandler) handleConnect(ctx context.Context, conn net.Conn, network
+-		if _, err := resp.WriteTo(conn); err != nil {
++		if _, err := h.writeResponse(conn, &resp); err != nil {
+@@ -251,2 +261,5 @@ func (h *relayHandler) handleConnect(ctx context.Context, conn net.Conn, network
+-	t := time.Now()
+-	log.Infof("%s <-> %s", conn.RemoteAddr(), address)
++	var t time.Time
++	if infoLog {
++		t = time.Now()
++		log.Infof("%s <-> %s", conn.RemoteAddr(), address)
++	}
+@@ -254,3 +267,5 @@ func (h *relayHandler) handleConnect(ctx context.Context, conn net.Conn, network
+-	log.WithFields(map[string]any{
+-		"duration": time.Since(t),
+-	}).Infof("%s >-< %s", conn.RemoteAddr(), address)
++	if infoLog {
++		log.WithFields(map[string]any{
++			"duration": time.Since(t),
++		}).Infof("%s >-< %s", conn.RemoteAddr(), address)
++	}
+--- a/handler/relay/handler.go
++++ b/handler/relay/handler.go
+@@ -7,0 +8 @@ import (
++	"sync"
+@@ -14,0 +16 @@ import (
++	"github.com/go-gost/core/logger"
+@@ -23,0 +26 @@ import (
++	xlogger "github.com/go-gost/x/logger"
+@@ -77,8 +80,11 @@ type relayHandler struct {
+-	hop      hop.Hop
+-	md       metadata
+-	options  handler.Options
+-	stats    *stats_util.HandlerStats
+-	limiter  traffic.TrafficLimiter
+-	cancel   context.CancelFunc
+-	recorder recorder.RecorderObject
+-	certPool tls_util.CertPool
++	hopMu     sync.RWMutex
++	hop       hop.Hop
++	closed    bool
++	closeOnce sync.Once
++	md        metadata
++	options   handler.Options
++	stats     *stats_util.HandlerStats
++	limiter   traffic.TrafficLimiter
++	cancel    context.CancelFunc
++	recorder  recorder.RecorderObject
++	certPool  tls_util.CertPool
+@@ -90 +96,6 @@ func NewHandler(opts ...handler.Option) handler.Handler {
+-		opt(&options)
++		if opt != nil {
++			opt(&options)
++		}
++	}
++	if options.Logger == nil {
++		options.Logger = xlogger.Nop()
+@@ -110,0 +122,3 @@ func (h *relayHandler) Init(md md.Metadata) (err error) {
++	if h.cancel != nil {
++		h.cancel()
++	}
+@@ -143 +157,29 @@ func (h *relayHandler) Forward(hop hop.Hop) {
+-	h.hop = hop
++	if h == nil {
++		return
++	}
++	h.hopMu.Lock()
++	if !h.closed {
++		h.hop = hop
++	}
++	h.hopMu.Unlock()
++}
++
++func (h *relayHandler) getHop() hop.Hop {
++	if h == nil {
++		return nil
++	}
++	h.hopMu.RLock()
++	cur := h.hop
++	h.hopMu.RUnlock()
++	return cur
++}
++
++func (h *relayHandler) writeResponse(conn net.Conn, resp *relay.Response) (int64, error) {
++	timeout := h.md.readTimeout
++	if timeout <= 0 {
++		timeout = 5 * time.Second
++	}
++	_ = conn.SetWriteDeadline(time.Now().Add(timeout))
++	n, err := resp.WriteTo(conn)
++	_ = conn.SetWriteDeadline(time.Time{})
++	return n, err
+@@ -162,0 +205,3 @@ func (h *relayHandler) Handle(ctx context.Context, conn net.Conn, opts ...handle
++	if conn == nil {
++		return errors.New("nil connection")
++	}
+@@ -168,6 +213,10 @@ func (h *relayHandler) Handle(ctx context.Context, conn net.Conn, opts ...handle
+-		Network:    "tcp",
+-		Service:    h.options.Service,
+-		RemoteAddr: conn.RemoteAddr().String(),
+-		LocalAddr:  conn.LocalAddr().String(),
+-		SID:        xctx.SidFromContext(ctx).String(),
+-		Time:       start,
++		Network: "tcp",
++		Service: h.options.Service,
++		SID:     xctx.SidFromContext(ctx).String(),
++		Time:    start,
++	}
++	if addr := conn.RemoteAddr(); addr != nil {
++		ro.RemoteAddr = addr.String()
++	}
++	if addr := conn.LocalAddr(); addr != nil {
++		ro.LocalAddr = addr.String()
+@@ -180,9 +229,17 @@ func (h *relayHandler) Handle(ctx context.Context, conn net.Conn, opts ...handle
+-	log := h.options.Logger.WithFields(map[string]any{
+-		"network": ro.Network,
+-		"remote":  conn.RemoteAddr().String(),
+-		"local":   conn.LocalAddr().String(),
+-		"client":  ro.ClientAddr,
+-		"sid":     ro.SID,
+-	})
+-
+-	log.Infof("%s <> %s", conn.RemoteAddr(), conn.LocalAddr())
++	log := h.options.Logger
++	if log == nil {
++		log = xlogger.Nop()
++	}
++	infoLog := log.IsLevelEnabled(logger.InfoLevel)
++	needConnStats := h.recorder.Recorder != nil || infoLog
++
++	if infoLog {
++		log = log.WithFields(map[string]any{
++			"network": ro.Network,
++			"remote":  ro.RemoteAddr,
++			"local":   ro.LocalAddr,
++			"client":  ro.ClientAddr,
++			"sid":     ro.SID,
++		})
++		log.Infof("%s <> %s", ro.RemoteAddr, ro.LocalAddr)
++	}
+@@ -190,2 +247,3 @@ func (h *relayHandler) Handle(ctx context.Context, conn net.Conn, opts ...handle
+-	pStats := xstats.Stats{}
+-	conn = stats_wrapper.WrapConn(conn, &pStats)
++	if needConnStats {
++		pStats := xstats.Stats{}
++		conn = stats_wrapper.WrapConn(conn, &pStats)
+@@ -193,10 +251,10 @@ func (h *relayHandler) Handle(ctx context.Context, conn net.Conn, opts ...handle
+-	defer func() {
+-		if err != nil {
+-			ro.Err = err.Error()
+-		}
+-		ro.InputBytes = pStats.Get(stats.KindInputBytes)
+-		ro.OutputBytes = pStats.Get(stats.KindOutputBytes)
+-		ro.Duration = time.Since(start)
+-		if err := ro.Record(ctx, h.recorder.Recorder); err != nil {
+-			log.Errorf("record: %v", err)
+-		}
++		defer func() {
++			if err != nil {
++				ro.Err = err.Error()
++			}
++			ro.InputBytes = pStats.Get(stats.KindInputBytes)
++			ro.OutputBytes = pStats.Get(stats.KindOutputBytes)
++			ro.Duration = time.Since(start)
++			if err := ro.Record(ctx, h.recorder.Recorder); err != nil {
++				log.Errorf("record: %v", err)
++			}
+@@ -204,6 +262,9 @@ func (h *relayHandler) Handle(ctx context.Context, conn net.Conn, opts ...handle
+-		log.WithFields(map[string]any{
+-			"duration":    time.Since(start),
+-			"inputBytes":  ro.InputBytes,
+-			"outputBytes": ro.OutputBytes,
+-		}).Infof("%s >< %s", conn.RemoteAddr(), conn.LocalAddr())
+-	}()
++			if infoLog {
++				log.WithFields(map[string]any{
++					"duration":    time.Since(start),
++					"inputBytes":  ro.InputBytes,
++					"outputBytes": ro.OutputBytes,
++				}).Infof("%s >< %s", ro.RemoteAddr, ro.LocalAddr)
++			}
++		}()
++	}
+@@ -233 +294 @@ func (h *relayHandler) Handle(ctx context.Context, conn net.Conn, opts ...handle
+-		resp.WriteTo(conn)
++		h.writeResponse(conn, &resp)
+@@ -260 +321,3 @@ func (h *relayHandler) Handle(ctx context.Context, conn net.Conn, opts ...handle
+-		log = log.WithFields(map[string]any{"user": user})
++		if infoLog {
++			log = log.WithFields(map[string]any{"user": user})
++		}
+@@ -267 +330 @@ func (h *relayHandler) Handle(ctx context.Context, conn net.Conn, opts ...handle
+-			resp.WriteTo(conn)
++			h.writeResponse(conn, &resp)
+@@ -270 +333,3 @@ func (h *relayHandler) Handle(ctx context.Context, conn net.Conn, opts ...handle
+-		log = log.WithFields(map[string]any{"clientID": clientID})
++		if infoLog {
++			log = log.WithFields(map[string]any{"clientID": clientID})
++		}
+@@ -289 +354,3 @@ func (h *relayHandler) Handle(ctx context.Context, conn net.Conn, opts ...handle
+-	log = log.WithFields(map[string]any{"network": network})
++	if infoLog {
++		log = log.WithFields(map[string]any{"network": network})
++	}
+@@ -291 +358 @@ func (h *relayHandler) Handle(ctx context.Context, conn net.Conn, opts ...handle
+-	if h.hop != nil {
++	if h.getHop() != nil {
+@@ -303 +370 @@ func (h *relayHandler) Handle(ctx context.Context, conn net.Conn, opts ...handle
+-		resp.WriteTo(conn)
++		h.writeResponse(conn, &resp)
+@@ -310,2 +377,2 @@ func (h *relayHandler) Close() error {
+-	if h.cancel != nil {
+-		h.cancel()
++	if h == nil {
++		return nil
+@@ -312,0 +380,11 @@ func (h *relayHandler) Close() error {
++	h.closeOnce.Do(func() {
++		h.hopMu.Lock()
++		h.closed = true
++		h.hop = nil
++		cancel := h.cancel
++		h.cancel = nil
++		h.hopMu.Unlock()
++		if cancel != nil {
++			cancel()
++		}
++	})
+--- a/handler/relay/metadata.go
++++ b/handler/relay/metadata.go
+@@ -140,3 +140,7 @@ func (h *relayHandler) parseMetadata(md mdata.Metadata) (err error) {
+-		h.md.certificate, err = x509.ParseCertificate(tlsCert.Certificate[0])
+-		if err != nil {
+-			return err
++		if tlsCert.Leaf != nil {
++			h.md.certificate = tlsCert.Leaf
++		} else if len(tlsCert.Certificate) > 0 {
++			h.md.certificate, err = x509.ParseCertificate(tlsCert.Certificate[0])
++			if err != nil {
++				return err
++			}
+--- a/hop/hop.go
++++ b/hop/hop.go
+@@ -13,0 +14 @@ import (
++	"sync/atomic"
+@@ -23,0 +25 @@ import (
++	ictx "github.com/go-gost/x/internal/ctx"
+@@ -129,0 +132,2 @@ type chainHop struct {
++	stopOnce   sync.Once
++	lastResort atomic.Uint64
+@@ -140,0 +145,4 @@ func NewHop(opts ...Option) hop.Hop {
++	if len(options.nodes) > 0 {
++		options.nodes = append([]*chain.Node(nil), options.nodes...)
++	}
++
+@@ -153 +161,3 @@ func NewHop(opts ...Option) hop.Hop {
+-	go p.periodReload(ctx)
++	if options.fileLoader != nil || options.redisLoader != nil || options.httpLoader != nil || options.period > 0 {
++		go p.periodReload(ctx)
++	}
+@@ -192,2 +201,0 @@ func (p *chainHop) Select(ctx context.Context, opts ...hop.SelectOption) *chain.
+-	log := p.logger
+-
+@@ -199,0 +208,11 @@ func (p *chainHop) Select(ctx context.Context, opts ...hop.SelectOption) *chain.
++	if tried := ictx.TriedNodesFromContext(ctx); len(tried) > 0 {
++		if node := p.selectFromNodes(ctx, &options, tried); node != nil {
++			return node
++		}
++	}
++	return p.selectFromNodes(ctx, &options, nil)
++}
++
++func (p *chainHop) selectFromNodes(ctx context.Context, options *hop.SelectOptions, tried map[*chain.Node]struct{}) *chain.Node {
++	log := p.logger
++
+@@ -214,0 +234,5 @@ func (p *chainHop) Select(ctx context.Context, opts ...hop.SelectOption) *chain.
++		if len(tried) > 0 {
++			if _, skipped := tried[node]; skipped {
++				continue
++			}
++		}
+@@ -224 +248 @@ func (p *chainHop) Select(ctx context.Context, opts ...hop.SelectOption) *chain.
+-		if !p.nodeMatches(ctx, node, &options) {
++		if !p.nodeMatches(ctx, node, options) {
+@@ -248,6 +272,5 @@ func (p *chainHop) Select(ctx context.Context, opts ...hop.SelectOption) *chain.
+-			// All candidates are marked failed. Best-effort last resort: return
+-			// the first candidate that matches this request, so a transient
+-			// failure (e.g. a single 429) doesn't take the hop fully down — a
+-			// successful dial in the caller resets the marker, so the node
+-			// recovers as soon as it works again. Requests matching no node
+-			// still yield nil (no route).
++			// All candidates are marked failed. Best-effort last resort: rotate
++			// across all failed candidates that match this request (honoring
++			// selectors like JustForwardFailoverNodeSelector when they return a
++			// candidate) so retries can discover whichever node recovers first.
++			var failedNodes []*chain.Node
+@@ -255,5 +278,23 @@ func (p *chainHop) Select(ctx context.Context, opts ...hop.SelectOption) *chain.
+-				if node != nil &&
+-					xs.IsFailed(node, p.options.failMaxFails, p.options.failTimeout) &&
+-					p.nodeMatches(ctx, node, &options) {
+-					log.Debugf("last resort: node %s selected (all candidates failed)", node.Name)
+-					return node
++				if node == nil {
++					continue
++				}
++				if len(tried) > 0 {
++					if _, skipped := tried[node]; skipped {
++						continue
++					}
++				}
++				if xs.IsFailed(node, p.options.failMaxFails, p.options.failTimeout) &&
++					p.nodeMatches(ctx, node, options) {
++					failedNodes = append(failedNodes, node)
++				}
++			}
++			if len(failedNodes) == 1 {
++				log.Debugf("last resort: node %s selected (all candidates failed)", failedNodes[0].Name)
++				return failedNodes[0]
++			}
++			if len(failedNodes) > 1 {
++				if s := p.options.selector; s != nil {
++					if v := s.Select(ctx, failedNodes...); v != nil {
++						log.Debugf("last resort: node %s selected (all candidates failed)", v.Name)
++						return v
++					}
+@@ -260,0 +302,3 @@ func (p *chainHop) Select(ctx context.Context, opts ...hop.SelectOption) *chain.
++				node := failedNodes[(p.lastResort.Add(1)-1)%uint64(len(failedNodes))]
++				log.Debugf("last resort: node %s selected (all candidates failed)", node.Name)
++				return node
+@@ -407,2 +450,0 @@ func (p *chainHop) reload(ctx context.Context) (err error) {
+-	nodes := p.options.nodes
+-
+@@ -410,0 +453,2 @@ func (p *chainHop) reload(ctx context.Context) (err error) {
++	nodes := make([]*chain.Node, 0, len(p.options.nodes)+len(nl))
++	nodes = append(nodes, p.options.nodes...)
+@@ -508,0 +553,38 @@ func (p *chainHop) parseNode(r io.Reader) ([]*chain.Node, error) {
++func (p *chainHop) stopReload() {
++	if p == nil {
++		return
++	}
++	p.stopOnce.Do(func() {
++		if p.cancelFunc != nil {
++			p.cancelFunc()
++		}
++		if p.options.fileLoader != nil {
++			p.options.fileLoader.Close()
++		}
++		if p.options.redisLoader != nil {
++			p.options.redisLoader.Close()
++		}
++		if p.options.httpLoader != nil {
++			p.options.httpLoader.Close()
++		}
++	})
++}
++
++func (p *chainHop) Retire() {
++	if p == nil {
++		return
++	}
++	p.stopReload()
++	for _, n := range p.Nodes() {
++		if n == nil {
++			continue
++		}
++		n.Close()
++		if n.Options().Transport != nil {
++			if retirer, ok := n.Options().Transport.(interface{ Retire() }); ok {
++				retirer.Retire()
++			}
++		}
++	}
++}
++
+@@ -510 +592,5 @@ func (p *chainHop) Close() error {
+-	p.cancelFunc()
++	if p == nil {
++		return nil
++	}
++	p.stopReload()
++	var errs []error
+@@ -513,0 +600,5 @@ func (p *chainHop) Close() error {
++			if n.Options().Transport != nil {
++				if closer, ok := n.Options().Transport.(io.Closer); ok {
++					errs = append(errs, closer.Close())
++				}
++			}
+@@ -516,10 +607 @@ func (p *chainHop) Close() error {
+-	if p.options.fileLoader != nil {
+-		p.options.fileLoader.Close()
+-	}
+-	if p.options.redisLoader != nil {
+-		p.options.redisLoader.Close()
+-	}
+-	if p.options.httpLoader != nil {
+-		p.options.httpLoader.Close()
+-	}
+-	return nil
++	return errors.Join(errs...)
+--- a/internal/io/io.go
++++ b/internal/io/io.go
+@@ -6,0 +7 @@ import (
++	"context"
+@@ -8,0 +10 @@ import (
++	"net"
+@@ -11,0 +14,27 @@ import (
++// SpliceUnwrapper is implemented by transparent connection wrappers that do not
++// transform stream bytes (such as traffic counters or connection limiters) so
++// Linux Pipe can splice directly between underlying TCP sockets while keeping
++// per-chunk byte accounting intact.
++type SpliceUnwrapper interface {
++	UnwrapSpliceConn(ctx context.Context) (inner net.Conn, onRead func(int64), onWrite func(int64), ok bool)
++}
++
++// SplicePaceHook decouples non-blocking rate-limit detection from blocking
++// token-bucket sleeps so Linux Pipe can cap chunk sizes, drain bytes cleanly
++// to the destination, and release the kernel pipe FD BEFORE sleeping.
++type SplicePaceHook struct {
++	// Active reports whether a rate limit is currently enforced on this direction.
++	Active func() bool
++	// Prepare checks whether n transferred bytes require pacing and returns a
++	// blocking wait callback to invoke after draining and releasing the pipe.
++	// Returning nil means no sleep is needed and the pipe may stay held.
++	Prepare func(n int64) (wait func())
++}
++
++// SplicePacer is an optional interface implemented by transparent rate-limiting
++// connection wrappers so Linux Pipe stays on zero-copy splice(2) without
++// pinning pipe FDs or causing head-of-line stalls while sleeping.
++type SplicePacer interface {
++	UnwrapSplicePacer(ctx context.Context) (inner net.Conn, onRead *SplicePaceHook, onWrite *SplicePaceHook, ok bool)
++}
++
+--- a/internal/net/dialer/dialer.go
++++ b/internal/net/dialer/dialer.go
+@@ -34,0 +35 @@ type Dialer struct {
++	MPTCP     bool
+@@ -181,0 +183,5 @@ func (d *Dialer) dialOnce(ctx context.Context, network, addr, ifceName string, i
++	// Disable Multipath TCP by default (CVE-2026-98432); opt in explicitly via MPTCP.
++	netd.SetMultipathTCP(false)
++	if d.MPTCP || ictx.MPTCPFromContext(ctx) {
++		netd.SetMultipathTCP(true)
++	}
+--- a/internal/net/keepalive.go
++++ b/internal/net/keepalive.go
+@@ -26,2 +26,10 @@ func ApplyNoDelay(conn net.Conn) {
+-	if tc, ok := conn.(*net.TCPConn); ok {
+-		tc.SetNoDelay(true)
++	for depth := 0; depth < 8 && conn != nil; depth++ {
++		if tc, ok := conn.(*net.TCPConn); ok {
++			_ = tc.SetNoDelay(true)
++			return
++		}
++		u, ok := conn.(interface{ UnwrapConn() net.Conn })
++		if !ok {
++			return
++		}
++		conn = u.UnwrapConn()
+--- a/internal/net/net.go
++++ b/internal/net/net.go
+@@ -19 +19 @@ func init() {
+-	// Listeners opt in explicitly via their "mptcp" metadata.
++	// Listeners and dialers opt in explicitly via their "mptcp" metadata.
+@@ -56 +56,2 @@ func IsIPv4(address string) bool {
+-// ListenConfig extends net.ListenConfig with network namespace support.
++// ListenConfig extends net.ListenConfig with network namespace support and
++// explicit opt-in Multipath TCP (default off to preserve CVE-2026-98432 safety).
+@@ -58,0 +60 @@ type ListenConfig struct {
++	MPTCP bool
+@@ -61,0 +64,9 @@ type ListenConfig struct {
++func (lc *ListenConfig) effectiveListenConfig() net.ListenConfig {
++	cfg := lc.ListenConfig
++	cfg.SetMultipathTCP(false)
++	if lc.MPTCP {
++		cfg.SetMultipathTCP(true)
++	}
++	return cfg
++}
++
+@@ -91 +102,2 @@ func (lc *ListenConfig) Listen(ctx context.Context, network, address string) (ne
+-	return lc.ListenConfig.Listen(ctx, network, address)
++	cfg := lc.effectiveListenConfig()
++	return cfg.Listen(ctx, network, address)
+--- a/internal/net/pipe.go
++++ b/internal/net/pipe.go
+@@ -4,0 +5 @@ import (
++	"errors"
+@@ -5,0 +7 @@ import (
++	"sync/atomic"
+@@ -12,4 +14,3 @@ import (
+-const (
+-	// tcpWaitTimeout implements a TCP half-close timeout.
+-	tcpWaitTimeout = 10 * time.Second
+-)
++// tcpWaitTimeout implements a TCP half-close idle timeout. It is a variable so
++// that tests can shorten it.
++var tcpWaitTimeout = 60 * time.Second
+@@ -48,0 +50,5 @@ func Pipe(ctx context.Context, rw1, rw2 io.ReadWriteCloser, opts ...PipeOption)
++	// Track when the reverse direction has half-closed the peer's write side so
++	// an actively streaming reverse direction keeps refreshing an idle read
++	// deadline instead of being killed by a fixed wall-clock timer.
++	rw1HalfClosed := &atomic.Bool{}
++	rw2HalfClosed := &atomic.Bool{}
+@@ -52 +58 @@ func Pipe(ctx context.Context, rw1, rw2 io.ReadWriteCloser, opts ...PipeOption)
+-		errCh <- pipeHalf(ctx, rw1, rw2, options.readTimeout)
++		errCh <- pipeHalfWithState(ctx, rw1, rw2, options.readTimeout, rw1HalfClosed, rw2HalfClosed)
+@@ -56 +62 @@ func Pipe(ctx context.Context, rw1, rw2 io.ReadWriteCloser, opts ...PipeOption)
+-		errCh <- pipeHalf(ctx, rw2, rw1, options.readTimeout)
++		errCh <- pipeHalfWithState(ctx, rw2, rw1, options.readTimeout, rw2HalfClosed, rw1HalfClosed)
+@@ -88,0 +95,4 @@ func pipeHalf(ctx context.Context, src, dst io.ReadWriteCloser, readTimeout time
++	return pipeHalfWithState(ctx, src, dst, readTimeout, nil, nil)
++}
++
++func pipeHalfWithState(ctx context.Context, src, dst io.ReadWriteCloser, readTimeout time.Duration, srcHalfClosed, dstHalfClosed *atomic.Bool) error {
+@@ -91 +101,8 @@ func pipeHalf(ctx context.Context, src, dst io.ReadWriteCloser, readTimeout time
+-		halfClose(src, dst)
++		waitTimeout := tcpWaitTimeout
++		if readTimeout > 0 && readTimeout < waitTimeout {
++			waitTimeout = readTimeout
++		}
++		if dstHalfClosed != nil {
++			dstHalfClosed.Store(true)
++		}
++		halfCloseWithTimeout(src, dst, waitTimeout)
+@@ -94 +111,8 @@ func pipeHalf(ctx context.Context, src, dst io.ReadWriteCloser, readTimeout time
+-	buf := bufpool.Get(bufferSize / 2)
++	if handled, err := pipeHalfSplice(ctx, src, dst, readTimeout, srcHalfClosed); handled {
++		if err != nil && err != io.EOF {
++			return err
++		}
++		return nil
++	}
++
++	buf := bufpool.Get(bufferSize)
+@@ -103 +127,6 @@ func pipeHalf(ctx context.Context, src, dst io.ReadWriteCloser, readTimeout time
+-	// 循环读取并写入，每次读取都有超时
++	var (
++		lastDeadline time.Time
++		lastTimeout  time.Duration
++	)
++
++	// 循环读取并写入，按节流间隔刷新读取超时
+@@ -109,4 +138,11 @@ func pipeHalf(ctx context.Context, src, dst io.ReadWriteCloser, readTimeout time
+-			// 设置读取超时 (仅当配置了超时时)
+-			if readTimeout > 0 {
+-				if rd, ok := src.(interface{ SetReadDeadline(time.Time) error }); ok {
+-					rd.SetReadDeadline(time.Now().Add(readTimeout))
++			// 设置读取超时 (配置了读超时，或对端已半关闭进入空闲排空阶段时按节流间隔刷新)
++			effectiveTimeout := readTimeout
++			if effectiveTimeout <= 0 && srcHalfClosed != nil && srcHalfClosed.Load() {
++				effectiveTimeout = tcpWaitTimeout
++			}
++			if effectiveTimeout > 0 {
++				now := time.Now()
++				if effectiveTimeout != lastTimeout || lastDeadline.IsZero() || now.Sub(lastDeadline) >= deadlineRefreshInterval(effectiveTimeout) {
++					xio.SetReadDeadline(src, now.Add(effectiveTimeout))
++					lastDeadline = now
++					lastTimeout = effectiveTimeout
+@@ -113,0 +150,4 @@ func pipeHalf(ctx context.Context, src, dst io.ReadWriteCloser, readTimeout time
++			} else if lastTimeout > 0 {
++				xio.SetReadDeadline(src, time.Time{})
++				lastDeadline = time.Time{}
++				lastTimeout = 0
+@@ -155,0 +196,4 @@ func halfClose(src, dst io.ReadWriteCloser) {
++	halfCloseWithTimeout(src, dst, tcpWaitTimeout)
++}
++
++func halfCloseWithTimeout(src, dst io.ReadWriteCloser, waitTimeout time.Duration) {
+@@ -163 +207 @@ func halfClose(src, dst io.ReadWriteCloser) {
+-		if err := cw.CloseWrite(); err == xio.ErrUnsupported {
++		if err := cw.CloseWrite(); errors.Is(err, xio.ErrUnsupported) {
+@@ -165,5 +209,3 @@ func halfClose(src, dst io.ReadWriteCloser) {
+-		} else {
+-			// 设置半关闭超时
+-			if rd, ok := dst.(interface{ SetReadDeadline(time.Time) error }); ok {
+-				rd.SetReadDeadline(time.Now().Add(tcpWaitTimeout))
+-			}
++		} else if waitTimeout > 0 {
++			// 设置半关闭空闲兜底超时（对端继续收发数据时由另一方向的 pipeHalf 逐包刷新）
++			xio.SetReadDeadline(dst, time.Now().Add(waitTimeout))
+--- a/internal/net/udp/listener.go
++++ b/internal/net/udp/listener.go
+@@ -5,0 +6,2 @@ import (
++	"net/netip"
++	"strconv"
+@@ -26,6 +28,7 @@ type listener struct {
+-	conn     net.PacketConn
+-	cqueue   chan net.Conn
+-	connPool *connPool
+-	closed   chan struct{}
+-	errChan  chan error
+-	config   *ListenConfig
++	conn      net.PacketConn
++	cqueue    chan net.Conn
++	connPool  *connPool
++	closed    chan struct{}
++	closeOnce sync.Once
++	errChan   chan error
++	config    *ListenConfig
+@@ -107,0 +111 @@ func (ln *listener) listenLoop() {
++	var tempDelay time.Duration
+@@ -118,0 +123,27 @@ func (ln *listener) listenLoop() {
++			bufpool.Put(b)
++			select {
++			case <-ln.closed:
++				return
++			default:
++			}
++			if isTransientUDPReadError(err) {
++				if tempDelay == 0 {
++					tempDelay = 5 * time.Millisecond
++				} else {
++					tempDelay *= 2
++				}
++				if maxDelay := 500 * time.Millisecond; tempDelay > maxDelay {
++					tempDelay = maxDelay
++				}
++				if ln.config != nil && ln.config.Logger != nil {
++					ln.config.Logger.Warnf("udp read: %v; retrying in %v", err, tempDelay)
++				}
++				timer := time.NewTimer(tempDelay)
++				select {
++				case <-timer.C:
++				case <-ln.closed:
++					timer.Stop()
++					return
++				}
++				continue
++			}
+@@ -122,0 +154 @@ func (ln *listener) listenLoop() {
++		tempDelay = 0
+@@ -131 +163,4 @@ func (ln *listener) listenLoop() {
+-			ln.config.Logger.Warn("data discarded: ", err)
++			bufpool.Put(b)
++			if ln.config != nil && ln.config.Logger != nil {
++				ln.config.Logger.Warn("data discarded: ", err)
++			}
+@@ -144,3 +179 @@ func (ln *listener) Close() error {
+-	select {
+-	case <-ln.closed:
+-	default:
++	ln.closeOnce.Do(func() {
+@@ -150 +183 @@ func (ln *listener) Close() error {
+-	}
++	})
+@@ -154,0 +188,29 @@ func (ln *listener) Close() error {
++func makeUDPConnKey(laddr, peer net.Addr, ifIndex int) (udpConnKey, bool) {
++	lu, lok := laddr.(*net.UDPAddr)
++	pu, pok := peer.(*net.UDPAddr)
++	if !lok || !pok || lu == nil || pu == nil {
++		return udpConnKey{}, false
++	}
++	if lu.Port < 0 || lu.Port > 65535 || pu.Port < 0 || pu.Port > 65535 {
++		return udpConnKey{}, false
++	}
++	la, lok := netip.AddrFromSlice(lu.IP)
++	pa, pok := netip.AddrFromSlice(pu.IP)
++	if !lok || !pok {
++		return udpConnKey{}, false
++	}
++	la = la.Unmap()
++	pa = pa.Unmap()
++	if lu.Zone != "" {
++		la = la.WithZone(lu.Zone)
++	}
++	if pu.Zone != "" {
++		pa = pa.WithZone(pu.Zone)
++	}
++	return udpConnKey{
++		local:   netip.AddrPortFrom(la, uint16(lu.Port)),
++		peer:    netip.AddrPortFrom(pa, uint16(pu.Port)),
++		ifIndex: ifIndex,
++	}, true
++}
++
+@@ -156 +218,36 @@ func (ln *listener) getConn(raddr net.Addr) *conn {
+-	c, ok := ln.connPool.Get(raddr.String())
++	laddr := ln.Addr()
++	peer := raddr
++	var packet *packetAddr
++	ifIndex := 0
++	if received, ok := raddr.(*packetAddr); ok {
++		packet = received
++		laddr, peer = received.local, received.Addr
++		ifIndex = received.ifIndex
++	}
++
++	if udpKey, ok := makeUDPConnKey(laddr, peer, ifIndex); ok {
++		c, found := ln.connPool.GetUDP(udpKey)
++		if found && !c.isClosed() {
++			return c
++		}
++
++		c = newConn(ln.conn, laddr, peer, ln.config.ReadQueueSize, ln.config.Keepalive)
++		c.packet = packet
++		select {
++		case ln.cqueue <- c:
++			ln.connPool.SetUDP(udpKey, c)
++			return c
++		default:
++			c.Close()
++			if ln.config != nil && ln.config.Logger != nil {
++				ln.config.Logger.Warnf("connection queue is full, client %s discarded", peer)
++			}
++			return nil
++		}
++	}
++
++	key := laddr.String() + "|" + peer.String()
++	if packet != nil {
++		key += "|" + strconv.Itoa(packet.ifIndex)
++	}
++	c, ok := ln.connPool.Get(key)
+@@ -161 +258,2 @@ func (ln *listener) getConn(raddr net.Addr) *conn {
+-	c = newConn(ln.conn, ln.Addr(), raddr, ln.config.ReadQueueSize, ln.config.Keepalive)
++	c = newConn(ln.conn, laddr, peer, ln.config.ReadQueueSize, ln.config.Keepalive)
++	c.packet = packet
+@@ -164 +262 @@ func (ln *listener) getConn(raddr net.Addr) *conn {
+-		ln.connPool.Set(raddr.String(), c)
++		ln.connPool.Set(key, c)
+@@ -168 +266,3 @@ func (ln *listener) getConn(raddr net.Addr) *conn {
+-		ln.config.Logger.Warnf("connection queue is full, client %s discarded", raddr)
++		if ln.config != nil && ln.config.Logger != nil {
++			ln.config.Logger.Warnf("connection queue is full, client %s discarded", peer)
++		}
+@@ -177,0 +278 @@ type conn struct {
++	packet     *packetAddr
+@@ -223,0 +325,7 @@ func (c *conn) WriteTo(b []byte, addr net.Addr) (n int, err error) {
++	if c.packet != nil {
++		if addr == c.packet.Addr {
++			addr = c.packet
++		} else {
++			addr = &packetAddr{Addr: addr, local: c.packet.local, control: c.packet.control, ifIndex: c.packet.ifIndex}
++		}
++	}
+@@ -269 +377,3 @@ func (c *conn) SetIdle(idle bool) {
+-	atomic.StoreInt32(&c.idle, v)
++	if atomic.LoadInt32(&c.idle) != v {
++		atomic.StoreInt32(&c.idle, v)
++	}
+--- a/internal/net/udp/pool.go
++++ b/internal/net/udp/pool.go
+@@ -3,0 +4 @@ import (
++	"net/netip"
+@@ -9,0 +11,6 @@ import (
++type udpConnKey struct {
++	local   netip.AddrPort
++	peer    netip.AddrPort
++	ifIndex int
++}
++
+@@ -11,4 +18,7 @@ type connPool struct {
+-	m      sync.Map
+-	ttl    time.Duration
+-	closed chan struct{}
+-	logger logger.Logger
++	mu         sync.RWMutex
++	udpConns   map[udpConnKey]*conn
++	otherConns map[any]*conn
++	ttl        time.Duration
++	closed     chan struct{}
++	closeOnce  sync.Once
++	logger     logger.Logger
+@@ -19,2 +29,3 @@ func newConnPool(ttl time.Duration) *connPool {
+-		ttl:    ttl,
+-		closed: make(chan struct{}),
++		udpConns: make(map[udpConnKey]*conn),
++		ttl:      ttl,
++		closed:   make(chan struct{}),
+@@ -30,0 +42,24 @@ func (p *connPool) WithLogger(logger logger.Logger) *connPool {
++func (p *connPool) GetUDP(key udpConnKey) (c *conn, ok bool) {
++	if p == nil {
++		return
++	}
++
++	p.mu.RLock()
++	c, ok = p.udpConns[key]
++	p.mu.RUnlock()
++	return
++}
++
++func (p *connPool) SetUDP(key udpConnKey, c *conn) {
++	if p == nil {
++		return
++	}
++
++	p.mu.Lock()
++	if p.udpConns == nil {
++		p.udpConns = make(map[udpConnKey]*conn)
++	}
++	p.udpConns[key] = c
++	p.mu.Unlock()
++}
++
+@@ -36,3 +71,3 @@ func (p *connPool) Get(key any) (c *conn, ok bool) {
+-	v, ok := p.m.Load(key)
+-	if ok {
+-		c, ok = v.(*conn)
++	p.mu.RLock()
++	if p.otherConns != nil {
++		c, ok = p.otherConns[key]
+@@ -39,0 +75 @@ func (p *connPool) Get(key any) (c *conn, ok bool) {
++	p.mu.RUnlock()
+@@ -48 +84,6 @@ func (p *connPool) Set(key any, c *conn) {
+-	p.m.Store(key, c)
++	p.mu.Lock()
++	if p.otherConns == nil {
++		p.otherConns = make(map[any]*conn)
++	}
++	p.otherConns[key] = c
++	p.mu.Unlock()
+@@ -55 +96,3 @@ func (p *connPool) Delete(key any) {
+-	p.m.Delete(key)
++	p.mu.Lock()
++	delete(p.otherConns, key)
++	p.mu.Unlock()
+@@ -63,5 +106,2 @@ func (p *connPool) Close() {
+-	select {
+-	case <-p.closed:
+-		return
+-	default:
+-	}
++	p.closeOnce.Do(func() {
++		close(p.closed)
+@@ -69 +109,15 @@ func (p *connPool) Close() {
+-	close(p.closed)
++		p.mu.Lock()
++		toClose := make([]*conn, 0, len(p.udpConns)+len(p.otherConns))
++		for _, c := range p.udpConns {
++			if c != nil {
++				toClose = append(toClose, c)
++			}
++		}
++		for _, c := range p.otherConns {
++			if c != nil {
++				toClose = append(toClose, c)
++			}
++		}
++		p.udpConns = nil
++		p.otherConns = nil
++		p.mu.Unlock()
+@@ -71,2 +125 @@ func (p *connPool) Close() {
+-	p.m.Range(func(k, v any) bool {
+-		if c, ok := v.(*conn); ok && c != nil {
++		for _, c := range toClose {
+@@ -75 +127,0 @@ func (p *connPool) Close() {
+-		return true
+@@ -82,0 +135 @@ func (p *connPool) idleCheck() {
++	var toClose []*conn
+@@ -88,5 +141,7 @@ func (p *connPool) idleCheck() {
+-			p.m.Range(func(key, value any) bool {
+-				c, ok := value.(*conn)
+-				if !ok || c == nil {
+-					p.Delete(key)
+-					return true
++			toClose = toClose[:0]
++
++			p.mu.Lock()
++			for key, c := range p.udpConns {
++				if c == nil {
++					delete(p.udpConns, key)
++					continue
+@@ -95 +149,0 @@ func (p *connPool) idleCheck() {
+-
+@@ -98,3 +152,3 @@ func (p *connPool) idleCheck() {
+-					p.Delete(key)
+-					c.Close()
+-					return true
++					delete(p.udpConns, key)
++					toClose = append(toClose, c)
++					continue
+@@ -102 +155,0 @@ func (p *connPool) idleCheck() {
+-
+@@ -103,0 +157,16 @@ func (p *connPool) idleCheck() {
++			}
++			for key, c := range p.otherConns {
++				if c == nil {
++					delete(p.otherConns, key)
++					continue
++				}
++				size++
++				if c.IsIdle() {
++					idles++
++					delete(p.otherConns, key)
++					toClose = append(toClose, c)
++					continue
++				}
++				c.SetIdle(true)
++			}
++			p.mu.Unlock()
+@@ -105,2 +174,4 @@ func (p *connPool) idleCheck() {
+-				return true
+-			})
++			for i, c := range toClose {
++				c.Close()
++				toClose[i] = nil
++			}
+@@ -108 +179 @@ func (p *connPool) idleCheck() {
+-			if idles > 0 {
++			if idles > 0 && p.logger != nil {
+--- a/internal/util/mux/mux.go
++++ b/internal/util/mux/mux.go
+@@ -4,0 +5 @@ import (
++	"errors"
+@@ -5,0 +7,2 @@ import (
++	"sync"
++	"sync/atomic"
+@@ -8,0 +12 @@ import (
++	xio "github.com/go-gost/x/internal/io"
+@@ -14 +18,3 @@ const (
+-	defaultVersion = 1
++	defaultVersion     = 1
++	defaultOpenTimeout = 15 * time.Second
++	defaultStallWindow = 30 * time.Second
+@@ -16,0 +23,6 @@ const (
++var ErrOpenTimeout = errors.New("mux: open stream timeout")
++
++func IsGracefulDrainError(err error) bool {
++	return errors.Is(err, smux.ErrGoAway) || errors.Is(err, yamux.ErrStreamsExhausted) || errors.Is(err, yamux.ErrRemoteGoAway) || errors.Is(err, ErrOpenTimeout)
++}
++
+@@ -47,0 +60,2 @@ type Config struct {
++	OpenTimeout     time.Duration
++	StallWindow     time.Duration
+@@ -52,0 +67 @@ type Session interface {
++	GetConnContext(ctx context.Context) (net.Conn, error)
+@@ -55,0 +71,79 @@ type Session interface {
++	NumStreams() int
++}
++
++func openAwaited[T net.Conn](ctx context.Context, timeout time.Duration, open func() (T, error)) (T, error) {
++	type result struct { v T; err error }
++	var zero T
++	if err := ctx.Err(); err != nil { return zero, err }
++	if timeout <= 0 { timeout = defaultOpenTimeout }
++	ch := make(chan result, 1)
++	var abandoned atomic.Bool
++	go func() {
++		v, err := open()
++		if abandoned.Load() {
++			if err == nil { _ = v.Close() }
++			return
++		}
++		ch <- result{v: v, err: err}
++		if abandoned.Load() {
++			select {
++		case r := <-ch:
++			if r.err == nil {
++				_ = r.v.Close()
++			}
++		default:
++		}
++		}
++	}()
++	var expired <-chan time.Time
++	if d, ok := ctx.Deadline(); !ok || time.Until(d) >= timeout {
++		timer := time.NewTimer(timeout)
++		defer timer.Stop()
++		expired = timer.C
++	}
++	select {
++	case r := <-ch: return r.v, r.err
++	case <-expired:
++	case <-ctx.Done():
++	}
++	abandoned.Store(true)
++	select {
++		case r := <-ch:
++			if r.err == nil {
++				_ = r.v.Close()
++			}
++		default:
++		}
++	if err := ctx.Err(); err != nil { return zero, err }
++	return zero, ErrOpenTimeout
++}
++
++type sessionStall struct {
++	suspect   atomic.Bool
++	lastGood  atomic.Int64
++	window    time.Duration
++	closeOnce sync.Once
++	close     func() error
++}
++
++func newSessionStall(window time.Duration, closeFn func() error) *sessionStall {
++	if window <= 0 { window = defaultStallWindow }
++	s := &sessionStall{window: window, close: closeFn}
++	s.lastGood.Store(time.Now().UnixNano())
++	return s
++}
++
++func (s *sessionStall) triggerClose() { s.closeOnce.Do(func() { go s.close() }) }
++
++func (s *sessionStall) observe(err error) {
++	if s == nil { return }
++	if err == nil {
++		cleared := s.suspect.Swap(false)
++		now, step := time.Now().UnixNano(), max(int64(s.window/8), 1)
++		if cleared || now-s.lastGood.Load() >= step { s.lastGood.Store(now) }
++		return
++	}
++	if errors.Is(err, yamux.ErrConnectionWriteTimeout) { s.triggerClose(); return }
++	var ne net.Error
++	if !errors.As(err, &ne) || !ne.Timeout() || !s.suspect.Swap(true) { return }
++	if time.Since(time.Unix(0, s.lastGood.Load())) >= s.window { s.triggerClose() }
+@@ -118,2 +212,9 @@ type smuxSession struct {
+-	conn    net.Conn
+-	session *smux.Session
++	conn        net.Conn
++	session     *smux.Session
++	stall       *sessionStall
++	openTimeout time.Duration
++}
++func (s *smuxSession) init(cfg *Config) {
++	var win time.Duration
++	if cfg != nil { s.openTimeout, win = cfg.OpenTimeout, cfg.StallWindow }
++	s.stall = newSessionStall(win, s.Close)
+@@ -127,4 +228,3 @@ func newSMUXClientSession(conn net.Conn, cfg *Config) (Session, error) {
+-	return &smuxSession{
+-		conn:    conn,
+-		session: s,
+-	}, nil
++	ss := &smuxSession{conn: conn, session: s}
++	ss.init(cfg)
++	return ss, nil
+@@ -138,4 +238,3 @@ func newSMUXServerSession(conn net.Conn, cfg *Config) (Session, error) {
+-	return &smuxSession{
+-		conn:    conn,
+-		session: s,
+-	}, nil
++	ss := &smuxSession{conn: conn, session: s}
++	ss.init(cfg)
++	return ss, nil
+@@ -144,6 +243,5 @@ func newSMUXServerSession(conn net.Conn, cfg *Config) (Session, error) {
+-func (session *smuxSession) GetConn() (net.Conn, error) {
+-	stream, err := session.session.OpenStream()
+-	if err != nil {
+-		return nil, err
+-	}
+-	return &streamConn{Conn: session.conn, stream: stream}, nil
++func (session *smuxSession) GetConn() (net.Conn, error) { return session.GetConnContext(context.Background()) }
++func (session *smuxSession) GetConnContext(ctx context.Context) (net.Conn, error) {
++	stream, err := openAwaited(ctx, session.openTimeout, session.session.OpenStream)
++	if err != nil { return nil, err }
++	return &streamConn{Conn: session.conn, stream: stream, stall: session.stall}, nil
+@@ -157 +255 @@ func (session *smuxSession) Accept() (net.Conn, error) {
+-	return &streamConn{Conn: session.conn, stream: stream}, nil
++	return &streamConn{Conn: session.conn, stream: stream, stall: session.stall}, nil
+@@ -173,0 +272,5 @@ func (session *smuxSession) IsClosed() bool {
++func (session *smuxSession) NumStreams() int {
++	if session == nil || session.session == nil { return 0 }
++	return session.session.NumStreams()
++}
++
+@@ -176,0 +280 @@ type streamConn struct {
++	stall  *sessionStall
+@@ -184 +288,3 @@ func (c *streamConn) Write(b []byte) (n int, err error) {
+-	return c.stream.Write(b)
++	n, err = c.stream.Write(b)
++	c.stall.observe(err)
++	return
+@@ -185,0 +292,2 @@ func (c *streamConn) Write(b []byte) (n int, err error) {
++func (c *streamConn) CloseRead() error  { return xio.ErrUnsupported }
++func (c *streamConn) CloseWrite() error { return c.stream.CloseWrite() }
+@@ -268,0 +377,5 @@ func newYamuxServerSession(conn net.Conn, cfg *Config) (Session, error) {
++func (session *yamuxSession) GetConnContext(ctx context.Context) (net.Conn, error) { return openAwaited(ctx, 0, session.GetConn) }
++func (session *yamuxSession) NumStreams() int {
++	if session == nil || session.session == nil { return 0 }
++	return session.session.NumStreams()
++}
+@@ -312,2 +425,5 @@ func (c *yamuxStreamConn) Write(b []byte) (n int, err error) {
+-func (c *yamuxStreamConn) Close() error {
+-	return c.stream.Close()
++func (c *yamuxStreamConn) Close() error      { return c.stream.Close() }
++func (c *yamuxStreamConn) CloseRead() error  { return xio.ErrUnsupported }
++func (c *yamuxStreamConn) CloseWrite() error {
++	if cw, ok := c.stream.(xio.CloseWrite); ok { return cw.CloseWrite() }
++	return xio.ErrUnsupported
+--- a/internal/util/relay/conn.go
++++ b/internal/util/relay/conn.go
+@@ -3,0 +4,4 @@ import (
++	"encoding/binary"
++	"fmt"
++	"io"
++	"math"
+@@ -7,0 +12 @@ import (
++	"github.com/go-gost/core/common/bufpool"
+@@ -115,18 +120,12 @@ func (c *udpTunConn) Read(b []byte) (n int, err error) {
+-func (c *udpTunConn) WriteTo(b []byte, addr net.Addr) (n int, err error) {
+-	socksAddr := gosocks5.Addr{}
+-	if err = socksAddr.ParseFrom(addr.String()); err != nil {
+-		return
+-	}
+-
+-	header := gosocks5.UDPHeader{
+-		Addr: &socksAddr,
+-	}
+-	dgram := gosocks5.UDPDatagram{
+-		Header: &header,
+-		Data:   b,
+-	}
+-	dgram.Header.Rsv = uint16(len(dgram.Data))
+-	dgram.Header.Frag = 0xff // UDP tun relay flag, used by shadowsocks
+-
+-	// Hold the write lock for the whole frame, not just for the writes the
+-	// datagram happens to make.
++func (c *udpTunConn) WriteTo(b []byte, addr net.Addr) (int, error) {
++	if len(b) > math.MaxUint16 { return 0, fmt.Errorf("udp datagram too large: %d", len(b)) }
++	var socksAddr gosocks5.Addr
++	if err := socksAddr.ParseFrom(addr.String()); err != nil { return 0, err }
++	if socksAddr.Type == gosocks5.AddrDomain && len(socksAddr.Host) > 255 { return 0, fmt.Errorf("udp target domain too long: %d", len(socksAddr.Host)) }
++	buf := bufpool.Get(3 + socksAddr.Length() + len(b))
++	defer bufpool.Put(buf)
++	binary.BigEndian.PutUint16(buf[:2], uint16(len(b)))
++	buf[2] = 0xff
++	encLen, err := socksAddr.Encode(buf[3:])
++	if err != nil { return 0, err }
++	total := 3 + encLen + copy(buf[3+encLen:], b)
+@@ -134 +133,6 @@ func (c *udpTunConn) WriteTo(b []byte, addr net.Addr) (n int, err error) {
+-	_, err = dgram.WriteTo(c.Conn)
++	for rem := buf[:total]; len(rem) > 0; {
++		nw, werr := c.Conn.Write(rem)
++		if werr != nil { err = werr; break }
++		if nw <= 0 { err = io.ErrShortWrite; break }
++		rem = rem[nw:]
++	}
+@@ -136,3 +140,2 @@ func (c *udpTunConn) WriteTo(b []byte, addr net.Addr) (n int, err error) {
+-	n = len(b)
+-
+-	return
++	if err != nil { return 0, err }
++	return len(b), nil
+--- a/internal/util/tls/listener.go
++++ b/internal/util/tls/listener.go
+@@ -6,0 +7,3 @@ import (
++	"sync"
++	"sync/atomic"
++	"time"
+@@ -10,0 +14,4 @@ import (
++// DefaultHandshakeTimeout bounds the server-side TLS handshake when callers do
++// not configure a deadline before the first Read/Write (slow-loris protection).
++const DefaultHandshakeTimeout = 15 * time.Second
++
+@@ -13 +20,2 @@ type listener struct {
+-	config *tls.Config
++	config           *tls.Config
++	handshakeTimeout time.Duration
+@@ -17,4 +25,12 @@ func NewListener(inner net.Listener, config *tls.Config) net.Listener {
+-	l := new(listener)
+-	l.Listener = inner
+-	l.config = config
+-	return l
++	return NewListenerWithTimeout(inner, config, DefaultHandshakeTimeout)
++}
++
++func NewListenerWithTimeout(inner net.Listener, config *tls.Config, handshakeTimeout time.Duration) net.Listener {
++	if handshakeTimeout <= 0 {
++		handshakeTimeout = DefaultHandshakeTimeout
++	}
++	return &listener{
++		Listener:         inner,
++		config:           config,
++		handshakeTimeout: handshakeTimeout,
++	}
+@@ -29 +45,2 @@ func (l *listener) Accept() (net.Conn, error) {
+-		Conn: tls.Server(c, l.config),
++		Conn:             tls.Server(c, l.config),
++		handshakeTimeout: l.handshakeTimeout,
+@@ -34,0 +52,54 @@ type tlsConn struct {
++	handshakeTimeout time.Duration
++	handshaked       atomic.Bool
++	hsMu             sync.Mutex
++}
++
++func (c *tlsConn) ensureHandshake() error {
++	if c.handshaked.Load() || c.handshakeTimeout <= 0 {
++		return nil
++	}
++	c.hsMu.Lock()
++	defer c.hsMu.Unlock()
++	if c.handshaked.Load() {
++		return nil
++	}
++	// crypto/tls.Conn.HandshakeContext preserves any tighter caller deadline
++	// already set on the underlying net.Conn while capping slow-loris handshakes
++	// at c.handshakeTimeout (min(callerDeadline, handshakeTimeout)).
++	hsCtx, cancel := context.WithTimeout(context.Background(), c.handshakeTimeout)
++	defer cancel()
++	err := c.Conn.HandshakeContext(hsCtx)
++	if err == nil {
++		c.handshaked.Store(true)
++	}
++	return err
++}
++
++func (c *tlsConn) Handshake() error {
++	err := c.Conn.Handshake()
++	if err == nil {
++		c.handshaked.Store(true)
++	}
++	return err
++}
++
++func (c *tlsConn) HandshakeContext(hsCtx context.Context) error {
++	err := c.Conn.HandshakeContext(hsCtx)
++	if err == nil {
++		c.handshaked.Store(true)
++	}
++	return err
++}
++
++func (c *tlsConn) Read(b []byte) (int, error) {
++	if err := c.ensureHandshake(); err != nil {
++		return 0, err
++	}
++	return c.Conn.Read(b)
++}
++
++func (c *tlsConn) Write(b []byte) (int, error) {
++	if err := c.ensureHandshake(); err != nil {
++		return 0, err
++	}
++	return c.Conn.Write(b)
+--- a/internal/util/ws/ws.go
++++ b/internal/util/ws/ws.go
+@@ -14,0 +15,35 @@ import (
++const (
++	// DefaultReadBufferSize and DefaultWriteBufferSize raise gorilla/websocket's
++	// 4 KiB default framing buffer to 64 KiB, cutting WS/TLS framing overhead.
++	DefaultReadBufferSize  = 64 * 1024
++	DefaultWriteBufferSize = 64 * 1024
++)
++
++var (
++	defaultWriteBufferPool = &sync.Pool{}
++	sizedWriteBufferPools  sync.Map // map[int]*sync.Pool
++)
++
++// BufferSize returns size when positive, or def otherwise.
++func BufferSize(size, def int) int {
++	if size > 0 {
++		return size
++	}
++	return def
++}
++
++// WriteBufferPool returns a shared gorilla/websocket.BufferPool for the given
++// effective write buffer size so idle connections hold zero write-buffer RAM.
++func WriteBufferPool(writeBufferSize int) websocket.BufferPool {
++	writeBufferSize = BufferSize(writeBufferSize, DefaultWriteBufferSize)
++	if writeBufferSize == DefaultWriteBufferSize {
++		return defaultWriteBufferPool
++	}
++	if v, ok := sizedWriteBufferPools.Load(writeBufferSize); ok {
++		return v.(*sync.Pool)
++	}
++	p := &sync.Pool{}
++	actual, _ := sizedWriteBufferPools.LoadOrStore(writeBufferSize, p)
++	return actual.(*sync.Pool)
++}
++
+@@ -89,2 +124,3 @@ func (c *websocketConn) SetReadDeadline(t time.Time) error {
+-	c.mux.Lock()
+-	defer c.mux.Unlock()
++	// gorilla/websocket.Conn.SetReadDeadline delegates directly to the underlying
++	// concurrency-safe net.Conn.SetReadDeadline; avoiding c.mux prevents read-deadline
++	// refreshes from stalling behind a blocked WriteMessage under TCP backpressure.
+--- a/limiter/traffic/cache/limiter.go
++++ b/limiter/traffic/cache/limiter.go
+@@ -95,0 +96,25 @@ func NewCachedTrafficLimiter(limiter traffic.TrafficLimiter, opts ...Option) tra
++type scopeChecker interface{ HasScope(scope string) bool }
++type scopedTrafficLimiter interface {
++	InScoped(ctx context.Context, scope, key string, opts ...limiter.Option) traffic.Limiter
++	OutScoped(ctx context.Context, scope, key string, opts ...limiter.Option) traffic.Limiter
++}
++
++func (p *cachedTrafficLimiter) HasScope(scope string) bool {
++	if p == nil || p.limiter == nil { return false }
++	if p.options.scope != "" && p.options.scope != scope { return false }
++	if sc, ok := p.limiter.(scopeChecker); ok { return sc.HasScope(scope) }
++	return true
++}
++
++func (p *cachedTrafficLimiter) InScoped(ctx context.Context, scope, key string, opts ...limiter.Option) traffic.Limiter {
++	if p == nil || p.limiter == nil || (p.options.scope != "" && p.options.scope != scope) { return nil }
++	if sl, ok := p.limiter.(scopedTrafficLimiter); ok { return sl.InScoped(ctx, scope, key, opts...) }
++	return p.In(ctx, key, opts...)
++}
++
++func (p *cachedTrafficLimiter) OutScoped(ctx context.Context, scope, key string, opts ...limiter.Option) traffic.Limiter {
++	if p == nil || p.limiter == nil || (p.options.scope != "" && p.options.scope != scope) { return nil }
++	if sl, ok := p.limiter.(scopedTrafficLimiter); ok { return sl.OutScoped(ctx, scope, key, opts...) }
++	return p.Out(ctx, key, opts...)
++}
++
+@@ -108,0 +134,3 @@ func (p *cachedTrafficLimiter) In(ctx context.Context, key string, opts ...limit
++	if sl, ok := p.limiter.(scopedTrafficLimiter); ok {
++		return sl.InScoped(ctx, options.Scope, key, opts...)
++	}
+@@ -145,0 +174,3 @@ func (p *cachedTrafficLimiter) Out(ctx context.Context, key string, opts ...limi
++	if sl, ok := p.limiter.(scopedTrafficLimiter); ok {
++		return sl.OutScoped(ctx, options.Scope, key, opts...)
++	}
+--- a/limiter/traffic/generator.go
++++ b/limiter/traffic/generator.go
+@@ -25,4 +25 @@ func (p *limitGenerator) In() limiter.Limiter {
+-	if p.burst > 0 {
+-		return NewLimiterWithBurst(p.in, p.burst)
+-	}
+-	return NewLimiter(p.in)
++	return NewLimiterWithBurst(p.in, p.burst)
+@@ -35,4 +32 @@ func (p *limitGenerator) Out() limiter.Limiter {
+-	if p.burst > 0 {
+-		return NewLimiterWithBurst(p.out, p.burst)
+-	}
+-	return NewLimiter(p.out)
++	return NewLimiterWithBurst(p.out, p.burst)
+--- a/limiter/traffic/limiter.go
++++ b/limiter/traffic/limiter.go
+@@ -26 +26 @@ func NewLimiter(r int) limiter.Limiter {
+-// (bytes per second) and burst size. If burst <= 0, it defaults to r.
++// (bytes per second) and burst size. Burst is floored to at least r.
+@@ -28 +28 @@ func NewLimiterWithBurst(r, burst int) limiter.Limiter {
+-	if burst <= 0 {
++	if burst < r {
+@@ -52 +52,12 @@ func (l *llimiter) Set(n int) {
+-	l.limiter.SetBurst(n)
++	if l.limiter.Burst() < n {
++		l.limiter.SetBurst(n)
++	}
++}
++
++// SetWithBurst updates rate and burst while preserving burst >= n.
++func (l *llimiter) SetWithBurst(n, burst int) {
++	if burst < n {
++		burst = n
++	}
++	l.limiter.SetLimit(rate.Limit(n))
++	l.limiter.SetBurst(burst)
+--- a/limiter/traffic/traffic.go
++++ b/limiter/traffic/traffic.go
+@@ -12,0 +13 @@ import (
++	"sync/atomic"
+@@ -108,0 +110,2 @@ type trafficLimiter struct {
++	serviceIn  atomic.Pointer[traffic.Limiter]
++	serviceOut atomic.Pointer[traffic.Limiter]
+@@ -112,0 +116,35 @@ type trafficLimiter struct {
++	hasConnLimits atomic.Bool
++	hasIPLimits   atomic.Bool
++	reloadGen     atomic.Uint64
++}
++
++func (l *trafficLimiter) Version() uint64 { return l.reloadGen.Load() }
++func (l *trafficLimiter) HasScope(scope string) bool {
++	switch scope {
++	case limiter.ScopeService:
++		return l.serviceIn.Load() != nil || l.serviceOut.Load() != nil
++	case limiter.ScopeClient:
++		return false
++	default:
++		return l.hasConnLimits.Load() || l.hasIPLimits.Load()
++	}
++}
++func setLimiterRateBurst(lim traffic.Limiter, rate, burst int) {
++	if b, ok := lim.(interface{ SetWithBurst(int, int) }); ok { b.SetWithBurst(rate, burst); return }
++	lim.Set(rate)
++}
++func (l *trafficLimiter) InScoped(ctx context.Context, scope, key string, opts ...limiter.Option) traffic.Limiter {
++	if scope == limiter.ScopeService {
++		if p := l.serviceIn.Load(); p != nil { return *p }
++		return nil
++	}
++	if scope == limiter.ScopeClient || (!l.hasConnLimits.Load() && !l.hasIPLimits.Load()) { return nil }
++	return l.In(ctx, key, opts...)
++}
++func (l *trafficLimiter) OutScoped(ctx context.Context, scope, key string, opts ...limiter.Option) traffic.Limiter {
++	if scope == limiter.ScopeService {
++		if p := l.serviceOut.Load(); p != nil { return *p }
++		return nil
++	}
++	if scope == limiter.ScopeClient || (!l.hasConnLimits.Load() && !l.hasIPLimits.Load()) { return nil }
++	return l.Out(ctx, key, opts...)
+@@ -138,0 +177,6 @@ func NewTrafficLimiter(opts ...Option) traffic.TrafficLimiter {
++	if options.fileLoader == nil && options.redisLoader == nil && options.httpLoader == nil {
++		_ = lim.reload(ctx)
++		if options.period <= 0 {
++			return lim
++		}
++	}
+@@ -154,2 +198,2 @@ func (l *trafficLimiter) In(ctx context.Context, key string, opts ...limiter.Opt
+-		if lim, ok := l.inLimits.Get(ServiceLimitKey); ok && lim != nil {
+-			return lim.(traffic.Limiter)
++		if p := l.serviceIn.Load(); p != nil {
++			return *p
+@@ -166,0 +211,3 @@ func (l *trafficLimiter) In(ctx context.Context, key string, opts ...limiter.Opt
++	if !l.hasConnLimits.Load() && !l.hasIPLimits.Load() {
++		return nil
++	}
+@@ -240,2 +287,2 @@ func (l *trafficLimiter) Out(ctx context.Context, key string, opts ...limiter.Op
+-		if lim, ok := l.outLimits.Get(ServiceLimitKey); ok && lim != nil {
+-			return lim.(traffic.Limiter)
++		if p := l.serviceOut.Load(); p != nil {
++			return *p
+@@ -252,0 +300,3 @@ func (l *trafficLimiter) Out(ctx context.Context, key string, opts ...limiter.Op
++	if !l.hasConnLimits.Load() && !l.hasIPLimits.Load() {
++		return nil
++	}
+@@ -357,0 +408 @@ func (l *trafficLimiter) reload(ctx context.Context) error {
++				l.serviceIn.Store(nil)
+@@ -359 +410,2 @@ func (l *trafficLimiter) reload(ctx context.Context) error {
+-				lim.Set(value.in)
++				setLimiterRateBurst(lim, value.in, value.burst)
++				l.serviceIn.Store(&lim)
+@@ -360,0 +413,4 @@ func (l *trafficLimiter) reload(ctx context.Context) error {
++		} else if value.in > 0 {
++			lim := NewLimiterWithBurst(value.in, value.burst)
++			l.inLimits.Set(ServiceLimitKey, lim, cache.NoExpiration)
++			l.serviceIn.Store(&lim)
+@@ -362,3 +418 @@ func (l *trafficLimiter) reload(ctx context.Context) error {
+-			if value.in > 0 {
+-				l.inLimits.Set(ServiceLimitKey, NewLimiterWithBurst(value.in, value.burst), cache.NoExpiration)
+-			}
++			l.serviceIn.Store(nil)
+@@ -370,0 +425 @@ func (l *trafficLimiter) reload(ctx context.Context) error {
++				l.serviceOut.Store(nil)
+@@ -372 +427,2 @@ func (l *trafficLimiter) reload(ctx context.Context) error {
+-				lim.Set(value.out)
++				setLimiterRateBurst(lim, value.out, value.burst)
++				l.serviceOut.Store(&lim)
+@@ -373,0 +430,4 @@ func (l *trafficLimiter) reload(ctx context.Context) error {
++		} else if value.out > 0 {
++			lim := NewLimiterWithBurst(value.out, value.burst)
++			l.outLimits.Set(ServiceLimitKey, lim, cache.NoExpiration)
++			l.serviceOut.Store(&lim)
+@@ -375,3 +435 @@ func (l *trafficLimiter) reload(ctx context.Context) error {
+-			if value.out > 0 {
+-				l.outLimits.Set(ServiceLimitKey, NewLimiterWithBurst(value.out, value.burst), cache.NoExpiration)
+-			}
++			l.serviceOut.Store(nil)
+@@ -414,0 +473 @@ func (l *trafficLimiter) reload(ctx context.Context) error {
++		l.hasConnLimits.Store(value.in > 0 || value.out > 0)
+@@ -418,0 +478 @@ func (l *trafficLimiter) reload(ctx context.Context) error {
++	hasIPLimits := len(values) > 0
+@@ -505,2 +564,0 @@ func (l *trafficLimiter) reload(ctx context.Context) error {
+-	defer l.mu.Unlock()
+-
+@@ -507,0 +566,3 @@ func (l *trafficLimiter) reload(ctx context.Context) error {
++	l.hasIPLimits.Store(hasIPLimits)
++	l.mu.Unlock()
++	l.reloadGen.Add(1)
+@@ -657,0 +719 @@ func (l *trafficLimiter) Close() error {
++	for _, c := range []*cache.Cache{l.connInLimits, l.connOutLimits, l.inLimits, l.outLimits} { if c != nil { c.Flush() } }
+--- a/limiter/traffic/wrapper/conn.go
++++ b/limiter/traffic/wrapper/conn.go
+@@ -10,0 +11 @@ import (
++	"sync"
+@@ -36,0 +38,9 @@ type DroppedPacketCounter interface {
++type scopeChecker interface {
++	HasScope(scope string) bool
++}
++
++type scopedTrafficLimiter interface {
++	InScoped(ctx context.Context, scope, key string, opts ...limiter.Option) traffic.Limiter
++	OutScoped(ctx context.Context, scope, key string, opts ...limiter.Option) traffic.Limiter
++}
++
+@@ -39,0 +50 @@ type limitConn struct {
++	rmu     sync.Mutex
+@@ -43,0 +55 @@ type limitConn struct {
++	scope   string
+@@ -52,0 +65,5 @@ func WrapConn(c net.Conn, tlimiter traffic.TrafficLimiter, key string, opts ...l
++	var lo limiter.Options
++	for _, opt := range opts {
++		opt(&lo)
++	}
++
+@@ -57,0 +75,14 @@ func WrapConn(c net.Conn, tlimiter traffic.TrafficLimiter, key string, opts ...l
++		scope:   lo.Scope,
++	}
++}
++
++func (c *limitConn) lookupIn(ctx context.Context) traffic.Limiter {
++	if sl, ok := c.limiter.(scopedTrafficLimiter); ok {
++		return sl.InScoped(ctx, c.scope, c.key, c.opts...)
++	}
++	return c.limiter.In(ctx, c.key, c.opts...)
++}
++
++func (c *limitConn) lookupOut(ctx context.Context) traffic.Limiter {
++	if sl, ok := c.limiter.(scopedTrafficLimiter); ok {
++		return sl.OutScoped(ctx, c.scope, c.key, c.opts...)
+@@ -58,0 +90 @@ func WrapConn(c net.Conn, tlimiter traffic.TrafficLimiter, key string, opts ...l
++	return c.limiter.Out(ctx, c.key, c.opts...)
+@@ -62 +94,10 @@ func (c *limitConn) Read(b []byte) (n int, err error) {
+-	limiter := c.limiter.In(context.Background(), c.key, c.opts...)
++	c.rmu.Lock()
++	bufLen := c.rbuf.Len()
++	c.rmu.Unlock()
++
++	if bufLen == 0 {
++		if sc, ok := c.limiter.(scopeChecker); ok && !sc.HasScope(c.scope) {
++			return c.Conn.Read(b)
++		}
++	}
++	limiter := c.lookupIn(context.Background())
+@@ -63,0 +105,9 @@ func (c *limitConn) Read(b []byte) (n int, err error) {
++		if bufLen > 0 {
++			c.rmu.Lock()
++			if c.rbuf.Len() > 0 {
++				n, err = c.rbuf.Read(b)
++				c.rmu.Unlock()
++				return n, err
++			}
++			c.rmu.Unlock()
++		}
+@@ -67 +117 @@ func (c *limitConn) Read(b []byte) (n int, err error) {
+-	if c.rbuf.Len() > 0 {
++	if bufLen > 0 {
+@@ -69,2 +119,2 @@ func (c *limitConn) Read(b []byte) (n int, err error) {
+-		if c.rbuf.Len() < burst {
+-			burst = c.rbuf.Len()
++		if bufLen < burst {
++			burst = bufLen
+@@ -73 +123,7 @@ func (c *limitConn) Read(b []byte) (n int, err error) {
+-		return c.rbuf.Read(b[:lim])
++		c.rmu.Lock()
++		if c.rbuf.Len() > 0 {
++			n, err = c.rbuf.Read(b[:lim])
++			c.rmu.Unlock()
++			return n, err
++		}
++		c.rmu.Unlock()
+@@ -83 +139,4 @@ func (c *limitConn) Read(b []byte) (n int, err error) {
+-		if _, err = c.rbuf.Write(b[n:nn]); err != nil {
++		c.rmu.Lock()
++		_, err = c.rbuf.Write(b[n:nn])
++		c.rmu.Unlock()
++		if err != nil {
+@@ -92 +151,4 @@ func (c *limitConn) Write(b []byte) (n int, err error) {
+-	limiter := c.limiter.Out(context.Background(), c.key, c.opts...)
++	if sc, ok := c.limiter.(scopeChecker); ok && !sc.HasScope(c.scope) {
++		return c.Conn.Write(b)
++	}
++	limiter := c.lookupOut(context.Background())
+@@ -119,0 +182,89 @@ func (c *limitConn) UnwrapConn() net.Conn {
++func (c *limitConn) hasBufferedRead() bool {
++	c.rmu.Lock()
++	has := c.rbuf.Len() > 0
++	c.rmu.Unlock()
++	return has
++}
++
++func (c *limitConn) lookupActive(ctx context.Context, isIn bool) traffic.Limiter {
++	if sc, ok := c.limiter.(scopeChecker); ok && !sc.HasScope(c.scope) {
++		return nil
++	}
++	var lim traffic.Limiter
++	if isIn {
++		lim = c.lookupIn(ctx)
++	} else {
++		lim = c.lookupOut(ctx)
++	}
++	if lim == nil || lim.Limit() <= 0 {
++		return nil
++	}
++	return lim
++}
++
++func paceTrafficLimiter(ctx context.Context, lim traffic.Limiter, n int64) {
++	if lim == nil || n <= 0 {
++		return
++	}
++	for rem := int(n); rem > 0; {
++		w := lim.Wait(ctx, rem)
++		if w <= 0 {
++			break
++		}
++		rem -= w
++	}
++}
++
++func (c *limitConn) makeSpliceHook(ctx context.Context, isIn bool) *xio.SplicePaceHook {
++	var pendingLim traffic.Limiter
++	var pendingN int64
++	wait := func() {
++		lim, n := pendingLim, pendingN
++		pendingLim, pendingN = nil, 0
++		paceTrafficLimiter(ctx, lim, n)
++	}
++	return &xio.SplicePaceHook{
++		Active: func() bool { return c.lookupActive(ctx, isIn) != nil },
++		Prepare: func(n int64) func() {
++			lim := c.lookupActive(ctx, isIn)
++			if lim == nil || n <= 0 {
++				return nil
++			}
++			if pendingLim == nil {
++				pendingLim, pendingN = lim, n
++				return wait
++			}
++			return func() { paceTrafficLimiter(ctx, lim, n) }
++		},
++	}
++}
++
++func (c *limitConn) UnwrapSplicePacer(ctx context.Context) (net.Conn, *xio.SplicePaceHook, *xio.SplicePaceHook, bool) {
++	if c == nil || c.hasBufferedRead() {
++		return nil, nil, nil, false
++	}
++	if c.limiter == nil {
++		return c.Conn, nil, nil, true
++	}
++	if ctx == nil {
++		ctx = context.Background()
++	}
++	return c.Conn, c.makeSpliceHook(ctx, true), c.makeSpliceHook(ctx, false), true
++}
++
++func (c *limitConn) UnwrapSpliceConn(ctx context.Context) (net.Conn, func(int64), func(int64), bool) {
++	if c == nil || c.hasBufferedRead() {
++		return nil, nil, nil, false
++	}
++	if c.limiter == nil {
++		return c.Conn, nil, nil, true
++	}
++	if ctx == nil {
++		ctx = context.Background()
++	}
++	return c.Conn,
++		func(n int64) { paceTrafficLimiter(ctx, c.lookupActive(ctx, true), n) },
++		func(n int64) { paceTrafficLimiter(ctx, c.lookupActive(ctx, false), n) },
++		true
++}
++
+--- a/listener/mtcp/listener.go
++++ b/listener/mtcp/listener.go
+@@ -4,0 +5 @@ import (
++	"errors"
+@@ -5,0 +7 @@ import (
++	"sync"
+@@ -28,6 +30,8 @@ type mtcpListener struct {
+-	ln      net.Listener
+-	cqueue  chan net.Conn
+-	errChan chan error
+-	logger  logger.Logger
+-	md      metadata
+-	options listener.Options
++	ln        net.Listener
++	cqueue    chan net.Conn
++	errChan   chan error
++	closed    chan struct{}
++	closeOnce sync.Once
++	logger    logger.Logger
++	md        metadata
++	options   listener.Options
+@@ -41,0 +46 @@ func NewListener(opts ...listener.Option) listener.Listener {
++		closed:  make(chan struct{}),
+@@ -82,0 +88 @@ func (l *mtcpListener) Init(md md.Metadata) (err error) {
++	ln = xnet.WrapNoDelayListener(ln)
+@@ -92,0 +99,3 @@ func (l *mtcpListener) Init(md md.Metadata) (err error) {
++	if l.closed == nil {
++		l.closed = make(chan struct{})
++	}
+@@ -104 +113,11 @@ func (l *mtcpListener) Close() error {
+-	return l.ln.Close()
++	l.closeOnce.Do(func() {
++		if l.closed != nil {
++			close(l.closed)
++		}
++	})
++	var err error
++	if l.ln != nil {
++		err = l.ln.Close()
++	}
++	xnet.DrainConnQueue(l.cqueue)
++	return err
+@@ -107,0 +127,7 @@ func (l *mtcpListener) Accept() (conn net.Conn, err error) {
++	if l.closed != nil {
++		select {
++		case <-l.closed:
++			return nil, listener.ErrClosed
++		default:
++		}
++	}
+@@ -119,0 +146,2 @@ func (l *mtcpListener) Accept() (conn net.Conn, err error) {
++	case <-l.closed:
++		err = listener.ErrClosed
+@@ -128,0 +157 @@ func (l *mtcpListener) listenLoop() {
++	var tempDelay time.Duration
+@@ -131,0 +161,10 @@ func (l *mtcpListener) listenLoop() {
++			if !errors.Is(err, net.ErrClosed) && !errors.Is(err, listener.ErrClosed) {
++				if ne, ok := err.(net.Error); ok && ne.Temporary() {
++					if !xnet.WaitAcceptBackoff(&tempDelay, time.Second, l.closed, l.logger, err) {
++						l.errChan <- listener.ErrClosed
++						close(l.errChan)
++						return
++					}
++					continue
++				}
++			}
+@@ -135,0 +175 @@ func (l *mtcpListener) listenLoop() {
++		tempDelay = 0
+@@ -142,22 +182 @@ func (l *mtcpListener) mux(conn net.Conn) {
+-
+-	session, err := mux.ServerSession(conn, l.md.muxCfg)
+-	if err != nil {
+-		l.logger.Error(err)
+-		return
+-	}
+-	defer session.Close()
+-
+-	for {
+-		stream, err := session.Accept()
+-		if err != nil {
+-			l.logger.Error("accept stream: ", err)
+-			return
+-		}
+-
+-		select {
+-		case l.cqueue <- stream:
+-		default:
+-			stream.Close()
+-			l.logger.Warnf("connection queue is full, client %s discarded", stream.RemoteAddr())
+-		}
+-	}
++	mux.ServeServerConn(conn, l.md.muxCfg, l.cqueue, l.closed, func() logger.Logger { return l.logger })
+--- a/listener/mtls/listener.go
++++ b/listener/mtls/listener.go
+@@ -4,0 +5 @@ import (
++	"errors"
+@@ -5,0 +7 @@ import (
++	"sync"
+@@ -30,5 +32,7 @@ type mtlsListener struct {
+-	cqueue  chan net.Conn
+-	errChan chan error
+-	logger  logger.Logger
+-	md      metadata
+-	options listener.Options
++	cqueue    chan net.Conn
++	errChan   chan error
++	closed    chan struct{}
++	closeOnce sync.Once
++	logger    logger.Logger
++	md        metadata
++	options   listener.Options
+@@ -42,0 +47 @@ func NewListener(opts ...listener.Option) listener.Listener {
++		closed:  make(chan struct{}),
+@@ -78,0 +84 @@ func (l *mtlsListener) Init(md md.Metadata) (err error) {
++	ln = xnet.WrapNoDelayListener(ln)
+@@ -85 +91 @@ func (l *mtlsListener) Init(md md.Metadata) (err error) {
+-	l.Listener = xtls.NewListener(ln, l.options.TLSConfig)
++	l.Listener = xtls.NewListenerWithTimeout(ln, l.options.TLSConfig, l.md.handshakeTimeout)
+@@ -88,0 +95,3 @@ func (l *mtlsListener) Init(md md.Metadata) (err error) {
++	if l.closed == nil {
++		l.closed = make(chan struct{})
++	}
+@@ -94,0 +104,14 @@ func (l *mtlsListener) Init(md md.Metadata) (err error) {
++func (l *mtlsListener) Close() error {
++	l.closeOnce.Do(func() {
++		if l.closed != nil {
++			close(l.closed)
++		}
++	})
++	var err error
++	if l.Listener != nil {
++		err = l.Listener.Close()
++	}
++	xnet.DrainConnQueue(l.cqueue)
++	return err
++}
++
+@@ -95,0 +119,7 @@ func (l *mtlsListener) Accept() (conn net.Conn, err error) {
++	if l.closed != nil {
++		select {
++		case <-l.closed:
++			return nil, listener.ErrClosed
++		default:
++		}
++	}
+@@ -108,0 +139,2 @@ func (l *mtlsListener) Accept() (conn net.Conn, err error) {
++	case <-l.closed:
++		err = listener.ErrClosed
+@@ -117,0 +150 @@ func (l *mtlsListener) listenLoop() {
++	var tempDelay time.Duration
+@@ -120,0 +154,10 @@ func (l *mtlsListener) listenLoop() {
++			if !errors.Is(err, net.ErrClosed) && !errors.Is(err, listener.ErrClosed) {
++				if ne, ok := err.(net.Error); ok && ne.Temporary() {
++					if !xnet.WaitAcceptBackoff(&tempDelay, time.Second, l.closed, l.logger, err) {
++						l.errChan <- listener.ErrClosed
++						close(l.errChan)
++						return
++					}
++					continue
++				}
++			}
+@@ -124,0 +168 @@ func (l *mtlsListener) listenLoop() {
++		tempDelay = 0
+@@ -132,14 +176 @@ func (l *mtlsListener) mux(conn net.Conn) {
+-	session, err := mux.ServerSession(conn, l.md.muxCfg)
+-	if err != nil {
+-		l.logger.Error(err)
+-		return
+-	}
+-	defer session.Close()
+-
+-	for {
+-		stream, err := session.Accept()
+-		if err != nil {
+-			l.logger.Error("accept stream: ", err)
+-			return
+-		}
+-
++	if l.closed != nil {
+@@ -147 +178,2 @@ func (l *mtlsListener) mux(conn net.Conn) {
+-		case l.cqueue <- stream:
++		case <-l.closed:
++			return
+@@ -149,2 +180,0 @@ func (l *mtlsListener) mux(conn net.Conn) {
+-			stream.Close()
+-			l.logger.Warnf("connection queue is full, client %s discarded", stream.RemoteAddr())
+@@ -152,0 +183,3 @@ func (l *mtlsListener) mux(conn net.Conn) {
++
++
++	mux.ServeServerConn(conn, l.md.muxCfg, l.cqueue, l.closed, func() logger.Logger { return l.logger })
+--- a/listener/mtls/metadata.go
++++ b/listener/mtls/metadata.go
+@@ -12 +12,2 @@ const (
+-	defaultBacklog = 128
++	defaultBacklog          = 128
++	defaultHandshakeTimeout = 15 * time.Second
+@@ -17,0 +19 @@ type metadata struct {
++	handshakeTimeout  time.Duration
+@@ -29,0 +32,4 @@ func (l *mtlsListener) parseMetadata(md mdata.Metadata) (err error) {
++	l.md.handshakeTimeout = mdutil.GetDuration(md, "tls.handshakeTimeout", "handshakeTimeout")
++	if l.md.handshakeTimeout <= 0 {
++		l.md.handshakeTimeout = defaultHandshakeTimeout
++	}
+--- a/listener/mws/listener.go
++++ b/listener/mws/listener.go
+@@ -7,0 +8 @@ import (
++	"sync"
+@@ -40,0 +42,2 @@ type mwsListener struct {
++	closed     chan struct{}
++	closeOnce  sync.Once
+@@ -52,0 +56 @@ func NewListener(opts ...listener.Option) listener.Listener {
++		closed:  make(chan struct{}),
+@@ -64,0 +69 @@ func NewTLSListener(opts ...listener.Option) listener.Listener {
++		closed:     make(chan struct{}),
+@@ -74,0 +80,2 @@ func (l *mwsListener) Init(md md.Metadata) (err error) {
++	readBufSize := ws_util.BufferSize(l.md.readBufferSize, ws_util.DefaultReadBufferSize)
++	writeBufSize := ws_util.BufferSize(l.md.writeBufferSize, ws_util.DefaultWriteBufferSize)
+@@ -77,2 +84,3 @@ func (l *mwsListener) Init(md md.Metadata) (err error) {
+-		ReadBufferSize:    l.md.readBufferSize,
+-		WriteBufferSize:   l.md.writeBufferSize,
++		ReadBufferSize:    readBufSize,
++		WriteBufferSize:   writeBufSize,
++		WriteBufferPool:   ws_util.WriteBufferPool(writeBufSize),
+@@ -92,0 +101,2 @@ func (l *mwsListener) Init(md md.Metadata) (err error) {
++		IdleTimeout:       defaultIdleTimeout,
++		MaxHeaderBytes:    defaultMaxHeaderBytes,
+@@ -131 +141 @@ func (l *mwsListener) Init(md md.Metadata) (err error) {
+-		ln = xtls.NewListener(ln, l.options.TLSConfig)
++		ln = xtls.NewListenerWithTimeout(ln, l.options.TLSConfig, l.md.handshakeTimeout)
+@@ -160,0 +171,2 @@ func (l *mwsListener) Accept() (conn net.Conn, err error) {
++	case <-l.closed:
++		err = listener.ErrClosed
+@@ -170 +182,11 @@ func (l *mwsListener) Close() error {
+-	return l.srv.Close()
++	l.closeOnce.Do(func() {
++		if l.closed != nil {
++			close(l.closed)
++		}
++	})
++	var err error
++	if l.srv != nil {
++		err = l.srv.Close()
++	}
++	xnet.DrainConnQueue(l.cqueue)
++	return err
+@@ -199 +221 @@ func (l *mwsListener) upgrade(w http.ResponseWriter, r *http.Request) {
+-	ctx := r.Context()
++	ctx := context.WithoutCancel(r.Context())
+@@ -215,22 +237 @@ func (l *mwsListener) mux(conn net.Conn, log logger.Logger) {
+-
+-	session, err := mux.ServerSession(conn, l.md.muxCfg)
+-	if err != nil {
+-		log.Error(err)
+-		return
+-	}
+-	defer session.Close()
+-
+-	for {
+-		stream, err := session.Accept()
+-		if err != nil {
+-			log.Error("accept stream: ", err)
+-			return
+-		}
+-
+-		select {
+-		case l.cqueue <- stream:
+-		default:
+-			stream.Close()
+-			log.Warnf("connection queue is full, client %s discarded", stream.RemoteAddr())
+-		}
+-	}
++	mux.ServeServerConn(conn, l.md.muxCfg, l.cqueue, l.closed, func() logger.Logger { return log })
+--- a/listener/mws/metadata.go
++++ b/listener/mws/metadata.go
+@@ -13,2 +13,6 @@ const (
+-	defaultPath    = "/ws"
+-	defaultBacklog = 128
++	defaultPath              = "/ws"
++	defaultBacklog           = 128
++	defaultHandshakeTimeout  = 15 * time.Second
++	defaultReadHeaderTimeout = 15 * time.Second
++	defaultIdleTimeout       = 30 * time.Second
++	defaultMaxHeaderBytes    = 64 << 10
+@@ -49,0 +54,3 @@ func (l *mwsListener) parseMetadata(md mdata.Metadata) (err error) {
++	if l.md.handshakeTimeout <= 0 {
++		l.md.handshakeTimeout = defaultHandshakeTimeout
++	}
+@@ -50,0 +58,3 @@ func (l *mwsListener) parseMetadata(md mdata.Metadata) (err error) {
++	if l.md.readHeaderTimeout <= 0 {
++		l.md.readHeaderTimeout = defaultReadHeaderTimeout
++	}
+--- a/listener/tls/listener.go
++++ b/listener/tls/listener.go
+@@ -82 +82 @@ func (l *tlsListener) Init(md md.Metadata) (err error) {
+-	l.ln = xtls.NewListener(ln, l.options.TLSConfig)
++	l.ln = xtls.NewListenerWithTimeout(ln, l.options.TLSConfig, l.md.handshakeTimeout)
+--- a/listener/tls/metadata.go
++++ b/listener/tls/metadata.go
+@@ -9,0 +10,4 @@ import (
++const (
++	defaultHandshakeTimeout = 15 * time.Second
++)
++
+@@ -10,0 +15 @@ type metadata struct {
++	handshakeTimeout  time.Duration
+@@ -18,0 +24,4 @@ func (l *tlsListener) parseMetadata(md mdata.Metadata) (err error) {
++	l.md.handshakeTimeout = mdutil.GetDuration(md, "tls.handshakeTimeout", "handshakeTimeout")
++	if l.md.handshakeTimeout <= 0 {
++		l.md.handshakeTimeout = defaultHandshakeTimeout
++	}
+--- a/listener/udp/listener.go
++++ b/listener/udp/listener.go
+@@ -56,2 +56 @@ func (l *udpListener) Init(md md.Metadata) (err error) {
+-	var conn net.PacketConn
+-	conn, err = net.ListenUDP(network, laddr)
++	socket, err := net.ListenUDP(network, laddr)
+@@ -60,0 +60,5 @@ func (l *udpListener) Init(md md.Metadata) (err error) {
++	conn, err := udp.PreserveDestination(socket)
++	if err != nil {
++		socket.Close()
++		return err
++	}
+--- a/listener/ws/listener.go
++++ b/listener/ws/listener.go
+@@ -9,0 +10 @@ import (
++	"sync"
+@@ -42,0 +44,2 @@ type wsListener struct {
++	closed     chan struct{}
++	closeOnce  sync.Once
+@@ -53,0 +57 @@ func NewListener(opts ...listener.Option) listener.Listener {
++		closed:  make(chan struct{}),
+@@ -65,0 +70 @@ func NewTLSListener(opts ...listener.Option) listener.Listener {
++		closed:     make(chan struct{}),
+@@ -75,0 +81,2 @@ func (l *wsListener) Init(md md.Metadata) (err error) {
++	readBufSize := ws_util.BufferSize(l.md.readBufferSize, ws_util.DefaultReadBufferSize)
++	writeBufSize := ws_util.BufferSize(l.md.writeBufferSize, ws_util.DefaultWriteBufferSize)
+@@ -78,2 +85,3 @@ func (l *wsListener) Init(md md.Metadata) (err error) {
+-		ReadBufferSize:    l.md.readBufferSize,
+-		WriteBufferSize:   l.md.writeBufferSize,
++		ReadBufferSize:    readBufSize,
++		WriteBufferSize:   writeBufSize,
++		WriteBufferPool:   ws_util.WriteBufferPool(writeBufSize),
+@@ -89,0 +98,2 @@ func (l *wsListener) Init(md md.Metadata) (err error) {
++		IdleTimeout:       defaultIdleTimeout,
++		MaxHeaderBytes:    defaultMaxHeaderBytes,
+@@ -135 +145 @@ func (l *wsListener) Init(md md.Metadata) (err error) {
+-		ln = xtls.NewListener(ln, l.options.TLSConfig)
++		ln = xtls.NewListenerWithTimeout(ln, l.options.TLSConfig, l.md.handshakeTimeout)
+@@ -164,0 +175,2 @@ func (l *wsListener) Accept() (conn net.Conn, err error) {
++	case <-l.closed:
++		err = listener.ErrClosed
+@@ -174 +186,11 @@ func (l *wsListener) Close() error {
+-	return l.srv.Close()
++	l.closeOnce.Do(func() {
++		if l.closed != nil {
++			close(l.closed)
++		}
++	})
++	var err error
++	if l.srv != nil {
++		err = l.srv.Close()
++	}
++	xnet.DrainConnQueue(l.cqueue)
++	return err
+@@ -216,0 +239,3 @@ func (l *wsListener) upgrade(w http.ResponseWriter, r *http.Request) {
++	case <-l.closed:
++		conn.Close()
++		return
+--- a/listener/ws/metadata.go
++++ b/listener/ws/metadata.go
+@@ -12,2 +12,6 @@ const (
+-	defaultPath    = "/ws"
+-	defaultBacklog = 128
++	defaultPath              = "/ws"
++	defaultBacklog           = 128
++	defaultHandshakeTimeout  = 15 * time.Second
++	defaultReadHeaderTimeout = 15 * time.Second
++	defaultIdleTimeout       = 30 * time.Second
++	defaultMaxHeaderBytes    = 64 << 10
+@@ -46,0 +51,3 @@ func (l *wsListener) parseMetadata(md mdata.Metadata) (err error) {
++	if l.md.handshakeTimeout <= 0 {
++		l.md.handshakeTimeout = defaultHandshakeTimeout
++	}
+@@ -47,0 +55,3 @@ func (l *wsListener) parseMetadata(md mdata.Metadata) (err error) {
++	if l.md.readHeaderTimeout <= 0 {
++		l.md.readHeaderTimeout = defaultReadHeaderTimeout
++	}
+--- a/logger/logger.go
++++ b/logger/logger.go
+@@ -10,0 +11 @@ import (
++	"sync"
+@@ -75,0 +77 @@ type slogLogger struct {
++	once  sync.Once
+@@ -176 +178 @@ func convertLevel(lvl logger.LogLevel) slog.Level {
+-		return slog.LevelInfo
++		return slog.LevelWarn
+@@ -201,0 +204,3 @@ func (l *slogLogger) WithFields(fields map[string]any) logger.Logger {
++	if len(fields) == 0 {
++		return l
++	}
+@@ -204,4 +209,3 @@ func (l *slogLogger) WithFields(fields map[string]any) logger.Logger {
+-		base:   l.base,
+-		logger: l.base.With(args...),
+-		args:   args,
+-		level:  l.level,
++		base:  l.base,
++		args:  args,
++		level: l.level,
+@@ -210,0 +215,9 @@ func (l *slogLogger) WithFields(fields map[string]any) logger.Logger {
++func (l *slogLogger) effectiveLogger() *slog.Logger {
++	l.once.Do(func() {
++		if l.logger == nil {
++			l.logger = l.base.With(l.args...)
++		}
++	})
++	return l.logger
++}
++
+@@ -316,0 +330 @@ func (l *slogLogger) log(level slog.Level, args ...any) {
++	sl := l.effectiveLogger()
+@@ -319 +333 @@ func (l *slogLogger) log(level slog.Level, args ...any) {
+-		l.logger.LogAttrs(context.Background(), level, msg,
++		sl.LogAttrs(context.Background(), level, msg,
+@@ -322 +336 @@ func (l *slogLogger) log(level slog.Level, args ...any) {
+-		l.logger.LogAttrs(context.Background(), level, msg)
++		sl.LogAttrs(context.Background(), level, msg)
+@@ -331,0 +346 @@ func (l *slogLogger) logf(level slog.Level, format string, args ...any) {
++	sl := l.effectiveLogger()
+@@ -334 +349 @@ func (l *slogLogger) logf(level slog.Level, format string, args ...any) {
+-		l.logger.LogAttrs(context.Background(), level, msg,
++		sl.LogAttrs(context.Background(), level, msg,
+@@ -337 +352 @@ func (l *slogLogger) logf(level slog.Level, format string, args ...any) {
+-		l.logger.LogAttrs(context.Background(), level, msg)
++		sl.LogAttrs(context.Background(), level, msg)
+--- a/observer/stats/stats.go
++++ b/observer/stats/stats.go
+@@ -27,0 +28 @@ type Stats struct {
++	_            [63]byte
+@@ -28,0 +30 @@ type Stats struct {
++	_            [56]byte
+@@ -29,0 +32 @@ type Stats struct {
++	_            [56]byte
+@@ -30,0 +34 @@ type Stats struct {
++	_            [56]byte
+@@ -31,0 +36 @@ type Stats struct {
++	_            [56]byte
+@@ -32,0 +38 @@ type Stats struct {
++	_            [56]byte
+@@ -59,0 +66 @@ func (s *Stats) Add(kind stats.Kind, n int64) {
++		if n <= 0 { return }
+@@ -61,0 +69 @@ func (s *Stats) Add(kind stats.Kind, n int64) {
++		if n <= 0 { return }
+@@ -80 +88 @@ func (s *Stats) Add(kind stats.Kind, n int64) {
+-	s.updated.Store(true)
++	if !s.updated.Load() { s.updated.Store(true) }
+--- a/observer/stats/wrapper/conn.go
++++ b/observer/stats/wrapper/conn.go
+@@ -53,0 +54,6 @@ func (c *conn) UnwrapConn() net.Conn {
++func (c *conn) UnwrapSpliceConn(_ context.Context) (net.Conn, func(int64), func(int64), bool) {
++	if c == nil { return nil, nil, nil, false }
++	if c.stats == nil { return c.Conn, nil, nil, true }
++	return c.Conn, func(n int64) { c.stats.Add(stats.KindInputBytes, n) }, func(n int64) { c.stats.Add(stats.KindOutputBytes, n) }, true
++}
++
+@@ -56 +62 @@ func (c *conn) Read(b []byte) (n int, err error) {
+-	c.stats.Add(stats.KindInputBytes, int64(n))
++	if n > 0 { c.stats.Add(stats.KindInputBytes, int64(n)) }
+@@ -62 +68 @@ func (c *conn) Write(b []byte) (n int, err error) {
+-	c.stats.Add(stats.KindOutputBytes, int64(n))
++	if n > 0 { c.stats.Add(stats.KindOutputBytes, int64(n)) }
+--- a/registry/chain.go
++++ b/registry/chain.go
+@@ -4,0 +5 @@ import (
++	"io"
+@@ -16,0 +18,22 @@ type chainRegistry struct {
++func ReplaceChain(name string, v chain.Chainer) error {
++	if name == "" { return nil }
++	if r, ok := chainReg.(*chainRegistry); ok {
++		if old, loaded := r.m.Swap(name, v); loaded {
++			if ret, ok := old.(interface{ Retire() }); ok { ret.Retire() }
++		}
++		return nil
++	}
++	return chainReg.Register(name, v)
++}
++
++func RetireChain(name string) {
++	if name == "" { return }
++	if r, ok := chainReg.(*chainRegistry); ok {
++		if old, loaded := r.m.LoadAndDelete(name); loaded {
++			if ret, ok := old.(interface{ Retire() }); ok { ret.Retire() } else if c, ok := old.(io.Closer); ok { _ = c.Close() }
++		}
++		return
++	}
++	chainReg.Unregister(name)
++}
++
+--- a/registry/limiter.go
++++ b/registry/limiter.go
+@@ -55,0 +56,25 @@ func (w *trafficLimiterWrapper) Out(ctx context.Context, key string, opts ...lim
++func (w *trafficLimiterWrapper) HasScope(scope string) bool {
++	v := w.r.get(w.name)
++	if v == nil {
++		return false
++	}
++	if sc, ok := v.(interface{ HasScope(string) bool }); ok {
++		return sc.HasScope(scope)
++	}
++	return true
++}
++
++func (w *trafficLimiterWrapper) InScoped(ctx context.Context, scope, key string, opts ...limiter.Option) traffic.Limiter {
++	v := w.r.get(w.name)
++	if v == nil { return nil }
++	if sl, ok := v.(interface{ InScoped(context.Context, string, string, ...limiter.Option) traffic.Limiter }); ok { return sl.InScoped(ctx, scope, key, opts...) }
++	return v.In(ctx, key, opts...)
++}
++
++func (w *trafficLimiterWrapper) OutScoped(ctx context.Context, scope, key string, opts ...limiter.Option) traffic.Limiter {
++	v := w.r.get(w.name)
++	if v == nil { return nil }
++	if sl, ok := v.(interface{ OutScoped(context.Context, string, string, ...limiter.Option) traffic.Limiter }); ok { return sl.OutScoped(ctx, scope, key, opts...) }
++	return v.Out(ctx, key, opts...)
++}
++
+--- a/service/service.go
++++ b/service/service.go
+@@ -145,5 +145,8 @@ type defaultService struct {
+-	name     string
+-	listener listener.Listener
+-	handler  handler.Handler
+-	status   *Status
+-	options  options
++	name      string
++	listener  listener.Listener
++	handler   handler.Handler
++	status    *Status
++	options   options
++	closed    chan struct{}
++	closeOnce sync.Once
++	closeErr  error
+@@ -177,0 +181 @@ func NewService(name string, ln listener.Listener, h handler.Handler, opts ...Op
++		closed:   make(chan struct{}),
+@@ -207 +211,2 @@ func (s *defaultService) Serve() error {
+-	gctx, cancel := context.WithCancel(context.Background())
++	var wg sync.WaitGroup
++	defer wg.Wait()
+@@ -209 +214 @@ func (s *defaultService) Serve() error {
+-	defer cancel()
++	gctx, cancel := context.WithCancel(context.Background())
+@@ -211,2 +216,7 @@ func (s *defaultService) Serve() error {
+-	if s.status.Stats() != nil {
+-		go s.observeStats(gctx)
++	var obsWg sync.WaitGroup
++	if s.status.Stats() != nil && s.options.observer != nil {
++		obsWg.Add(1)
++		go func() {
++			defer obsWg.Done()
++			s.observeStats(gctx)
++		}()
+@@ -213,0 +224,4 @@ func (s *defaultService) Serve() error {
++	defer func() {
++		cancel()
++		obsWg.Wait()
++	}()
+@@ -224,3 +237,0 @@ func (s *defaultService) Serve() error {
+-	var wg sync.WaitGroup
+-	defer wg.Wait()
+-
+@@ -247,0 +259,9 @@ func (s *defaultService) Serve() error {
++				if s.closed != nil {
++					select {
++					case <-s.closed:
++						s.setState(StateClosed)
++						log.Debugf("service %s exited!", s.name)
++						return net.ErrClosed
++					default:
++					}
++				}
+@@ -273 +293,9 @@ func (s *defaultService) Serve() error {
+-				time.Sleep(tempDelay)
++				timer := time.NewTimer(tempDelay)
++				select {
++				case <-timer.C:
++				case <-s.closed:
++					timer.Stop()
++					s.setState(StateClosed)
++					log.Debugf("service %s exited!", s.name)
++					return net.ErrClosed
++				}
+@@ -313,3 +341,7 @@ func (s *defaultService) Serve() error {
+-		log := s.options.logger.WithFields(map[string]any{
+-			"sid": sid,
+-		})
++		debugLog := s.options.logger.IsLevelEnabled(logger.DebugLevel)
++		log := s.options.logger
++		if debugLog {
++			log = log.WithFields(map[string]any{
++				"sid": sid,
++			})
++		}
+@@ -337 +369,5 @@ func (s *defaultService) Serve() error {
+-					log.Errorf("record %s: %v", rec.Record, err)
++					if !debugLog {
++						log.WithFields(map[string]any{"sid": sid}).Errorf("record %s: %v", rec.Record, err)
++					} else {
++						log.Errorf("record %s: %v", rec.Record, err)
++					}
+@@ -345 +381,3 @@ func (s *defaultService) Serve() error {
+-			log.Debugf("admission: %s is denied", srcAddr)
++			if debugLog {
++				log.Debugf("admission: %s is denied", srcAddr)
++			}
+@@ -375 +413,5 @@ func (s *defaultService) Serve() error {
+-					log.Error(err)
++					if !debugLog {
++						log.WithFields(map[string]any{"sid": sid}).Error(err)
++					} else {
++						log.Error(err)
++					}
+@@ -383 +425 @@ func (s *defaultService) Serve() error {
+-				} else {
++				} else if debugLog {
+@@ -399,8 +441,2 @@ func (s *defaultService) Close() error {
+-	s.execCmds("pre-down", s.options.preDown)
+-	defer s.execCmds("post-down", s.options.postDown)
+-
+-	var errs []error
+-	if closer, ok := s.handler.(io.Closer); ok {
+-		if err := closer.Close(); err != nil {
+-			errs = append(errs, err)
+-		}
++	if s == nil {
++		return nil
+@@ -408,2 +444,9 @@ func (s *defaultService) Close() error {
+-	if s.options.observer != nil {
+-		if closer, ok := s.options.observer.(io.Closer); ok {
++	s.closeOnce.Do(func() {
++		if s.closed != nil {
++			close(s.closed)
++		}
++		s.execCmds("pre-down", s.options.preDown)
++		defer s.execCmds("post-down", s.options.postDown)
++
++		var errs []error
++		if closer, ok := s.handler.(io.Closer); ok {
+@@ -414,4 +457,6 @@ func (s *defaultService) Close() error {
+-	}
+-	for _, c := range s.options.closers {
+-		if err := c.Close(); err != nil {
+-			errs = append(errs, err)
++		if s.options.observer != nil {
++			if closer, ok := s.options.observer.(io.Closer); ok {
++				if err := closer.Close(); err != nil {
++					errs = append(errs, err)
++				}
++			}
+@@ -419,5 +464,16 @@ func (s *defaultService) Close() error {
+-	}
+-	if err := s.listener.Close(); err != nil {
+-		errs = append(errs, err)
+-	}
+-	return errors.Join(errs...)
++		for _, c := range s.options.closers {
++			if c == nil {
++				continue
++			}
++			if err := c.Close(); err != nil {
++				errs = append(errs, err)
++			}
++		}
++		if s.listener != nil {
++			if err := s.listener.Close(); err != nil {
++				errs = append(errs, err)
++			}
++		}
++		s.closeErr = errors.Join(errs...)
++	})
++	return s.closeErr
+@@ -522,0 +579,2 @@ func (s *defaultService) observeStats(ctx context.Context) {
++		case <-s.closed:
++			return

@@ -1,6 +1,10 @@
 #ifndef JUSTFORWARD_COMMON_H
 #define JUSTFORWARD_COMMON_H
 
+#if !defined(__BYTE_ORDER__) || !defined(__ORDER_LITTLE_ENDIAN__) || (__BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__)
+#error "JustForward BPF objects require a little-endian BPF target (bpfel)"
+#endif
+
 #include "justforward_bpf_defs.h"
 
 /* Unified mark prefix shared by TC-BPF (skb->mark) and Rust dataplane sockmap (SO_MARK).
@@ -16,6 +20,9 @@
 #define JF_LB_ROUND_ROBIN   1U
 #define JF_LB_RANDOM        2U
 #define JF_LB_IP_HASH       3U
+#define JF_LB_LATENCY       4U
+
+#define JF_BACKEND_MAX_WEIGHT 1000U
 
 /* Rule flags */
 #define JF_RULE_FLAG_ACTIVE       (1U << 0)
@@ -23,6 +30,11 @@
 #define JF_RULE_FLAG_HAS_SNAT_IP  (1U << 2)
 #define JF_RULE_FLAG_HAS_EGRESS   (1U << 3)
 #define JF_RULE_FLAG_RATE_LIMITED (1U << 4)
+#define JF_RULE_FLAG_TCP_SOCKMAP  (1U << 5)
+
+/* jf_rule_gen_map value encoding: low 31 bits = generation, bit 31 = rate_limited */
+#define JF_RULE_GEN_RL_BIT        0x80000000U
+#define JF_RULE_GEN_MASK          0x7FFFFFFFU
 
 /* Direction tags for stats accounting */
 #define JF_DIR_CLIENT_TO_BACKEND 0U
@@ -36,10 +48,11 @@
 #define JF_MAX_NAT_ENTRIES        262144
 #define JF_MAX_SOCK_ENTRIES       131072
 #define JF_LOCAL_PORT_WORDS       1024 /* 1024 * 64 = 65536 ports */
-#define JF_NAT_PROBE_STEPS        16
+#define JF_NAT_PROBE_STEPS        32
 
 /* Idle expiration thresholds (nanoseconds) for NAT port reuse */
 #define JF_UDP_IDLE_NS            (120ULL * 1000000000ULL)
+#define JF_TCP_SYN_IDLE_NS        (20ULL * 1000000000ULL)
 #define JF_TCP_ESTAB_IDLE_NS      (600ULL * 1000000000ULL)
 #define JF_TCP_CLOSING_IDLE_NS    (15ULL * 1000000000ULL)
 
@@ -79,7 +92,7 @@ struct jf_rule_val {
 	__u32 generation;
 	__u8 lb_strategy;
 	__u8 pad[3];
-	__u32 pad2;
+	__u32 total_weight; /* sum of weights of healthy matching-family backends (0 = none/legacy) */
 	struct jf_ip_addr snat_ip;
 };
 
@@ -87,7 +100,7 @@ struct jf_backend_val {
 	__u8 family;
 	__u8 healthy;
 	__u16 port; /* network byte order */
-	__u32 weight;
+	__u32 weight; /* per-family cumulative healthy weight for O(1)-state BPF selection (0 = unhealthy) */
 	struct jf_ip_addr ip;
 	struct jf_ip_addr snat_ip; /* kernel-resolved prefsrc (all-zero = fallback to jf_iface_ip_map) */
 };
@@ -124,7 +137,7 @@ struct jf_nat_fwd_val {
 	struct jf_ip_addr backend_ip;
 	struct jf_ip_addr snat_ip;
 	__u32 fib_macs[3];        /* 12 bytes: [0..5]=dmac, [6..11]=smac */
-	__u32 pad2;
+	__u32 backend_slot;       /* 1-indexed jf_backends_map slot (0 = legacy/unspecified) */
 };
 
 /* Full 5-tuple reverse key: guarantees same snat_port can be reused across distinct (backend_ip, backend_port). */
@@ -147,7 +160,8 @@ struct jf_nat_rev_val {
 	__u8 tcp_state;
 	__u8 rate_limited;
 	__u8 fib_valid;
-	__u8 pad[5];
+	__u8 pad;
+	__u32 generation;
 	__u64 last_seen_ns;
 	__u64 fib_ts_ns;
 	struct jf_ip_addr client_ip;
@@ -184,6 +198,21 @@ struct jf_sock_meta {
 	__u32 direction;
 };
 
+/* Compile-time ABI size assertions for all 13 structs shared with Go agent / Rust dataplane. */
+_Static_assert(sizeof(struct jf_ip_addr) == 16, "jf_ip_addr ABI size");
+_Static_assert(sizeof(struct jf_rule_key) == 20, "jf_rule_key ABI size");
+_Static_assert(sizeof(struct jf_rule_val) == 48, "jf_rule_val ABI size");
+_Static_assert(sizeof(struct jf_backend_val) == 40, "jf_backend_val ABI size");
+_Static_assert(sizeof(struct jf_iface_key) == 8, "jf_iface_key ABI size");
+_Static_assert(sizeof(struct jf_nat_fwd_key) == 40, "jf_nat_fwd_key ABI size");
+_Static_assert(sizeof(struct jf_nat_fwd_val) == 96, "jf_nat_fwd_val ABI size");
+_Static_assert(sizeof(struct jf_nat_rev_key) == 40, "jf_nat_rev_key ABI size");
+_Static_assert(sizeof(struct jf_nat_rev_val) == 88, "jf_nat_rev_val ABI size");
+_Static_assert(sizeof(struct jf_nat_config) == 8, "jf_nat_config ABI size");
+_Static_assert(sizeof(struct jf_rate_state) == 48, "jf_rate_state ABI size");
+_Static_assert(sizeof(struct jf_rule_stats) == 32, "jf_rule_stats ABI size");
+_Static_assert(sizeof(struct jf_sock_meta) == 16, "jf_sock_meta ABI size");
+
 /* Per-CPU scratch workspace to stay well under the 512-byte BPF kernel stack limit. */
 struct jf_tc_scratch {
 	struct jf_ip_addr src_ip;
@@ -195,7 +224,9 @@ struct jf_tc_scratch {
 	struct jf_ip_addr v6_old_ips[2];
 	struct jf_ip_addr v6_new_ips[2];
 	__u32 macs[3];
-	__u32 macs_pad;
+	__u32 chosen_slot;
+	__be16 snat_port;
+	__u16 pad_sc;
 	struct jf_rule_key rule_key;
 	struct jf_nat_fwd_key fwd_key;
 	struct jf_nat_fwd_val fwd_val;
@@ -302,6 +333,14 @@ struct {
 	__type(value, __u32);
 } jf_lb_rr_map SEC(".maps");
 
+/* Authoritative per-rule active generation (+ bit 31 rate-limit flag) for XDP/TC NAT validation. */
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, JF_MAX_RULES);
+	__type(key, __u32);
+	__type(value, __u32);
+} jf_rule_gen_map SEC(".maps");
+
 struct {
 	__uint(type, BPF_MAP_TYPE_SOCKHASH);
 	__uint(max_entries, JF_MAX_SOCK_ENTRIES);
@@ -343,6 +382,27 @@ static __always_inline void jf_account_stats(__u32 rule_id, __u64 bytes, __u32 d
 static __always_inline int jf_ip_is_zero(const struct jf_ip_addr *a)
 {
 	return (a->v[0] | a->v[1] | a->v[2] | a->v[3]) == 0;
+}
+
+static __always_inline int jf_ip_equal(const struct jf_ip_addr *a, const struct jf_ip_addr *b)
+{
+	return ((a->v[0] ^ b->v[0]) | (a->v[1] ^ b->v[1]) | (a->v[2] ^ b->v[2]) | (a->v[3] ^ b->v[3])) == 0;
+}
+
+/* Verify that a flow's pinned backend slot is still healthy and matches its (ip, port).
+ * Slot value 0 represents legacy/unspecified entries from pre-upgrade maps and passes. */
+static __always_inline int jf_backend_slot_healthy(
+	__u32 backend_slot_plus1,
+	const struct jf_ip_addr *backend_ip,
+	__be16 backend_port)
+{
+	if (backend_slot_plus1 == 0U)
+		return 1;
+	__u32 idx = backend_slot_plus1 - 1U;
+	struct jf_backend_val *b = bpf_map_lookup_elem(&jf_backends_map, &idx);
+	if (!b || !b->healthy || b->port != backend_port || !jf_ip_equal(&b->ip, backend_ip))
+		return 0;
+	return 1;
 }
 
 static __always_inline int jf_is_local_port_reserved(__u16 port_host)
@@ -395,6 +455,8 @@ static __always_inline __u64 jf_nat_idle_timeout_ns(__u8 proto, __u8 tcp_state)
 		return JF_UDP_IDLE_NS;
 	if (tcp_state == JF_TCP_STATE_CLOSING)
 		return JF_TCP_CLOSING_IDLE_NS;
+	if (tcp_state == JF_TCP_STATE_SYN)
+		return JF_TCP_SYN_IDLE_NS;
 	return JF_TCP_ESTAB_IDLE_NS;
 }
 
@@ -403,6 +465,54 @@ static __always_inline __u64 jf_nat_idle_timeout_ns(__u8 proto, __u8 tcp_state)
 static __always_inline __u64 jf_ns_elapsed(__u64 now_ns, __u64 prev_ns)
 {
 	return now_ns > prev_ns ? (now_ns - prev_ns) : 0ULL;
+}
+
+static __always_inline int jf_rule_gen_check(__u32 rule_id, __u32 expected_gen, __u8 *rate_limited_out)
+{
+	__u32 *cur = bpf_map_lookup_elem(&jf_rule_gen_map, &rule_id);
+	if (!cur)
+		return 0;
+	__u32 cur_gen = (*cur) & JF_RULE_GEN_MASK;
+	if (cur_gen == 0 || cur_gen != (expected_gen & JF_RULE_GEN_MASK))
+		return 0;
+	if (rate_limited_out)
+		*rate_limited_out = ((*cur) & JF_RULE_GEN_RL_BIT) ? 1 : 0;
+	return 1;
+}
+
+static __always_inline int jf_try_load_l4_direct(
+	void *l4_ptr,
+	void *data_end,
+	__u8 proto,
+	__be16 *sport,
+	__be16 *dport,
+	int *udp_has_csum,
+	int *tcp_syn,
+	int *tcp_fin_rst)
+{
+	if (proto == IPPROTO_UDP) {
+		struct udphdr *uh = l4_ptr;
+		if ((void *)(uh + 1) > data_end)
+			return 0;
+		*sport = uh->source;
+		*dport = uh->dest;
+		if (udp_has_csum)
+			*udp_has_csum = uh->check != 0;
+		return 1;
+	}
+	if (proto == IPPROTO_TCP) {
+		struct tcphdr *th = l4_ptr;
+		if ((void *)(th + 1) > data_end)
+			return 0;
+		*sport = th->source;
+		*dport = th->dest;
+		if (tcp_syn)
+			*tcp_syn = (th->syn && !th->ack) ? 1 : 0;
+		if (tcp_fin_rst)
+			*tcp_fin_rst = th->fin | th->rst;
+		return 1;
+	}
+	return 0;
 }
 
 #endif /* JUSTFORWARD_COMMON_H */

@@ -22,6 +22,10 @@ int jf_sockmap_verdict(struct __sk_buff *skb)
 	__u32 rule_id = meta->rule_id;
 	__u32 dir = meta->direction;
 
+	long ret = bpf_sk_redirect_hash(skb, &jf_sockhash_map, &peer_key, 0);
+	if (ret != SK_PASS)
+		return SK_PASS;
+
 	jf_account_stats(rule_id, (__u64)skb->len, dir);
-	return bpf_sk_redirect_hash(skb, &jf_sockhash_map, &peer_key, 0);
+	return SK_PASS;
 }

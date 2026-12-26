@@ -7,20 +7,16 @@ const (
 	defaultPollPeriod = 100 * time.Millisecond
 )
 
-// Session is the lifecycle surface shared by the multiplexed dialers.
 type Session interface {
 	Close() error
 	IsClosed() bool
 	NumStreams() int
 }
 
-// Gracefully closes a retired session after all existing streams have drained.
-// A short idle grace covers the Dial/Handshake hand-off used by several dialers.
 func Gracefully(session Session) {
-	if session == nil {
-		return
+	if session != nil {
+		go waitUntilIdle(session, defaultIdleGrace, defaultPollPeriod)
 	}
-	go waitUntilIdle(session, defaultIdleGrace, defaultPollPeriod)
 }
 
 func waitUntilIdle(session Session, idleGrace, pollPeriod time.Duration) {
@@ -33,12 +29,10 @@ func waitUntilIdle(session Session, idleGrace, pollPeriod time.Duration) {
 	if pollPeriod <= 0 {
 		pollPeriod = defaultPollPeriod
 	}
-
 	ticker := time.NewTicker(pollPeriod)
 	defer ticker.Stop()
-
 	var idleSince time.Time
-	for {
+	for ; ; <-ticker.C {
 		if session.IsClosed() {
 			_ = session.Close()
 			return
@@ -53,6 +47,5 @@ func waitUntilIdle(session Session, idleGrace, pollPeriod time.Duration) {
 		} else {
 			idleSince = time.Time{}
 		}
-		<-ticker.C
 	}
 }

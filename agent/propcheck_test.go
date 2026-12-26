@@ -15,9 +15,7 @@ type propRNG struct{ state uint64 }
 func newPropRNG(name string) *propRNG {
 	var seed uint64
 	if raw := os.Getenv("JUSTFORWARD_PROP_SEED"); raw != "" {
-		if v, err := strconv.ParseUint(raw, 10, 64); err == nil {
-			seed = v
-		}
+		seed, _ = strconv.ParseUint(raw, 10, 64)
 	}
 	if seed == 0 {
 		seed = fnv64aAddString(fnv64aOffset, name)
@@ -47,17 +45,15 @@ func (r *propRNG) IntRange(lo, hi int) int {
 	}
 	return lo + r.Intn(hi-lo+1)
 }
-func (r *propRNG) Bool() bool { return r.Uint64()&1 == 1 }
-func (r *propRNG) Bytes(minLen, maxLen int) []byte {
-	n := r.IntRange(minLen, maxLen)
-	b := make([]byte, n)
+func (r *propRNG) Bool() bool                     { return r.Uint64()&1 == 1 }
+func (r *propRNG) PickString(xs ...string) string { return xs[r.Intn(len(xs))] }
+func (r *propRNG) Bytes(lo, hi int) []byte {
+	b := make([]byte, r.IntRange(lo, hi))
 	for i := range b {
 		b[i] = byte(r.Uint64())
 	}
 	return b
 }
-func (r *propRNG) PickString(xs ...string) string { return xs[r.Intn(len(xs))] }
-
 func (r *propRNG) Addr4() netip.Addr {
 	switch r.Intn(8) {
 	case 0:
@@ -76,9 +72,7 @@ func (r *propRNG) Addr6() netip.Addr {
 	case 0:
 		return netip.MustParseAddr("::1")
 	case 1:
-		b[0], b[1], b[15] = 0x20, 0x01, byte(1+r.Intn(254))
-		b[2], b[3] = 0x0d, 0xb8
-		b[14] = byte(r.Intn(256))
+		b[0], b[1], b[2], b[3], b[14], b[15] = 0x20, 0x01, 0x0d, 0xb8, byte(r.Intn(256)), byte(1+r.Intn(254))
 	case 2:
 		b[0], b[1], b[15] = 0xfc, 0x00, byte(1+r.Intn(254))
 	default:
@@ -104,17 +98,15 @@ func (r *propRNG) ProtocolPayload() (string, []byte) {
 	switch r.Intn(7) {
 	case 0:
 		m := r.PickString("GET", "POST", "HEAD", "PUT", "DELETE", "PATCH", "TRACE")
-		return "http", []byte(fmt.Sprintf("%s /p/%d HTTP/1.%d\r\nHost: ex.com\r\n\r\n", m, r.Intn(999), r.Intn(2)))
+		return "http", fmt.Appendf(nil, "%s /p/%d HTTP/1.%d\r\nHost: ex.com\r\n\r\n", m, r.Intn(999), r.Intn(2))
 	case 1:
 		return "http", append([]byte(nil), http2Preface...)
 	case 2:
 		recLen := r.IntRange(protocolGuardTLSMinRecordSize, 512)
 		hsLen := recLen - 4
 		b := make([]byte, 9+hsLen)
-		b[0], b[1], b[2] = 0x16, 0x03, byte(r.IntRange(1, 4))
+		b[0], b[1], b[2], b[5], b[6], b[7], b[8] = 0x16, 0x03, byte(r.IntRange(1, 4)), 0x01, byte(hsLen>>16), byte(hsLen>>8), byte(hsLen)
 		binary.BigEndian.PutUint16(b[3:5], uint16(recLen))
-		b[5] = 0x01
-		b[6], b[7], b[8] = byte(hsLen>>16), byte(hsLen>>8), byte(hsLen)
 		return "tls", b
 	case 3:
 		n := r.IntRange(1, 4)
@@ -125,16 +117,14 @@ func (r *propRNG) ProtocolPayload() (string, []byte) {
 		}
 		return "socks5", b
 	case 4:
-		b := []byte{0x04, 0x01, 0x00, 0x50, 1, 2, 3, 4, 'u', 0x00}
 		if r.Bool() {
-			b = []byte{0x04, 0x01, 0x00, 0x50, 0, 0, 0, 1, 0x00, 'e', 'x', '.', 'c', 'o', 'm', 0x00}
+			return "socks4", []byte{0x04, 0x01, 0x00, 0x50, 0, 0, 0, 1, 0x00, 'e', 'x', '.', 'c', 'o', 'm', 0x00}
 		}
-		return "socks4", b
+		return "socks4", []byte{0x04, 0x01, 0x00, 0x50, 1, 2, 3, 4, 'u', 0x00}
 	case 5:
 		return "ssh", []byte("SSH-2.0-OpenSSH_9.6\r\n")
 	default:
-		b := append([]byte{0x13}, []byte("BitTorrent protocol")...)
-		return "bittorrent", append(b, make([]byte, 48)...)
+		return "bittorrent", append(append([]byte{0x13}, "BitTorrent protocol"...), make([]byte, 48)...)
 	}
 }
 
@@ -142,26 +132,10 @@ func shrinkSlice[T any](xs []T) [][]T {
 	if len(xs) <= 1 {
 		return nil
 	}
-	out := make([][]T, 0, len(xs)+2)
-	half := len(xs) / 2
+	half, out := len(xs)/2, make([][]T, 0, len(xs)+2)
 	out = append(out, append([]T(nil), xs[:half]...), append([]T(nil), xs[half:]...))
 	for i := range xs {
-		c := make([]T, 0, len(xs)-1)
-		c = append(c, xs[:i]...)
-		c = append(c, xs[i+1:]...)
-		out = append(out, c)
-	}
-	return out
-}
-func shrinkInt(v int) []int {
-	if v == 0 {
-		return nil
-	}
-	out := []int{0, v / 2}
-	if v > 0 {
-		out = append(out, v-1)
-	} else {
-		out = append(out, v+1)
+		out = append(out, append(append([]T(nil), xs[:i]...), xs[i+1:]...))
 	}
 	return out
 }

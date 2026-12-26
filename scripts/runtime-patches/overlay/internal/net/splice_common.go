@@ -13,14 +13,9 @@ func deadlineRefreshInterval(timeout time.Duration) time.Duration {
 	if timeout <= 0 {
 		return 0
 	}
-	interval := timeout / 4
-	if interval < 250*time.Millisecond {
-		interval = 250 * time.Millisecond
-	}
-	if half := timeout / 2; interval > half {
-		// Keep refresh interval strictly below short timeouts (e.g. unit tests)
-		// so active half-closed streams never spuriously expire.
-		interval = timeout / 4
+	interval := max(timeout/4, 250*time.Millisecond)
+	if interval > timeout/2 {
+		return timeout / 4
 	}
 	return interval
 }
@@ -44,19 +39,19 @@ func unwrapSpliceTCP(ctx context.Context, rw io.ReadWriteCloser, isRead bool) (*
 	var cbs []func(int64)
 	var pacers []*xio.SplicePaceHook
 	cur := any(rw)
-	for depth := 0; depth < 16; depth++ {
+	for range 16 {
 		if tc, ok := cur.(*net.TCPConn); ok {
 			return tc, cbs, pacers, tc != nil
 		}
 		if p, ok := cur.(xio.SplicePacer); ok {
-			inner, onRead, onWrite, pass := p.UnwrapSplicePacer(ctx)
+			inner, onR, onW, pass := p.UnwrapSplicePacer(ctx)
 			if !pass || inner == nil {
 				return nil, nil, nil, false
 			}
-			if isRead && onRead != nil {
-				pacers = append(pacers, onRead)
-			} else if !isRead && onWrite != nil {
-				pacers = append(pacers, onWrite)
+			if isRead && onR != nil {
+				pacers = append(pacers, onR)
+			} else if !isRead && onW != nil {
+				pacers = append(pacers, onW)
 			}
 			cur = inner
 			continue
@@ -65,14 +60,14 @@ func unwrapSpliceTCP(ctx context.Context, rw io.ReadWriteCloser, isRead bool) (*
 		if !ok {
 			return nil, nil, nil, false
 		}
-		inner, onRead, onWrite, pass := u.UnwrapSpliceConn(ctx)
+		inner, onR, onW, pass := u.UnwrapSpliceConn(ctx)
 		if !pass || inner == nil {
 			return nil, nil, nil, false
 		}
-		if isRead && onRead != nil {
-			cbs = append(cbs, onRead)
-		} else if !isRead && onWrite != nil {
-			cbs = append(cbs, onWrite)
+		if isRead && onR != nil {
+			cbs = append(cbs, onR)
+		} else if !isRead && onW != nil {
+			cbs = append(cbs, onW)
 		}
 		cur = inner
 	}

@@ -1,19 +1,26 @@
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use std::io::{self, Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::unix::io::{AsRawFd, RawFd};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::ebpf_sockmap::{configure_justforward_socket, SockmapHandle};
-use crate::guard::{next_accept_backoff_ms, GuardRuntime};
+use crate::guard::{
+    effective_egress_iface, next_accept_backoff_ms, normalize_target_ip, BackendLoadGuard, ConnPermit, FailoverTargets,
+    GuardRuntime, HalfOpenProbeGuard,
+};
 use crate::inspect::ProtocolInspection;
 use crate::proxy_proto::{
     encode_proxy_protocol_stack, parse_proxy_protocol_slice, ProxyProtocolInfo, PROXY_V2_MAX_PAYLOAD,
 };
+use crate::ratelimit::{RateConsume, RateDirection};
+use crate::sys::platform::EventPoller;
 use crate::sys::{
-    set_tcp_keepalive, socket_bytes_readable, start_nonblocking_tcp_connect_with, take_socket_error,
-    WakePipe,
+    init_poller, set_tcp_keepalive, socket_bytes_readable, start_nonblocking_tcp_connect_with, take_socket_error,
+    WakePipe, EV_ERR, EV_HUP, EV_IN, EV_OUT, EV_RDHUP, TOKEN_LISTENER, TOKEN_WAKE,
 };
 
 const MAX_CONN_BUF: usize = 256 * 1024;
@@ -23,22 +30,223 @@ const MAX_PROXY_RX_BUF: usize = PROXY_V2_MAX_PAYLOAD + 16;
 const CONNECT_TIMEOUT_SINGLE: Duration = Duration::from_secs(8);
 const CONNECT_TIMEOUT_MULTI: Duration = Duration::from_secs(3);
 const PROXY_RX_TIMEOUT: Duration = Duration::from_secs(5);
-const SWEEP_INTERVAL: Duration = Duration::from_millis(500);
-const MAX_EPOLL_CONNS_CAP: usize = 32_768;
 const EPOLL_DNS_COLD_WAIT: Duration = Duration::from_millis(150);
 
-#[inline]
-pub(crate) fn epoll_max_conns_for_tcp_limit(max_tcp_conns: usize) -> usize {
-    max_tcp_conns.saturating_mul(4).clamp(1, MAX_EPOLL_CONNS_CAP)
+pub(crate) const LINK_NONE: u32 = u32::MAX;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct SlabKey {
+    pub(crate) idx: usize,
+    pub(crate) gen: u32,
+}
+pub(crate) type ConnKey = SlabKey;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ListLink {
+    pub(crate) prev: u32,
+    pub(crate) next: u32,
+}
+impl ListLink {
+    pub(crate) const UNLINKED: Self = Self { prev: LINK_NONE, next: LINK_NONE };
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ListHead {
+    pub(crate) head: u32,
+    pub(crate) tail: u32,
+}
+impl ListHead {
+    pub(crate) const EMPTY: Self = Self { head: LINK_NONE, tail: LINK_NONE };
+    #[inline]
+    pub(crate) fn head_idx(self) -> Option<usize> {
+        (self.head != LINK_NONE).then_some(self.head as usize)
+    }
+}
+
+struct SlabSlot<T> {
+    generation: u32,
+    value: T,
+}
+
+/// Shared generational slab with hysteresis compaction and O(1) intrusive DLL operations.
+pub(crate) struct GenSlab<T> {
+    slots: Vec<Option<SlabSlot<T>>>,
+    free: Vec<usize>,
+    active: usize,
+    next_gen: u32,
+}
+pub(crate) type ConnSlab<T = EpollConn> = GenSlab<T>;
+
+impl<T> GenSlab<T> {
+    pub(crate) fn new(cap: usize) -> Self {
+        Self { slots: Vec::with_capacity(cap), free: Vec::with_capacity(cap), active: 0, next_gen: 1 }
+    }
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.active
+    }
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.active == 0
+    }
+    pub(crate) fn insert(&mut self, value: T) -> SlabKey {
+        // Keep generation in 1..=(u32::MAX - 2) so packed tokens never collide with TOKEN_WAKE/TOKEN_LISTENER.
+        let gen = self.next_gen;
+        self.next_gen = if gen >= u32::MAX - 2 { 1 } else { gen + 1 };
+        let entry = SlabSlot { generation: gen, value };
+        let idx = if let Some(i) = self.free.pop() {
+            self.slots[i] = Some(entry);
+            i
+        } else {
+            self.slots.push(Some(entry));
+            self.slots.len() - 1
+        };
+        self.active += 1;
+        SlabKey { idx, gen }
+    }
+    #[inline]
+    pub(crate) fn get(&self, key: SlabKey) -> Option<&T> {
+        self.slots.get(key.idx)?.as_ref().filter(|s| s.generation == key.gen).map(|s| &s.value)
+    }
+    #[inline]
+    pub(crate) fn get_mut(&mut self, key: SlabKey) -> Option<&mut T> {
+        self.slots.get_mut(key.idx)?.as_mut().filter(|s| s.generation == key.gen).map(|s| &mut s.value)
+    }
+    #[inline]
+    pub(crate) fn get_by_idx(&self, idx: usize) -> Option<(SlabKey, &T)> {
+        let s = self.slots.get(idx)?.as_ref()?;
+        Some((SlabKey { idx, gen: s.generation }, &s.value))
+    }
+    #[inline]
+    pub(crate) fn get_by_idx_mut(&mut self, idx: usize) -> Option<(SlabKey, &mut T)> {
+        let s = self.slots.get_mut(idx)?.as_mut()?;
+        Some((SlabKey { idx, gen: s.generation }, &mut s.value))
+    }
+    pub(crate) fn remove(&mut self, key: SlabKey) -> Option<T> {
+        self.slots.get(key.idx)?.as_ref().filter(|s| s.generation == key.gen)?;
+        let slot = self.slots.get_mut(key.idx)?.take()?;
+        self.free.push(key.idx);
+        self.active = self.active.saturating_sub(1);
+        self.compact_if_needed();
+        Some(slot.value)
+    }
+    pub(crate) fn drain_all(&mut self, mut f: impl FnMut(T)) {
+        for slot in &mut self.slots {
+            if let Some(s) = slot.take() {
+                f(s.value);
+            }
+        }
+        self.active = 0;
+        self.compact_if_needed();
+    }
+    pub(crate) fn compact_if_needed(&mut self) {
+        if self.active == 0 {
+            self.slots.clear();
+            self.free.clear();
+            if self.slots.capacity() > 256 {
+                (self.slots, self.free) = (Vec::with_capacity(64), Vec::with_capacity(64));
+            }
+            return;
+        }
+        if self.slots.len() <= 256 || !matches!(self.slots.last(), Some(None)) || self.active * 4 >= self.slots.len() {
+            return;
+        }
+        while matches!(self.slots.last(), Some(None)) {
+            self.slots.pop();
+        }
+        let n = self.slots.len();
+        self.free.retain(|&i| i < n);
+        if self.slots.capacity() > 512 && n * 4 < self.slots.capacity() {
+            self.slots.shrink_to_fit();
+        }
+        if self.free.capacity() > 512 && self.free.len() * 4 < self.free.capacity() {
+            self.free.shrink_to_fit();
+        }
+    }
+    #[inline]
+    fn is_linked(list: ListHead, idx: usize, l: ListLink) -> bool {
+        l.prev != LINK_NONE || l.next != LINK_NONE || list.head == idx as u32
+    }
+    #[inline]
+    fn slot_link(&mut self, idx: u32, link: fn(&mut T) -> &mut ListLink) -> Option<&mut ListLink> {
+        self.slots.get_mut(idx as usize).and_then(Option::as_mut).map(|s| link(&mut s.value))
+    }
+    pub(crate) fn list_push_tail(&mut self, list: &mut ListHead, idx: usize, link: fn(&mut T) -> &mut ListLink) {
+        let (idx_u32, old_tail) = (idx as u32, list.tail);
+        let Some(l) = self.slot_link(idx_u32, link) else {
+            return;
+        };
+        if Self::is_linked(*list, idx, *l) {
+            return;
+        }
+        *l = ListLink { prev: old_tail, next: LINK_NONE };
+        if old_tail != LINK_NONE {
+            if let Some(tl) = self.slot_link(old_tail, link) {
+                tl.next = idx_u32;
+            }
+        } else {
+            list.head = idx_u32;
+        }
+        list.tail = idx_u32;
+    }
+    pub(crate) fn list_unlink(&mut self, list: &mut ListHead, idx: usize, link: fn(&mut T) -> &mut ListLink) {
+        let Some(l) = self.slot_link(idx as u32, link) else {
+            return;
+        };
+        if !Self::is_linked(*list, idx, *l) {
+            return;
+        }
+        let ListLink { prev, next } = std::mem::replace(l, ListLink::UNLINKED);
+        if prev != LINK_NONE {
+            if let Some(p) = self.slot_link(prev, link) {
+                p.next = next;
+            }
+        } else {
+            list.head = next;
+        }
+        if next != LINK_NONE {
+            if let Some(n) = self.slot_link(next, link) {
+                n.prev = prev;
+            }
+        } else {
+            list.tail = prev;
+        }
+    }
+    pub(crate) fn list_move_to_tail(&mut self, list: &mut ListHead, idx: usize, link: fn(&mut T) -> &mut ListLink) {
+        if list.tail != idx as u32 {
+            self.list_unlink(list, idx, link);
+            self.list_push_tail(list, idx, link);
+        }
+    }
+    /// Pops expired entries from the head of a monotonic intrusive deadline queue in O(1 + k_expired).
+    pub(crate) fn pop_expired_from_list(
+        &mut self,
+        list: &mut ListHead,
+        now: Instant,
+        link: fn(&mut T) -> &mut ListLink,
+        deadline_of: impl Fn(&T) -> Option<Instant>,
+        out: &mut Vec<SlabKey>,
+    ) -> usize {
+        let mut count = 0usize;
+        while let Some(idx) = list.head_idx() {
+            let Some((key, val)) = self.get_by_idx(idx) else {
+                break;
+            };
+            if !deadline_of(val).is_some_and(|d| now >= d) {
+                break;
+            }
+            self.list_unlink(list, idx, link);
+            out.push(key);
+            count += 1;
+        }
+        count
+    }
 }
 
 #[inline]
-pub(crate) fn per_conn_buf_limit(active_conns: usize, max_epoll_conns: usize) -> usize {
-    let budget = max_epoll_conns
-        .saturating_mul(32 * 1024)
-        .clamp(4 * 1024 * 1024, 128 * 1024 * 1024);
-    let conns = active_conns.max(1);
-    (budget / conns.saturating_mul(2)).clamp(MIN_CONN_BUF, MAX_CONN_BUF)
+pub(crate) fn per_conn_buf_limit(active_conns: usize, max_conns: usize) -> usize {
+    let budget = max_conns.saturating_mul(32 * 1024).clamp(4 * 1024 * 1024, 128 * 1024 * 1024);
+    (budget / active_conns.max(1).saturating_mul(2)).clamp(MIN_CONN_BUF, MAX_CONN_BUF)
 }
 
 #[inline]
@@ -49,419 +257,437 @@ pub(crate) fn fds_drained_for_sockmap(client_fd: RawFd, upstream_fd: RawFd) -> b
         && socket_bytes_readable(upstream_fd).ok() == Some(0)
 }
 
-#[cfg(any(target_os = "linux", test))]
 #[inline]
 pub(crate) fn epoll_mask_for(readable: bool, writable: bool, sockmap_promoted: bool) -> u32 {
-    #[cfg(target_os = "linux")]
-    use crate::sys::platform::{EPOLLERR, EPOLLHUP, EPOLLIN, EPOLLOUT, EPOLLRDHUP};
-    #[cfg(not(target_os = "linux"))]
-    const EPOLLIN: u32 = 0x001;
-    #[cfg(not(target_os = "linux"))]
-    const EPOLLOUT: u32 = 0x004;
-    #[cfg(not(target_os = "linux"))]
-    const EPOLLERR: u32 = 0x008;
-    #[cfg(not(target_os = "linux"))]
-    const EPOLLHUP: u32 = 0x010;
-    #[cfg(not(target_os = "linux"))]
-    const EPOLLRDHUP: u32 = 0x2000;
-
     if sockmap_promoted {
-        // Steady-state kernel sockmap: zero EPOLLIN/EPOLLOUT wakeups in userspace; only wake on peer FIN/RST/ERR.
-        return EPOLLERR | EPOLLHUP | EPOLLRDHUP;
-    }
-    if !readable && !writable {
-        // Neither reading nor writing (e.g. read-EOF half-close or backpressure): disarm from epoll
-        // so level-triggered EPOLLRDHUP / EPOLLHUP cannot busy-spin CPU.
-        return 0;
-    }
-    let mut m = EPOLLERR | EPOLLHUP;
-    if readable {
-        m |= EPOLLIN | EPOLLRDHUP;
-    }
-    if writable {
-        m |= EPOLLOUT;
-    }
-    m
-}
-
-#[inline]
-pub(crate) fn consume_vec_buf(buf: &mut Vec<u8>, off: &mut usize, n: usize) {
-    *off = (*off + n).min(buf.len());
-    if *off == buf.len() {
-        if buf.capacity() > BUF_SHRINK_THRESHOLD {
-            *buf = Vec::new();
-        } else {
-            buf.clear();
-        }
-        *off = 0;
-    } else if *off >= BUF_SHRINK_THRESHOLD {
-        buf.drain(..*off);
-        *off = 0;
+        EV_ERR | EV_HUP | EV_RDHUP
+    } else if !readable && !writable {
+        0
+    } else {
+        EV_ERR | EV_HUP | if readable { EV_IN | EV_RDHUP } else { 0 } | if writable { EV_OUT } else { 0 }
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ConnKey {
-    pub(crate) idx: usize,
-    pub(crate) gen: u32,
+pub(crate) fn connect_tcp_upstream(addr: SocketAddr, mark: u32, iface: &str) -> io::Result<(TcpStream, bool)> {
+    let norm = SocketAddr::new(normalize_target_ip(addr.ip()), addr.port());
+    let eff_iface = effective_egress_iface(norm.ip(), iface);
+    connect_tcp_with_fallback(norm, mark, eff_iface)
 }
 
-#[cfg(any(target_os = "linux", test))]
+pub(crate) fn connect_tcp_with_fallback(norm: SocketAddr, mark: u32, eff_iface: &str) -> io::Result<(TcpStream, bool)> {
+    let dial =
+        |ifn: &str| start_nonblocking_tcp_connect_with(norm, |fd| configure_justforward_socket(fd, mark, ifn, true));
+    dial(eff_iface).or_else(|e| if !eff_iface.is_empty() { dial("") } else { Err(e) })
+}
+
 #[inline]
 pub(crate) fn pack_conn_token(key: ConnKey, is_upstream: bool) -> u64 {
     ((key.gen as u64) << 32) | (((key.idx as u64) & 0x7fff_ffff) << 1) | u64::from(is_upstream)
 }
 
-#[cfg(any(target_os = "linux", test))]
 #[inline]
 pub(crate) fn unpack_conn_token(tok: u64) -> (ConnKey, bool) {
-    let is_upstream = (tok & 1) != 0;
-    let idx = ((tok >> 1) & 0x7fff_ffff) as usize;
-    let gen = (tok >> 32) as u32;
-    (ConnKey { idx, gen }, is_upstream)
+    (ConnKey { idx: ((tok >> 1) & 0x7fff_ffff) as usize, gen: (tok >> 32) as u32 }, (tok & 1) != 0)
 }
 
-struct SlabSlot<T> {
-    generation: u32,
-    value: T,
-}
-
-pub(crate) struct ConnSlab<T = EpollConn> {
-    slots: Vec<Option<SlabSlot<T>>>,
-    free: Vec<usize>,
-    active: usize,
-    next_gen: u32,
-}
-
-impl<T> ConnSlab<T> {
-    pub(crate) fn new(initial_cap: usize) -> Self {
-        Self {
-            slots: Vec::with_capacity(initial_cap),
-            free: Vec::with_capacity(initial_cap),
-            active: 0,
-            next_gen: 1,
+/// Non-blocking single read retrying EINTR: `Ok(Some(n))` (`0`=EOF), `Ok(None)` (`WouldBlock`), `Err(())` (close).
+fn read_stream_nb(mut stream: &TcpStream, scratch: &mut [u8], dir: &mut PipeDir) -> Result<Option<usize>, ()> {
+    loop {
+        match stream.read(scratch) {
+            Ok(n) => return Ok(Some(n)),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                dir.eagain_drained = true;
+                return Ok(None);
+            }
+            Err(_) => return Err(()),
         }
     }
+}
 
+/// Non-blocking write loop: `Ok(written)` on completion, `Err((written, blocked))` on WouldBlock/error.
+fn write_slice_nb(mut stream: &TcpStream, data: &[u8]) -> Result<usize, (usize, bool)> {
+    let mut off = 0usize;
+    while off < data.len() {
+        match stream.write(&data[off..]) {
+            Ok(0) => return Err((off, false)),
+            Ok(w) => off += w,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Err((off, true)),
+            Err(_) => return Err((off, false)),
+        }
+    }
+    Ok(off)
+}
+
+struct IoCtx<'a>(RateDirection, &'a GuardRuntime, &'a mut u64, &'a mut Option<Instant>, Instant);
+
+/// Unifies per-direction buffering, pacing, PROXY header accounting, EOF & half-close state.
+#[derive(Default)]
+struct PipeDir {
+    buf: Vec<u8>,
+    off: usize,
+    pace_until: Option<Instant>,
+    hdr_rem: u8,
+    eof: bool,
+    shut_wr: bool,
+    eagain_drained: bool,
+}
+
+impl PipeDir {
     #[inline]
-    pub(crate) fn len(&self) -> usize {
-        self.active
+    fn len(&self) -> usize {
+        self.buf.len().saturating_sub(self.off)
     }
-
     #[inline]
-    pub(crate) fn is_empty(&self) -> bool {
-        self.active == 0
+    fn is_empty(&self) -> bool {
+        self.off >= self.buf.len()
     }
-
-    #[cfg(test)]
-    pub(crate) fn slots_capacity(&self) -> usize {
-        self.slots.capacity()
+    #[inline]
+    fn clear_buf(&mut self) {
+        (self.buf, self.off) = (Vec::new(), 0);
     }
-
-    #[cfg(test)]
-    pub(crate) fn slots_len(&self) -> usize {
-        self.slots.len()
+    #[inline]
+    fn push(&mut self, data: &[u8]) {
+        self.buf.extend_from_slice(data);
     }
-
-    fn alloc_gen(&mut self) -> u32 {
-        let g = self.next_gen;
-        // Keep generation strictly in 1..=(u32::MAX - 2) so packed tokens never collide with
-        // TOKEN_WAKE (u64::MAX) or TOKEN_LISTENER (u64::MAX - 1).
-        self.next_gen = if g >= u32::MAX - 2 { 1 } else { g + 1 };
-        g
+    fn prepend(&mut self, prefix: &[u8]) {
+        if self.is_empty() {
+            return self.push(prefix);
+        }
+        let mut combined = Vec::with_capacity(prefix.len() + self.len());
+        combined.extend_from_slice(prefix);
+        combined.extend_from_slice(&self.buf[self.off..]);
+        (self.buf, self.off) = (combined, 0);
     }
-
-    pub(crate) fn insert(&mut self, value: T) -> ConnKey {
-        let gen = self.alloc_gen();
-        let entry = SlabSlot { generation: gen, value };
-        let idx = if let Some(free_idx) = self.free.pop() {
-            self.slots[free_idx] = Some(entry);
-            free_idx
-        } else {
-            let new_idx = self.slots.len();
-            self.slots.push(Some(entry));
-            new_idx
+    /// Writes `data` with rate-limiting & uncounted PROXY header prefix.
+    /// Returns `None` on close, `Some((written, blocked, paced))` otherwise.
+    fn write_paced(&mut self, stream: &TcpStream, data: &[u8], ctx: &mut IoCtx<'_>) -> Option<(usize, bool, bool)> {
+        let mut off = 0usize;
+        while off < data.len() {
+            let rem = &data[off..];
+            let (slice, is_hdr, refund_cap) = if self.hdr_rem > 0 {
+                (&rem[..usize::from(self.hdr_rem).min(rem.len())], true, None)
+            } else {
+                match ctx.1.rates.try_consume(ctx.0, rem.len()) {
+                    RateConsume::Closed => return None,
+                    RateConsume::Wait(wait) => {
+                        let until = ctx.4 + wait;
+                        self.pace_until = Some(until);
+                        *ctx.3 = Some(ctx.3.map_or(until, |p| p.min(until)));
+                        return Some((off, false, true));
+                    }
+                    RateConsume::Unlimited => (rem, false, None),
+                    RateConsume::Allowed(b) => (&rem[..b], false, Some(b)),
+                }
+            };
+            let (w, blocked) = match write_slice_nb(stream, slice) {
+                Ok(w) => (w, false),
+                Err((w, blk)) => {
+                    if let Some(cap) = refund_cap {
+                        ctx.1.rates.refund(ctx.0, cap - w);
+                    }
+                    if !blk {
+                        return None;
+                    }
+                    (w, true)
+                }
+            };
+            if is_hdr {
+                self.hdr_rem = self.hdr_rem.saturating_sub(w as u8);
+            } else {
+                *ctx.2 += w as u64;
+            }
+            off += w;
+            if blocked {
+                return Some((off, true, false));
+            }
+        }
+        Some((off, false, false))
+    }
+    fn relay(
+        &mut self,
+        dst: Option<&TcpStream>,
+        chunk: &[u8],
+        blocked: &mut bool,
+        ctx: &mut IoCtx<'_>,
+    ) -> Option<bool> {
+        let Some(s) = dst.filter(|_| !self.shut_wr && self.is_empty()) else {
+            self.push(chunk);
+            return Some(false);
         };
-        self.active += 1;
-        ConnKey { idx, gen }
+        let (written, blk, paced) = self.write_paced(s, chunk, ctx)?;
+        *blocked |= blk;
+        if written < chunk.len() {
+            self.push(&chunk[written..]);
+            return Some(true);
+        }
+        Some(paced)
     }
-
+    fn flush_if(&mut self, trigger: bool, blocked: bool, dst: Option<&TcpStream>, ctx: &mut IoCtx<'_>) -> bool {
+        if !trigger || blocked || self.shut_wr || self.pace_until.is_some() || self.is_empty() {
+            return true;
+        }
+        let Some(dst) = dst else {
+            return true;
+        };
+        let mut tmp = std::mem::take(&mut self.buf);
+        let Some((written, _, _)) = self.write_paced(dst, &tmp[self.off..], ctx) else {
+            return false;
+        };
+        self.off = (self.off + written).min(tmp.len());
+        if self.off == tmp.len() {
+            self.off = 0;
+        } else {
+            if self.off >= BUF_SHRINK_THRESHOLD {
+                tmp.drain(..self.off);
+                self.off = 0;
+            }
+            self.buf = tmp;
+        }
+        true
+    }
     #[inline]
-    pub(crate) fn get_mut(&mut self, key: ConnKey) -> Option<&mut T> {
-        let slot = self.slots.get_mut(key.idx)?.as_mut()?;
-        (slot.generation == key.gen).then_some(&mut slot.value)
-    }
-
-    pub(crate) fn remove(&mut self, key: ConnKey) -> Option<T> {
-        let matches = self
-            .slots
-            .get(key.idx)
-            .and_then(Option::as_ref)
-            .is_some_and(|s| s.generation == key.gen);
-        if !matches {
-            return None;
-        }
-        let slot = self.slots[key.idx].take()?;
-        self.free.push(key.idx);
-        self.active = self.active.saturating_sub(1);
-        self.compact_if_needed();
-        Some(slot.value)
-    }
-
-    fn compact_if_needed(&mut self) {
-        if self.active == 0 {
-            self.slots.clear();
-            self.free.clear();
-            if self.slots.capacity() > 256 {
-                self.slots = Vec::with_capacity(64);
-            }
-            if self.free.capacity() > 256 {
-                self.free = Vec::with_capacity(64);
-            }
-            return;
-        }
-        if self.slots.len() > 256
-            && matches!(self.slots.last(), Some(None))
-            && self.active.saturating_mul(4) < self.slots.len()
-        {
-            while matches!(self.slots.last(), Some(None)) {
-                self.slots.pop();
-            }
-            let new_len = self.slots.len();
-            self.free.retain(|&idx| idx < new_len);
-            if self.slots.capacity() > 512 && self.slots.len().saturating_mul(4) < self.slots.capacity() {
-                self.slots.shrink_to_fit();
-            }
-            if self.free.capacity() > 512 && self.free.len().saturating_mul(4) < self.free.capacity() {
-                self.free.shrink_to_fit();
+    fn try_half_close(&mut self, dst: Option<&TcpStream>) {
+        if self.eof && self.is_empty() && !self.shut_wr {
+            if let Some(s) = dst {
+                let _ = s.shutdown(Shutdown::Write);
+                self.shut_wr = true;
             }
         }
     }
 }
+
+struct UpstreamConn {
+    stream: TcpStream,
+    target_addr: SocketAddr,
+    target_idx: usize,
+    targets: Arc<FailoverTargets>,
+    _load_guard: BackendLoadGuard,
+    probe_guard: Option<HalfOpenProbeGuard>,
+    connect_started: Instant,
+    connecting: Option<(usize, Instant)>, // Some((addr_sub_idx, deadline)) while non-blocking connect is in flight
+}
+
+impl UpstreamConn {
+    #[inline]
+    fn connected_stream(&self) -> Option<&TcpStream> {
+        self.connecting.is_none().then_some(&self.stream)
+    }
+}
+
+const Q_NONE: u8 = 0;
+const Q_PROXY: u8 = 1;
+const Q_CONNECT: u8 = 2;
 
 pub(crate) struct EpollConn {
     client: TcpStream,
-    client_fd: RawFd,
-    upstream: Option<TcpStream>,
-    upstream_fd: RawFd,
-    #[cfg(target_os = "linux")]
-    client_epoll_mask: u32,
-    #[cfg(target_os = "linux")]
-    upstream_epoll_mask: u32,
-    target_idx: usize,
+    peer_addr: SocketAddr,
+    _permit: ConnPermit,
+    targets: Arc<FailoverTargets>,
+    upstream: Option<UpstreamConn>,
+    client_mask: u32,
+    upstream_mask: u32,
     attempted_mask: u64,
-    upstream_connected: bool,
-    connect_deadline: Option<Instant>,
-    proxy_rx_pending: bool,
-    proxy_rx_deadline: Option<Instant>,
-    proxy_rx_buf: Vec<u8>,
+    proxy_rx: Option<(Instant, Vec<u8>)>,
     proxy_info: ProxyProtocolInfo,
-    proxy_tx_queued: bool,
     inspection: ProtocolInspection,
-    c2u_buf: Vec<u8>,
-    c2u_off: usize,
-    u2c_buf: Vec<u8>,
-    u2c_off: usize,
-    client_eof: bool,
-    upstream_eof: bool,
-    client_shut_wr: bool,
-    upstream_shut_wr: bool,
+    c2u: PipeDir,
+    u2c: PipeDir,
     half_close_deadline: Option<Instant>,
-    sockmap_promoted: bool,
     sockmap_cookies: Option<(u64, u64)>,
+    sockmap_failed: bool,
+    phase_queue: u8,
+    phase_link: ListLink,
+    half_close_link: ListLink,
 }
 
 impl EpollConn {
-    fn c2u_pending(&self) -> usize {
-        self.c2u_buf.len().saturating_sub(self.c2u_off)
+    #[inline]
+    fn phase_link_mut(&mut self) -> &mut ListLink {
+        &mut self.phase_link
     }
-    fn u2c_pending(&self) -> usize {
-        self.u2c_buf.len().saturating_sub(self.u2c_off)
+    #[inline]
+    fn half_close_link_mut(&mut self) -> &mut ListLink {
+        &mut self.half_close_link
     }
-    fn push_c2u(&mut self, data: &[u8]) {
-        if self.c2u_off > 0 && self.c2u_off == self.c2u_buf.len() {
-            self.c2u_buf.clear();
-            self.c2u_off = 0;
-        }
-        self.c2u_buf.extend_from_slice(data);
+    #[inline]
+    fn connected_upstream(&self) -> Option<&TcpStream> {
+        self.upstream.as_ref().and_then(UpstreamConn::connected_stream)
     }
-    fn push_u2c(&mut self, data: &[u8]) {
-        if self.u2c_off > 0 && self.u2c_off == self.u2c_buf.len() {
-            self.u2c_buf.clear();
-            self.u2c_off = 0;
-        }
-        self.u2c_buf.extend_from_slice(data);
-    }
-    fn consume_c2u(&mut self, n: usize) {
-        consume_vec_buf(&mut self.c2u_buf, &mut self.c2u_off, n);
-    }
-    fn consume_u2c(&mut self, n: usize) {
-        consume_vec_buf(&mut self.u2c_buf, &mut self.u2c_off, n);
-    }
-    fn release_idle_buffers(&mut self) {
-        if self.c2u_pending() == 0 && self.c2u_buf.capacity() > 0 {
-            self.c2u_buf = Vec::new();
-            self.c2u_off = 0;
-        }
-        if self.u2c_pending() == 0 && self.u2c_buf.capacity() > 0 {
-            self.u2c_buf = Vec::new();
-            self.u2c_off = 0;
-        }
-        if !self.proxy_rx_pending && self.proxy_rx_buf.capacity() > 0 {
-            self.proxy_rx_buf = Vec::new();
+    #[inline]
+    fn arm_half_close(&mut self, now: Instant, timeout: Duration) -> bool {
+        if self.half_close_deadline.is_none() {
+            self.half_close_deadline = Some(now + timeout);
+            true
+        } else {
+            false
         }
     }
-    fn can_promote_sockmap(&self) -> bool {
-        !self.sockmap_promoted
-            && self.upstream_connected
-            && !self.proxy_rx_pending
-            && self.c2u_pending() == 0
-            && self.u2c_pending() == 0
-            && !self.client_eof
-            && !self.upstream_eof
+    fn can_promote_sockmap(&self, rt: &GuardRuntime) -> bool {
+        !self.sockmap_failed
+            && self.sockmap_cookies.is_none()
+            && self.connected_upstream().is_some()
+            && self.proxy_rx.is_none()
+            && self.c2u.is_empty()
+            && !self.c2u.eof
+            && self.c2u.eagain_drained
+            && self.u2c.is_empty()
+            && !self.u2c.eof
+            && self.u2c.eagain_drained
+            && !rt.rates.has_limit(RateDirection::In)
+            && !rt.rates.has_limit(RateDirection::Out)
             && self.inspection.can_promote_client_fastpath()
             && self.inspection.can_promote_server_fastpath()
     }
-    fn is_done(&self) -> bool {
-        (self.client_eof && self.upstream_eof && self.c2u_pending() == 0 && self.u2c_pending() == 0)
-            || (self.client_shut_wr && self.upstream_shut_wr)
+}
+
+struct CounterFlush<'a>(&'a AtomicU64, &'a AtomicU64, u64, u64);
+impl Drop for CounterFlush<'_> {
+    fn drop(&mut self) {
+        if self.2 > 0 {
+            self.0.fetch_add(self.2, Ordering::Relaxed);
+        }
+        if self.3 > 0 {
+            self.1.fetch_add(self.3, Ordering::Relaxed);
+        }
     }
 }
 
 struct EpollProxyState {
+    poller: EventPoller,
     rt: GuardRuntime,
     sockmap: Option<SockmapHandle>,
+    listener_local: Option<SocketAddr>,
     max_conns: usize,
     conns: ConnSlab<EpollConn>,
-    scratch: [u8; 64 * 1024],
+    phase_queues: [ListHead; 2], // [0]=proxy_rx, [1]=connect
+    half_close_queue: ListHead,
+    pace_heap: BinaryHeap<Reverse<(Instant, ConnKey)>>,
+    scratch: Vec<u8>,
 }
 
-struct CounterFlush<'a> {
-    in_ctr: &'a AtomicU64,
-    out_ctr: &'a AtomicU64,
-    in_bytes: u64,
-    out_bytes: u64,
-}
+const SCRATCH_BUF_LEN: usize = 64 * 1024;
 
-impl Drop for CounterFlush<'_> {
+impl Drop for EpollProxyState {
     fn drop(&mut self) {
-        if self.in_bytes > 0 {
-            self.in_ctr.fetch_add(self.in_bytes, Ordering::Relaxed);
-        }
-        if self.out_bytes > 0 {
-            self.out_ctr.fetch_add(self.out_bytes, Ordering::Relaxed);
-        }
+        let (sockmap, poller) = (self.sockmap.as_ref(), &mut self.poller);
+        self.conns.drain_all(|c| Self::teardown_conn(sockmap, c, poller));
     }
-}
-
-#[derive(Clone, Copy, Default)]
-struct Interest {
-    client_in: bool,
-    client_out: bool,
-    upstream_in: bool,
-    upstream_out: bool,
-}
-
-#[derive(Clone, Copy, Default)]
-struct AcceptOutcome {
-    accepted_any: bool,
-    fd_exhausted: bool,
 }
 
 impl EpollProxyState {
-    fn new(rt: GuardRuntime, max_conns: usize) -> Self {
-        let sockmap = SockmapHandle::open(&rt.rule.sockhash_map_path, &rt.rule.sock_meta_map_path).ok();
+    fn new(poller: EventPoller, rt: GuardRuntime, listener_local: Option<SocketAddr>, max_conns: usize) -> Self {
+        let sockmap = rt
+            .rule
+            .is_justforward_sockmap()
+            .then(|| SockmapHandle::open(&rt.rule.sockhash_map_path, &rt.rule.sock_meta_map_path).ok())
+            .flatten();
         let cap = max_conns.max(1);
         Self {
+            poller,
             rt,
             sockmap,
+            listener_local,
             max_conns: cap,
             conns: ConnSlab::new(cap.min(64)),
-            scratch: [0u8; 64 * 1024],
+            phase_queues: [ListHead::EMPTY; 2],
+            half_close_queue: ListHead::EMPTY,
+            pace_heap: BinaryHeap::new(),
+            scratch: Vec::new(),
         }
     }
-
     #[inline]
     fn cur_buf_limit(&self) -> usize {
         per_conn_buf_limit(self.conns.len().max(1), self.max_conns)
     }
 
-    fn interest_for(c: &EpollConn, buf_limit: usize) -> Interest {
-        if c.sockmap_promoted {
-            return Interest::default();
-        }
-        let client_in = !c.client_eof
-            && (c.proxy_rx_pending || (c.upstream_connected && c.c2u_pending() < buf_limit));
-        let client_out = !c.client_shut_wr && c.u2c_pending() > 0;
-        let upstream_in = c.upstream_connected && !c.upstream_eof && c.u2c_pending() < buf_limit;
-        let upstream_out =
-            c.upstream.is_some() && (!c.upstream_connected || (!c.upstream_shut_wr && c.c2u_pending() > 0));
-        Interest { client_in, client_out, upstream_in, upstream_out }
+    fn sync_conn(poller: &mut EventPoller, key: ConnKey, c: &mut EpollConn, bl: usize) -> bool {
+        let (sm, conn) = (c.sockmap_cookies.is_some(), c.connected_upstream().is_some());
+        let (ci, co, ui, uo) = if sm {
+            (false, false, false, false)
+        } else {
+            (
+                !c.c2u.eof && c.c2u.pace_until.is_none() && (c.proxy_rx.is_some() || (conn && c.c2u.len() < bl)),
+                !c.u2c.shut_wr && !c.u2c.is_empty() && c.u2c.pace_until.is_none(),
+                conn && !c.u2c.eof && c.u2c.pace_until.is_none() && c.u2c.len() < bl,
+                c.upstream.is_some() && (!conn || (!c.c2u.shut_wr && !c.c2u.is_empty() && c.c2u.pace_until.is_none())),
+            )
+        };
+        poller.sync(c.client.as_raw_fd(), &mut c.client_mask, epoll_mask_for(ci, co, sm), pack_conn_token(key, false))
+            && c.upstream.as_ref().is_none_or(|u| {
+                poller.sync(
+                    u.stream.as_raw_fd(),
+                    &mut c.upstream_mask,
+                    epoll_mask_for(ui, uo, sm),
+                    pack_conn_token(key, true),
+                )
+            })
     }
 
-    fn teardown_conn(sockmap: Option<&SockmapHandle>, mut c: EpollConn, on_del: &mut impl FnMut(RawFd)) {
+    fn teardown_conn(sockmap: Option<&SockmapHandle>, mut c: EpollConn, poller: &mut EventPoller) {
         if let (Some(sm), Some((cc, uc))) = (sockmap, c.sockmap_cookies.take()) {
             sm.unregister_pair(cc, uc);
         }
-        #[cfg(target_os = "linux")]
-        {
-            if c.client_epoll_mask != 0 {
-                on_del(c.client_fd);
-                c.client_epoll_mask = 0;
-            }
-            if c.upstream_fd >= 0 && c.upstream_epoll_mask != 0 {
-                on_del(c.upstream_fd);
-                c.upstream_epoll_mask = 0;
-            }
+        if c.client_mask != 0 {
+            poller.del(c.client.as_raw_fd());
         }
-        #[cfg(not(target_os = "linux"))]
-        {
-            on_del(c.client_fd);
-            if c.upstream_fd >= 0 {
-                on_del(c.upstream_fd);
+        if let Some(ref u) = c.upstream {
+            if c.upstream_mask != 0 {
+                poller.del(u.stream.as_raw_fd());
             }
+            let _ = u.stream.shutdown(Shutdown::Both);
         }
         let _ = c.client.shutdown(Shutdown::Both);
-        if let Some(ref u) = c.upstream {
-            let _ = u.shutdown(Shutdown::Both);
+    }
+
+    fn set_phase_queue(&mut self, idx: usize, target: u8) {
+        let Some(cur) = self.conns.get_by_idx(idx).map(|(_, c)| c.phase_queue) else {
+            return;
+        };
+        if cur == target {
+            return;
+        }
+        if cur != Q_NONE {
+            self.conns.list_unlink(&mut self.phase_queues[(cur - 1) as usize], idx, EpollConn::phase_link_mut);
+        }
+        if target != Q_NONE {
+            self.conns.list_push_tail(&mut self.phase_queues[(target - 1) as usize], idx, EpollConn::phase_link_mut);
+        }
+        if let Some((_, c)) = self.conns.get_by_idx_mut(idx) {
+            c.phase_queue = target;
         }
     }
 
-    fn close_conn(&mut self, key: ConnKey, mut on_del: impl FnMut(RawFd)) {
+    fn sync_or_close(&mut self, key: ConnKey) {
+        let bl = self.cur_buf_limit();
+        if !self.conns.get_mut(key).is_some_and(|c| Self::sync_conn(&mut self.poller, key, c, bl)) {
+            self.close_conn(key);
+        }
+    }
+
+    fn close_conn(&mut self, key: ConnKey) {
+        if self.conns.get(key).is_some() {
+            self.set_phase_queue(key.idx, Q_NONE);
+            self.conns.list_unlink(&mut self.half_close_queue, key.idx, EpollConn::half_close_link_mut);
+        }
         if let Some(c) = self.conns.remove(key) {
-            Self::teardown_conn(self.sockmap.as_ref(), c, &mut on_del);
+            Self::teardown_conn(self.sockmap.as_ref(), c, &mut self.poller);
         }
-    }
-
-    fn demote_sockmap(sockmap: Option<&SockmapHandle>, c: &mut EpollConn) {
-        if c.sockmap_promoted {
-            c.sockmap_promoted = false;
-            if let (Some(sm), Some((cc, uc))) = (sockmap, c.sockmap_cookies.take()) {
-                sm.unregister_pair(cc, uc);
+        if self.conns.is_empty() {
+            self.pace_heap.clear();
+            if self.pace_heap.capacity() > 64 {
+                self.pace_heap.shrink_to_fit();
+            }
+            if !self.scratch.is_empty() {
+                self.scratch = Vec::new();
             }
         }
     }
 
-    fn try_promote_sockmap(rt: &GuardRuntime, sockmap: Option<&SockmapHandle>, c: &mut EpollConn) {
-        let Some(sm) = sockmap else { return; };
-        if !c.can_promote_sockmap() || !fds_drained_for_sockmap(c.client_fd, c.upstream_fd) {
-            return;
-        }
-        let rule_id = u32::try_from(rt.rule.rule_id.max(0)).unwrap_or(0);
-        if let Ok(cookies) = sm.register_pair(c.client_fd, c.upstream_fd, rule_id) {
-            c.sockmap_promoted = true;
-            c.sockmap_cookies = Some(cookies);
-            c.release_idle_buffers();
-        }
-    }
-
-    fn accept_new(
-        &mut self,
-        ln: &TcpListener,
-        mut on_sync: impl FnMut(ConnKey, &mut EpollConn, usize) -> bool,
-        mut on_del: impl FnMut(RawFd),
-    ) -> AcceptOutcome {
-        let mut outcome = AcceptOutcome::default();
+    fn accept_batch(&mut self, ln: &TcpListener, wake: &WakePipe, backoff: &mut i32, err_hup: bool) -> bool {
+        let (mut accepted_any, mut fd_exhausted) = (false, false);
+        let concrete_local = self.listener_local.filter(|a| !a.ip().is_unspecified());
         for _ in 0..64 {
             if self.rt.stop.load(Ordering::Acquire) {
                 break;
@@ -472,858 +698,558 @@ impl EpollProxyState {
                 Err(e)
                     if matches!(
                         e.kind(),
-                        io::ErrorKind::Interrupted
-                            | io::ErrorKind::ConnectionAborted
-                            | io::ErrorKind::ConnectionReset
+                        io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted | io::ErrorKind::ConnectionReset
                     ) =>
                 {
-                    continue;
+                    continue
                 }
                 Err(_) => {
-                    outcome.fd_exhausted = true;
+                    fd_exhausted = true;
                     break;
                 }
             };
-            outcome.accepted_any = true;
-            if self.conns.len() >= self.max_conns || !self.rt.allow_ip(peer.ip(), 1) {
+            accepted_any = true;
+            let permit = if self.rt.allow_ip(peer.ip(), 1) { self.rt.conn_limiter.try_acquire() } else { None };
+            let Some(permit) = permit else {
                 let _ = client.shutdown(Shutdown::Both);
                 continue;
-            }
+            };
             if client.set_nonblocking(true).is_err() {
                 continue;
             }
             set_tcp_keepalive(&client);
-            let client_fd = client.as_raw_fd();
-            configure_justforward_socket(client_fd, self.rt.rule.mark_value, "", false);
-
-            let proxy_info = ProxyProtocolInfo::from_stream(&client);
-            let proxy_rx_pending = self.rt.rule.proxy_protocol_receive;
-            let now = Instant::now();
+            configure_justforward_socket(client.as_raw_fd(), self.rt.rule.mark_value, "", false);
             self.rt.traffic_conns.0.fetch_add(1, Ordering::Relaxed);
-
             let mut conn = EpollConn {
                 client,
-                client_fd,
+                peer_addr: peer,
+                _permit: permit,
+                targets: self.rt.targets_snapshot(),
                 upstream: None,
-                upstream_fd: -1,
-                #[cfg(target_os = "linux")]
-                client_epoll_mask: 0,
-                #[cfg(target_os = "linux")]
-                upstream_epoll_mask: 0,
-                target_idx: 0,
+                client_mask: 0,
+                upstream_mask: 0,
                 attempted_mask: 0,
-                upstream_connected: false,
-                connect_deadline: None,
-                proxy_rx_pending,
-                proxy_rx_deadline: proxy_rx_pending.then_some(now + PROXY_RX_TIMEOUT),
-                proxy_rx_buf: Vec::new(),
-                proxy_info,
-                proxy_tx_queued: false,
+                proxy_rx: self.rt.rule.proxy_protocol_receive.then(|| (Instant::now() + PROXY_RX_TIMEOUT, Vec::new())),
+                proxy_info: ProxyProtocolInfo::from_peer(
+                    peer,
+                    self.rt.rule.proxy_protocol_send.then_some(concrete_local).flatten(),
+                ),
                 inspection: ProtocolInspection::new(self.rt.rule.policy),
-                c2u_buf: Vec::new(),
-                c2u_off: 0,
-                u2c_buf: Vec::new(),
-                u2c_off: 0,
-                client_eof: false,
-                upstream_eof: false,
-                client_shut_wr: false,
-                upstream_shut_wr: false,
+                c2u: PipeDir::default(),
+                u2c: PipeDir::default(),
                 half_close_deadline: None,
-                sockmap_promoted: false,
                 sockmap_cookies: None,
+                sockmap_failed: false,
+                phase_queue: Q_NONE,
+                phase_link: ListLink::UNLINKED,
+                half_close_link: ListLink::UNLINKED,
             };
-
-            let has_other_conns = !self.conns.is_empty();
-            if !proxy_rx_pending && !Self::begin_upstream_connect(&self.rt, &mut conn, has_other_conns) {
+            if conn.proxy_rx.is_none()
+                && !Self::begin_upstream_connect(&self.rt, self.listener_local, &mut conn, !self.conns.is_empty(), None)
+            {
                 let _ = conn.client.shutdown(Shutdown::Both);
                 continue;
             }
-
+            let q = if conn.proxy_rx.is_some() {
+                Q_PROXY
+            } else if conn.upstream.as_ref().is_some_and(|u| u.connecting.is_some()) {
+                Q_CONNECT
+            } else {
+                Q_NONE
+            };
             let key = self.conns.insert(conn);
-            let buf_limit = self.cur_buf_limit();
-            let sync_ok = self
-                .conns
-                .get_mut(key)
-                .is_some_and(|c| on_sync(key, c, buf_limit));
-            if !sync_ok {
-                self.close_conn(key, &mut on_del);
-            }
+            self.set_phase_queue(key.idx, q);
+            self.sync_or_close(key);
         }
-        outcome
+        if fd_exhausted {
+            *backoff = next_accept_backoff_ms(*backoff);
+            return !(self.rt.stop.load(Ordering::Acquire) || wake.wait_timeout(*backoff));
+        }
+        *backoff = 0;
+        !(!accepted_any && err_hup && wake.wait_timeout(25))
     }
 
-    fn begin_upstream_connect(rt: &GuardRuntime, conn: &mut EpollConn, has_other_conns: bool) -> bool {
-        let client_ip = conn
-            .proxy_info
-            .source_ip
-            .or_else(|| conn.client.peer_addr().ok().map(|a| a.ip()));
-        let max_attempts = rt.targets.len().max(1);
-        let connect_timeout = if max_attempts > 1 {
-            CONNECT_TIMEOUT_MULTI
-        } else {
-            CONNECT_TIMEOUT_SINGLE
-        };
-        let cold_wait = if has_other_conns {
-            Duration::ZERO
-        } else {
-            EPOLL_DNS_COLD_WAIT
-        };
-        for _ in 0..max_attempts {
-            let Some((addr, target_idx)) = rt.targets.resolve_next_addr(
-                client_ip,
-                conn.attempted_mask,
-                &rt.workers,
-                &rt.stop,
-                cold_wait,
-            ) else {
-                return false;
-            };
-            if target_idx < 64 {
-                conn.attempted_mask |= 1u64 << target_idx;
-            }
-            let iface = rt.rule.interface_name.trim();
-            let connect_res = start_nonblocking_tcp_connect_with(addr, |fd| {
-                configure_justforward_socket(fd, rt.rule.mark_value, iface, true);
-            })
-            .or_else(|e| {
-                if !iface.is_empty() {
-                    start_nonblocking_tcp_connect_with(addr, |fd| {
-                        configure_justforward_socket(fd, rt.rule.mark_value, "", true);
-                    })
-                } else {
-                    Err(e)
+    fn begin_upstream_connect(
+        rt: &GuardRuntime,
+        listener_local: Option<SocketAddr>,
+        conn: &mut EpollConn,
+        has_other: bool,
+        retry_same: Option<(usize, usize, Option<HalfOpenProbeGuard>)>,
+    ) -> bool {
+        let client_ip = conn.proxy_info.source_ip.or(Some(conn.peer_addr.ip()));
+        let targets = Arc::clone(&conn.targets);
+        let max_attempts = targets.len().max(1);
+        let timeout = if max_attempts > 1 { CONNECT_TIMEOUT_MULTI } else { CONNECT_TIMEOUT_SINGLE };
+        let cold_wait = if has_other { Duration::ZERO } else { EPOLL_DNS_COLD_WAIT };
+        let mut next_cand = retry_same.and_then(|(t, s, pg)| match targets.hostname_addr_at(t, s) {
+            Some(a) => Some((a, t, s, pg)),
+            None => {
+                if t < 64 {
+                    conn.attempted_mask |= 1u64 << t;
                 }
-            });
-            let Ok((stream, connected)) = connect_res else {
-                rt.targets.mark_failed(target_idx);
+                targets.mark_failed(t);
+                drop(pg);
+                None
+            }
+        });
+
+        for _ in 0..max_attempts.saturating_add(4) {
+            let (addr, target_idx, sub_idx, mut probe_guard) = match next_cand.take() {
+                Some(v) => v,
+                None => {
+                    match targets.resolve_next_addr_for_connect(client_ip, conn.attempted_mask, &rt.stop, cold_wait) {
+                        Some((a, t, pg)) => (a, t, 0, pg),
+                        None => return false,
+                    }
+                }
+            };
+            let connect_started = Instant::now();
+            let Ok((stream, connected)) = connect_tcp_upstream(addr, rt.rule.mark_value, &rt.rule.interface_name)
+            else {
+                if let Some(alt) = targets.hostname_addr_at(target_idx, sub_idx + 1) {
+                    next_cand = Some((alt, target_idx, sub_idx + 1, probe_guard));
+                } else {
+                    if target_idx < 64 {
+                        conn.attempted_mask |= 1u64 << target_idx;
+                    }
+                    targets.mark_failed(target_idx);
+                    drop(probe_guard);
+                }
                 continue;
             };
             set_tcp_keepalive(&stream);
-            let ufd = stream.as_raw_fd();
-            conn.upstream_fd = ufd;
-            conn.upstream = Some(stream);
-            #[cfg(target_os = "linux")]
-            {
-                conn.upstream_epoll_mask = 0;
-            }
-            conn.target_idx = target_idx;
-            conn.upstream_connected = connected;
-            conn.connect_deadline = (!connected).then_some(Instant::now() + connect_timeout);
+            let load_guard = targets.acquire_load_guard(target_idx);
             if connected {
-                rt.targets.mark_healthy(target_idx);
-                Self::queue_outbound_proxy_header(rt, conn);
+                let rtt_us = connect_started.elapsed().as_micros().clamp(1, u64::MAX as u128) as u64;
+                targets.record_connect_success(target_idx, rtt_us);
+                probe_guard = None;
+            }
+            conn.upstream_mask = 0;
+            conn.upstream = Some(UpstreamConn {
+                stream,
+                target_addr: addr,
+                target_idx,
+                targets: Arc::clone(&targets),
+                _load_guard: load_guard,
+                probe_guard,
+                connect_started,
+                connecting: (!connected).then(|| (sub_idx, Instant::now() + timeout)),
+            });
+            if connected {
+                Self::queue_outbound_proxy_header(rt, listener_local, conn);
             }
             return true;
         }
         false
     }
 
-    fn retry_next_upstream(
-        rt: &GuardRuntime,
-        conn: &mut EpollConn,
-        has_other_conns: bool,
-        on_del_fd: &mut impl FnMut(RawFd),
-    ) -> bool {
-        rt.targets.mark_failed(conn.target_idx);
-        if conn.upstream_fd >= 0 {
-            #[cfg(target_os = "linux")]
-            {
-                if conn.upstream_epoll_mask != 0 {
-                    on_del_fd(conn.upstream_fd);
-                    conn.upstream_epoll_mask = 0;
-                }
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                on_del_fd(conn.upstream_fd);
-            }
-        }
-        conn.upstream = None;
-        conn.upstream_fd = -1;
-        conn.upstream_connected = false;
-        conn.connect_deadline = None;
-        Self::begin_upstream_connect(rt, conn, has_other_conns)
-    }
-
-    fn queue_outbound_proxy_header(rt: &GuardRuntime, conn: &mut EpollConn) {
-        if conn.proxy_tx_queued || !rt.rule.proxy_protocol_send {
-            conn.proxy_tx_queued = true;
-            return;
-        }
-        conn.proxy_tx_queued = true;
-        let hdr = encode_proxy_protocol_stack(
-            rt.rule.normalized_proxy_version(),
-            &conn.proxy_info,
-            conn.client.peer_addr().ok(),
-            conn.client.local_addr().ok(),
-            conn.upstream.as_ref().and_then(|u| u.peer_addr().ok()),
-        );
-        if !hdr.is_empty() {
-            if conn.c2u_pending() == 0 {
-                conn.push_c2u(hdr.as_slice());
-            } else {
-                let mut combined = Vec::with_capacity(hdr.len + conn.c2u_pending());
-                combined.extend_from_slice(hdr.as_slice());
-                combined.extend_from_slice(&conn.c2u_buf[conn.c2u_off..]);
-                conn.c2u_buf = combined;
-                conn.c2u_off = 0;
-            }
-        }
-    }
-
-    /// Drive a single connection after an I/O readiness event. Returns `false` if connection must be closed.
-    #[allow(clippy::too_many_arguments)]
-    fn drive_conn(
-        &mut self,
-        key: ConnKey,
-        is_upstream: bool,
-        readable: bool,
-        writable: bool,
-        rdhup: bool,
-        err_or_hup: bool,
-        mut on_del_fd: impl FnMut(RawFd),
-    ) -> bool {
-        let buf_limit = self.cur_buf_limit();
-        let has_other_conns = self.conns.len() > 1;
+    fn retry_next_upstream(&mut self, key: ConnKey) -> bool {
+        let has_other = self.conns.len() > 1;
+        self.set_phase_queue(key.idx, Q_NONE);
         let Some(conn) = self.conns.get_mut(key) else {
             return false;
         };
-        let mut counters = CounterFlush {
-            in_ctr: &self.rt.traffic_in.0,
-            out_ctr: &self.rt.traffic_out.0,
-            in_bytes: 0,
-            out_bytes: 0,
-        };
-        let hangup = rdhup || err_or_hup;
-        let mut just_connected = false;
-        let mut c2u_blocked = false;
-        let mut u2c_blocked = false;
-
-        if conn.sockmap_promoted && hangup {
-            Self::demote_sockmap(self.sockmap.as_ref(), conn);
+        let retry_same = conn.upstream.take().and_then(|u| {
+            if conn.upstream_mask != 0 {
+                self.poller.del(u.stream.as_raw_fd());
+                conn.upstream_mask = 0;
+            }
+            if let Some((sub, _)) =
+                u.connecting.filter(|&(s, _)| u.targets.hostname_addr_at(u.target_idx, s + 1).is_some())
+            {
+                return Some((u.target_idx, sub + 1, u.probe_guard));
+            }
+            if u.target_idx < 64 {
+                conn.attempted_mask |= 1u64 << u.target_idx;
+            }
+            u.targets.mark_failed(u.target_idx);
+            drop(u.probe_guard);
+            None
+        });
+        let ok = Self::begin_upstream_connect(&self.rt, self.listener_local, conn, has_other, retry_same);
+        if ok && conn.upstream.as_ref().is_some_and(|u| u.connecting.is_some()) {
+            self.set_phase_queue(key.idx, Q_CONNECT);
         }
+        ok
+    }
 
-        // 1. Finish pending non-blocking connect (transparently retry next healthy backend on failure).
-        if is_upstream && !conn.upstream_connected {
-            if let Some(ref u) = conn.upstream {
-                match take_socket_error(u.as_raw_fd()) {
-                    Ok(0) => {
-                        conn.upstream_connected = true;
-                        conn.connect_deadline = None;
-                        just_connected = true;
-                        self.rt.targets.mark_healthy(conn.target_idx);
-                        Self::queue_outbound_proxy_header(&self.rt, conn);
-                    }
-                    _ => {
-                        return Self::retry_next_upstream(&self.rt, conn, has_other_conns, &mut on_del_fd);
+    fn queue_outbound_proxy_header(rt: &GuardRuntime, listener_local: Option<SocketAddr>, conn: &mut EpollConn) {
+        if !rt.rule.proxy_protocol_send {
+            return;
+        }
+        let local_addr = conn
+            .proxy_info
+            .dest_ip
+            .is_none()
+            .then(|| {
+                let l = listener_local.filter(|a| !a.ip().is_unspecified()).or_else(|| conn.client.local_addr().ok());
+                if let Some(a) = l {
+                    (conn.proxy_info.dest_ip, conn.proxy_info.dest_port) = (Some(a.ip()), a.port());
+                }
+                l
+            })
+            .flatten();
+        let hdr = encode_proxy_protocol_stack(
+            rt.rule.normalized_proxy_version(),
+            &conn.proxy_info,
+            Some(conn.peer_addr),
+            local_addr,
+            conn.upstream.as_ref().filter(|u| u.connecting.is_none()).map(|u| u.target_addr),
+        );
+        if !hdr.is_empty() {
+            conn.c2u.hdr_rem = hdr.len as u8;
+            conn.c2u.prepend(hdr.as_slice());
+        }
+    }
+
+    fn drive_conn(&mut self, key: ConnKey, is_up: bool, ev: u32, pace_tick: bool) -> bool {
+        let (readable, writable) = ((ev & EV_IN) != 0, (ev & EV_OUT) != 0);
+        let (err_or_hup, hangup) = ((ev & (EV_HUP | EV_ERR)) != 0, (ev & (EV_RDHUP | EV_HUP | EV_ERR)) != 0);
+        let (bl, has_other, now) = (self.cur_buf_limit(), self.conns.len() > 1, Instant::now());
+        let (mut just_conn, mut c2u_blk, mut u2c_blk, mut arm_hc) = (false, false, false, false);
+        let (mut enq_conn, mut unlink_phase, mut new_pace) = (false, false, None);
+
+        // 1. Finish pending non-blocking connect (fail fast into retry_next_upstream before main relay).
+        if is_up {
+            if let Some(conn) = self.conns.get_mut(key) {
+                if let Some(u) = conn.upstream.as_mut().filter(|u| u.connecting.is_some()) {
+                    if take_socket_error(u.stream.as_raw_fd()).ok() == Some(0) {
+                        let rtt_us = u.connect_started.elapsed().as_micros().clamp(1, u64::MAX as u128) as u64;
+                        u.connecting = None;
+                        // Mark target healthy BEFORE releasing HalfOpenProbeGuard so concurrent
+                        // connections see recovered state instead of launching a duplicate probe.
+                        u.targets.record_connect_success(u.target_idx, rtt_us);
+                        u.probe_guard = None;
+                        (unlink_phase, just_conn) = (true, true);
+                        Self::queue_outbound_proxy_header(&self.rt, self.listener_local, conn);
+                    } else {
+                        return self.retry_next_upstream(key);
                     }
                 }
             }
         }
 
-        // 2. Read from client (also drain queued bytes immediately when upstream transitions false -> true).
-        if ((!is_upstream && (readable || hangup)) || just_connected)
-            && !conn.client_eof
-            && !conn.sockmap_promoted
+        if self.scratch.len() < SCRATCH_BUF_LEN {
+            self.scratch.resize(SCRATCH_BUF_LEN, 0);
+        }
+
+        let mut ctrs = CounterFlush(&self.rt.traffic_in.0, &self.rt.traffic_out.0, 0, 0);
         {
-            let mut read_budget = buf_limit.max(64 * 1024);
-            loop {
-                if !conn.proxy_rx_pending && (conn.c2u_pending() >= buf_limit || read_budget == 0) {
-                    break;
+            let Some(conn) = self.conns.get_mut(key) else {
+                return false;
+            };
+            if hangup {
+                if let (Some(sm), Some((cc, uc))) = (self.sockmap.as_ref(), conn.sockmap_cookies.take()) {
+                    sm.unregister_pair(cc, uc);
                 }
-                match conn.client.read(&mut self.scratch) {
-                    Ok(0) => {
-                        if conn.proxy_rx_pending {
+            }
+            if pace_tick {
+                for p in [&mut conn.c2u.pace_until, &mut conn.u2c.pace_until] {
+                    if p.is_some_and(|t| now >= t) {
+                        *p = None;
+                    }
+                }
+            }
+
+            // 2. Read from client.
+            if ((!is_up && (readable || hangup)) || just_conn)
+                && !conn.c2u.eof
+                && conn.sockmap_cookies.is_none()
+                && conn.c2u.pace_until.is_none()
+            {
+                if !is_up && readable {
+                    conn.c2u.eagain_drained = false;
+                }
+                let mut budget = bl.max(64 * 1024);
+                while conn.proxy_rx.is_some() || (conn.c2u.len() < bl && budget > 0 && conn.c2u.pace_until.is_none()) {
+                    let n = match read_stream_nb(&conn.client, &mut self.scratch, &mut conn.c2u) {
+                        Ok(Some(0)) => {
+                            if conn.proxy_rx.is_some() {
+                                return false;
+                            }
+                            conn.c2u.eof = true;
+                            conn.inspection.on_client_eof();
+                            arm_hc |= conn.arm_half_close(now, self.rt.half_close_timeout);
+                            break;
+                        }
+                        Ok(Some(n)) => n,
+                        Ok(None) => break,
+                        Err(()) => return false,
+                    };
+                    budget = budget.saturating_sub(n);
+                    let mut parsed_buf: Option<(Vec<u8>, usize)> = None;
+                    if let Some((_, ref mut buf)) = conn.proxy_rx {
+                        if buf.len().saturating_add(n) > MAX_PROXY_RX_BUF {
                             return false;
                         }
-                        conn.client_eof = true;
-                        conn.inspection.on_client_eof();
-                        if conn.half_close_deadline.is_none() {
-                            conn.half_close_deadline = Some(Instant::now() + self.rt.half_close_timeout);
-                        }
-                        break;
-                    }
-                    Ok(n) => {
-                        read_budget = read_budget.saturating_sub(n);
-                        let chunk = &self.scratch[..n];
-                        if conn.proxy_rx_pending {
-                            if conn.proxy_rx_buf.len().saturating_add(n) > MAX_PROXY_RX_BUF {
-                                return false;
-                            }
-                            conn.proxy_rx_buf.extend_from_slice(chunk);
-                            match parse_proxy_protocol_slice(&conn.proxy_rx_buf) {
-                                Ok(parsed) => {
-                                    if parsed.consumed && parsed.info.source_ip.is_some() {
-                                        conn.proxy_info = parsed.info;
-                                    }
-                                    let rem = if parsed.remainder.is_empty() {
-                                        Vec::new()
-                                    } else {
-                                        parsed.remainder.to_vec()
-                                    };
-                                    conn.proxy_rx_buf = Vec::new();
-                                    conn.proxy_rx_pending = false;
-                                    conn.proxy_rx_deadline = None;
-                                    if !Self::begin_upstream_connect(&self.rt, conn, has_other_conns) {
-                                        return false;
-                                    }
-                                    if !rem.is_empty() {
-                                        if let Some(proto) = conn.inspection.inspect_client(&rem) {
-                                            self.rt.emit_blocked(proto);
-                                            return false;
-                                        }
-                                        if conn.upstream_connected
-                                            && !conn.upstream_shut_wr
-                                            && conn.c2u_pending() == 0
-                                        {
-                                            let mut off = 0usize;
-                                            if let Some(ref mut u) = conn.upstream {
-                                                while off < rem.len() {
-                                                    match u.write(&rem[off..]) {
-                                                        Ok(0) => return false,
-                                                        Ok(w) => {
-                                                            counters.in_bytes += w as u64;
-                                                            off += w;
-                                                        }
-                                                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                                                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                                                            c2u_blocked = true;
-                                                            break;
-                                                        }
-                                                        Err(_) => return false,
-                                                    }
-                                                }
-                                            }
-                                            if off < rem.len() {
-                                                conn.push_c2u(&rem[off..]);
-                                                break;
-                                            }
-                                        } else {
-                                            conn.push_c2u(&rem);
-                                        }
-                                    }
-                                    if !conn.upstream_connected {
-                                        break;
-                                    }
+                        buf.extend_from_slice(&self.scratch[..n]);
+                        match parse_proxy_protocol_slice(buf) {
+                            Ok(p) => {
+                                if p.consumed && p.info.source_ip.is_some() {
+                                    conn.proxy_info = p.info;
                                 }
-                                Err(msg) if msg.starts_with("incomplete") => continue,
-                                Err(_) => return false,
-                            }
-                        } else {
-                            if let Some(proto) = conn.inspection.inspect_client(chunk) {
-                                self.rt.emit_blocked(proto);
-                                return false;
-                            }
-                            if conn.upstream_connected && !conn.upstream_shut_wr && conn.c2u_pending() == 0 {
-                                let mut off = 0usize;
-                                if let Some(ref mut u) = conn.upstream {
-                                    while off < chunk.len() {
-                                        match u.write(&chunk[off..]) {
-                                            Ok(0) => return false,
-                                            Ok(w) => {
-                                                counters.in_bytes += w as u64;
-                                                off += w;
-                                            }
-                                            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                                                c2u_blocked = true;
-                                                break;
-                                            }
-                                            Err(_) => return false,
-                                        }
-                                    }
+                                let rem_off = buf.len().saturating_sub(p.remainder.len());
+                                let old = conn.proxy_rx.take().map_or_else(Vec::new, |(_, b)| b);
+                                unlink_phase = true;
+                                if !Self::begin_upstream_connect(&self.rt, self.listener_local, conn, has_other, None) {
+                                    return false;
                                 }
-                                if off < chunk.len() {
-                                    conn.push_c2u(&chunk[off..]);
-                                    break;
-                                }
-                            } else {
-                                conn.push_c2u(chunk);
+                                enq_conn = conn.upstream.as_ref().is_some_and(|u| u.connecting.is_some());
+                                parsed_buf = Some((old, rem_off));
                             }
+                            Err(m) if m.starts_with("incomplete") => continue,
+                            Err(_) => return false,
                         }
                     }
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(_) => return false,
-                }
-            }
-        }
-
-        // 3. Read from upstream (also check on just_connected when backend speaks first).
-        if is_upstream
-            && (readable || hangup || just_connected)
-            && conn.upstream_connected
-            && !conn.upstream_eof
-            && !conn.sockmap_promoted
-        {
-            let mut read_budget = buf_limit.max(64 * 1024);
-            loop {
-                if conn.u2c_pending() >= buf_limit || read_budget == 0 {
-                    break;
-                }
-                let Some(ref mut u) = conn.upstream else { break; };
-                match u.read(&mut self.scratch) {
-                    Ok(0) => {
-                        conn.upstream_eof = true;
-                        if conn.half_close_deadline.is_none() {
-                            conn.half_close_deadline = Some(Instant::now() + self.rt.half_close_timeout);
-                        }
-                        break;
-                    }
-                    Ok(n) => {
-                        read_budget = read_budget.saturating_sub(n);
-                        let chunk = &self.scratch[..n];
-                        if let Some(proto) = conn.inspection.inspect_server(chunk) {
+                    let payload = parsed_buf.as_ref().map_or(&self.scratch[..n], |(b, o)| &b[*o..]);
+                    if !payload.is_empty() {
+                        if let Some(proto) = conn.inspection.inspect_client(payload) {
                             self.rt.emit_blocked(proto);
                             return false;
                         }
-                        if !conn.client_shut_wr && conn.u2c_pending() == 0 {
-                            let mut off = 0usize;
-                            while off < chunk.len() {
-                                match conn.client.write(&chunk[off..]) {
-                                    Ok(0) => return false,
-                                    Ok(w) => {
-                                        counters.out_bytes += w as u64;
-                                        off += w;
-                                    }
-                                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                                        u2c_blocked = true;
-                                        break;
-                                    }
-                                    Err(_) => return false,
-                                }
-                            }
-                            if off < chunk.len() {
-                                conn.push_u2c(&chunk[off..]);
-                                break;
-                            }
-                        } else {
-                            conn.push_u2c(chunk);
+                        let up = conn.upstream.as_ref().and_then(UpstreamConn::connected_stream);
+                        let mut ctx = IoCtx(RateDirection::In, &self.rt, &mut ctrs.2, &mut new_pace, now);
+                        match conn.c2u.relay(up, payload, &mut c2u_blk, &mut ctx) {
+                            Some(true) => break,
+                            Some(false) => {}
+                            None => return false,
                         }
                     }
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(_) => return false,
-                }
-            }
-        }
-
-        // 4. Flush client -> upstream buffer.
-        if !c2u_blocked
-            && conn.upstream_connected
-            && !conn.upstream_shut_wr
-            && conn.c2u_pending() > 0
-            && (writable || err_or_hup || !is_upstream || just_connected)
-        {
-            while conn.c2u_pending() > 0 {
-                let Some(ref mut u) = conn.upstream else { break; };
-                let slice = &conn.c2u_buf[conn.c2u_off..];
-                match u.write(slice) {
-                    Ok(0) => return false,
-                    Ok(w) => {
-                        counters.in_bytes += w as u64;
-                        conn.consume_c2u(w);
+                    if parsed_buf.is_some()
+                        && (conn.connected_upstream().is_none() || c2u_blk || conn.c2u.pace_until.is_some())
+                    {
+                        break;
                     }
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(_) => return false,
                 }
             }
-        }
 
-        // 5. Flush upstream -> client buffer.
-        if !u2c_blocked
-            && !conn.client_shut_wr
-            && conn.u2c_pending() > 0
-            && (writable || err_or_hup || is_upstream)
-        {
-            while conn.u2c_pending() > 0 {
-                let slice = &conn.u2c_buf[conn.u2c_off..];
-                match conn.client.write(slice) {
-                    Ok(0) => return false,
-                    Ok(w) => {
-                        counters.out_bytes += w as u64;
-                        conn.consume_u2c(w);
+            // 3. Read from upstream.
+            if is_up
+                && (readable || hangup || just_conn)
+                && conn.connected_upstream().is_some()
+                && !conn.u2c.eof
+                && conn.sockmap_cookies.is_none()
+                && conn.u2c.pace_until.is_none()
+            {
+                if readable {
+                    conn.u2c.eagain_drained = false;
+                }
+                let mut budget = bl.max(64 * 1024);
+                while conn.u2c.len() < bl && budget > 0 && conn.u2c.pace_until.is_none() {
+                    let Some(u) = conn.upstream.as_ref().and_then(UpstreamConn::connected_stream) else {
+                        break;
+                    };
+                    let n = match read_stream_nb(u, &mut self.scratch, &mut conn.u2c) {
+                        Ok(Some(0)) => {
+                            conn.u2c.eof = true;
+                            arm_hc |= conn.arm_half_close(now, self.rt.half_close_timeout);
+                            break;
+                        }
+                        Ok(Some(n)) => n,
+                        Ok(None) => break,
+                        Err(()) => return false,
+                    };
+                    budget = budget.saturating_sub(n);
+                    let chunk = &self.scratch[..n];
+                    if let Some(proto) = conn.inspection.inspect_server(chunk) {
+                        self.rt.emit_blocked(proto);
+                        return false;
                     }
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(_) => return false,
+                    let mut ctx = IoCtx(RateDirection::Out, &self.rt, &mut ctrs.3, &mut new_pace, now);
+                    match conn.u2c.relay(Some(&conn.client), chunk, &mut u2c_blk, &mut ctx) {
+                        Some(true) => break,
+                        Some(false) => {}
+                        None => return false,
+                    }
                 }
             }
-        }
 
-        // 6. Close immediately on hard socket errors that were not already cleared by read/write above.
-        if err_or_hup {
-            let fd = if is_upstream { conn.upstream_fd } else { conn.client_fd };
-            if fd >= 0 && take_socket_error(fd).unwrap_or(1) != 0 {
+            // 4 & 5. Flush client->upstream and upstream->client buffers.
+            let up = conn.upstream.as_ref().and_then(UpstreamConn::connected_stream);
+            if !conn.c2u.flush_if(
+                writable || err_or_hup || !is_up || just_conn || pace_tick,
+                c2u_blk,
+                up,
+                &mut IoCtx(RateDirection::In, &self.rt, &mut ctrs.2, &mut new_pace, now),
+            ) || !conn.u2c.flush_if(
+                writable || err_or_hup || is_up || pace_tick,
+                u2c_blk,
+                Some(&conn.client),
+                &mut IoCtx(RateDirection::Out, &self.rt, &mut ctrs.3, &mut new_pace, now),
+            ) {
                 return false;
             }
-        }
 
-        // 7. Propagate TCP half-close cleanly once pending buffers are drained.
-        if conn.client_eof && conn.c2u_pending() == 0 && conn.upstream_connected && !conn.upstream_shut_wr {
-            if let Some(ref u) = conn.upstream {
-                let _ = u.shutdown(Shutdown::Write);
+            // 6. Close immediately on hard socket errors.
+            if err_or_hup
+                && (if is_up {
+                    conn.upstream.as_ref().map(|u| u.stream.as_raw_fd())
+                } else {
+                    Some(conn.client.as_raw_fd())
+                })
+                .is_some_and(|f| take_socket_error(f).unwrap_or(1) != 0)
+            {
+                return false;
             }
-            conn.upstream_shut_wr = true;
-        }
-        if conn.upstream_eof && conn.u2c_pending() == 0 && !conn.client_shut_wr {
-            let _ = conn.client.shutdown(Shutdown::Write);
-            conn.client_shut_wr = true;
+
+            // 7. Propagate TCP half-close & close when finished.
+            conn.c2u.try_half_close(conn.upstream.as_ref().and_then(UpstreamConn::connected_stream));
+            conn.u2c.try_half_close(Some(&conn.client));
+            if (conn.c2u.eof && conn.u2c.eof && conn.c2u.is_empty() && conn.u2c.is_empty())
+                || (conn.c2u.shut_wr && conn.u2c.shut_wr)
+            {
+                return false;
+            }
+
+            // 8. Promote steady-state approved TCP pair into kernel BPF SOCKHASH.
+            // Re-verify FIONREAD == 0 AFTER register_pair to eliminate the classic sockmap TOCTOU
+            // where a packet arrives in sk_receive_queue right before BPF hooks attach and would stall.
+            if let Some(sm) = self.sockmap.as_ref().filter(|_| conn.can_promote_sockmap(&self.rt)) {
+                let cfd = conn.client.as_raw_fd();
+                if let Some(ufd) =
+                    conn.upstream.as_ref().map(|u| u.stream.as_raw_fd()).filter(|&u| fds_drained_for_sockmap(cfd, u))
+                {
+                    match sm.register_pair(cfd, ufd, u32::try_from(self.rt.rule.rule_id.max(0)).unwrap_or(0)) {
+                        Ok(cookies) => {
+                            if fds_drained_for_sockmap(cfd, ufd) {
+                                conn.sockmap_cookies = Some(cookies);
+                                conn.c2u.clear_buf();
+                                conn.u2c.clear_buf();
+                            } else {
+                                sm.unregister_pair(cookies.0, cookies.1);
+                            }
+                        }
+                        Err(_) => conn.sockmap_failed = true,
+                    }
+                }
+            }
         }
 
-        if conn.is_done() {
-            return false;
+        drop(ctrs);
+        if unlink_phase || enq_conn {
+            self.set_phase_queue(key.idx, if enq_conn { Q_CONNECT } else { Q_NONE });
         }
-
-        // 8. Promote steady-state approved TCP connection pair into kernel BPF SOCKHASH
-        //    only when both kernel receive queues are completely drained (FIONREAD == 0).
-        Self::try_promote_sockmap(&self.rt, self.sockmap.as_ref(), conn);
-
+        if arm_hc {
+            self.conns.list_push_tail(&mut self.half_close_queue, key.idx, EpollConn::half_close_link_mut);
+        }
+        if let Some(until) = new_pace {
+            self.pace_heap.push(Reverse((until, key)));
+        }
         true
     }
 
-    fn sweep_expired(
-        &mut self,
-        now: Instant,
-        mut on_del: impl FnMut(RawFd),
-        mut on_sync: impl FnMut(ConnKey, &mut EpollConn, usize) -> bool,
-    ) {
-        let mut dead = Vec::new();
-        let mut connect_timed_out = Vec::new();
-        for (idx, slot) in self.conns.slots.iter().enumerate() {
-            let Some(ref s) = slot else { continue; };
-            let key = ConnKey { idx, gen: s.generation };
-            let c = &s.value;
-            if c.proxy_rx_deadline.is_some_and(|d| now >= d)
-                || c.half_close_deadline.is_some_and(|d| now >= d)
-            {
-                dead.push(key);
-            } else if !c.upstream_connected && c.connect_deadline.is_some_and(|d| now >= d) {
-                connect_timed_out.push(key);
-            }
-        }
-        let buf_limit = self.cur_buf_limit();
-        let has_other_conns = self.conns.len() > 1;
-        for key in connect_timed_out {
-            let retry_ok = self.conns.get_mut(key).is_some_and(|c| {
-                Self::retry_next_upstream(&self.rt, c, has_other_conns, &mut on_del)
-                    && on_sync(key, c, buf_limit)
-            });
-            if !retry_ok {
-                dead.push(key);
-            }
-        }
-        for key in dead {
-            self.close_conn(key, &mut on_del);
+    fn step_conn(&mut self, key: ConnKey, is_up: bool, ev: u32, pace_tick: bool) {
+        if self.drive_conn(key, is_up, ev, pace_tick) {
+            self.sync_or_close(key);
+        } else {
+            self.close_conn(key);
         }
     }
 
-    fn close_all(&mut self, mut on_del: impl FnMut(RawFd)) {
-        for slot in &mut self.conns.slots {
-            if let Some(s) = slot.take() {
-                Self::teardown_conn(self.sockmap.as_ref(), s.value, &mut on_del);
+    /// O(1 + k_expired) maintenance for monotonic deadline queues + due rate-pacing timers.
+    fn drive_timers(&mut self, now: Instant) {
+        let mut dead = Vec::new();
+        self.conns.pop_expired_from_list(
+            &mut self.phase_queues[0],
+            now,
+            EpollConn::phase_link_mut,
+            |c| c.proxy_rx.as_ref().map(|p| p.0),
+            &mut dead,
+        );
+        self.conns.pop_expired_from_list(
+            &mut self.half_close_queue,
+            now,
+            EpollConn::half_close_link_mut,
+            |c| c.half_close_deadline,
+            &mut dead,
+        );
+        for key in dead.drain(..) {
+            self.close_conn(key);
+        }
+        self.conns.pop_expired_from_list(
+            &mut self.phase_queues[1],
+            now,
+            EpollConn::phase_link_mut,
+            |c| c.upstream.as_ref()?.connecting.map(|x| x.1),
+            &mut dead,
+        );
+        for key in dead {
+            if self.retry_next_upstream(key) {
+                self.sync_or_close(key);
+            } else {
+                self.close_conn(key);
             }
         }
-        self.conns.active = 0;
-        self.conns.compact_if_needed();
+        while let Some(&Reverse((when, key))) = self.pace_heap.peek() {
+            if when > now {
+                break;
+            }
+            self.pace_heap.pop();
+            if self.conns.get(key).is_some_and(|c| {
+                c.c2u.pace_until.is_some_and(|t| now >= t) || c.u2c.pace_until.is_some_and(|t| now >= t)
+            }) {
+                self.step_conn(key, false, 0, true);
+            }
+        }
+    }
+
+    fn next_wait_timeout_ms(&mut self) -> i32 {
+        let head_dl = |h: ListHead, f: fn(&EpollConn) -> Option<Instant>| {
+            h.head_idx().and_then(|i| self.conns.get_by_idx(i)).and_then(|(_, c)| f(c))
+        };
+        let mut earliest = [
+            head_dl(self.phase_queues[0], |c| c.proxy_rx.as_ref().map(|p| p.0)),
+            head_dl(self.phase_queues[1], |c| c.upstream.as_ref()?.connecting.map(|x| x.1)),
+            head_dl(self.half_close_queue, |c| c.half_close_deadline),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
+        while let Some(&Reverse((when, key))) = self.pace_heap.peek() {
+            if self.conns.get(key).is_some_and(|c| c.c2u.pace_until.is_some() || c.u2c.pace_until.is_some()) {
+                earliest = Some(earliest.map_or(when, |cur| cur.min(when)));
+                break;
+            }
+            self.pace_heap.pop();
+        }
+        earliest.map_or(-1, |dl| {
+            let now = Instant::now();
+            if dl <= now {
+                0
+            } else {
+                dl.saturating_duration_since(now).as_millis().clamp(1, 60_000) as i32
+            }
+        })
     }
 }
 
-#[cfg(target_os = "linux")]
-pub(crate) fn serve_tcp_epoll_sockmap(
-    ln: TcpListener,
-    wake: Arc<WakePipe>,
-    rt: GuardRuntime,
-    max_conns: usize,
-) {
-    use crate::sys::platform::{Epoll, EpollEvent, EPOLLERR, EPOLLHUP, EPOLLIN, EPOLLOUT, EPOLLRDHUP};
-    const TOKEN_WAKE: u64 = u64::MAX;
-    const TOKEN_LISTENER: u64 = u64::MAX - 1;
-
-    let sync_fd = |epoll: &Epoll, fd: RawFd, cur_mask: &mut u32, desired: u32, tok: u64| -> bool {
-        if *cur_mask == desired {
-            return true;
-        }
-        let ok = if desired == 0 {
-            epoll.del(fd);
-            true
-        } else if *cur_mask == 0 {
-            epoll.add(fd, desired, tok).is_ok()
-        } else {
-            epoll.modify(fd, desired, tok).is_ok()
-        };
-        if ok {
-            *cur_mask = desired;
-        }
-        ok
+pub(crate) fn serve_tcp_epoll(ln: TcpListener, wake: Arc<WakePipe>, rt: GuardRuntime, max_conns: usize) {
+    let Ok(poller) = init_poller(wake.read_fd(), ln.as_raw_fd()) else {
+        return;
     };
-    let sync_conn = |epoll: &Epoll, key: ConnKey, c: &mut EpollConn, buf_limit: usize| -> bool {
-        let interest = EpollProxyState::interest_for(c, buf_limit);
-        let c_mask = epoll_mask_for(interest.client_in, interest.client_out, c.sockmap_promoted);
-        if !sync_fd(epoll, c.client_fd, &mut c.client_epoll_mask, c_mask, pack_conn_token(key, false)) {
-            return false;
-        }
-        if c.upstream_fd >= 0 {
-            let u_mask = epoll_mask_for(interest.upstream_in, interest.upstream_out, c.sockmap_promoted);
-            if !sync_fd(epoll, c.upstream_fd, &mut c.upstream_epoll_mask, u_mask, pack_conn_token(key, true)) {
-                return false;
-            }
-        }
-        true
-    };
-
-    let Ok(epoll) = Epoll::new() else { return; };
-    if epoll.add(wake.read_fd(), EPOLLIN | EPOLLERR | EPOLLHUP, TOKEN_WAKE).is_err() { return; }
-    if epoll.add(ln.as_raw_fd(), EPOLLIN | EPOLLERR | EPOLLHUP, TOKEN_LISTENER).is_err() { return; }
-
-    let mut state = EpollProxyState::new(rt, max_conns);
-    let mut events = [EpollEvent { events: 0, data: 0 }; 256];
-    let mut last_sweep = Instant::now();
-    let mut accept_backoff_ms: i32 = 0;
+    let mut state = EpollProxyState::new(poller, rt, ln.local_addr().ok(), max_conns);
+    let (mut events, mut backoff) = ([(0u64, 0u32); 256], 0i32);
 
     while !state.rt.stop.load(Ordering::Acquire) && !wake.is_woken() {
-        let timeout_ms = if state.conns.is_empty() { -1 } else { 250 };
-        let count = match epoll.wait(&mut events, timeout_ms) {
-            Ok(n) => n,
-            Err(_) => break,
+        let timeout = state.next_wait_timeout_ms();
+        let Ok(count) = state.poller.wait(&mut events, timeout) else {
+            break;
         };
-        for ev in &events[..count] {
-            if state.rt.stop.load(Ordering::Acquire) || wake.is_woken() {
-                state.close_all(|fd| epoll.del(fd));
-                return;
-            }
-            let tok = ev.data;
-            if tok == TOKEN_WAKE {
-                state.close_all(|fd| epoll.del(fd));
+        for &(tok, ev) in &events[..count] {
+            if state.rt.stop.load(Ordering::Acquire) || wake.is_woken() || tok == TOKEN_WAKE {
                 return;
             }
             if tok == TOKEN_LISTENER {
-                let outcome = state.accept_new(
-                    &ln,
-                    |key, conn, buf_limit| sync_conn(&epoll, key, conn, buf_limit),
-                    |fd| epoll.del(fd),
-                );
-                if outcome.fd_exhausted {
-                    accept_backoff_ms = next_accept_backoff_ms(accept_backoff_ms);
-                    if state.rt.stop.load(Ordering::Acquire) || wake.wait_timeout(accept_backoff_ms) {
-                        state.close_all(|fd| epoll.del(fd));
-                        return;
-                    }
-                } else {
-                    accept_backoff_ms = 0;
-                    if !outcome.accepted_any
-                        && (ev.events & (EPOLLERR | EPOLLHUP)) != 0
-                        && wake.wait_timeout(25)
-                    {
-                        state.close_all(|fd| epoll.del(fd));
-                        return;
-                    }
+                if !state.accept_batch(&ln, &wake, &mut backoff, (ev & (EV_ERR | EV_HUP)) != 0) {
+                    return;
                 }
                 continue;
             }
             let (key, is_up) = unpack_conn_token(tok);
-            let readable = (ev.events & EPOLLIN) != 0;
-            let writable = (ev.events & EPOLLOUT) != 0;
-            let rdhup = (ev.events & EPOLLRDHUP) != 0;
-            let err_or_hup = (ev.events & (EPOLLHUP | EPOLLERR)) != 0;
-
-            let keep = state.drive_conn(
-                key,
-                is_up,
-                readable,
-                writable,
-                rdhup,
-                err_or_hup,
-                |fd| epoll.del(fd),
-            );
-            if !keep {
-                state.close_conn(key, |fd| epoll.del(fd));
-            } else {
-                let buf_limit = state.cur_buf_limit();
-                let sync_ok = state
-                    .conns
-                    .get_mut(key)
-                    .is_some_and(|c| sync_conn(&epoll, key, c, buf_limit));
-                if !sync_ok {
-                    state.close_conn(key, |fd| epoll.del(fd));
-                }
-            }
+            state.step_conn(key, is_up, ev, false);
         }
-        if !state.conns.is_empty() && last_sweep.elapsed() >= SWEEP_INTERVAL {
-            state.sweep_expired(
-                Instant::now(),
-                |fd| epoll.del(fd),
-                |key, conn, buf_limit| sync_conn(&epoll, key, conn, buf_limit),
-            );
-            last_sweep = Instant::now();
+        if !state.conns.is_empty() {
+            state.drive_timers(Instant::now());
         }
     }
-    state.close_all(|fd| epoll.del(fd));
-}
-
-#[cfg(not(target_os = "linux"))]
-pub(crate) fn serve_tcp_epoll_sockmap(
-    ln: TcpListener,
-    wake: Arc<WakePipe>,
-    rt: GuardRuntime,
-    max_conns: usize,
-) {
-    use crate::sys::{poll_retry, PollFd, POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT};
-
-    let mut state = EpollProxyState::new(rt, max_conns);
-    let mut poll_fds: Vec<PollFd> = Vec::with_capacity(64);
-    let mut poll_meta: Vec<(ConnKey, bool)> = Vec::with_capacity(64);
-    let mut last_sweep = Instant::now();
-    let mut accept_backoff_ms: i32 = 0;
-
-    while !state.rt.stop.load(Ordering::Acquire) && !wake.is_woken() {
-        poll_fds.clear();
-        poll_meta.clear();
-        poll_fds.push(PollFd { fd: wake.read_fd(), events: POLLIN, revents: 0 });
-        poll_fds.push(PollFd { fd: ln.as_raw_fd(), events: POLLIN, revents: 0 });
-
-        let buf_limit = state.cur_buf_limit();
-        for (idx, slot) in state.conns.slots.iter().enumerate() {
-            let Some(ref s) = slot else { continue; };
-            let key = ConnKey { idx, gen: s.generation };
-            let c = &s.value;
-            let interest = EpollProxyState::interest_for(c, buf_limit);
-            let mut cm = 0i16;
-            if interest.client_in { cm |= POLLIN; }
-            if interest.client_out { cm |= POLLOUT; }
-            if cm != 0 || c.sockmap_promoted {
-                poll_fds.push(PollFd { fd: c.client_fd, events: cm, revents: 0 });
-                poll_meta.push((key, false));
-            }
-            if c.upstream_fd >= 0 {
-                let mut um = 0i16;
-                if interest.upstream_in { um |= POLLIN; }
-                if interest.upstream_out { um |= POLLOUT; }
-                if um != 0 || c.sockmap_promoted {
-                    poll_fds.push(PollFd { fd: c.upstream_fd, events: um, revents: 0 });
-                    poll_meta.push((key, true));
-                }
-            }
-        }
-
-        let timeout_ms = if state.conns.is_empty() { -1 } else { 100 };
-        let rc = match poll_retry(&mut poll_fds, timeout_ms) {
-            Ok(n) => n,
-            Err(_) => break,
-        };
-        if rc > 0 {
-            if (poll_fds[0].revents & (POLLIN | POLLERR | POLLHUP | POLLNVAL)) != 0 {
-                break;
-            }
-            let lrev = poll_fds[1].revents;
-            if (lrev & POLLNVAL) != 0 {
-                break;
-            }
-            if (lrev & (POLLIN | POLLERR | POLLHUP)) != 0 {
-                let outcome = state.accept_new(&ln, |_, _, _| true, |_| {});
-                if outcome.fd_exhausted {
-                    accept_backoff_ms = next_accept_backoff_ms(accept_backoff_ms);
-                    if state.rt.stop.load(Ordering::Acquire) || wake.wait_timeout(accept_backoff_ms) {
-                        state.close_all(|_| {});
-                        return;
-                    }
-                } else {
-                    accept_backoff_ms = 0;
-                    if !outcome.accepted_any
-                        && (lrev & (POLLERR | POLLHUP)) != 0
-                        && wake.wait_timeout(25)
-                    {
-                        state.close_all(|_| {});
-                        return;
-                    }
-                }
-            }
-            for (pos, &(key, is_up)) in poll_meta.iter().enumerate() {
-                if state.rt.stop.load(Ordering::Acquire) || wake.is_woken() {
-                    state.close_all(|_| {});
-                    return;
-                }
-                let rev = poll_fds[pos + 2].revents;
-                if rev == 0 {
-                    continue;
-                }
-                if (rev & POLLNVAL) != 0 {
-                    state.close_conn(key, |_| {});
-                    continue;
-                }
-                let readable = (rev & POLLIN) != 0;
-                let writable = (rev & POLLOUT) != 0;
-                let err_or_hup = (rev & (POLLHUP | POLLERR)) != 0;
-                if !state.drive_conn(key, is_up, readable, writable, false, err_or_hup, |_| {}) {
-                    state.close_conn(key, |_| {});
-                }
-            }
-        }
-        if !state.conns.is_empty() && last_sweep.elapsed() >= SWEEP_INTERVAL {
-            state.sweep_expired(Instant::now(), |_| {}, |_, _, _| true);
-            last_sweep = Instant::now();
-        }
-        if state.conns.is_empty() && poll_fds.capacity() > 256 {
-            poll_fds = Vec::with_capacity(64);
-            poll_meta = Vec::with_capacity(64);
-        }
-    }
-    state.close_all(|_| {});
-}
-
-#[cfg(test)]
-pub(crate) fn test_drive_connect_transition_and_direct_write(
-    rt: GuardRuntime,
-    client: TcpStream,
-    upstream: TcpStream,
-) -> (bool, usize, usize) {
-    let _ = client.set_nonblocking(true);
-    let _ = upstream.set_nonblocking(true);
-    let client_fd = client.as_raw_fd();
-    let upstream_fd = upstream.as_raw_fd();
-    let proxy_info = ProxyProtocolInfo::from_stream(&client);
-    let mut state = EpollProxyState::new(rt, 16);
-    let conn = EpollConn {
-        client,
-        client_fd,
-        upstream: Some(upstream),
-        upstream_fd,
-        #[cfg(target_os = "linux")]
-        client_epoll_mask: 0,
-        #[cfg(target_os = "linux")]
-        upstream_epoll_mask: 0,
-        target_idx: 0,
-        attempted_mask: 1,
-        upstream_connected: false,
-        connect_deadline: Some(Instant::now() + CONNECT_TIMEOUT_SINGLE),
-        proxy_rx_pending: false,
-        proxy_rx_deadline: None,
-        proxy_rx_buf: Vec::new(),
-        proxy_info,
-        proxy_tx_queued: false,
-        inspection: ProtocolInspection::new(state.rt.rule.policy),
-        c2u_buf: Vec::new(),
-        c2u_off: 0,
-        u2c_buf: Vec::new(),
-        u2c_off: 0,
-        client_eof: false,
-        upstream_eof: false,
-        client_shut_wr: false,
-        upstream_shut_wr: false,
-        half_close_deadline: None,
-        sockmap_promoted: false,
-        sockmap_cookies: None,
-    };
-    let key = state.conns.insert(conn);
-    // Simulate upstream connect completion event (is_upstream=true, writable=true) while bytes
-    // are already queued in client_fd's kernel sk_receive_queue (and/or upstream_fd).
-    let keep = state.drive_conn(key, true, false, true, false, false, |_| {});
-    let (c2u_cap, u2c_cap) = state
-        .conns
-        .get_mut(key)
-        .map_or((0, 0), |c| (c.c2u_buf.capacity(), c.u2c_buf.capacity()));
-    state.close_all(|_| {});
-    (keep, c2u_cap, u2c_cap)
 }

@@ -46,12 +46,25 @@ first_subdir() {
   printf '%s\n' "$found"
 }
 
+apply_patch_file() {
+  local target_dir="$1" patch_file="$2"
+  [ -f "$patch_file" ] || { echo "[realm] patch not found: $patch_file" >&2; exit 1; }
+  if command -v patch >/dev/null 2>&1; then
+    (cd "$target_dir" && patch -p1 --batch --forward < "$patch_file")
+  elif command -v git >/dev/null 2>&1; then
+    (cd "$target_dir" && git apply --unidiff-zero "$patch_file")
+  else
+    echo "[realm] neither patch nor git found to apply $patch_file" >&2
+    exit 1
+  fi
+}
+
 mkdir -p "$VENDOR_TMP/kaminari" "$VENDOR_TMP/lightws"
 tar -xzf "$KAMINARI_TARBALL" -C "$VENDOR_TMP/kaminari"
 KAMINARI_EXTRACTED="$(first_subdir "$VENDOR_TMP/kaminari")"
 [ -n "$KAMINARI_EXTRACTED" ] && [ -d "$KAMINARI_EXTRACTED" ]
 mv "$KAMINARI_EXTRACTED" "$SOURCE_DIR/vendor/kaminari"
-cp -R "$ROOT_DIR/scripts/realm-patches/kaminari/." "$SOURCE_DIR/vendor/kaminari/"
+apply_patch_file "$SOURCE_DIR/vendor/kaminari" "$ROOT_DIR/scripts/realm-patches/patches/kaminari.patch"
 cat >> "$SOURCE_DIR/vendor/kaminari/Cargo.toml" <<'EOF'
 
 [workspace]
@@ -64,12 +77,11 @@ tar -xzf "$LIGHTWS_TARBALL" -C "$VENDOR_TMP/lightws"
 LIGHTWS_EXTRACTED="$(first_subdir "$VENDOR_TMP/lightws")"
 [ -n "$LIGHTWS_EXTRACTED" ] && [ -d "$LIGHTWS_EXTRACTED" ]
 mv "$LIGHTWS_EXTRACTED" "$SOURCE_DIR/vendor/lightws"
-cp -R "$ROOT_DIR/scripts/realm-patches/lightws/." "$SOURCE_DIR/vendor/lightws/"
+apply_patch_file "$SOURCE_DIR/vendor/lightws" "$ROOT_DIR/scripts/realm-patches/patches/lightws.patch"
 printf '\n[workspace]\n' >> "$SOURCE_DIR/vendor/lightws/Cargo.toml"
 
-# 3. Overlay JustForward Realm patches (kTLS zero-copy, Arc-safe cancellable core,
-#    hot-reload EndpointManager, Unix/TCP Control API, passive failover/HA, UDP LB,
-#    TLS SNI routing, hardened PROXY protocol v1/v2, pre-connect hook bounds fix).
+# 3. Apply JustForward Realm unified diff patch and overlay genuinely new modules.
+apply_patch_file "$SOURCE_DIR" "$ROOT_DIR/scripts/realm-patches/patches/realm.patch"
 cp -R "$ROOT_DIR/scripts/realm-patches/overlay/." "$SOURCE_DIR/"
 
 # 4. Brand root Cargo.toml version, enable required tokio runtime features, and

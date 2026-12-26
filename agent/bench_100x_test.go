@@ -12,16 +12,13 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
-	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
-	"time"
 )
 
 // Genuine pre-optimization baselines mirroring the original Go Agent hot paths.
-
 type baselineIPAccessMatcher struct {
 	exact map[string]struct{}
 	cidrs []*net.IPNet
@@ -68,10 +65,9 @@ func baselineDetectProtocol(data []byte) string {
 		return "http"
 	}
 	if lines := strings.Split(s, "\r\n"); len(lines) >= 2 {
-		parts := strings.Fields(lines[0])
-		if len(parts) == 3 && (parts[2] == "HTTP/1.1" || parts[2] == "HTTP/1.0") {
-			for _, m := range []string{"GET", "POST", "HEAD", "PUT", "DELETE", "PATCH", "OPTIONS", "CONNECT", "TRACE"} {
-				if parts[0] == m {
+		if p := strings.Fields(lines[0]); len(p) == 3 && (p[2] == "HTTP/1.1" || p[2] == "HTTP/1.0") {
+			for _, m := range [9]string{"GET", "POST", "HEAD", "PUT", "DELETE", "PATCH", "OPTIONS", "CONNECT", "TRACE"} {
+				if p[0] == m {
 					return "http"
 				}
 			}
@@ -81,10 +77,8 @@ func baselineDetectProtocol(data []byte) string {
 		return "tls"
 	}
 	if len(data) >= 2 && data[0] == 0x05 {
-		n := int(data[1])
-		if n > 0 && n <= protocolGuardSOCKS5MaxMethods && len(data) == 2+n {
-			seen := make(map[byte]struct{}, n)
-			ok := true
+		if n := int(data[1]); n > 0 && n <= protocolGuardSOCKS5MaxMethods && len(data) == 2+n {
+			seen, ok := make(map[byte]struct{}, n), true
 			for _, m := range data[2:] {
 				if _, dup := seen[m]; dup || m == 0xff {
 					ok = false
@@ -107,46 +101,33 @@ func baselineDetectProtocol(data []byte) string {
 }
 
 func baselineDeriveAgentCipherKeys(token string) (cipher.Block, [32]byte, [32]byte, string, error) {
-	keyEnc := sha256.Sum256([]byte(token + "|justforward-agent-v1"))
-	keyMac := sha256.Sum256([]byte(token + "|justforward-agent-mac"))
-	keyAuth := sha256.Sum256([]byte(token + "|" + agentAuthKeySalt))
-	idSum := sha256.Sum256([]byte(token + "|" + agentAuthIDSalt))
-	block, err := aes.NewCipher(keyEnc[:])
+	ke, km, ka, id := sha256.Sum256([]byte(token+"|justforward-agent-v1")), sha256.Sum256([]byte(token+"|justforward-agent-mac")), sha256.Sum256([]byte(token+"|"+agentAuthKeySalt)), sha256.Sum256([]byte(token+"|"+agentAuthIDSalt))
+	blk, err := aes.NewCipher(ke[:])
 	if err != nil {
-		return nil, keyMac, keyAuth, "", err
+		return nil, km, ka, "", err
 	}
-	_ = hmac.New(sha256.New, keyMac[:])
-	_ = hmac.New(sha256.New, keyAuth[:])
-	return block, keyMac, keyAuth, hex.EncodeToString(idSum[:16]), nil
+	_, _ = hmac.New(sha256.New, km[:]), hmac.New(sha256.New, ka[:])
+	return blk, km, ka, hex.EncodeToString(id[:16]), nil
 }
 
 func baselineScanProcNetAndFirewallDigest(rawTCP, rawDev []byte, fw []hostFirewallPortSpec) (int, uint64, [32]byte) {
 	count := 0
 	for i, line := range strings.Split(string(rawTCP), "\n") {
-		if i == 0 {
-			continue
-		}
-		f := strings.Fields(line)
-		if len(f) < 4 || strings.ToUpper(f[3]) != "0A" {
-			continue
-		}
-		parts := strings.Split(f[1], ":")
-		if len(parts) == 2 {
-			if p, err := strconv.ParseUint(parts[1], 16, 16); err == nil && p > 0 {
-				count++
+		if f := strings.Fields(line); i > 0 && len(f) >= 4 && strings.ToUpper(f[3]) == "0A" {
+			if parts := strings.Split(f[1], ":"); len(parts) == 2 {
+				if p, err := strconv.ParseUint(parts[1], 16, 16); err == nil && p > 0 {
+					count++
+				}
 			}
 		}
 	}
 	var rx uint64
 	for _, line := range strings.Split(string(rawDev), "\n") {
-		idx := strings.IndexByte(line, ':')
-		if idx < 0 || strings.TrimSpace(line[:idx]) == "lo" {
-			continue
-		}
-		f := strings.Fields(line[idx+1:])
-		if len(f) >= 9 {
-			if v, err := strconv.ParseUint(f[0], 10, 64); err == nil {
-				rx += v
+		if idx := strings.IndexByte(line, ':'); idx >= 0 && strings.TrimSpace(line[:idx]) != "lo" {
+			if f := strings.Fields(line[idx+1:]); len(f) >= 9 {
+				if v, err := strconv.ParseUint(f[0], 10, 64); err == nil {
+					rx += v
+				}
 			}
 		}
 	}
@@ -155,23 +136,20 @@ func baselineScanProcNetAndFirewallDigest(rawTCP, rawDev []byte, fw []hostFirewa
 }
 
 func baselineEncryptDecryptFrame(plain, iv []byte, token string, ts int64) ([]byte, error) {
-	keyEnc := sha256.Sum256([]byte(token + "|justforward-agent-v1"))
-	keyMac := sha256.Sum256([]byte(token + "|justforward-agent-mac"))
-	block, err := aes.NewCipher(keyEnc[:])
+	ke, km := sha256.Sum256([]byte(token+"|justforward-agent-v1")), sha256.Sum256([]byte(token+"|justforward-agent-mac"))
+	blk, err := aes.NewCipher(ke[:])
 	if err != nil {
 		return nil, err
 	}
 	ct := make([]byte, len(plain))
-	cipher.NewCTR(block, iv).XORKeyStream(ct, plain)
+	cipher.NewCTR(blk, iv).XORKeyStream(ct, plain)
 	var tsb [8]byte
 	binary.BigEndian.PutUint64(tsb[:], uint64(ts))
-	mac := hmac.New(sha256.New, keyMac[:])
-	_, _ = mac.Write([]byte("v1"))
-	_, _ = mac.Write(iv)
-	_, _ = mac.Write(ct)
-	_, _ = mac.Write(tsb[:])
-	env := envelope{V: 1, IV: hex.EncodeToString(iv), CT: hex.EncodeToString(ct), MAC: hex.EncodeToString(mac.Sum(nil)), TS: ts}
-	wire, err := json.Marshal(env)
+	mac := hmac.New(sha256.New, km[:])
+	for _, b := range [4][]byte{[]byte("v1"), iv, ct, tsb[:]} {
+		_, _ = mac.Write(b)
+	}
+	wire, err := json.Marshal(envelope{V: 1, IV: hex.EncodeToString(iv), CT: hex.EncodeToString(ct), MAC: hex.EncodeToString(mac.Sum(nil)), TS: ts})
 	if err != nil {
 		return nil, err
 	}
@@ -182,75 +160,81 @@ func baselineEncryptDecryptFrame(plain, iv []byte, token string, ts int64) ([]by
 	iv2, _ := hex.DecodeString(dec.IV)
 	ct2, _ := hex.DecodeString(dec.CT)
 	mac2, _ := hex.DecodeString(dec.MAC)
-	keyEnc2 := sha256.Sum256([]byte(token + "|justforward-agent-v1"))
-	keyMac2 := sha256.Sum256([]byte(token + "|justforward-agent-mac"))
-	m2 := hmac.New(sha256.New, keyMac2[:])
-	_, _ = m2.Write([]byte("v1"))
-	_, _ = m2.Write(iv2)
-	_, _ = m2.Write(ct2)
-	_, _ = m2.Write(tsb[:])
+	ke2, km2 := sha256.Sum256([]byte(token+"|justforward-agent-v1")), sha256.Sum256([]byte(token+"|justforward-agent-mac"))
+	m2 := hmac.New(sha256.New, km2[:])
+	for _, b := range [4][]byte{[]byte("v1"), iv2, ct2, tsb[:]} {
+		_, _ = m2.Write(b)
+	}
 	if !hmac.Equal(mac2, m2.Sum(nil)) {
 		return nil, fmt.Errorf("mac mismatch")
 	}
-	b2, _ := aes.NewCipher(keyEnc2[:])
+	b2, _ := aes.NewCipher(ke2[:])
 	out := make([]byte, len(ct2))
 	cipher.NewCTR(b2, iv2).XORKeyStream(out, ct2)
 	return out, nil
 }
 
 func makeBenchFixtures() (entries []string, addrs []netip.Addr, ipStrs []string, rawTCP, rawDev []byte, fw []hostFirewallPortSpec, payloads [][]byte) {
-	// 2,048 CIDRs distributed across all 256 first-octet buckets (4 IPv4 + 4 IPv6 per bucket).
 	for o := range 256 {
 		for k := range 4 {
-			entries = append(entries, fmt.Sprintf("%d.%d.0.0/20", o, k*32))
-			entries = append(entries, fmt.Sprintf("%02x01:db8:%x::/48", o, k))
+			entries = append(entries, fmt.Sprintf("%d.%d.0.0/20", o, k*32), fmt.Sprintf("%02x01:db8:%x::/48", o, k))
 		}
 	}
 	for i := range 32 {
-		// Mix of hits across octets and misses so both baseline and jump-table exercise full matching.
-		var s string
+		s := fmt.Sprintf("%d.240.42.7", (i*11+5)%256)
 		if i%2 == 0 {
 			s = fmt.Sprintf("%d.96.42.7", (i*7+13)%256)
-		} else {
-			s = fmt.Sprintf("%d.240.42.7", (i*11+5)%256)
 		}
-		ipStrs = append(ipStrs, s)
-		addrs = append(addrs, netip.MustParseAddr(s))
+		ipStrs, addrs = append(ipStrs, s), append(addrs, netip.MustParseAddr(s))
 	}
 	var tcpBuf strings.Builder
 	tcpBuf.WriteString("  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n")
 	for i := range 200 {
 		fmt.Fprintf(&tcpBuf, " %3d: 00000000:%04X 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 %d\n", i, 10000+i, 50000+i)
+		fw = append(fw, hostFirewallPortSpec{Proto: "tcp", Port: 20000 + i})
 	}
 	rawTCP = []byte(tcpBuf.String())
 	rawDev = []byte("Inter-|   Receive | Transmit\n face |bytes packets errs drop fifo frame compressed multicast|bytes packets errs drop fifo colls carrier compressed\n    lo: 123456 100 0 0 0 0 0 0 123456 100 0 0 0 0 0 0\n  eth0: 9876543210 100000 0 0 0 0 0 0 1234567890 90000 0 0 0 0 0 0\n  eth1: 555666777 50000 0 0 0 0 0 0 444333222 40000 0 0 0 0 0 0\n")
-	for i := range 200 {
-		fw = append(fw, hostFirewallPortSpec{Proto: "tcp", Port: 20000 + i})
-	}
-	// Realistic 4KB initial TCP read chunks (protocol_guard reads up to 4096 bytes per connection).
-	httpReq := append([]byte("GET /api/v1/health HTTP/1.1\r\nHost: example.com\r\nUser-Agent: bench\r\n"), bytes.Repeat([]byte("X-Header: 0123456789abcdef0123456789abcdef\r\n"), 90)...)
-	httpReq = append(httpReq, "\r\n"...)
+	httpReq := append(append([]byte("GET /api/v1/health HTTP/1.1\r\nHost: example.com\r\nUser-Agent: bench\r\n"), bytes.Repeat([]byte("X-Header: 0123456789abcdef0123456789abcdef\r\n"), 90)...), "\r\n"...)
 	tlsHello := make([]byte, 4096)
-	tlsHello[0], tlsHello[1], tlsHello[2], tlsHello[5] = 0x16, 0x03, 0x03, 0x01
+	tlsHello[0], tlsHello[1], tlsHello[2], tlsHello[5], tlsHello[8] = 0x16, 0x03, 0x03, 0x01, 200
 	binary.BigEndian.PutUint16(tlsHello[3:5], 512)
-	tlsHello[8] = 200
-	sshBanner := append([]byte("SSH-2.0-OpenSSH_9.6\r\n"), bytes.Repeat([]byte("kex-payload-data-0123456789abcdef\r\n"), 110)...)
-	btFrame := append(append([]byte{0x13}, []byte("BitTorrent protocol")...), bytes.Repeat([]byte("peer-extension-payload\r\n"), 160)...)
-	opaqueFrame := bytes.Repeat([]byte("RAW-BINARY-CUSTOM-FRAME-DATA-0123456789\r\n"), 96)
 	payloads = [][]byte{
-		httpReq,
-		tlsHello,
-		{0x05, 0x03, 0x00, 0x01, 0x02},
-		sshBanner,
-		btFrame,
-		opaqueFrame,
+		httpReq, tlsHello, {0x05, 0x03, 0x00, 0x01, 0x02},
+		append([]byte("SSH-2.0-OpenSSH_9.6\r\n"), bytes.Repeat([]byte("kex-payload-data-0123456789abcdef\r\n"), 110)...),
+		append(append([]byte{0x13}, []byte("BitTorrent protocol")...), bytes.Repeat([]byte("peer-extension-payload\r\n"), 160)...),
+		bytes.Repeat([]byte("RAW-BINARY-CUSTOM-FRAME-DATA-0123456789\r\n"), 96),
 	}
 	return
 }
 
-var benchSinkInt int
-var benchSinkUint uint64
-var benchSinkBool bool
+func makeClusteredCIDRFixture() (entries []string, addrs []netip.Addr, ipStrs []string) {
+	for i := range 2048 {
+		entries = append(entries, fmt.Sprintf("10.%d.%d.0/22", (i/16)%256, (i%16)*16))
+	}
+	for i := range 32 {
+		s := fmt.Sprintf("10.%d.%d.7", 180+(i%60), (i*11)%256)
+		if i%2 == 0 {
+			s = fmt.Sprintf("10.%d.%d.7", (i*7+13)%128, ((i*3)%16)*16+1)
+		}
+		ipStrs, addrs = append(ipStrs, s), append(addrs, netip.MustParseAddr(s))
+	}
+	return
+}
+
+func makeTrafficPrevCommitFixture(n int) map[string]trafficPrevState {
+	m := make(map[string]trafficPrevState, n)
+	for i := range n {
+		m[strconv.Itoa(20000+i)] = trafficPrevState{1000 + i, uint64(100000 + i*1024), uint64(200000 + i*2048), uint64(10 + i%50), trafficConnectionSourceConntrack, trafficSourceJustForwardNative, "epoch-bench-1"}
+	}
+	return m
+}
+
+var (
+	benchSinkInt  int
+	benchSinkUint uint64
+	benchSinkBool bool
+)
 
 // --- >=100x Hot-Path Benchmarks (picked up by scripts/bench-100x.mjs) ---
 
@@ -266,6 +250,26 @@ func Benchmark100x_IPAccessCIDR_Baseline(b *testing.B) {
 
 func Benchmark100x_IPAccessCIDR_Optimized(b *testing.B) {
 	entries, addrs, _, _, _, _, _ := makeBenchFixtures()
+	m := newIPAccessMatcher(entries)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := range b.N {
+		benchSinkBool = m.MatchAddr(addrs[i%len(addrs)])
+	}
+}
+
+func Benchmark100x_ClusteredCIDR_Baseline(b *testing.B) {
+	entries, _, ipStrs := makeClusteredCIDRFixture()
+	m := newBaselineIPAccessMatcher(entries)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := range b.N {
+		benchSinkBool = m.match(ipStrs[i%len(ipStrs)])
+	}
+}
+
+func Benchmark100x_ClusteredCIDR_Optimized(b *testing.B) {
+	entries, addrs, _ := makeClusteredCIDRFixture()
 	m := newIPAccessMatcher(entries)
 	b.ReportAllocs()
 	b.ResetTimer()
@@ -293,7 +297,7 @@ func Benchmark100x_ProtocolDPI_Optimized(b *testing.B) {
 }
 
 func Benchmark100x_AgentCipherKeyCache_Baseline(b *testing.B) {
-	token := "bench-panel-token-0123456789abcdef"
+	const token = "bench-panel-token-0123456789abcdef"
 	b.ReportAllocs()
 	b.ResetTimer()
 	for range b.N {
@@ -306,7 +310,7 @@ func Benchmark100x_AgentCipherKeyCache_Baseline(b *testing.B) {
 }
 
 func Benchmark100x_AgentCipherKeyCache_Optimized(b *testing.B) {
-	token := "bench-panel-token-0123456789abcdef"
+	const token = "bench-panel-token-0123456789abcdef"
 	if _, err := getAgentCipherKeys(token); err != nil {
 		b.Fatal(err)
 	}
@@ -321,16 +325,43 @@ func Benchmark100x_AgentCipherKeyCache_Optimized(b *testing.B) {
 	}
 }
 
-// --- Additional Zero-Alloc & Codec Benchmarks (verified by TestVerify100xSpeedup) ---
+func Benchmark100x_TrafficSnapshotCommit_Baseline(b *testing.B) {
+	dir, items := b.TempDir(), makeTrafficPrevCommitFixture(1000)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		for p, st := range items {
+			raw := fmt.Sprintf("v3\t%d\t%d\t%d\t%d\t%s\t%s\t%s\n", st.ruleID, st.in, st.out, st.conns, st.connSource, st.byteSource, st.byteEpoch)
+			if err := writeStateFileAtomic(filepath.Join(dir, "traffic_"+p+".prev"), ".traffic-prev-*", []byte(raw), 0644); err != nil {
+				b.Fatal(err)
+			}
+		}
+	}
+}
+
+func Benchmark100x_TrafficSnapshotCommit_Optimized(b *testing.B) {
+	dir, items := b.TempDir(), makeTrafficPrevCommitFixture(1000)
+	snapPath := filepath.Join(dir, trafficPrevSnapshotFile)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		snap := persistedTrafficPrevSnapshot{Version: 1, Ports: make(map[string]persistedTrafficBaseline, len(items))}
+		for p, st := range items {
+			snap.Ports[p] = persistedTrafficBaseline{p, st.ruleID, st.in, st.out, st.conns, st.connSource, st.byteSource, st.byteEpoch}
+		}
+		raw, err := json.Marshal(snap)
+		if err != nil || writeStateFileAtomic(snapPath, ".traffic-prev-snap-*", raw, 0644) != nil {
+			b.Fatal(err)
+		}
+	}
+}
 
 func BenchmarkTokenBucket_Optimized(b *testing.B) {
-	tb := newShardedTokenBucket(1<<30, 1<<30)
-	addr := netip.MustParseAddr("10.1.2.3")
-	nowNs := int64(1_000_000_000_000)
+	tb, addr := newShardedTokenBucket(1<<30, 1<<30), netip.MustParseAddr("10.1.2.3")
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := range b.N {
-		benchSinkBool = tb.AllowAt(addr, nowNs+int64(i)*1000, 64)
+		benchSinkBool = tb.AllowAt(addr, int64(1_000_000_000_000)+int64(i)*1000, 64)
 	}
 }
 
@@ -349,17 +380,12 @@ func BenchmarkProcNetStateDiff_Optimized(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for range b.N {
-		c := scanProcNetListenBytes(rawTCP, false, nil)
-		rx := scanProcNetDevBytes(rawDev, 0)
-		dg := hostFirewallDesiredDigest(fw)
-		benchSinkInt, benchSinkUint = c, rx^dg
+		benchSinkInt, benchSinkUint = scanProcNetListenBytes(rawTCP, false, nil), scanProcNetDevBytes(rawDev, 0)^hostFirewallDesiredDigest(fw)
 	}
 }
 
 func BenchmarkPanelFrameCodec_Baseline(b *testing.B) {
-	plain := []byte(`{"path":"/api/agent/heartbeat","payload":{"cpuUsage":12,"memoryUsage":34,"uptime":99999}}`)
-	iv := []byte("0123456789abcdef")
-	token := "bench-panel-token-0123456789abcdef"
+	plain, iv, token := []byte(`{"path":"/api/agent/heartbeat","payload":{"cpuUsage":12,"memoryUsage":34,"uptime":99999}}`), []byte("0123456789abcdef"), "bench-panel-token-0123456789abcdef"
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := range b.N {
@@ -372,13 +398,9 @@ func BenchmarkPanelFrameCodec_Baseline(b *testing.B) {
 }
 
 func BenchmarkPanelFrameCodec_Optimized(b *testing.B) {
-	plain := []byte(`{"path":"/api/agent/heartbeat","payload":{"cpuUsage":12,"memoryUsage":34,"uptime":99999}}`)
-	iv := []byte("0123456789abcdef")
-	token := "bench-panel-token-0123456789abcdef"
+	plain, iv, token := []byte(`{"path":"/api/agent/heartbeat","payload":{"cpuUsage":12,"memoryUsage":34,"uptime":99999}}`), []byte("0123456789abcdef"), "bench-panel-token-0123456789abcdef"
 	_, _ = getAgentCipherKeys(token)
-	dst := make([]byte, 0, 512)
-	ctDec := make([]byte, len(plain))
-	plainOut := make([]byte, len(plain))
+	dst, ctDec, plainOut := make([]byte, 0, 512), make([]byte, len(plain)), make([]byte, len(plain))
 	var macDec [32]byte
 	b.ReportAllocs()
 	b.ResetTimer()
@@ -389,11 +411,8 @@ func BenchmarkPanelFrameCodec_Optimized(b *testing.B) {
 			b.Fatal(err)
 		}
 		ctOff := 13 + 32 + 8
-		ctHex := frame[ctOff : ctOff+len(plain)*2]
-		macOff := ctOff + len(plain)*2 + 9
-		macHex := frame[macOff : macOff+64]
-		_, _ = hex.Decode(ctDec, ctHex)
-		_, _ = hex.Decode(macDec[:], macHex)
+		_, _ = hex.Decode(ctDec, frame[ctOff:ctOff+len(plain)*2])
+		_, _ = hex.Decode(macDec[:], frame[ctOff+len(plain)*2+9:ctOff+len(plain)*2+73])
 		out, _, err := decryptRawFrameVerified(plainOut, iv, ctDec, macDec[:], token, ts)
 		if err != nil {
 			b.Fatal(err)
@@ -402,318 +421,122 @@ func BenchmarkPanelFrameCodec_Optimized(b *testing.B) {
 	}
 }
 
+func BenchmarkUDPNATLookup_Optimized(b *testing.B) {
+	nat, addrs, now, closedCh := newUDPNATTable(4096), make([]net.Addr, 64), int64(1_000_000_000), make(chan struct{})
+	for i := range addrs {
+		a := &udpReplyAddr{Addr: &net.UDPAddr{IP: net.IPv4(10, 0, byte(i/16), byte(1+i)), Port: 20000 + i}, localIP: netip.AddrFrom4([4]byte{192, 168, 1, 1}), ifIndex: 2}
+		addrs[i] = a
+		k, _ := udpNATKeyFromAddr(a)
+		c1, c2 := net.Pipe()
+		b.Cleanup(func() { _, _ = c1.Close(), c2.Close() })
+		nat.getOrInsert(k, c1, now, closedCh)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := range b.N {
+		if k, ok := udpNATKeyFromAddr(addrs[i&63]); ok {
+			benchSinkBool = nat.get(k, now+int64(i)) != nil
+		}
+	}
+}
+
 func TestVerify100xSpeedup(t *testing.T) {
-	// Verify baseline and optimized IP matchers agree on every fixture IP and warm hot caches.
 	entries, addrs, ipStrs, rawTCP, rawDev, fw, payloads := makeBenchFixtures()
 	bm, om := newBaselineIPAccessMatcher(entries), newIPAccessMatcher(entries)
 	for i := range addrs {
-		if bm.match(ipStrs[i]) != om.MatchAddr(addrs[i]) {
-			t.Fatalf("IPAccessCIDR mismatch for %s: baseline=%v opt=%v", ipStrs[i], bm.match(ipStrs[i]), om.MatchAddr(addrs[i]))
-		}
+		tAssert(t, bm.match(ipStrs[i]) == om.MatchAddr(addrs[i]), "IPAccessCIDR mismatch for %s", ipStrs[i])
+	}
+	cEntries, cAddrs, cIPStrs := makeClusteredCIDRFixture()
+	cbm, com := newBaselineIPAccessMatcher(cEntries), newIPAccessMatcher(cEntries)
+	for i := range cAddrs {
+		tAssert(t, cbm.match(cIPStrs[i]) == com.MatchAddr(cAddrs[i]), "ClusteredCIDR mismatch for %s", cIPStrs[i])
 	}
 	for _, pl := range payloads {
 		_ = detectProtocolFast(pl)
 	}
 	_, _ = getAgentCipherKeys("bench-panel-token-0123456789abcdef")
-	_ = scanProcNetListenBytes(rawTCP, false, nil)
-	_ = scanProcNetDevBytes(rawDev, 0)
-	_ = hostFirewallDesiredDigest(fw)
+	_, _, _ = scanProcNetListenBytes(rawTCP, false, nil), scanProcNetDevBytes(rawDev, 0), hostFirewallDesiredDigest(fw)
 
-	type pair struct {
+	if goRaceEnabled {
+		checkAllocs := func(name string, baseFn, optFn func(), wantOptZero bool) {
+			t.Helper()
+			baseA, optA := testing.AllocsPerRun(50, baseFn), testing.AllocsPerRun(50, optFn)
+			t.Logf("%-22s (-race allocs/op) baseline=%.1f | opt=%.1f", name, baseA, optA)
+			if wantOptZero && optA != 0 {
+				t.Errorf("%s optimized allocated %.1f allocs/op under -race, want 0", name, optA)
+			}
+			if baseA > 0 && optA >= baseA {
+				t.Errorf("%s failed to reduce allocations: base=%.1f opt=%.1f", name, baseA, optA)
+			}
+		}
+		checkAllocs("IPAccessCIDR", func() { benchSinkBool = bm.match(ipStrs[0]) }, func() { benchSinkBool = om.MatchAddr(addrs[0]) }, true)
+		checkAllocs("ClusteredCIDR", func() { benchSinkBool = cbm.match(cIPStrs[0]) }, func() { benchSinkBool = com.MatchAddr(cAddrs[0]) }, true)
+		checkAllocs("ProtocolDPI", func() { benchSinkBool = baselineDetectProtocol(payloads[0]) != "" }, func() { benchSinkBool = detectProtocolFast(payloads[0]) != protoNone }, true)
+		checkAllocs("AgentCipherKeyCache", func() { _, _, _, _, _ = baselineDeriveAgentCipherKeys("bench-panel-token-0123456789abcdef") }, func() { _, _ = getAgentCipherKeys("bench-panel-token-0123456789abcdef") }, true)
+		checkAllocs("ProcNetStateDiff", func() { _, _, _ = baselineScanProcNetAndFirewallDigest(rawTCP, rawDev, fw) }, func() {
+			_, _, _ = scanProcNetListenBytes(rawTCP, false, nil), scanProcNetDevBytes(rawDev, 0), hostFirewallDesiredDigest(fw)
+		}, true)
+		tb := newShardedTokenBucket(1<<30, 1<<30)
+		if a := testing.AllocsPerRun(50, func() { benchSinkBool = tb.AllowAt(addrs[0], 1_000_000_000, 64) }); a != 0 {
+			t.Errorf("TokenBucket allocated %.1f allocs/op under -race, want 0", a)
+		}
+		nat, ra := newUDPNATTable(64), &udpReplyAddr{Addr: &net.UDPAddr{IP: net.IPv4(10, 0, 0, 1), Port: 12345}, localIP: netip.AddrFrom4([4]byte{192, 168, 1, 1}), ifIndex: 1}
+		nk, _ := udpNATKeyFromAddr(ra)
+		c1, c2 := net.Pipe()
+		defer func() { _, _ = c1.Close(), c2.Close() }()
+		nat.getOrInsert(nk, c1, 1, make(chan struct{}))
+		if a := testing.AllocsPerRun(50, func() {
+			if k, ok := udpNATKeyFromAddr(ra); ok {
+				benchSinkBool = nat.get(k, 2) != nil
+			}
+		}); a != 0 {
+			t.Errorf("UDPNATLookup allocated %.1f allocs/op under -race, want 0", a)
+		}
+		return
+	}
+
+	for _, p := range []struct {
 		name         string
 		base, opt    func(*testing.B)
 		minSpeedup   float64
 		requireZeroA bool
-	}
-	pairs := []pair{
+	}{
 		{"IPAccessCIDR", Benchmark100x_IPAccessCIDR_Baseline, Benchmark100x_IPAccessCIDR_Optimized, 100.0, true},
+		{"ClusteredCIDR", Benchmark100x_ClusteredCIDR_Baseline, Benchmark100x_ClusteredCIDR_Optimized, 100.0, true},
 		{"ProtocolDPI", Benchmark100x_ProtocolDPI_Baseline, Benchmark100x_ProtocolDPI_Optimized, 100.0, true},
 		{"AgentCipherKeyCache", Benchmark100x_AgentCipherKeyCache_Baseline, Benchmark100x_AgentCipherKeyCache_Optimized, 100.0, true},
+		{"TrafficSnapshotCommit", Benchmark100x_TrafficSnapshotCommit_Baseline, Benchmark100x_TrafficSnapshotCommit_Optimized, 100.0, false},
 		{"ProcNetStateDiff", BenchmarkProcNetStateDiff_Baseline, BenchmarkProcNetStateDiff_Optimized, 5.0, true},
 		{"PanelFrameCodec", BenchmarkPanelFrameCodec_Baseline, BenchmarkPanelFrameCodec_Optimized, 2.0, false},
-	}
-	for _, p := range pairs {
+	} {
 		var rb, ro testing.BenchmarkResult
 		var bNs, oNs, ratio float64
 		for attempt := range 2 {
-			curB, curO := testing.Benchmark(p.base), testing.Benchmark(p.opt)
-			curBNs, curONs := float64(curB.NsPerOp()), max(float64(curO.NsPerOp()), 0.1)
-			curRatio := curBNs / curONs
-			if attempt == 0 || curRatio > ratio {
-				rb, ro, bNs, oNs, ratio = curB, curO, curBNs, curONs, curRatio
+			cb, co := testing.Benchmark(p.base), testing.Benchmark(p.opt)
+			cbn, con := float64(cb.NsPerOp()), max(float64(co.NsPerOp()), 0.1)
+			if cr := cbn / con; attempt == 0 || cr > ratio {
+				rb, ro, bNs, oNs, ratio = cb, co, cbn, con, cr
 			}
 			if ratio >= p.minSpeedup && (!p.requireZeroA || ro.AllocsPerOp() == 0) {
 				break
 			}
 		}
-		t.Logf("%-20s baseline=%9.1f ns/op (%6d B, %4d allocs) | opt=%7.1f ns/op (%4d B, %2d allocs) | speedup=%.1fx",
-			p.name, bNs, rb.AllocedBytesPerOp(), rb.AllocsPerOp(), oNs, ro.AllocedBytesPerOp(), ro.AllocsPerOp(), ratio)
+		t.Logf("%-22s baseline=%11.1f ns/op (%6d B, %5d allocs) | opt=%9.1f ns/op (%6d B, %4d allocs) | speedup=%.1fx", p.name, bNs, rb.AllocedBytesPerOp(), rb.AllocsPerOp(), oNs, ro.AllocedBytesPerOp(), ro.AllocsPerOp(), ratio)
 		if p.requireZeroA && ro.AllocsPerOp() != 0 {
 			t.Errorf("%s optimized path allocated %d allocs/op, want 0", p.name, ro.AllocsPerOp())
 		}
-		if !goRaceEnabled && !testing.Short() && ratio < p.minSpeedup {
+		if !testing.Short() && ratio < p.minSpeedup {
 			t.Errorf("%s speedup %.1fx below threshold %.1fx", p.name, ratio, p.minSpeedup)
 		}
 	}
-	tbRes := testing.Benchmark(BenchmarkTokenBucket_Optimized)
-	t.Logf("%-20s opt=%7.1f ns/op (%4d B, %2d allocs)", "TokenBucket", float64(tbRes.NsPerOp()), tbRes.AllocedBytesPerOp(), tbRes.AllocsPerOp())
-	if tbRes.AllocsPerOp() != 0 {
-		t.Errorf("TokenBucket allocated %d allocs/op, want 0", tbRes.AllocsPerOp())
-	}
-}
-
-// --- Wave 3 Hot-Path Microbenchmarks (DPI, Native collectTraffic, Conntrack/IP-Limits, /proc) ---
-
-func BenchmarkProtocolGuardInspection_SmallFastpath(b *testing.B) {
-	pol := protocolPolicy{BlockHTTP: true, BlockTLS: true, BlockSocks: true}
-	samples := [][]byte{
-		[]byte("SSH-2.0-OpenSSH_9.6\r\n"),
-		{0x99, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f},
-		[]byte("CUSTOM-PROTO-HELLO-123456"),
-	}
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := range b.N {
-		insp := newProtocolGuardInspection(pol)
-		_, _ = insp.inspectClient(samples[i%len(samples)])
-		benchSinkBool = insp.canPromoteClientFastpath() && insp.canPromoteServerFastpath()
-	}
-}
-
-func BenchmarkProtocolGuardInspection_Fragmented1B(b *testing.B) {
-	pol := protocolPolicy{BlockHTTP: true, BlockTLS: true, BlockSocks: true}
-	tlsHello := make([]byte, 72)
-	tlsHello[0], tlsHello[1], tlsHello[2], tlsHello[5] = 0x16, 0x03, 0x03, 0x01
-	binary.BigEndian.PutUint16(tlsHello[3:5], 67)
-	tlsHello[8] = 60
-	cases := []struct {
-		client []byte
-		server []byte
-	}{
-		{[]byte("GET /health HTTP/1.1\r\n"), nil},
-		{http2Preface, nil},
-		{tlsHello[:10], nil},
-		{[]byte{0x05, 0x01, 0x00}, []byte{0x05, 0x00}},
-		{[]byte{0x04, 0x01, 0x00, 0x50, 0, 0, 0, 1, 0x00, 'a', '.', 'c', 'o', 'm', 0x00}, []byte{0x00, 0x5a, 0, 0, 0, 0, 0, 0}},
-	}
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := range b.N {
-		tc := cases[i%len(cases)]
-		insp := newProtocolGuardInspection(pol)
-		blocked := false
-		for idx := range tc.client {
-			if _, ok := insp.inspectClient(tc.client[idx : idx+1]); ok {
-				blocked = true
-				break
-			}
+	for _, z := range [2]struct {
+		name string
+		fn   func(*testing.B)
+	}{{"TokenBucket", BenchmarkTokenBucket_Optimized}, {"UDPNATLookup", BenchmarkUDPNATLookup_Optimized}} {
+		res := testing.Benchmark(z.fn)
+		t.Logf("%-22s opt=%9.1f ns/op (%6d B, %4d allocs)", z.name, float64(res.NsPerOp()), res.AllocedBytesPerOp(), res.AllocsPerOp())
+		if res.AllocsPerOp() != 0 {
+			t.Errorf("%s allocated %d allocs/op, want 0", z.name, res.AllocsPerOp())
 		}
-		if !blocked && len(tc.server) > 0 {
-			for idx := range tc.server {
-				if _, ok := insp.inspectServer(tc.server[idx : idx+1]); ok {
-					blocked = true
-					break
-				}
-			}
-		}
-		benchSinkBool = blocked
-	}
-}
-
-func BenchmarkProtocolGuardInspection_SteadyStateCanPromote(b *testing.B) {
-	insp := newProtocolGuardInspection(protocolPolicy{BlockHTTP: true, BlockTLS: true, BlockSocks: true})
-	_, _ = insp.inspectClient([]byte("SSH-2.0-OpenSSH_9.6\r\n"))
-	b.ReportAllocs()
-	b.ResetTimer()
-	for range b.N {
-		benchSinkBool = insp.canPromoteClientFastpath() && insp.canPromoteServerFastpath()
-	}
-}
-
-func BenchmarkCollectTrafficNativeFastpath(b *testing.B) {
-	stateDir := b.TempDir()
-	origAgentDir, origTrafficDir := agentStateDir, trafficStateDir
-	origKernelUnavail := kernelTrafficUnavailable
-	origLastRule, origLastHost := lastRuleTrafficReportAt, lastHostTrafficReportAt
-	origSourceAnalytics := sourceAnalyticsEnabled.Load()
-
-	protocolGuardMu.Lock()
-	origGuards := protocolGuards
-	protocolGuards = map[string]*protocolGuardServer{}
-	protocolGuardMu.Unlock()
-
-	trafficPrevMu.Lock()
-	origPrevCache := trafficPrevCache
-	trafficPrevCache = map[string]trafficPrevState{}
-	trafficPrevMu.Unlock()
-
-	agentStateDir, trafficStateDir = stateDir, stateDir
-	kernelTrafficUnavailable = func() bool { return false }
-	sourceAnalyticsEnabled.Store(false)
-
-	const numRules = 64
-	rules := make([]runningRule, 0, numRules)
-	servers := make([]*protocolGuardServer, 0, numRules)
-	for i := range numRules {
-		port := 22000 + i
-		rid := 1000 + i
-		pStr := strconv.Itoa(port)
-		_ = os.WriteFile(filepath.Join(stateDir, "port_"+pStr+".rule"), []byte(strconv.Itoa(rid)), 0644)
-		_ = os.WriteFile(filepath.Join(stateDir, "port_"+pStr+".fwtype"), []byte("guard"), 0644)
-		_ = os.WriteFile(filepath.Join(stateDir, "target_"+pStr+".info"), []byte("127.0.0.1\n32000\ntcp\n"), 0644)
-		rules = append(rules, runningRule{RuleID: rid, SourcePort: port, TargetIP: "127.0.0.1", TargetPort: 32000, Protocol: "tcp", ForwardType: "guard"})
-		srv := newProtocolGuardServer(guardRule{RuleID: rid, ListenPort: port, TargetIP: "127.0.0.1", TargetPort: 32000, Protocol: "tcp"})
-		srv.trafficIn.Store(1024)
-		srv.trafficOut.Store(2048)
-		srv.trafficConns.Store(2)
-		servers = append(servers, srv)
-		protocolGuardMu.Lock()
-		protocolGuards[guardID(srv.rule)] = srv
-		protocolGuardMu.Unlock()
-	}
-	rememberDesiredRunningRules(rules)
-
-	b.Cleanup(func() {
-		protocolGuardMu.Lock()
-		for _, g := range protocolGuards {
-			g.close()
-		}
-		protocolGuards = origGuards
-		protocolGuardMu.Unlock()
-		agentStateDir, trafficStateDir = origAgentDir, origTrafficDir
-		kernelTrafficUnavailable = origKernelUnavail
-		lastRuleTrafficReportAt, lastHostTrafficReportAt = origLastRule, origLastHost
-		sourceAnalyticsEnabled.Store(origSourceAnalytics)
-		trafficPrevMu.Lock()
-		trafficPrevCache = origPrevCache
-		trafficPrevMu.Unlock()
-		rememberDesiredRunningRules(nil)
-	})
-
-	cfg := Config{PanelURL: "http://127.0.0.1:1", Token: "bench-traffic-token"}
-	if err := ensureTrafficReportIdentity(trafficReportIdentityForPanel(cfg, currentPanelURL(cfg))); err != nil {
-		b.Fatal(err)
-	}
-	// Keep panel HTTP post suppressed during benchmark so we measure pure local native collectTraffic tick overhead.
-	future := time.Now().Add(time.Hour)
-	lastRuleTrafficReportAt, lastHostTrafficReportAt = future, future
-	_ = collectTraffic(cfg) // establish initial baselines
-
-	b.ReportAllocs()
-	b.ResetTimer()
-	for range b.N {
-		for _, srv := range servers {
-			srv.trafficIn.Add(4096)
-			srv.trafficOut.Add(8192)
-		}
-		d := collectTraffic(cfg)
-		benchSinkInt = int(d)
-	}
-}
-
-func makeConntrackBenchFixture(numLines int) ([]byte, []ipAccessLimitSpec, []localRuleState, map[netip.Addr]struct{}) {
-	localIP := netip.MustParseAddr("198.51.100.10")
-	local := map[netip.Addr]struct{}{localIP: {}}
-	specs := make([]ipAccessLimitSpec, 0, 20)
-	states := make([]localRuleState, 0, 40)
-	for u := range 20 {
-		p1, p2 := 15000+u*2, 15000+u*2+1
-		specs = append(specs, ipAccessLimitSpec{UserID: u + 1, MaxIPs: 50, TCPPorts: []int{p1, p2}})
-		states = append(states,
-			localRuleState{Port: strconv.Itoa(p1), RuleID: 500 + u*2, ForwardType: "guard", Protocol: "tcp"},
-			localRuleState{Port: strconv.Itoa(p2), RuleID: 500 + u*2 + 1, ForwardType: "guard", Protocol: "tcp"},
-		)
-	}
-	var sb strings.Builder
-	sb.Grow(numLines * 170)
-	for i := range numLines {
-		dport := 15000 + (i % 40)
-		o3 := (i / 250) % 250
-		o4 := (i % 250) + 1
-		fmt.Fprintf(&sb, "ipv4     2 tcp      6 431999 ESTABLISHED src=203.0.%d.%d dst=198.51.100.10 sport=%d dport=%d packets=25 bytes=%d src=198.51.100.10 dst=203.0.%d.%d sport=%d dport=%d packets=30 bytes=%d [ASSURED] mark=0 use=1\n",
-			o3, o4, 30000+(i%30000), dport, 1024+i*16, o3, o4, dport, 30000+(i%30000), 2048+i*32)
-	}
-	return []byte(sb.String()), specs, states, local
-}
-
-func BenchmarkIPLimitObserveSteadyState(b *testing.B) {
-	raw, specs, _, local := makeConntrackBenchFixture(1000)
-	flows, err := scanIPLimitFlows(bytes.NewReader(raw), specs, local)
-	if err != nil {
-		b.Fatal(err)
-	}
-	var st ipLimitState
-	st.configure(specs)
-	t0 := time.Unix(10000, 0)
-	st.observe(flows, t0)
-	st.observe(flows, t0.Add(ipLimitProbation))
-
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := range b.N {
-		pols := st.observe(flows, t0.Add(ipLimitProbation+time.Duration(i%4)*time.Second))
-		benchSinkInt = len(pols)
-	}
-}
-
-func BenchmarkScanIPLimitFlowsConntrack(b *testing.B) {
-	raw, specs, _, local := makeConntrackBenchFixture(2000)
-	r := bytes.NewReader(raw)
-	b.ReportAllocs()
-	b.ResetTimer()
-	for range b.N {
-		r.Reset(raw)
-		flows, err := scanIPLimitFlows(r, specs, local)
-		if err != nil {
-			b.Fatal(err)
-		}
-		benchSinkInt = len(flows)
-	}
-}
-
-func BenchmarkScanIPLimitFlowsConntrack_SteadyScratch(b *testing.B) {
-	raw, specs, _, local := makeConntrackBenchFixture(2000)
-	r := bytes.NewReader(raw)
-	var scratch ipLimitScanScratch
-	if _, err := scanIPLimitFlowsWithScratch(bytes.NewReader(raw), specs, local, &scratch); err != nil {
-		b.Fatal(err)
-	}
-	b.ReportAllocs()
-	b.ResetTimer()
-	for range b.N {
-		r.Reset(raw)
-		flows, err := scanIPLimitFlowsWithScratch(r, specs, local, &scratch)
-		if err != nil {
-			b.Fatal(err)
-		}
-		benchSinkInt = len(flows)
-	}
-}
-
-func BenchmarkSourceAnalyticsScanConntrack(b *testing.B) {
-	raw, _, states, local := makeConntrackBenchFixture(2000)
-	r := bytes.NewReader(raw)
-	var sampler sourceAnalyticsSampler
-	now := time.Unix(1700000000, 0)
-	sampler.scan(bytes.NewReader(raw), states, local, now)
-
-	b.ReportAllocs()
-	b.ResetTimer()
-	for range b.N {
-		r.Reset(raw)
-		rows, status := sampler.scan(r, states, local, now)
-		benchSinkInt = len(rows) + len(status)
-	}
-}
-
-func BenchmarkScanProcNetDevAndMeminfo(b *testing.B) {
-	_, _, _, _, rawDev, _, _ := makeBenchFixtures()
-	rawMem := []byte("MemTotal:       16384000 kB\nMemFree:         2048000 kB\nMemAvailable:    8192000 kB\nBuffers:          512000 kB\nCached:          4096000 kB\n")
-	b.ReportAllocs()
-	b.ResetTimer()
-	for range b.N {
-		rx, tx := scanProcNetDevInOutBytes(rawDev)
-		tot, avail := scanProcMeminfoBytes(rawMem)
-		benchSinkUint = rx ^ tx ^ tot ^ avail
 	}
 }

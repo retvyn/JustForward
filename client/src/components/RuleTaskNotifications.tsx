@@ -1,14 +1,12 @@
 import { useEffect, useRef, useSyncExternalStore } from "react";
 import { toast } from "@/lib/localizedToast";
 import { CheckCircleIcon, SpinnerGapIcon, WarningCircleIcon, XIcon } from "@phosphor-icons/react";
-import { IconMorph } from "@/components/ui/icon-switch";
-import { Progress } from "@/components/ui/progress";
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { IconMorph, Progress, Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui";
 import { useAuth } from "@/_core/hooks/useAuth";
 import { trpc } from "@/lib/trpc";
 import { t, useLanguage } from "@/i18n";
 import { configureRuleTasks, dismissRuleTask, ruleTaskScope, ruleTaskTracker, updateRuleTasks, type TrackedRuleTask } from "@/lib/ruleTaskTracker";
-import type { RuleTaskSnapshot } from "@shared/ruleTaskQueue";
+import type { RuleTaskSnapshot } from "@shared/agentDtos";
 
 function summarizeTaskFailures(results: RuleTaskSnapshot["results"]) {
   if (!Array.isArray(results) || results.length === 0) return { items: [] as Array<{ message: string; count: number }>, remaining: 0 };

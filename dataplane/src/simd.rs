@@ -1,90 +1,33 @@
 //! Portable, runtime-dispatched SIMD byte-scanning primitives (zero external crates).
 //!
-//! Compile-time target stays on the universal baseline (`x86-64` SSE2 / `aarch64` ARMv8-A NEON)
-//! so release binaries never crash with `SIGILL` on older VPS CPUs (e.g. `qemu64` or ARMv8.0).
-//! At runtime, CPU features (`AVX2` on x86-64, `SVE` on aarch64) are detected once and cached
-//! in an `AtomicU8`, then dispatched cleanly to `#[target_feature]` kernels.
+//! Compile-time target stays on the universal baseline (`x86-64` SSE2 / `aarch64` ARMv8-A NEON);
+//! on `x86_64`, `AVX2` is detected once at runtime and cached in an `AtomicU8`.
 
+#[cfg(target_arch = "x86_64")]
 use std::sync::atomic::{AtomicU8, Ordering};
 
-const BACKEND_UNINIT: u8 = 0;
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-const BACKEND_SCALAR: u8 = 1;
 #[cfg(target_arch = "x86_64")]
-const BACKEND_X86_SSE2: u8 = 2;
+static DETECTED_BACKEND: AtomicU8 = AtomicU8::new(0); // 0=uninit, 1=sse2, 2=avx2
+
 #[cfg(target_arch = "x86_64")]
-const BACKEND_X86_AVX2: u8 = 3;
-#[cfg(target_arch = "aarch64")]
-const BACKEND_ARM_NEON: u8 = 4;
-#[cfg(target_arch = "aarch64")]
-const BACKEND_ARM_SVE: u8 = 5;
-
-static DETECTED_BACKEND: AtomicU8 = AtomicU8::new(BACKEND_UNINIT);
-
-#[inline]
-fn detect_backend_slow() -> u8 {
-    let chosen = {
-        #[cfg(target_arch = "x86_64")]
-        {
-            if std::is_x86_feature_detected!("avx2") {
-                BACKEND_X86_AVX2
-            } else {
-                BACKEND_X86_SSE2
-            }
-        }
-        #[cfg(target_arch = "aarch64")]
-        {
-            if std::arch::is_aarch64_feature_detected!("sve") {
-                BACKEND_ARM_SVE
-            } else {
-                BACKEND_ARM_NEON
-            }
-        }
-        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-        {
-            BACKEND_SCALAR
-        }
-    };
+#[cold]
+#[inline(never)]
+fn detect_x86_backend_slow() -> u8 {
+    let chosen = if std::is_x86_feature_detected!("avx2") { 2 } else { 1 };
     DETECTED_BACKEND.store(chosen, Ordering::Relaxed);
     chosen
 }
 
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
-fn backend() -> u8 {
+fn x86_has_avx2() -> bool {
     let v = DETECTED_BACKEND.load(Ordering::Relaxed);
-    if v != BACKEND_UNINIT {
-        v
-    } else {
-        detect_backend_slow()
-    }
-}
-
-/// Returns the human-readable name of the active runtime SIMD backend.
-#[allow(dead_code)]
-pub(crate) fn active_simd_backend() -> &'static str {
-    match backend() {
-        #[cfg(target_arch = "x86_64")]
-        BACKEND_X86_AVX2 => "x86_64-avx2",
-        #[cfg(target_arch = "x86_64")]
-        BACKEND_X86_SSE2 => "x86_64-sse2",
-        #[cfg(target_arch = "aarch64")]
-        BACKEND_ARM_SVE => "aarch64-sve",
-        #[cfg(target_arch = "aarch64")]
-        BACKEND_ARM_NEON => "aarch64-neon",
-        _ => "scalar",
-    }
+    (if v != 0 { v } else { detect_x86_backend_slow() }) == 2
 }
 
 #[inline(always)]
 pub(crate) fn find_byte_scalar(haystack: &[u8], needle: u8) -> Option<usize> {
-    let mut i = 0usize;
-    while i < haystack.len() {
-        if haystack[i] == needle {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
+    haystack.iter().position(|&b| b == needle)
 }
 
 #[inline(always)]
@@ -93,63 +36,41 @@ pub(crate) fn all_in_ascii_range_scalar(data: &[u8], lo: u8, hi: u8) -> bool {
         return data.is_empty();
     }
     let span = hi - lo;
-    let mut i = 0usize;
-    while i < data.len() {
-        if data[i].wrapping_sub(lo) > span {
-            return false;
-        }
-        i += 1;
-    }
-    true
+    data.iter().all(|&b| b.wrapping_sub(lo) <= span)
 }
 
-/// Finds the first index of `needle` in `haystack` using runtime-dispatched SIMD.
 #[inline]
 pub(crate) fn find_byte(haystack: &[u8], needle: u8) -> Option<usize> {
     if haystack.len() < 16 {
         return find_byte_scalar(haystack, needle);
     }
-    match backend() {
-        #[cfg(target_arch = "x86_64")]
-        BACKEND_X86_AVX2 => {
-            // SAFETY: `detect_backend_slow` verified `avx2` support via `is_x86_feature_detected!`.
+    #[cfg(target_arch = "x86_64")]
+    {
+        if x86_has_avx2() {
+            // SAFETY: `detect_x86_backend_slow` verified `avx2` support via `is_x86_feature_detected!`.
             unsafe { find_byte_avx2(haystack, needle) }
-        }
-        #[cfg(target_arch = "x86_64")]
-        BACKEND_X86_SSE2 => {
+        } else {
             // SAFETY: SSE2 is a mandatory baseline feature on all `x86_64` targets.
             unsafe { find_byte_sse2(haystack, needle) }
         }
-        #[cfg(target_arch = "aarch64")]
-        BACKEND_ARM_SVE => {
-            if haystack.len() >= 64 {
-                // SAFETY: `detect_backend_slow` verified `sve` support via `is_aarch64_feature_detected!`.
-                unsafe { find_byte_sve(haystack, needle) }
-            } else {
-                // SAFETY: NEON is a mandatory baseline feature on all `aarch64` targets.
-                unsafe { find_byte_neon(haystack, needle) }
-            }
-        }
-        #[cfg(target_arch = "aarch64")]
-        BACKEND_ARM_NEON => {
-            // SAFETY: NEON is a mandatory baseline feature on all `aarch64` targets.
-            unsafe { find_byte_neon(haystack, needle) }
-        }
-        _ => find_byte_scalar(haystack, needle),
     }
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: NEON is a mandatory baseline feature on all `aarch64` targets.
+    unsafe {
+        find_byte_neon(haystack, needle)
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    find_byte_scalar(haystack, needle)
 }
 
-/// Finds the first index of `\r\n` in `haystack` using runtime-dispatched SIMD.
 #[inline]
 pub(crate) fn find_crlf(haystack: &[u8]) -> Option<usize> {
     if haystack.len() < 2 {
         return None;
     }
-    let mut offset = 0usize;
-    let search_end = haystack.len() - 1;
+    let (mut offset, search_end) = (0usize, haystack.len() - 1);
     while offset < search_end {
-        let rel = find_byte(&haystack[offset..search_end], b'\r')?;
-        let pos = offset + rel;
+        let pos = offset + find_byte(&haystack[offset..search_end], b'\r')?;
         if haystack[pos + 1] == b'\n' {
             return Some(pos);
         }
@@ -158,7 +79,6 @@ pub(crate) fn find_crlf(haystack: &[u8]) -> Option<usize> {
     None
 }
 
-/// Returns true iff every byte `b` in `data` satisfies `lo <= b && b <= hi`.
 #[inline]
 pub(crate) fn all_in_ascii_range(data: &[u8], lo: u8, hi: u8) -> bool {
     if lo > hi {
@@ -167,51 +87,33 @@ pub(crate) fn all_in_ascii_range(data: &[u8], lo: u8, hi: u8) -> bool {
     if data.len() < 16 {
         return all_in_ascii_range_scalar(data, lo, hi);
     }
-    match backend() {
-        #[cfg(target_arch = "x86_64")]
-        BACKEND_X86_AVX2 => {
-            // SAFETY: `detect_backend_slow` verified `avx2` support via `is_x86_feature_detected!`.
+    #[cfg(target_arch = "x86_64")]
+    {
+        if x86_has_avx2() {
+            // SAFETY: `detect_x86_backend_slow` verified `avx2` support via `is_x86_feature_detected!`.
             unsafe { all_in_ascii_range_avx2(data, lo, hi) }
-        }
-        #[cfg(target_arch = "x86_64")]
-        BACKEND_X86_SSE2 => {
+        } else {
             // SAFETY: SSE2 is a mandatory baseline feature on all `x86_64` targets.
             unsafe { all_in_ascii_range_sse2(data, lo, hi) }
         }
-        #[cfg(target_arch = "aarch64")]
-        BACKEND_ARM_SVE => {
-            if data.len() >= 64 {
-                // SAFETY: `detect_backend_slow` verified `sve` support via `is_aarch64_feature_detected!`.
-                unsafe { all_in_ascii_range_sve(data, lo, hi) }
-            } else {
-                // SAFETY: NEON is a mandatory baseline feature on all `aarch64` targets.
-                unsafe { all_in_ascii_range_neon(data, lo, hi) }
-            }
-        }
-        #[cfg(target_arch = "aarch64")]
-        BACKEND_ARM_NEON => {
-            // SAFETY: NEON is a mandatory baseline feature on all `aarch64` targets.
-            unsafe { all_in_ascii_range_neon(data, lo, hi) }
-        }
-        _ => all_in_ascii_range_scalar(data, lo, hi),
     }
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: NEON is a mandatory baseline feature on all `aarch64` targets.
+    unsafe {
+        all_in_ascii_range_neon(data, lo, hi)
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    all_in_ascii_range_scalar(data, lo, hi)
 }
-
-// ---------- x86_64 kernels (SSE2 baseline + runtime AVX2) ----------
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "sse2")]
-// SAFETY: Caller must guarantee SSE2 is supported (mandatory on x86_64).
 pub(crate) unsafe fn find_byte_sse2(haystack: &[u8], needle: u8) -> Option<usize> {
     use std::arch::x86_64::{_mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_set1_epi8};
-    let len = haystack.len();
-    let ptr = haystack.as_ptr();
-    let v_needle = _mm_set1_epi8(needle as i8);
-    let mut i = 0usize;
+    let (len, ptr, v_needle, mut i) = (haystack.len(), haystack.as_ptr(), _mm_set1_epi8(needle as i8), 0usize);
     while i + 16 <= len {
         // SAFETY: `i + 16 <= len`, so reading 16 unaligned bytes at `ptr.add(i)` is within `haystack`.
-        let chunk = unsafe { _mm_loadu_si128(ptr.add(i) as *const _) };
-        let mask = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, v_needle)) as u32;
+        let mask = _mm_movemask_epi8(_mm_cmpeq_epi8(unsafe { _mm_loadu_si128(ptr.add(i).cast()) }, v_needle)) as u32;
         if mask != 0 {
             return Some(i + mask.trailing_zeros() as usize);
         }
@@ -222,18 +124,12 @@ pub(crate) unsafe fn find_byte_sse2(haystack: &[u8], needle: u8) -> Option<usize
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-// SAFETY: Caller must verify `std::is_x86_feature_detected!("avx2")` before invoking.
 pub(crate) unsafe fn find_byte_avx2(haystack: &[u8], needle: u8) -> Option<usize> {
-    use std::arch::x86_64::{
-        _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8, _mm256_set1_epi8,
-    };
-    let len = haystack.len();
-    let ptr = haystack.as_ptr();
-    let v_needle = _mm256_set1_epi8(needle as i8);
-    let mut i = 0usize;
+    use std::arch::x86_64::{_mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8, _mm256_set1_epi8};
+    let (len, ptr, v_needle, mut i) = (haystack.len(), haystack.as_ptr(), _mm256_set1_epi8(needle as i8), 0usize);
     while i + 32 <= len {
         // SAFETY: `i + 32 <= len`, so reading 32 unaligned bytes at `ptr.add(i)` is within `haystack`.
-        let chunk = unsafe { _mm256_loadu_si256(ptr.add(i) as *const _) };
+        let chunk = unsafe { _mm256_loadu_si256(ptr.add(i).cast()) };
         let mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(chunk, v_needle)) as u32;
         if mask != 0 {
             return Some(i + mask.trailing_zeros() as usize);
@@ -246,23 +142,16 @@ pub(crate) unsafe fn find_byte_avx2(haystack: &[u8], needle: u8) -> Option<usize
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "sse2")]
-// SAFETY: Caller must guarantee SSE2 is supported (mandatory on x86_64) and `lo <= hi`.
 pub(crate) unsafe fn all_in_ascii_range_sse2(data: &[u8], lo: u8, hi: u8) -> bool {
     use std::arch::x86_64::{
-        _mm_cmpeq_epi8, _mm_loadu_si128, _mm_max_epu8, _mm_movemask_epi8, _mm_set1_epi8,
-        _mm_sub_epi8,
+        _mm_cmpeq_epi8, _mm_loadu_si128, _mm_max_epu8, _mm_movemask_epi8, _mm_set1_epi8, _mm_sub_epi8,
     };
-    let len = data.len();
-    let ptr = data.as_ptr();
-    let v_lo = _mm_set1_epi8(lo as i8);
-    let v_span = _mm_set1_epi8((hi - lo) as i8);
-    let mut i = 0usize;
+    let (len, ptr, v_lo, v_span, mut i) =
+        (data.len(), data.as_ptr(), _mm_set1_epi8(lo as i8), _mm_set1_epi8((hi - lo) as i8), 0usize);
     while i + 16 <= len {
         // SAFETY: `i + 16 <= len`, so reading 16 unaligned bytes at `ptr.add(i)` is within `data`.
-        let chunk = unsafe { _mm_loadu_si128(ptr.add(i) as *const _) };
-        let shifted = _mm_sub_epi8(chunk, v_lo);
-        let ok_mask = _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_max_epu8(shifted, v_span), v_span));
-        if ok_mask != 0xFFFF {
+        let shifted = _mm_sub_epi8(unsafe { _mm_loadu_si128(ptr.add(i).cast()) }, v_lo);
+        if _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_max_epu8(shifted, v_span), v_span)) != 0xFFFF {
             return false;
         }
         i += 16;
@@ -272,24 +161,16 @@ pub(crate) unsafe fn all_in_ascii_range_sse2(data: &[u8], lo: u8, hi: u8) -> boo
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-// SAFETY: Caller must verify `std::is_x86_feature_detected!("avx2")` before invoking and `lo <= hi`.
 pub(crate) unsafe fn all_in_ascii_range_avx2(data: &[u8], lo: u8, hi: u8) -> bool {
     use std::arch::x86_64::{
-        _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_max_epu8, _mm256_movemask_epi8,
-        _mm256_set1_epi8, _mm256_sub_epi8,
+        _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_max_epu8, _mm256_movemask_epi8, _mm256_set1_epi8, _mm256_sub_epi8,
     };
-    let len = data.len();
-    let ptr = data.as_ptr();
-    let v_lo = _mm256_set1_epi8(lo as i8);
-    let v_span = _mm256_set1_epi8((hi - lo) as i8);
-    let mut i = 0usize;
+    let (len, ptr, v_lo, v_span, mut i) =
+        (data.len(), data.as_ptr(), _mm256_set1_epi8(lo as i8), _mm256_set1_epi8((hi - lo) as i8), 0usize);
     while i + 32 <= len {
         // SAFETY: `i + 32 <= len`, so reading 32 unaligned bytes at `ptr.add(i)` is within `data`.
-        let chunk = unsafe { _mm256_loadu_si256(ptr.add(i) as *const _) };
-        let shifted = _mm256_sub_epi8(chunk, v_lo);
-        let ok_mask =
-            _mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_max_epu8(shifted, v_span), v_span));
-        if ok_mask != -1i32 {
+        let shifted = _mm256_sub_epi8(unsafe { _mm256_loadu_si256(ptr.add(i).cast()) }, v_lo);
+        if _mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_max_epu8(shifted, v_span), v_span)) != -1i32 {
             return false;
         }
         i += 32;
@@ -298,22 +179,21 @@ pub(crate) unsafe fn all_in_ascii_range_avx2(data: &[u8], lo: u8, hi: u8) -> boo
     unsafe { all_in_ascii_range_sse2(&data[i..], lo, hi) }
 }
 
-// ---------- aarch64 kernels (NEON baseline + runtime SVE) ----------
-
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
-// SAFETY: Caller must guarantee NEON is supported (mandatory on aarch64).
 pub(crate) unsafe fn find_byte_neon(haystack: &[u8], needle: u8) -> Option<usize> {
-    use std::arch::aarch64::{vceqq_u8, vdupq_n_u8, vld1q_u8, vmaxvq_u8};
-    let len = haystack.len();
-    let ptr = haystack.as_ptr();
-    let v_needle = vdupq_n_u8(needle);
-    let mut i = 0usize;
+    use std::arch::aarch64::{
+        vceqq_u8, vdupq_n_u8, vget_lane_u64, vld1q_u8, vreinterpret_u64_u8, vreinterpretq_u16_u8, vshrn_n_u16,
+    };
+    let (len, ptr, v_needle, mut i) = (haystack.len(), haystack.as_ptr(), vdupq_n_u8(needle), 0usize);
     while i + 16 <= len {
         // SAFETY: `i + 16 <= len`, so reading 16 bytes at `ptr.add(i)` is within `haystack`.
-        let chunk = unsafe { vld1q_u8(ptr.add(i)) };
-        let eq = vceqq_u8(chunk, v_needle);
-        if vmaxvq_u8(eq) != 0 {
+        let eq = vceqq_u8(unsafe { vld1q_u8(ptr.add(i)) }, v_needle);
+        let mask = vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(vreinterpretq_u16_u8(eq))));
+        if mask != 0 {
+            #[cfg(target_endian = "little")]
+            return Some(i + (mask.trailing_zeros() >> 2) as usize);
+            #[cfg(target_endian = "big")]
             return find_byte_scalar(&haystack[i..i + 16], needle).map(|rel| i + rel);
         }
         i += 16;
@@ -322,66 +202,17 @@ pub(crate) unsafe fn find_byte_neon(haystack: &[u8], needle: u8) -> Option<usize
 }
 
 #[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "sve")]
-// SAFETY: Caller must verify `std::arch::is_aarch64_feature_detected!("sve")` before invoking.
-pub(crate) unsafe fn find_byte_sve(haystack: &[u8], needle: u8) -> Option<usize> {
-    let mut i = 0usize;
-    let len = haystack.len();
-    while i + 64 <= len {
-        let block = &haystack[i..i + 64];
-        let mut any = 0u8;
-        for &b in block {
-            any |= u8::from(b == needle);
-        }
-        if any != 0 {
-            return find_byte_scalar(block, needle).map(|rel| i + rel);
-        }
-        i += 64;
-    }
-    // SAFETY: NEON is a mandatory baseline feature on all `aarch64` targets.
-    unsafe { find_byte_neon(&haystack[i..], needle) }.map(|rel| i + rel)
-}
-
-#[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
-// SAFETY: Caller must guarantee NEON is supported (mandatory on aarch64) and `lo <= hi`.
 pub(crate) unsafe fn all_in_ascii_range_neon(data: &[u8], lo: u8, hi: u8) -> bool {
     use std::arch::aarch64::{vcgtq_u8, vdupq_n_u8, vld1q_u8, vmaxvq_u8, vsubq_u8};
-    let len = data.len();
-    let ptr = data.as_ptr();
-    let v_lo = vdupq_n_u8(lo);
-    let v_span = vdupq_n_u8(hi - lo);
-    let mut i = 0usize;
+    let (len, ptr, v_lo, v_span, mut i) = (data.len(), data.as_ptr(), vdupq_n_u8(lo), vdupq_n_u8(hi - lo), 0usize);
     while i + 16 <= len {
         // SAFETY: `i + 16 <= len`, so reading 16 bytes at `ptr.add(i)` is within `data`.
-        let chunk = unsafe { vld1q_u8(ptr.add(i)) };
-        let shifted = vsubq_u8(chunk, v_lo);
+        let shifted = vsubq_u8(unsafe { vld1q_u8(ptr.add(i)) }, v_lo);
         if vmaxvq_u8(vcgtq_u8(shifted, v_span)) != 0 {
             return false;
         }
         i += 16;
     }
     all_in_ascii_range_scalar(&data[i..], lo, hi)
-}
-
-#[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "sve")]
-// SAFETY: Caller must verify `std::arch::is_aarch64_feature_detected!("sve")` before invoking and `lo <= hi`.
-pub(crate) unsafe fn all_in_ascii_range_sve(data: &[u8], lo: u8, hi: u8) -> bool {
-    let span = hi - lo;
-    let mut i = 0usize;
-    let len = data.len();
-    while i + 64 <= len {
-        let block = &data[i..i + 64];
-        let mut bad = 0u8;
-        for &b in block {
-            bad |= u8::from(b.wrapping_sub(lo) > span);
-        }
-        if bad != 0 {
-            return false;
-        }
-        i += 64;
-    }
-    // SAFETY: NEON is a mandatory baseline feature on all `aarch64` targets.
-    unsafe { all_in_ascii_range_neon(&data[i..], lo, hi) }
 }

@@ -54,11 +54,13 @@ type agentInstanceLayout struct {
 	PidFilePath, AgentBinaryPath, RuntimeBinaryPath   string
 	DataplaneBinaryPath, RealmBinaryPath, ServiceName string
 }
+
 type agentInstallationState struct {
 	ID         string `json:"id"`
 	TokenHash  string `json:"tokenHash"`
 	Superseded bool   `json:"superseded,omitempty"`
 }
+
 type agentInstanceLock struct {
 	mu   sync.Mutex
 	path string
@@ -66,70 +68,63 @@ type agentInstanceLock struct {
 }
 
 var (
-	instanceContextMu, ownedSocatPortsMu, compiledCommentRegexMu sync.RWMutex
-	activeInstanceSlotID                                         = "primary"
-	activeInstanceSlotKey, activeInstancePanelKey                string
-	activeEtcRootDir                                             = primaryEtcJustForwardRoot
-	activeAgentRunDir                                            = primaryAgentRunDir
-	activeAgentPidFilePath                                       = primaryAgentPidFilePath
-	jfRuleCommentPrefix                                          = "jf-rule-"
-	jfStatCommentPrefix                                          = "jf-stat-"
-	jfHostFwCommentPrefix                                        = "jf-hostfw-"
-	jfHostFwInputChain                                           = "JF_INPUT"
-	portLimitDispatchPrefix                                      = "JF_PD_"
-	portLimitCounterPrefix                                       = "JF_PC_"
-	ipLimitDispatchPrefix                                        = "JF_ID_"
-	ipLimitCounterPrefix                                         = "JF_IU_"
-	ipLimitSetV4Prefix                                           = "JF_IA_"
-	ipLimitSetV6Prefix                                           = "JF_IB_"
-	limitChainHashHexLen                                         = 20
-	otherNamedInstanceIptablesCommentPattern                     = regexp.MustCompile(`jf-[0-9a-f]{6}-(?:rule|stat|hostfw)-`)
-	ownedSocatPortsMem                                           = map[int]bool{}
-	compiledCommentRegexes                                       = map[string]*regexp.Regexp{}
-	agentInstallationMu, agentRegistrationMu                     sync.Mutex
-	retainedAgentInstanceLockMu, activeInstanceLockMu            sync.Mutex
-	agentInstallation                                            agentInstallationState
-	agentInstallationPath                                        string
-	agentSuperseded, agentInstallationRegistered                 atomic.Bool
-	errAgentInstanceLocked                                       = errors.New("agent instance already running")
-	agentInstanceLockCandidates                                  = defaultAgentInstanceLockCandidates
-	agentInstanceLockCandidatesForPanelKey                       = defaultAgentInstanceLockCandidatesForPanelKey
-	retainedAgentInstanceLocks                                   = map[*agentInstanceLock]*os.File{}
-	activeInstanceLock                                           *agentInstanceLock
-	forwardToolInventoryCache                                    struct {
+	jfRuleCommentPrefix, jfStatCommentPrefix        = "jf-rule-", "jf-stat-"
+	jfHostFwCommentPrefix, jfHostFwInputChain       = "jf-hostfw-", "JF_INPUT"
+	portLimitDispatchPrefix, portLimitCounterPrefix = "JF_PD_", "JF_PC_"
+	ipLimitDispatchPrefix, ipLimitCounterPrefix     = "JF_ID_", "JF_IU_"
+	ipLimitSetV4Prefix, ipLimitSetV6Prefix          = "JF_IA_", "JF_IB_"
+	limitChainHashHexLen                            = 20
+	otherNamedInstanceIptablesCommentPattern        = regexp.MustCompile(`jf-[0-9a-f]{6}-(?:rule|stat|hostfw)-`)
+	agentSuperseded, agentInstallationRegistered    atomic.Bool
+	errAgentInstanceLocked                          = errors.New("agent instance already running")
+	instanceRt                                      = struct {
+		ctxMu, socatMu, regexMu sync.RWMutex
+		slotKey, panelKey       string
+		etcRootDir, runDir      string
+		ownedSocatPorts         map[int]bool
+		commentRegexes          map[string]*regexp.Regexp
+		installMu, regMu        sync.Mutex
+		installation            agentInstallationState
+		installationPath        string
+		lockMu                  sync.Mutex
+		activeLock              *agentInstanceLock
+	}{
+		etcRootDir:      primaryEtcJustForwardRoot,
+		runDir:          primaryAgentRunDir,
+		ownedSocatPorts: map[int]bool{},
+		commentRegexes:  map[string]*regexp.Regexp{},
+	}
+	forwardToolInventoryCache struct {
 		sync.Mutex
 		tools     map[string]bool
 		reasons   map[string]string
 		checkedAt time.Time
 	}
-	publicIPv4AddressesCache, publicIPv6AddressesCache []string
 )
 
 func cachedPrefixRegex(prefix, suffix string) *regexp.Regexp {
 	key := prefix + "\x00" + suffix
-	compiledCommentRegexMu.RLock()
-	re := compiledCommentRegexes[key]
-	compiledCommentRegexMu.RUnlock()
+	instanceRt.regexMu.RLock()
+	re := instanceRt.commentRegexes[key]
+	instanceRt.regexMu.RUnlock()
 	if re != nil {
 		return re
 	}
 	re = regexp.MustCompile(regexp.QuoteMeta(prefix) + suffix)
-	compiledCommentRegexMu.Lock()
-	if len(compiledCommentRegexes) > 64 {
-		compiledCommentRegexes = map[string]*regexp.Regexp{}
+	instanceRt.regexMu.Lock()
+	if len(instanceRt.commentRegexes) > 64 {
+		instanceRt.commentRegexes = map[string]*regexp.Regexp{}
 	}
-	compiledCommentRegexes[key] = re
-	compiledCommentRegexMu.Unlock()
+	instanceRt.commentRegexes[key] = re
+	instanceRt.regexMu.Unlock()
 	return re
 }
+
 func jfRuleComment(ruleID int) string          { return jfRuleCommentPrefix + strconv.Itoa(ruleID) }
 func jfStatComment(port, suffix string) string { return jfStatCommentPrefix + port + ":" + suffix }
 func jfStatPrefixForPort(port int) string      { return jfStatCommentPrefix + strconv.Itoa(port) + ":" }
 func jfStatDirectionRegex() *regexp.Regexp {
 	return cachedPrefixRegex(jfStatCommentPrefix, `([0-9]+):(in|out|conn)`)
-}
-func jfStatPortPrefixRegex() *regexp.Regexp {
-	return cachedPrefixRegex(jfStatCommentPrefix, `([0-9]+):`)
 }
 func jfRuleDirectionRegex() *regexp.Regexp {
 	return cachedPrefixRegex(jfRuleCommentPrefix, `([0-9]+)(?::|-)(in|out)`)
@@ -138,11 +133,12 @@ func jfRuleIDRegex() *regexp.Regexp { return cachedPrefixRegex(jfRuleCommentPref
 
 func canonicalPanelURL(raw string) string {
 	s := strings.TrimRight(strings.TrimSpace(raw), "/")
-	idx := strings.Index(s, "://")
-	if s == "" || idx <= 0 {
+	scheme, rest, ok := strings.Cut(s, "://")
+	if !ok || scheme == "" {
 		return strings.ToLower(s)
 	}
-	scheme, rest, pathPart := strings.ToLower(s[:idx]), s[idx+3:], ""
+	scheme = strings.ToLower(scheme)
+	pathPart := ""
 	if sl := strings.IndexByte(rest, '/'); sl >= 0 {
 		rest, pathPart = rest[:sl], strings.TrimRight(rest[sl:], "/")
 	}
@@ -150,8 +146,9 @@ func canonicalPanelURL(raw string) string {
 	if strings.HasPrefix(rest, "[") {
 		if rb := strings.IndexByte(rest, ']'); rb > 0 {
 			host = strings.ToLower(rest[:rb+1])
-			if strings.HasPrefix(rest[rb+1:], ":") {
-				port = rest[rb+2:]
+			port = strings.TrimPrefix(rest[rb+1:], ":")
+			if ip := net.ParseIP(host[1 : len(host)-1]); ip != nil && ip.To4() == nil {
+				host = "[" + strings.ToLower(ip.String()) + "]"
 			}
 		}
 	} else if col := strings.IndexByte(rest, ':'); col >= 0 && strings.IndexByte(rest[col+1:], ':') < 0 {
@@ -160,19 +157,19 @@ func canonicalPanelURL(raw string) string {
 	if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
 		port = ""
 	}
-	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
-		if ip := net.ParseIP(host[1 : len(host)-1]); ip != nil && ip.To4() == nil {
-			host = "[" + strings.ToLower(ip.String()) + "]"
-		}
+	if port != "" {
+		return scheme + "://" + host + ":" + port + pathPart
 	}
-	return scheme + "://" + host + mapBool(port != "", ":"+port, "") + pathPart
+	return scheme + "://" + host + pathPart
 }
+
 func panelURLKey(raw string) string {
 	if c := canonicalPanelURL(raw); c != "" {
 		return sha256Hex([]byte(c))[:12]
 	}
 	return ""
 }
+
 func sanitizeSlotKeyHex(raw string) string {
 	t := strings.ToLower(strings.TrimSpace(raw))
 	if len(t) < 6 || strings.Trim(t, "0123456789abcdef") != "" {
@@ -203,14 +200,14 @@ func deriveAgentInstanceLayout(configPath, panelURL string) agentInstanceLayout 
 		etcRoot = filepath.Clean(envEtc)
 	}
 	pref := func(std string) string {
-		return mapBool(hostPrefix == "", std, filepath.Join(hostPrefix, strings.TrimPrefix(std, "/")))
+		if hostPrefix == "" {
+			return std
+		}
+		return filepath.Join(hostPrefix, strings.TrimPrefix(std, "/"))
 	}
 	l := agentInstanceLayout{SlotID: "primary", PanelKey: panelURLKey(canonPanel), CanonicalPanelURL: canonPanel, EtcRootDir: etcRoot, InstancesRootDir: filepath.Join(etcRoot, "instances"), ConfigPath: cleanCfg, RealmBinaryPath: pref(primaryRealmBinaryPath)}
 	if slotKey != "" {
-		l.SlotID, l.SlotKey, l.IsNamedSlot = slotKey, slotKey, true
-		if l.PanelKey == "" {
-			l.PanelKey = slotKey
-		}
+		l.SlotID, l.SlotKey, l.IsNamedSlot, l.PanelKey = slotKey, slotKey, true, cmp.Or(l.PanelKey, slotKey)
 		instDir, libRoot := filepath.Join(etcRoot, "instances", slotKey), pref(primaryLibBinRoot)
 		if e := strings.TrimSpace(os.Getenv("JUSTFORWARD_LIB_BIN_ROOT")); e != "" {
 			libRoot = filepath.Clean(e)
@@ -235,7 +232,11 @@ func deriveAgentInstanceLayout(configPath, panelURL string) agentInstanceLayout 
 		{"JUSTFORWARD_REALM_BIN", &l.RealmBinaryPath, true}, {"JUSTFORWARD_SERVICE_NAME", &l.ServiceName, false},
 	} {
 		if v := strings.TrimSpace(os.Getenv(ov.env)); v != "" {
-			*ov.dst = mapBool(ov.clean, filepath.Clean(v), v)
+			if ov.clean {
+				*ov.dst = filepath.Clean(v)
+			} else {
+				*ov.dst = v
+			}
 		}
 	}
 	if dpEnv := strings.TrimSpace(os.Getenv("JUSTFORWARD_DATAPLANE_BIN")); dpEnv != "" && !slices.Contains([]string{"off", "0", "false", "disabled", "go"}, strings.ToLower(dpEnv)) {
@@ -244,35 +245,39 @@ func deriveAgentInstanceLayout(configPath, panelURL string) agentInstanceLayout 
 	l.GostAPIDir, l.RealmAPIDir = filepath.Join(l.RunDir, "gost-api"), filepath.Join(l.RunDir, "realm-api")
 	return l
 }
+
 func configureAgentInstanceContext(configPath, panelURL string) agentInstanceLayout {
 	l := deriveAgentInstanceLayout(configPath, panelURL)
 	applyAgentInstanceLayout(l)
 	return l
 }
+
 func applyAgentInstanceLayout(l agentInstanceLayout) {
-	instanceContextMu.Lock()
-	activeInstanceSlotID, activeInstanceSlotKey, activeInstancePanelKey = l.SlotID, l.SlotKey, l.PanelKey
-	activeEtcRootDir, activeAgentRunDir, activeAgentPidFilePath = l.EtcRootDir, l.RunDir, l.PidFilePath
-	instanceContextMu.Unlock()
+	instanceRt.ctxMu.Lock()
+	instanceRt.slotKey, instanceRt.panelKey = l.SlotKey, l.PanelKey
+	instanceRt.etcRootDir, instanceRt.runDir = l.EtcRootDir, l.RunDir
+	instanceRt.ctxMu.Unlock()
 	managedRuntimeConfigDir, managedRealmConfigDir = l.ManagedRuntimeConfigDir, l.ManagedRealmConfigDir
 	managedConfigAllowedRoots = []string{managedRuntimeConfigDir, managedRealmConfigDir}
 	runtimeConfigPath, tunnelRuntimeConfigPath, realmTunnelExitConfigPath = filepath.Join(managedRuntimeConfigDir, "gost.json"), filepath.Join(managedRuntimeConfigDir, "tunnel-gost.json"), filepath.Join(managedRealmConfigDir, "tunnel-exit.toml")
 	gostAPIDir, realmAPIDir = l.GostAPIDir, l.RealmAPIDir
-	orphanGostRuntimeConfigPath, orphanGostTunnelConfigPath = runtimeConfigPath, tunnelRuntimeConfigPath
-	orphanGostAPIDir, orphanRealmAPIDir, orphanManagedRealmConfigDir, orphanRealmTunnelExitConfigPath = gostAPIDir, realmAPIDir, managedRealmConfigDir, realmTunnelExitConfigPath
-	agentStateDir, trafficStateDir, persistentRuntimeDir = l.StateDir, l.StateDir, l.StateDir
+	agentStateDir, trafficStateDir = l.StateDir, l.StateDir
 	persistentFailoverDir, desiredStateRecordPath, desiredStateVersionPath = filepath.Join(l.StateDir, "failover"), filepath.Join(l.StateDir, "desired_state_records.json"), filepath.Join(l.StateDir, "desired_state_agent_version")
 	agentLogDir, agentLogPath = l.LogDir, filepath.Join(l.LogDir, "agent-go.log")
 	agentBinaryPath, runtimeBinaryPath, dataplaneBinaryPath, realmBinaryPath = l.AgentBinaryPath, l.RuntimeBinaryPath, l.DataplaneBinaryPath, l.RealmBinaryPath
-	upgradeBinaryDestPath, upgradeRuntimeDestPath, upgradeDataplaneDestPath = l.AgentBinaryPath, l.RuntimeBinaryPath, l.DataplaneBinaryPath
-	upgradeRealmDestPath = mapBool(!l.IsNamedSlot || strings.TrimSpace(os.Getenv("JUSTFORWARD_REALM_BIN")) != "", l.RealmBinaryPath, "")
+	upgradeBinaryDestPath, upgradeRuntimeDestPath, upgradeDataplaneDestPath, upgradeRealmDestPath = l.AgentBinaryPath, l.RuntimeBinaryPath, l.DataplaneBinaryPath, ""
+	if !l.IsNamedSlot || strings.TrimSpace(os.Getenv("JUSTFORWARD_REALM_BIN")) != "" {
+		upgradeRealmDestPath = l.RealmBinaryPath
+	}
 	agentServiceName = l.ServiceName
 	teardownManagedDirs = []string{managedRuntimeConfigDir, managedRealmConfigDir, l.RunDir}
 	uninstallAgentUnitFiles = []string{"/etc/systemd/system/" + agentServiceName + ".service", "/lib/systemd/system/" + agentServiceName + ".service", "/etc/init.d/" + agentServiceName, "/etc/conf.d/" + agentServiceName}
 	uninstallManagedFiles = []string{agentBinaryPath, agentBinaryPath + ".bak", runtimeBinaryPath, runtimeBinaryPath + ".bak", dataplaneBinaryPath, dataplaneBinaryPath + ".bak", l.PidFilePath}
-	uninstallManagedDirectories = mapBool(l.IsNamedSlot,
-		[]string{filepath.Join(l.EtcRootDir, "instances", l.SlotKey), l.StateDir, l.LogDir, l.RunDir},
-		[]string{l.EtcRootDir, "/etc/justforward-agent", "/etc/justforward-runtime", "/etc/justforward-tunnel-runtime", "/etc/justforward-gost", "/etc/justforward-tunnels", l.StateDir, l.LogDir, l.RunDir})
+	if l.IsNamedSlot {
+		uninstallManagedDirectories = []string{filepath.Join(l.EtcRootDir, "instances", l.SlotKey), l.StateDir, l.LogDir, l.RunDir}
+	} else {
+		uninstallManagedDirectories = []string{l.EtcRootDir, "/etc/justforward-agent", "/etc/justforward-runtime", "/etc/justforward-tunnel-runtime", "/etc/justforward-gost", "/etc/justforward-tunnels", l.StateDir, l.LogDir, l.RunDir}
+	}
 	if l.IsNamedSlot && len(l.SlotKey) >= 6 {
 		k8 := strings.ToLower(l.SlotKey[:min(len(l.SlotKey), 8)])
 		k6, uk6 := k8[:6], strings.ToUpper(k8[:6])
@@ -284,27 +289,32 @@ func applyAgentInstanceLayout(l agentInstanceLayout) {
 		jfRuleCommentPrefix, jfStatCommentPrefix, jfHostFwCommentPrefix, jfHostFwInputChain = "jf-rule-", "jf-stat-", "jf-hostfw-", "JF_INPUT"
 		portLimitDispatchPrefix, portLimitCounterPrefix, ipLimitDispatchPrefix, ipLimitCounterPrefix, ipLimitSetV4Prefix, ipLimitSetV6Prefix, limitChainHashHexLen = "JF_PD_", "JF_PC_", "JF_ID_", "JF_IU_", "JF_IA_", "JF_IB_", 20
 	}
-	nftProcessTrafficTable = nftProcessTrafficTableName
 }
-func readInstanceCtx[T any](fn func() T) T {
-	instanceContextMu.RLock()
-	defer instanceContextMu.RUnlock()
-	return fn()
-}
+
 func currentInstancePanelKey() string {
-	return readInstanceCtx(func() string { return activeInstancePanelKey })
+	instanceRt.ctxMu.RLock()
+	defer instanceRt.ctxMu.RUnlock()
+	return instanceRt.panelKey
 }
-func isNamedAgentInstance() bool {
-	return readInstanceCtx(func() bool { return activeInstanceSlotKey != "" })
-}
+
+func isNamedAgentInstance() bool { return currentInstanceSlotKey() != "" }
+
 func currentInstanceSlotKey() string {
-	return readInstanceCtx(func() string { return activeInstanceSlotKey })
+	instanceRt.ctxMu.RLock()
+	defer instanceRt.ctxMu.RUnlock()
+	return instanceRt.slotKey
 }
+
 func currentEtcRootDir() string {
-	return readInstanceCtx(func() string { return mapBool(activeEtcRootDir != "", activeEtcRootDir, primaryEtcJustForwardRoot) })
+	instanceRt.ctxMu.RLock()
+	defer instanceRt.ctxMu.RUnlock()
+	return cmp.Or(instanceRt.etcRootDir, primaryEtcJustForwardRoot)
 }
+
 func currentAgentRunDir() string {
-	return readInstanceCtx(func() string { return mapBool(activeAgentRunDir != "", activeAgentRunDir, primaryAgentRunDir) })
+	instanceRt.ctxMu.RLock()
+	defer instanceRt.ctxMu.RUnlock()
+	return cmp.Or(instanceRt.runDir, primaryAgentRunDir)
 }
 
 func remapManagedConfigSpec(spec managedConfigSpec) managedConfigSpec {
@@ -327,40 +337,43 @@ func remapManagedConfigSpec(spec managedConfigSpec) managedConfigSpec {
 	if dec, err := base64.StdEncoding.DecodeString(spec.ContentBase64); need && err == nil && len(dec) > 0 {
 		out := dec
 		for _, pair := range [][2]string{{"unix://" + primaryAgentRunDir + "/", "unix://" + runDir + "/"}, {primaryAgentRunDir + "/", runDir + "/"}, {primaryManagedRuntimeConfigDir + "/", rtDir + "/"}, {primaryManagedRealmConfigDir + "/", rlmDir + "/"}} {
-			doIf(pair[0] != pair[1], func() { out = bytes.ReplaceAll(out, []byte(pair[0]), []byte(pair[1])) })
+			if pair[0] != pair[1] {
+				out = bytes.ReplaceAll(out, []byte(pair[0]), []byte(pair[1]))
+			}
 		}
-		doIf(!bytes.Equal(out, dec), func() { spec.ContentBase64 = base64.StdEncoding.EncodeToString(out) })
+		if !bytes.Equal(out, dec) {
+			spec.ContentBase64 = base64.StdEncoding.EncodeToString(out)
+		}
 	}
 	return spec
 }
+
 func lineBelongsToCurrentInstanceIptables(line string) bool {
 	if isNamedAgentInstance() {
 		return strings.Contains(line, jfRuleCommentPrefix) || strings.Contains(line, jfStatCommentPrefix)
 	}
 	return !otherNamedInstanceIptablesCommentPattern.MatchString(line) && (strings.Contains(line, jfRuleCommentPrefix) || strings.Contains(line, jfStatCommentPrefix) || !hostHasOtherAgentInstances())
 }
+
 func hostHasOtherAgentInstances() bool {
 	etcRoot, slotKey := resolveUninstallPath(currentEtcRootDir()), currentInstanceSlotKey()
 	hasFile := func(p string) bool { fi, err := os.Stat(p); return err == nil && !fi.IsDir() }
 	if slotKey == "" {
-		if entries, err := os.ReadDir(filepath.Join(etcRoot, "instances")); err == nil && slices.ContainsFunc(entries, func(e os.DirEntry) bool { return e.IsDir() }) {
+		if slices.ContainsFunc(readDir(filepath.Join(etcRoot, "instances")), func(e os.DirEntry) bool { return e.IsDir() }) {
 			return true
 		}
-	} else {
-		if hasFile(filepath.Join(etcRoot, "agent", "config.json")) {
-			return true
-		}
-		if entries, err := os.ReadDir(filepath.Join(etcRoot, "instances")); err == nil && slices.ContainsFunc(entries, func(e os.DirEntry) bool {
-			return e.IsDir() && e.Name() != slotKey && hasFile(filepath.Join(etcRoot, "instances", e.Name(), "agent", "config.json"))
-		}) {
-			return true
-		}
+	} else if hasFile(filepath.Join(etcRoot, "agent", "config.json")) || slices.ContainsFunc(readDir(filepath.Join(etcRoot, "instances")), func(e os.DirEntry) bool {
+		return e.IsDir() && e.Name() != slotKey && hasFile(filepath.Join(etcRoot, "instances", e.Name(), "agent", "config.json"))
+	}) {
+		return true
 	}
 	if myKey := currentInstancePanelKey(); myKey != "" {
-		own, dirs := "panel-"+myKey+".lock", appendIf([]string{resolveUninstallPath(defaultPanelRunLockRootDir)}, strings.TrimSpace(os.Getenv("JUSTFORWARD_AGENT_LOCK_DIR")) != "", filepath.Clean(strings.TrimSpace(os.Getenv("JUSTFORWARD_AGENT_LOCK_DIR"))))
+		own, dirs := "panel-"+myKey+".lock", []string{resolveUninstallPath(defaultPanelRunLockRootDir)}
+		if envDir := strings.TrimSpace(os.Getenv("JUSTFORWARD_AGENT_LOCK_DIR")); envDir != "" {
+			dirs = append(dirs, filepath.Clean(envDir))
+		}
 		return slices.ContainsFunc(dirs, func(dir string) bool {
-			entries, err := os.ReadDir(dir)
-			return err == nil && slices.ContainsFunc(entries, func(e os.DirEntry) bool {
+			return slices.ContainsFunc(readDir(dir), func(e os.DirEntry) bool {
 				_, ok := cutAffix(e.Name(), "panel-", ".lock")
 				return !e.IsDir() && ok && e.Name() != own
 			})
@@ -368,16 +381,17 @@ func hostHasOtherAgentInstances() bool {
 	}
 	return false
 }
+
 func setSocatPortOwned(port int, owned bool) {
 	if !validActionPort(port) {
 		return
 	}
-	ownedSocatPortsMu.Lock()
-	defer ownedSocatPortsMu.Unlock()
+	instanceRt.socatMu.Lock()
+	defer instanceRt.socatMu.Unlock()
 	if owned {
-		ownedSocatPortsMem[port] = true
+		instanceRt.ownedSocatPorts[port] = true
 	} else {
-		delete(ownedSocatPortsMem, port)
+		delete(instanceRt.ownedSocatPorts, port)
 	}
 	if strings.TrimSpace(agentStateDir) != "" {
 		p := filepath.Join(agentStateDir, fmt.Sprintf("socat_%d.owned", port))
@@ -388,15 +402,17 @@ func setSocatPortOwned(port int, owned bool) {
 		}
 	}
 }
+
 func markSocatPortOwned(port int)   { setSocatPortOwned(port, true) }
 func unmarkSocatPortOwned(port int) { setSocatPortOwned(port, false) }
+
 func isPortTrackedByThisInstance(port int) bool {
 	if !validActionPort(port) {
 		return false
 	}
-	ownedSocatPortsMu.RLock()
-	inMem := ownedSocatPortsMem[port]
-	ownedSocatPortsMu.RUnlock()
+	instanceRt.socatMu.RLock()
+	inMem := instanceRt.ownedSocatPorts[port]
+	instanceRt.socatMu.RUnlock()
 	if inMem {
 		return true
 	}
@@ -415,8 +431,8 @@ func isPortTrackedByThisInstance(port int) bool {
 }
 
 func initializeAgentInstallation(configPath, token string) error {
-	agentInstallationMu.Lock()
-	defer agentInstallationMu.Unlock()
+	instanceRt.installMu.Lock()
+	defer instanceRt.installMu.Unlock()
 	path, th := filepath.Join(filepath.Dir(configPath), "installation.json"), sha256Hex([]byte(token))
 	var st agentInstallationState
 	if raw, err := os.ReadFile(path); err == nil {
@@ -437,35 +453,39 @@ func initializeAgentInstallation(configPath, token string) error {
 			return err
 		}
 	}
-	agentInstallation, agentInstallationPath = st, path
+	instanceRt.installation, instanceRt.installationPath = st, path
 	_, retErr := os.Stat(filepath.Join(filepath.Dir(path), "retired-installations", st.ID))
 	agentSuperseded.Store(st.Superseded || retErr == nil)
 	agentInstallationRegistered.Store(false)
 	return nil
 }
-func currentAgentInstallationID() (id string) {
-	withLock(&agentInstallationMu, func() { id = agentInstallation.ID })
-	return id
+
+func currentAgentInstallationID() string {
+	instanceRt.installMu.Lock()
+	defer instanceRt.installMu.Unlock()
+	return instanceRt.installation.ID
 }
+
 func markAgentSuperseded() {
 	if agentSuperseded.Swap(true) {
 		return
 	}
-	withLock(&agentInstallationMu, func() {
-		agentInstallation.Superseded = true
-		if agentInstallationPath != "" && agentInstallation.ID != "" {
-			_ = writeConfigFileAtomic(filepath.Join(filepath.Dir(agentInstallationPath), "retired-installations", agentInstallation.ID), []byte("retired\n"))
-		}
-	})
+	instanceRt.installMu.Lock()
+	instanceRt.installation.Superseded = true
+	if instanceRt.installationPath != "" && instanceRt.installation.ID != "" {
+		_ = writeConfigFileAtomic(filepath.Join(filepath.Dir(instanceRt.installationPath), "retired-installations", instanceRt.installation.ID), []byte("retired\n"))
+	}
+	instanceRt.installMu.Unlock()
 	stopAgentPanelSyncLoops()
 	logf("Agent installation superseded; panel sync stopped, forwarding preserved")
 }
+
 func ensureAgentInstallationRegistered(cfg Config) error {
 	if currentAgentInstallationID() == "" || agentSuperseded.Load() || agentInstallationRegistered.Load() {
 		return nil
 	}
-	agentRegistrationMu.Lock()
-	defer agentRegistrationMu.Unlock()
+	instanceRt.regMu.Lock()
+	defer instanceRt.regMu.Unlock()
 	if agentSuperseded.Load() || agentInstallationRegistered.Load() {
 		return nil
 	}
@@ -475,18 +495,20 @@ func ensureAgentInstallationRegistered(cfg Config) error {
 	cleanupStaleUpgradeBackupsOnce()
 	return nil
 }
+
 func quietSupersededAgentResponse(out any) error {
 	if out == nil {
 		return nil
 	}
 	return json.Unmarshal([]byte(`{"success":true,"agentSuperseded":true,"heartbeatInterval":300}`), out)
 }
+
 func observeAgentOwnershipResponse(raw []byte, auth bool) {
-	if auth {
-		var d struct {
-			Superseded bool `json:"agentSuperseded"`
-		}
-		doIf(json.Unmarshal(raw, &d) == nil && d.Superseded, markAgentSuperseded)
+	var d struct {
+		Superseded bool `json:"agentSuperseded"`
+	}
+	if auth && json.Unmarshal(raw, &d) == nil && d.Superseded {
+		markAgentSuperseded()
 	}
 }
 
@@ -500,14 +522,22 @@ func dedupCleanPaths(raw []string) []string {
 	}
 	return out
 }
+
 func defaultAgentInstanceLockCandidatesForPanelKey(configPath, panelKey string) []string {
 	if panelKey = strings.TrimSpace(panelKey); panelKey == "" {
 		return nil
 	}
 	ln, d, t := "panel-"+panelKey+".lock", strings.TrimSpace(os.Getenv("JUSTFORWARD_AGENT_LOCK_DIR")), strings.TrimSpace(configPath)
-	raw := appendIf(append(appendIf(nil, d != "", filepath.Join(d, ln)), filepath.Join(defaultPanelRunLockRootDir, ln), filepath.Join(defaultPanelTmpLockRootDir, ln)), t != "", filepath.Join(filepath.Dir(t), ln))
+	raw := []string{filepath.Join(defaultPanelRunLockRootDir, ln), filepath.Join(defaultPanelTmpLockRootDir, ln)}
+	if d != "" {
+		raw = append([]string{filepath.Join(d, ln)}, raw...)
+	}
+	if t != "" {
+		raw = append(raw, filepath.Join(filepath.Dir(t), ln))
+	}
 	return dedupCleanPaths(raw)
 }
+
 func defaultAgentInstanceLockCandidates(configPath string) []string {
 	pk, t := currentInstancePanelKey(), strings.TrimSpace(configPath)
 	if cfg, err := loadConfig(t); t != "" && err == nil {
@@ -516,19 +546,26 @@ func defaultAgentInstanceLockCandidates(configPath string) []string {
 	if pk != "" {
 		return defaultAgentInstanceLockCandidatesForPanelKey(configPath, pk)
 	}
-	return dedupCleanPaths(appendIf([]string{"/run/justforward-agent/agent.lock", "/var/lib/justforward-agent/agent.lock"}, t != "", filepath.Join(filepath.Dir(t), "agent.lock")))
-}
-func writeAgentLockPID(file *os.File, pid int) error {
-	return runErr(func() error { return file.Truncate(0) }, func() error { _, e := file.Seek(0, 0); return e }, func() error { _, e := file.WriteString(strconv.Itoa(pid) + "\n"); return e }, file.Sync)
-}
-func readLockFilePrefix(path string) ([]byte, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, err
+	raw := []string{"/run/justforward-agent/agent.lock", "/var/lib/justforward-agent/agent.lock"}
+	if t != "" {
+		raw = append(raw, filepath.Join(filepath.Dir(t), "agent.lock"))
 	}
-	defer f.Close()
-	return io.ReadAll(io.LimitReader(f, 256))
+	return dedupCleanPaths(raw)
 }
+
+func writeAgentLockPID(file *os.File, pid int) error {
+	if err := file.Truncate(0); err != nil {
+		return err
+	}
+	if _, err := file.Seek(0, 0); err != nil {
+		return err
+	}
+	if _, err := file.WriteString(strconv.Itoa(pid) + "\n"); err != nil {
+		return err
+	}
+	return file.Sync()
+}
+
 func acquireAgentInstanceLockFromCandidates(candidates []string) (*agentInstanceLock, bool, error) {
 	if len(candidates) == 0 {
 		return nil, false, errors.New("no lock candidate paths")
@@ -546,7 +583,9 @@ func acquireAgentInstanceLockFromCandidates(candidates []string) (*agentInstance
 		if err != nil {
 			if contended {
 				owner := ""
-				if raw, rerr := readLockFilePrefix(c); rerr == nil {
+				if rf, rerr := os.Open(c); rerr == nil {
+					raw, _ := io.ReadAll(io.LimitReader(rf, 256))
+					_ = rf.Close()
 					if fields := strings.Fields(string(raw)); len(fields) > 0 {
 						owner = "pid " + fields[0] + ", "
 					}
@@ -557,9 +596,6 @@ func acquireAgentInstanceLockFromCandidates(candidates []string) (*agentInstance
 			continue
 		}
 		lk := &agentInstanceLock{path: c, file: f}
-		retainedAgentInstanceLockMu.Lock()
-		retainedAgentInstanceLocks[lk] = f
-		retainedAgentInstanceLockMu.Unlock()
 		if err := writeAgentLockPID(f, os.Getpid()); err != nil {
 			_ = lk.Close()
 			return nil, false, err
@@ -569,45 +605,61 @@ func acquireAgentInstanceLockFromCandidates(candidates []string) (*agentInstance
 	}
 	return nil, false, fmt.Errorf("unable to acquire instance lock (%s): %w", strings.Join(candidates, ", "), lastErr)
 }
+
 func acquireAgentInstanceLockForPanelKey(configPath, panelKey string) (*agentInstanceLock, bool, error) {
-	return acquireAgentInstanceLockFromCandidates(agentInstanceLockCandidatesForPanelKey(configPath, panelKey))
+	return acquireAgentInstanceLockFromCandidates(defaultAgentInstanceLockCandidatesForPanelKey(configPath, panelKey))
 }
+
 func acquireAgentInstanceLock(configPath string) (*agentInstanceLock, error) {
-	lk, _, err := acquireAgentInstanceLockFromCandidates(agentInstanceLockCandidates(configPath))
+	lk, _, err := acquireAgentInstanceLockFromCandidates(defaultAgentInstanceLockCandidates(configPath))
 	return lk, err
 }
+
 func setActiveAgentInstanceLock(lock *agentInstanceLock) {
-	withLock(&activeInstanceLockMu, func() { activeInstanceLock = lock })
+	instanceRt.lockMu.Lock()
+	instanceRt.activeLock = lock
+	instanceRt.lockMu.Unlock()
 }
+
 func swapActiveAgentInstanceLock(newLock *agentInstanceLock) {
-	var old *agentInstanceLock
-	withLock(&activeInstanceLockMu, func() { old, activeInstanceLock = activeInstanceLock, newLock })
-	doIf(old != nil && old != newLock, func() { _ = old.Close() })
+	instanceRt.lockMu.Lock()
+	old := instanceRt.activeLock
+	instanceRt.activeLock = newLock
+	instanceRt.lockMu.Unlock()
+	if old != nil && old != newLock {
+		_ = old.Close()
+	}
 }
+
 func closeActiveAgentInstanceLock() error {
-	var lk *agentInstanceLock
-	withLock(&activeInstanceLockMu, func() { lk, activeInstanceLock = activeInstanceLock, nil })
+	instanceRt.lockMu.Lock()
+	lk := instanceRt.activeLock
+	instanceRt.activeLock = nil
+	instanceRt.lockMu.Unlock()
 	return lk.Close()
 }
+
 func (l *agentInstanceLock) Path() string {
 	if l == nil {
 		return ""
 	}
 	return l.path
 }
+
 func (l *agentInstanceLock) Close() error {
 	if l == nil {
 		return nil
 	}
-	var f *os.File
-	withLock(&l.mu, func() { f, l.file = l.file, nil })
-	withLock(&retainedAgentInstanceLockMu, func() { delete(retainedAgentInstanceLocks, l) })
+	l.mu.Lock()
+	f := l.file
+	l.file = nil
+	l.mu.Unlock()
 	if f == nil {
 		return nil
 	}
 	uErr, cErr := unlockAgentInstanceFile(f), f.Close()
 	runtime.KeepAlive(f)
-	return mapBool(uErr != nil, uErr, cErr)
+	return cmp.Or(uErr, cErr)
 }
 
 func isExecutableFile(path string) bool {
@@ -617,6 +669,7 @@ func isExecutableFile(path string) bool {
 	fi, err := os.Stat(path)
 	return err == nil && !fi.IsDir() && fi.Mode()&0111 != 0
 }
+
 func resolveExecutableWithFallback(lookup func(string) (string, error), execFn func(string) bool, name string, fallbacks ...string) (string, bool) {
 	if lookup != nil {
 		if p, err := lookup(name); err == nil && p != "" && (execFn == nil || execFn(p)) {
@@ -630,23 +683,25 @@ func resolveExecutableWithFallback(lookup func(string) (string, error), execFn f
 	}
 	return "", false
 }
+
 func resolveNftExecutable() (string, bool) {
 	return resolveExecutableWithFallback(exec.LookPath, isExecutableFile, "nft", "/usr/sbin/nft", "/sbin/nft")
 }
+
 func resolveIPSetExecutable() (string, bool) {
 	return resolveExecutableWithFallback(exec.LookPath, isExecutableFile, "ipset", "/usr/sbin/ipset", "/sbin/ipset")
 }
+
 func resolveSysctlExecutable() (string, bool) {
 	return resolveExecutableWithFallback(exec.LookPath, isExecutableFile, "sysctl", "/usr/sbin/sysctl", "/sbin/sysctl")
 }
-func resolveIptablesExecutable(ipv6 bool) (string, bool) {
-	n := mapBool(ipv6, "ip6tables", "iptables")
-	return resolveExecutableWithFallback(exec.LookPath, isExecutableFile, n, "/usr/sbin/"+n, "/sbin/"+n)
-}
 
-func forwardToolInventory() (map[string]bool, int64) {
-	tools, _, checkedAt := forwardToolInventoryWithReasons()
-	return tools, checkedAt
+func resolveIptablesExecutable(ipv6 bool) (string, bool) {
+	n := "iptables"
+	if ipv6 {
+		n = "ip6tables"
+	}
+	return resolveExecutableWithFallback(exec.LookPath, isExecutableFile, n, "/usr/sbin/"+n, "/sbin/"+n)
 }
 
 func forwardToolInventoryWithReasons() (map[string]bool, map[string]string, int64) {
@@ -657,8 +712,7 @@ func forwardToolInventoryWithReasons() (map[string]bool, map[string]string, int6
 		_, hasNft := resolveNftExecutable()
 		_, hasSocat := resolveExecutableWithFallback(exec.LookPath, isExecutableFile, "socat", "/usr/bin/socat")
 		_, hasGostCmd := resolveExecutableWithFallback(exec.LookPath, isExecutableFile, "gost")
-		lx := runtime.GOOS == "linux"
-		jfCap := probeJustForwardCapability()
+		lx, jfCap := runtime.GOOS == "linux", probeJustForwardCapability()
 		tools := map[string]bool{
 			"iptables":    lx && hasIpt,
 			"nftables":    lx && hasNft,
@@ -674,7 +728,11 @@ func forwardToolInventoryWithReasons() (map[string]bool, map[string]string, int6
 		if !maps.Equal(tools, forwardToolInventoryCache.tools) || !maps.Equal(reasons, forwardToolInventoryCache.reasons) {
 			var av, ms []string
 			for k, v := range tools {
-				av, ms = appendIf(av, v, k), appendIf(ms, !v, k)
+				if v {
+					av = append(av, k)
+				} else {
+					ms = append(ms, k)
+				}
 			}
 			slices.Sort(av)
 			slices.Sort(ms)
@@ -700,21 +758,30 @@ func publicIPv4Literal(value string) string {
 	}
 	return a.String()
 }
+
 func canonicalPublicAddresses(values []string, ipv6 bool) []string {
 	seen := map[string]bool{}
 	for _, v := range values {
-		if ip := mapBool(ipv6, publicIPv6Literal(v), publicIPv4Literal(v)); ip != "" {
+		var ip string
+		if ipv6 {
+			ip = publicIPv6Literal(v)
+		} else {
+			ip = publicIPv4Literal(v)
+		}
+		if ip != "" {
 			seen[ip] = true
 		}
 	}
 	out := slices.Sorted(maps.Keys(seen))
 	return out[:min(len(out), 128)]
 }
+
 func publicAddressInventory() ([]string, []string) {
-	publicIPMu.Lock()
-	defer publicIPMu.Unlock()
-	return slices.Clone(publicIPv4AddressesCache), slices.Clone(publicIPv6AddressesCache)
+	publicIPRt.mu.Lock()
+	defer publicIPRt.mu.Unlock()
+	return slices.Clone(publicIPRt.v4Addrs), slices.Clone(publicIPRt.v6Addrs)
 }
+
 func localPublicAddresses() ([]string, []string, error) {
 	if data, err := commandOutputWithTimeout(3*time.Second, "ip", "-j", "address", "show"); err == nil {
 		var parsed []struct {
@@ -729,7 +796,7 @@ func localPublicAddresses() ([]string, []string, error) {
 		if json.Unmarshal(data, &parsed) == nil {
 			var v4, v6 []string
 			for _, iface := range parsed {
-				if fl := "," + strings.Join(iface.Flags, ",") + ","; !strings.Contains(fl, ",UP,") || strings.Contains(fl, ",LOOPBACK,") {
+				if !slices.Contains(iface.Flags, "UP") || slices.Contains(iface.Flags, "LOOPBACK") {
 					continue
 				}
 				for _, a := range iface.Addresses {

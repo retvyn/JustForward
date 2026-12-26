@@ -51,28 +51,24 @@ int jf_xdp_udp_ingress(struct xdp_md *ctx)
 		struct iphdr *iph = (void *)(eth + 1);
 		if ((void *)(iph + 1) > data_end)
 			return XDP_PASS;
-		if (iph->version != 4 || iph->ihl != 5 || iph->protocol != IPPROTO_UDP)
+		if (iph->version != 4 || iph->ihl != 5 || iph->protocol != IPPROTO_UDP || iph->ttl <= 1)
 			return XDP_PASS;
 		if ((bpf_ntohs(iph->frag_off) & 0x3FFF) != 0)
 			return XDP_PASS;
-		struct udphdr *uh = (void *)(iph + 1);
-		if ((void *)(uh + 1) > data_end)
+		if (!jf_try_load_l4_direct((void *)(iph + 1), data_end, IPPROTO_UDP, &sport, &dport, NULL, NULL, NULL))
 			return XDP_PASS;
 		family = AF_INET;
 		src_ip.v[0] = iph->saddr;
 		src_ip.v[1] = 0; src_ip.v[2] = 0; src_ip.v[3] = 0;
 		dst_ip.v[0] = iph->daddr;
 		dst_ip.v[1] = 0; dst_ip.v[2] = 0; dst_ip.v[3] = 0;
-		sport = uh->source;
-		dport = uh->dest;
 	} else {
 		struct ipv6hdr *ip6 = (void *)(eth + 1);
 		if ((void *)(ip6 + 1) > data_end)
 			return XDP_PASS;
-		if (ip6->version != 6 || ip6->nexthdr != IPPROTO_UDP)
+		if (ip6->version != 6 || ip6->nexthdr != IPPROTO_UDP || ip6->hop_limit <= 1)
 			return XDP_PASS;
-		struct udphdr *uh = (void *)(ip6 + 1);
-		if ((void *)(uh + 1) > data_end)
+		if (!jf_try_load_l4_direct((void *)(ip6 + 1), data_end, IPPROTO_UDP, &sport, &dport, NULL, NULL, NULL))
 			return XDP_PASS;
 		family = AF_INET6;
 		#pragma unroll
@@ -80,8 +76,6 @@ int jf_xdp_udp_ingress(struct xdp_md *ctx)
 			src_ip.v[i] = ip6->saddr[i];
 			dst_ip.v[i] = ip6->daddr[i];
 		}
-		sport = uh->source;
-		dport = uh->dest;
 	}
 
 	__u16 dport_host = bpf_ntohs(dport);
@@ -101,6 +95,7 @@ int jf_xdp_udp_ingress(struct xdp_md *ctx)
 		struct jf_nat_rev_key rev;
 		struct jf_nat_fwd_key fwd;
 	} nat_key;
+	__builtin_memset(&nat_key, 0, sizeof(nat_key));
 
 	/* 1. Reverse UDP NAT fast path: backend -> client */
 	if (dport_host >= 1024) {
@@ -108,13 +103,15 @@ int jf_xdp_udp_ingress(struct xdp_md *ctx)
 		nat_key.rev.family = family;
 		nat_key.rev.backend_port = sport;
 		nat_key.rev.snat_port = dport;
-		nat_key.rev.pad = 0;
 		nat_key.rev.backend_ip = src_ip;
 		nat_key.rev.snat_ip = dst_ip;
 
 		struct jf_nat_rev_val *rev = bpf_map_lookup_elem(&jf_nat_rev_map, &nat_key.rev);
 		if (rev) {
+			__u8 cur_rl = 0;
 			if (rev->rate_limited || !rev->fib_valid || rev->fib_out_ifindex == 0)
+				return XDP_PASS;
+			if (!jf_rule_gen_check(rev->rule_id, rev->generation, &cur_rl) || cur_rl)
 				return XDP_PASS;
 			if (jf_ns_elapsed(now_ns, rev->last_seen_ns) > JF_UDP_IDLE_NS ||
 			    jf_ns_elapsed(now_ns, rev->fib_ts_ns) >= JF_FIB_CACHE_TTL_NS)
@@ -140,8 +137,7 @@ int jf_xdp_udp_ingress(struct xdp_md *ctx)
 			if (!rev->fib_valid)
 				return XDP_PASS;
 
-			if (jf_ns_elapsed(now_ns, rev->last_seen_ns) >= JF_LAST_SEEN_SYNC_NS)
-				rev->last_seen_ns = now_ns;
+			/* Do NOT refresh rev->last_seen_ns on reverse-only UDP packets so zombie flows expire. */
 			matched = 1;
 		}
 	}
@@ -151,18 +147,23 @@ int jf_xdp_udp_ingress(struct xdp_md *ctx)
 		if (!jf_is_active_listen_port(dport_host))
 			return XDP_PASS;
 
+		__builtin_memset(&nat_key, 0, sizeof(nat_key));
 		nat_key.fwd.proto = IPPROTO_UDP;
 		nat_key.fwd.family = family;
 		nat_key.fwd.src_port = sport;
 		nat_key.fwd.dst_port = dport;
-		nat_key.fwd.pad = 0;
 		nat_key.fwd.src_ip = src_ip;
 		nat_key.fwd.dst_ip = dst_ip;
 
 		struct jf_nat_fwd_val *fwd = bpf_map_lookup_elem(&jf_nat_fwd_map, &nat_key.fwd);
 		if (!fwd)
 			return XDP_PASS;
+		__u8 cur_rl = 0;
 		if (fwd->rate_limited || !fwd->fib_valid || fwd->fib_out_ifindex == 0)
+			return XDP_PASS;
+		if (!jf_rule_gen_check(fwd->rule_id, fwd->generation, &cur_rl) || cur_rl)
+			return XDP_PASS;
+		if (!jf_backend_slot_healthy(fwd->backend_slot, &fwd->backend_ip, fwd->backend_port))
 			return XDP_PASS;
 		if (jf_ns_elapsed(now_ns, fwd->last_seen_ns) > JF_UDP_IDLE_NS ||
 		    jf_ns_elapsed(now_ns, fwd->fib_ts_ns) >= JF_FIB_CACHE_TTL_NS)
@@ -204,7 +205,15 @@ int jf_xdp_udp_ingress(struct xdp_md *ctx)
 		ip_diff = jf_xdp_csum_diff32(ip_diff, src_ip.v[0], new_src.v[0]);
 		ip_diff = jf_xdp_csum_diff32(ip_diff, dst_ip.v[0], new_dst.v[0]);
 
+		/* Strictly decrement IPv4 TTL on forwarded packets (ttl > 1 verified above). */
+		__u8 old_ttl = iph->ttl;
+		__u8 new_ttl = old_ttl - 1U;
+		__be16 old_tp = (__be16)((__u16)old_ttl | ((__u16)IPPROTO_UDP << 8));
+		__be16 new_tp = (__be16)((__u16)new_ttl | ((__u16)IPPROTO_UDP << 8));
+
 		__u32 l3_sum = ((~(__u32)iph->check) & 0xFFFFU) + ip_diff;
+		l3_sum = jf_xdp_csum_diff16(l3_sum, old_tp, new_tp);
+		iph->ttl = new_ttl;
 		iph->check = jf_xdp_csum_fold(l3_sum);
 		iph->saddr = new_src.v[0];
 		iph->daddr = new_dst.v[0];
@@ -227,6 +236,7 @@ int jf_xdp_udp_ingress(struct xdp_md *ctx)
 			return XDP_PASS;
 
 		__u32 l4_sum = (~(__u32)uh->check) & 0xFFFFU;
+		ip6->hop_limit -= 1U;
 		#pragma unroll
 		for (int i = 0; i < 4; i++) {
 			l4_sum = jf_xdp_csum_diff32(l4_sum, src_ip.v[i], new_src.v[i]);

@@ -1,0 +1,68 @@
+; Invariant 15: Failover Sticky Active Index Across Hot Reload (CEX-7) & Flap Hysteresis Bounds
+; Source: agent/protocol_guard.go:1935-2046,2113-2165,2200-2228
+(set-logic QF_LIA)
+(declare-const h0 Bool)
+(declare-const h1 Bool)
+(declare-const h2 Bool)
+(declare-const auto_failback Bool)
+(declare-const active_before Int)
+(assert (and (>= active_before 0) (<= active_before 2)))
+(define-fun is_healthy ((idx Int)) Bool
+  (ite (= idx 0) h0 (ite (= idx 1) h1 h2)))
+(define-fun first_healthy_or ((fallback Int)) Int
+  (ite h0 0 (ite h1 1 (ite h2 2 fallback))))
+(define-fun update_fallback ((cur Int) (af Bool)) Int
+  (ite (is_healthy cur)
+       (ite (not af)
+            cur
+            (ite (and (> cur 0) h0) 0
+              (ite (and (> cur 1) h1) 1 cur)))
+       (first_healthy_or cur)))
+(declare-const active_legacy_reload Int)
+(assert (= active_legacy_reload (update_fallback 0 auto_failback)))
+(declare-const active_fixed_reload Int)
+(assert (= active_fixed_reload (update_fallback active_before auto_failback)))
+(declare-const fail_sec Int)
+(declare-const rec_sec Int)
+(declare-const dt_fail Int)
+(declare-const dt_rec Int)
+(declare-const flip_to_unhealthy Bool)
+(declare-const flip_to_healthy Bool)
+(declare-const cycle_fail_dt Int)
+(declare-const cycle_rec_dt Int)
+(declare-const full_flap_period Int)
+(assert (>= fail_sec 1))
+(assert (>= rec_sec 1))
+(assert (>= dt_fail 0))
+(assert (>= dt_rec 0))
+(assert (= flip_to_unhealthy (>= dt_fail fail_sec)))
+(assert (= flip_to_healthy (>= dt_rec rec_sec)))
+(assert (>= cycle_fail_dt fail_sec))
+(assert (>= cycle_rec_dt rec_sec))
+(assert (= full_flap_period (+ cycle_fail_dt cycle_rec_dt)))
+(check-sat) ; non-vacuity
+; Theorem 1: CEX-7 witness — with AutoFailback=false, active_before=1, and both targets healthy legacy hot reload wrongly jumps back to 0, whereas fixed hot reload preserves sticky activeIndex=1
+(push)
+(assert (not (=> (and (not auto_failback) (= active_before 1) h0 h1)
+                 (and (= active_legacy_reload 0)
+                      (distinct active_legacy_reload active_before)
+                      (= active_fixed_reload 1)))))
+(check-sat) (pop)
+; Theorem 2: Sticky activeIndex invariant — whenever AutoFailback=false and active_before is healthy fixed hot reload & fallback update ALWAYS preserve active_fixed_reload == active_before
+(push)
+(assert (not (=> (and (not auto_failback) (is_healthy active_before))
+                 (= active_fixed_reload active_before))))
+(check-sat) (pop)
+; Theorem 3: Active index validity, healthy failover liveness, and AutoFailback=true primary recovery
+(push)
+(assert (not (and (>= active_fixed_reload 0)
+                  (<= active_fixed_reload 2)
+                  (=> (or h0 h1 h2) (is_healthy active_fixed_reload))
+                  (=> (and auto_failback h0) (= active_fixed_reload 0)))))
+(check-sat) (pop)
+; Theorem 4: Hysteresis flap suppression — sub-threshold probes NEVER flip health, and full flap cycle >= fail_sec + rec_sec
+(push)
+(assert (not (and (=> (< dt_fail fail_sec) (not flip_to_unhealthy))
+                  (=> (< dt_rec rec_sec) (not flip_to_healthy))
+                  (>= full_flap_period (+ fail_sec rec_sec)))))
+(check-sat) (pop)

@@ -8,6 +8,9 @@ import (
 )
 
 func applyJustForwardForward(spec PortForwardSpec) error {
+	if err := validateJustForwardRuleID(spec.RuleID, spec.RuleID >= jfExitRuleIDBit); err != nil {
+		return err
+	}
 	return fmt.Errorf("JustForward native engine requires Linux >= 5.10 (rule=%d)", spec.RuleID)
 }
 

@@ -10,15 +10,8 @@ import (
 	mdutil "github.com/go-gost/x/metadata/util"
 )
 
-// JustForwardFailoverNodeSelector keeps known-failed nodes out of business traffic
-// while an unfailed alternative exists. Upstream FailFilter alone reinstates a
-// failed node after failTimeout, even without evidence that it has recovered.
-// FIFO then repeatedly sends real connections to a dead, higher-priority node.
-//
-// Recovery is deliberately passive: do not preempt a working fallback merely
-// because a timer expired. When every node has failed, bounded router retries
-// can try failed nodes again. Always return an actual node in that case: nil
-// means "bypass this hop" in upstream Chain.Route, NOT "fail closed".
+// JustForwardFailoverNodeSelector keeps failed nodes out of business traffic
+// while a healthy alternative exists, and rotates failed nodes when all fail.
 func JustForwardFailoverNodeSelector(maxFails int, timeout time.Duration) selector.Selector[*chain.Node] {
 	return &justForwardFailoverSelector{maxFails: maxFails, timeout: timeout}
 }
@@ -36,14 +29,14 @@ func (s *justForwardFailoverSelector) Select(ctx context.Context, nodes ...*chai
 			continue
 		}
 		all = append(all, node)
-		maxFails := s.maxFails
+		mf := s.maxFails
 		if md := node.Metadata(); md != nil && md.IsExists(labelMaxFails) {
-			maxFails = mdutil.GetInt(md, labelMaxFails)
+			mf = mdutil.GetInt(md, labelMaxFails)
 		}
-		if maxFails <= 0 {
-			maxFails = DefaultMaxFails
+		if mf <= 0 {
+			mf = DefaultMaxFails
 		}
-		if marker := node.Marker(); marker == nil || marker.Count() < int64(maxFails) {
+		if m := node.Marker(); m == nil || m.Count() < int64(mf) {
 			healthy = append(healthy, node)
 		}
 	}
@@ -53,24 +46,18 @@ func (s *justForwardFailoverSelector) Select(ctx context.Context, nodes ...*chai
 	if len(all) == 0 {
 		return nil
 	}
-	// Prefer failures whose exclusion window has expired; if all windows are
-	// still open, keep the required hop and rotate retries rather than bypass it.
-	candidates := FailFilter[*chain.Node](s.maxFails, s.timeout).Filter(ctx, all...)
-	if len(candidates) == 0 {
-		candidates = all
+	cands := FailFilter[*chain.Node](s.maxFails, s.timeout).Filter(ctx, all...)
+	if len(cands) == 0 {
+		cands = all
 	}
-	// Order primaries before backups without dropping backups so backup nodes
-	// are not starved on the all-failed fallback rotation path.
-	primaries := make([]*chain.Node, 0, len(candidates))
-	backups := make([]*chain.Node, 0, len(candidates))
-	for _, node := range candidates {
-		if md := node.Metadata(); md != nil && mdutil.GetBool(md, "backup") {
-			backups = append(backups, node)
+	var primaries, backups []*chain.Node
+	for _, n := range cands {
+		if md := n.Metadata(); md != nil && mdutil.GetBool(md, "backup") {
+			backups = append(backups, n)
 		} else {
-			primaries = append(primaries, node)
+			primaries = append(primaries, n)
 		}
 	}
 	ordered := append(primaries, backups...)
-	i := atomic.AddUint64(&s.retry, 1) - 1
-	return ordered[i%uint64(len(ordered))]
+	return ordered[(atomic.AddUint64(&s.retry, 1)-1)%uint64(len(ordered))]
 }

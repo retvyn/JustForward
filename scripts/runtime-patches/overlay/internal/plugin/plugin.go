@@ -23,41 +23,21 @@ type Options struct {
 
 type Option func(opts *Options)
 
-func TokenOption(token string) Option {
-	return func(opts *Options) { opts.Token = token }
-}
-
-func TLSConfigOption(cfg *tls.Config) Option {
-	return func(opts *Options) { opts.TLSConfig = cfg }
-}
-
-func HeaderOption(header http.Header) Option {
-	return func(opts *Options) { opts.Header = header }
-}
-
-func TimeoutOption(timeout time.Duration) Option {
-	return func(opts *Options) { opts.Timeout = timeout }
-}
-
-// WhitelistOption sets whether a bypass plugin operates in whitelist mode.
-func WhitelistOption(whitelist bool) Option {
-	return func(opts *Options) { opts.Whitelist = whitelist }
-}
+func TokenOption(token string) Option          { return func(o *Options) { o.Token = token } }
+func TLSConfigOption(cfg *tls.Config) Option   { return func(o *Options) { o.TLSConfig = cfg } }
+func HeaderOption(header http.Header) Option   { return func(o *Options) { o.Header = header } }
+func TimeoutOption(d time.Duration) Option     { return func(o *Options) { o.Timeout = d } }
+func WhitelistOption(whitelist bool) Option    { return func(o *Options) { o.Whitelist = whitelist } }
 
 func NewHTTPClient(opts *Options) *http.Client {
 	if opts == nil {
 		return &http.Client{}
 	}
-	var transport http.RoundTripper = &http.Transport{
-		TLSClientConfig: opts.TLSConfig,
-	}
+	var rt http.RoundTripper = &http.Transport{TLSClientConfig: opts.TLSConfig}
 	if opts.Token != "" {
-		transport = &tokenTransport{base: transport, token: opts.Token}
+		rt = &tokenTransport{base: rt, token: opts.Token}
 	}
-	return &http.Client{
-		Timeout:   opts.Timeout,
-		Transport: transport,
-	}
+	return &http.Client{Timeout: opts.Timeout, Transport: rt}
 }
 
 type tokenTransport struct {
@@ -75,10 +55,7 @@ func (t *tokenTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 }
 
 func (t *tokenTransport) CloseIdleConnections() {
-	type closeIdler interface {
-		CloseIdleConnections()
-	}
-	if tr, ok := t.base.(closeIdler); ok {
+	if tr, ok := t.base.(interface{ CloseIdleConnections() }); ok {
 		tr.CloseIdleConnections()
 	}
 }

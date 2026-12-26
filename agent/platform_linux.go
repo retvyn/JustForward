@@ -34,20 +34,16 @@ func listenUDPReplyConn(network, address string) (net.PacketConn, error) {
 	udp, ok := conn.(*net.UDPConn)
 	if !ok {
 		_ = conn.Close()
-		return nil, fmt.Errorf("UDP packet info requires a UDP socket")
+		return nil, errors.New("UDP packet info requires a UDP socket")
 	}
-	return &udpReplyPacketConn{
-		UDPConn: udp,
-		oob:     make([]byte, unix.CmsgSpace(unix.SizeofInet4Pktinfo)+unix.CmsgSpace(unix.SizeofInet6Pktinfo)),
-	}, nil
+	return &udpReplyPacketConn{UDPConn: udp, oob: make([]byte, unix.CmsgSpace(unix.SizeofInet4Pktinfo)+unix.CmsgSpace(unix.SizeofInet6Pktinfo))}, nil
 }
 
 func configureUDPReplySocket(network, _ string, raw syscall.RawConn) error {
 	var optErr error
 	if err := raw.Control(func(fd uintptr) {
 		if network == "udp6" {
-			optErr = unix.SetsockoptInt(int(fd), unix.IPPROTO_IPV6, unix.IPV6_RECVPKTINFO, 1)
-			if optErr == nil {
+			if optErr = unix.SetsockoptInt(int(fd), unix.IPPROTO_IPV6, unix.IPV6_RECVPKTINFO, 1); optErr == nil {
 				if v6only, err := unix.GetsockoptInt(int(fd), unix.IPPROTO_IPV6, unix.IPV6_V6ONLY); err == nil && v6only == 0 {
 					_ = unix.SetsockoptInt(int(fd), unix.IPPROTO_IP, unix.IP_PKTINFO, 1)
 				}
@@ -66,17 +62,13 @@ func configureUDPReplySocket(network, _ string, raw syscall.RawConn) error {
 
 func (c *udpReplyPacketConn) ReadFrom(buf []byte) (int, net.Addr, error) {
 	n, oobn, flags, peer, err := c.ReadMsgUDP(buf, c.oob)
-	if err != nil {
+	if err != nil || flags&unix.MSG_CTRUNC != 0 || oobn == 0 {
 		return n, peer, err
 	}
-	if flags&unix.MSG_CTRUNC != 0 || oobn == 0 {
-		return n, peer, nil
+	if addr, err := parseUDPReplyAddr(peer, c.oob[:oobn]); err == nil {
+		return n, addr, nil
 	}
-	addr, err := parseUDPReplyAddr(peer, c.oob[:oobn])
-	if err != nil {
-		return n, peer, nil
-	}
-	return n, addr, nil
+	return n, peer, nil
 }
 
 func parseUDPReplyAddr(peer *net.UDPAddr, oob []byte) (*udpReplyAddr, error) {
@@ -88,8 +80,7 @@ func parseUDPReplyAddr(peer *net.UDPAddr, oob []byte) (*udpReplyAddr, error) {
 	for _, m := range msgs {
 		switch {
 		case m.Header.Level == unix.IPPROTO_IP && m.Header.Type == unix.IP_PKTINFO && len(m.Data) >= unix.SizeofInet4Pktinfo:
-			addr.localIP = netip.AddrFrom4([4]byte(m.Data[4:8]))
-			addr.ifIndex = 0
+			addr.localIP, addr.ifIndex = netip.AddrFrom4([4]byte(m.Data[4:8])), 0
 			return addr, nil
 		case m.Header.Level == unix.IPPROTO_IPV6 && m.Header.Type == unix.IPV6_PKTINFO && len(m.Data) >= unix.SizeofInet6Pktinfo:
 			addr.localIP = netip.AddrFrom16([16]byte(m.Data[:16])).Unmap()
@@ -99,7 +90,7 @@ func parseUDPReplyAddr(peer *net.UDPAddr, oob []byte) (*udpReplyAddr, error) {
 		}
 	}
 	if !addr.localIP.IsValid() {
-		return nil, fmt.Errorf("UDP destination packet info missing")
+		return nil, errors.New("UDP destination packet info missing")
 	}
 	return addr, nil
 }
@@ -124,7 +115,7 @@ func (c *udpReplyPacketConn) WriteTo(buf []byte, addr net.Addr) (int, error) {
 		}
 		oob = unix.PktInfo6(&info)
 	default:
-		return 0, fmt.Errorf("invalid UDP reply source")
+		return 0, errors.New("invalid UDP reply source")
 	}
 	n, _, err := c.WriteMsgUDP(buf, oob, peer)
 	return n, err
@@ -147,10 +138,7 @@ type agentSpliceOptions struct {
 	waitPace func(int64) error
 }
 
-type agentSplicePipe struct {
-	r, w int
-	cap  int
-}
+type agentSplicePipe struct{ r, w, cap int }
 
 type agentSplicePipeShard struct {
 	ch chan *agentSplicePipe
@@ -195,15 +183,12 @@ func acquireAgentSplicePipe(shard int) (*agentSplicePipe, error) {
 			break
 		}
 	}
-	ch := agentSplicePipePool[shard&(agentSplicePipeShards-1)].ch
 	select {
-	case p := <-ch:
+	case p := <-agentSplicePipePool[shard&(agentSplicePipeShards-1)].ch:
 		if p != nil && p.r >= 0 && p.w >= 0 {
 			return p, nil
 		}
-		if p != nil {
-			p.close()
-		}
+		p.close()
 	default:
 	}
 	var fds [2]int
@@ -212,15 +197,12 @@ func acquireAgentSplicePipe(shard int) (*agentSplicePipe, error) {
 		return nil, err
 	}
 	pipeCap := agentSpliceDefaultPipeCap
-	if sz, serr := unix.FcntlInt(uintptr(fds[1]), unix.F_SETPIPE_SZ, agentSpliceChunkSize); serr == nil && sz > 0 {
+	if sz, err := unix.FcntlInt(uintptr(fds[1]), unix.F_SETPIPE_SZ, agentSpliceChunkSize); err == nil && sz > 0 {
 		pipeCap = sz
-	} else if gsz, gerr := unix.FcntlInt(uintptr(fds[1]), unix.F_GETPIPE_SZ, 0); gerr == nil && gsz > 0 {
+	} else if gsz, err := unix.FcntlInt(uintptr(fds[1]), unix.F_GETPIPE_SZ, 0); err == nil && gsz > 0 {
 		pipeCap = gsz
 	}
-	if pipeCap > agentSpliceChunkSize {
-		pipeCap = agentSpliceChunkSize
-	}
-	return &agentSplicePipe{r: fds[0], w: fds[1], cap: pipeCap}, nil
+	return &agentSplicePipe{r: fds[0], w: fds[1], cap: min(pipeCap, agentSpliceChunkSize)}, nil
 }
 
 func releaseAgentSplicePipe(shard int, p *agentSplicePipe, clean bool) {
@@ -232,9 +214,8 @@ func releaseAgentSplicePipe(shard int, p *agentSplicePipe, clean bool) {
 		p.close()
 		return
 	}
-	ch := agentSplicePipePool[shard&(agentSplicePipeShards-1)].ch
 	select {
-	case ch <- p:
+	case agentSplicePipePool[shard&(agentSplicePipeShards-1)].ch <- p:
 	default:
 		p.close()
 	}
@@ -252,37 +233,32 @@ func spliceTCPConnHalfWithOptions(dst, src *net.TCPConn, done <-chan struct{}, l
 	if dst == nil || src == nil {
 		return false, nil
 	}
-	srcRaw, err := src.SyscallConn()
-	if err != nil {
+	srcRaw, err1 := src.SyscallConn()
+	dstRaw, err2 := dst.SyscallConn()
+	if err1 != nil || err2 != nil {
 		return false, nil
 	}
-	dstRaw, err := dst.SyscallConn()
-	if err != nil {
-		return false, nil
-	}
-
 	shardIdx := int(agentSpliceShardCursor.Add(1) & (agentSplicePipeShards - 1))
 	var pipe *agentSplicePipe
 	pipeClean := true
 	var lastActiveUpdateNs int64
-	defer func() {
+	dropPipe := func(clean bool) {
 		if pipe != nil {
-			releaseAgentSplicePipe(shardIdx, pipe, pipeClean)
+			releaseAgentSplicePipe(shardIdx, pipe, clean)
 			pipe = nil
 		}
-	}()
-
-	for {
-		select {
-		case <-done:
-			return true, nil
-		default:
+	}
+	defer func() { dropPipe(pipeClean) }()
+	reportBytes := func(n int64) {
+		if n > 0 && opts.onBytes != nil {
+			opts.onBytes(n)
 		}
-		paced := opts.hasPace != nil && opts.hasPace()
-		var inPipe int64
-		var spliceErr error
-		sawEOF := false
-		acquireFailed := false
+	}
+	for {
+		if isChannelClosed(done) {
+			return true, nil
+		}
+		paced, inPipe, sawEOF, acquireFailed, spliceErr := opts.hasPace != nil && opts.hasPace(), int64(0), false, false, error(nil)
 		rawErr := srcRaw.Read(func(fd uintptr) bool {
 			if pipe == nil {
 				p, aerr := acquireAgentSplicePipe(shardIdx)
@@ -290,8 +266,7 @@ func spliceTCPConnHalfWithOptions(dst, src *net.TCPConn, done <-chan struct{}, l
 					acquireFailed = true
 					return true
 				}
-				pipe = p
-				pipeClean = true
+				pipe, pipeClean = p, true
 			}
 			pipeLimit := int64(pipe.cap)
 			if pipeLimit <= 0 || pipeLimit > agentSpliceChunkSize {
@@ -309,26 +284,14 @@ func spliceTCPConnHalfWithOptions(dst, src *net.TCPConn, done <-chan struct{}, l
 					if inPipe > 0 {
 						return true
 					}
-					releaseAgentSplicePipe(shardIdx, pipe, true)
-					pipe = nil
+					dropPipe(true)
 					return false
 				}
-				if e != nil {
-					spliceErr = e
-					if inPipe > 0 {
-						return true
+				if e != nil || n <= 0 {
+					spliceErr, sawEOF = e, e == nil
+					if inPipe == 0 {
+						dropPipe(pipeClean)
 					}
-					releaseAgentSplicePipe(shardIdx, pipe, pipeClean)
-					pipe = nil
-					return true
-				}
-				if n <= 0 {
-					sawEOF = true
-					if inPipe > 0 {
-						return true
-					}
-					releaseAgentSplicePipe(shardIdx, pipe, pipeClean)
-					pipe = nil
 					return true
 				}
 				inPipe += int64(n)
@@ -340,17 +303,9 @@ func spliceTCPConnHalfWithOptions(dst, src *net.TCPConn, done <-chan struct{}, l
 			return true
 		})
 		if acquireFailed {
-			if pipe != nil {
-				releaseAgentSplicePipe(shardIdx, pipe, pipeClean)
-				pipe = nil
-			}
 			return false, nil
 		}
 		if rawErr != nil {
-			if pipe != nil {
-				releaseAgentSplicePipe(shardIdx, pipe, pipeClean)
-				pipe = nil
-			}
 			if errors.Is(rawErr, io.EOF) {
 				return true, nil
 			}
@@ -358,15 +313,10 @@ func spliceTCPConnHalfWithOptions(dst, src *net.TCPConn, done <-chan struct{}, l
 		}
 		if inPipe > 0 {
 			pipeClean = false
-			rem := inPipe
-			for rem > 0 {
-				select {
-				case <-done:
-					if delivered := inPipe - rem; delivered > 0 && opts.onBytes != nil {
-						opts.onBytes(delivered)
-					}
+			for rem := inPipe; rem > 0; {
+				if isChannelClosed(done) {
+					reportBytes(inPipe - rem)
 					return true, nil
-				default:
 				}
 				var written int64
 				var werr error
@@ -383,44 +333,26 @@ func spliceTCPConnHalfWithOptions(dst, src *net.TCPConn, done <-chan struct{}, l
 						return true
 					}
 				})
-				if wRawErr != nil {
-					if delivered := inPipe - rem; delivered > 0 && opts.onBytes != nil {
-						opts.onBytes(delivered)
-					}
-					releaseAgentSplicePipe(shardIdx, pipe, false)
-					pipe = nil
-					return true, wRawErr
-				}
 				if written > 0 {
 					rem -= written
 				}
-				if werr != nil {
-					if delivered := inPipe - rem; delivered > 0 && opts.onBytes != nil {
-						opts.onBytes(delivered)
+				if err := errors.Join(wRawErr, werr); err != nil || written == 0 {
+					reportBytes(inPipe - rem)
+					dropPipe(false)
+					if wRawErr != nil {
+						return true, wRawErr
 					}
-					releaseAgentSplicePipe(shardIdx, pipe, false)
-					pipe = nil
-					return true, werr
-				}
-				if written == 0 {
-					if delivered := inPipe - rem; delivered > 0 && opts.onBytes != nil {
-						opts.onBytes(delivered)
+					if werr != nil {
+						return true, werr
 					}
-					releaseAgentSplicePipe(shardIdx, pipe, false)
-					pipe = nil
 					return true, io.ErrShortWrite
 				}
 			}
 			pipeClean = true
-			if opts.onBytes != nil {
-				opts.onBytes(inPipe)
-			}
+			reportBytes(inPipe)
 			touchLastActiveCoalesced(lastActive, &lastActiveUpdateNs)
 			if (paced || (opts.hasPace != nil && opts.hasPace())) && opts.waitPace != nil {
-				if pipe != nil {
-					releaseAgentSplicePipe(shardIdx, pipe, true)
-					pipe = nil
-				}
+				dropPipe(true)
 				if perr := opts.waitPace(inPipe); perr != nil {
 					return true, perr
 				}
@@ -428,20 +360,12 @@ func spliceTCPConnHalfWithOptions(dst, src *net.TCPConn, done <-chan struct{}, l
 			}
 		}
 		if spliceErr != nil {
-			if pipe != nil {
-				releaseAgentSplicePipe(shardIdx, pipe, pipeClean)
-				pipe = nil
-			}
 			if isAgentSpliceUnsupported(spliceErr) {
 				return false, nil
 			}
 			return true, spliceErr
 		}
 		if sawEOF || inPipe <= 0 {
-			if pipe != nil {
-				releaseAgentSplicePipe(shardIdx, pipe, pipeClean)
-				pipe = nil
-			}
 			return true, nil
 		}
 	}

@@ -1,61 +1,34 @@
 import { t as translateText } from "@/i18n";
 
 export function formatAddressWithPort(address: string, port: number | string): string {
-  const value = String(address || "").trim();
-  if (!value) return "";
-  if (value.startsWith("[") && value.endsWith("]")) {
-    return `${value}:${port}`;
-  }
-  if (value.includes(":")) {
-    return `[${value}]:${port}`;
-  }
-  return `${value}:${port}`;
+  const v = String(address || "").trim();
+  if (!v) return "";
+  return v.startsWith("[") && v.endsWith("]") ? `${v}:${port}` : v.includes(":") ? `[${v}]:${port}` : `${v}:${port}`;
 }
 
 export function isValidRuleTargetHost(value: string): boolean {
-  const trimmed = value.trim();
-  if (!trimmed) return false;
-  if (trimmed.includes(":")) return /^[a-fA-F0-9:.]+$/.test(trimmed);
-  if (/^\d+(?:\.\d+){3}$/.test(trimmed)) return trimmed.split(".").every((o) => Number(o) <= 255);
-  return /^[a-zA-Z0-9]([a-zA-Z0-9\-_.]*[a-zA-Z0-9])?$/.test(trimmed);
+  const v = value.trim();
+  if (!v) return false;
+  if (v.includes(":")) return /^[a-fA-F0-9:.]+$/.test(v);
+  if (/^\d+(?:\.\d+){3}$/.test(v)) return v.split(".").every((o) => Number(o) <= 255);
+  return /^[a-zA-Z0-9]([a-zA-Z0-9\-_.]*[a-zA-Z0-9])?$/.test(v);
 }
 
-/**
- * Parse one `host:port` or `[ipv6]:port` target line.
- * Unbracketed IPv6 literals contain multiple colons and are explicitly rejected
- * instead of misinterpreting the last hextet as a TCP/UDP port.
- */
-export function splitRuleTargetLine(
-  line: string,
-): { targetIp: string; targetPort: number } | { error: string } | null {
-  const value = line.trim();
-  if (!value) return null;
-
-  if (value.startsWith("[")) {
-    const end = value.indexOf("]");
-    if (end > 1 && value[end + 1] === ":") {
-      const targetIp = value.slice(1, end).trim();
-      const portText = value.slice(end + 2).trim();
+export function splitRuleTargetLine(line: string): { targetIp: string; targetPort: number } | { error: string } | null {
+  const v = line.trim();
+  if (!v) return null;
+  if (v.startsWith("[")) {
+    const end = v.indexOf("]");
+    if (end > 1 && v[end + 1] === ":") {
+      const targetIp = v.slice(1, end).trim(), portText = v.slice(end + 2).trim();
       if (!targetIp) return { error: translateText("IPv6 地址请使用 [地址]:端口 格式") };
-      if (!/^\d+$/.test(portText)) return { error: translateText("端口必须在 1-65535 之间") };
-      return { targetIp, targetPort: Number(portText) };
+      return /^\d+$/.test(portText) ? { targetIp, targetPort: Number(portText) } : { error: translateText("端口必须在 1-65535 之间") };
     }
     return { error: translateText("IPv6 地址请使用 [地址]:端口 格式") };
   }
-
-  const firstColon = value.indexOf(":");
-  const lastColon = value.lastIndexOf(":");
-  if (firstColon !== lastColon) {
-    return { error: translateText("IPv6 地址请使用 [地址]:端口 格式") };
-  }
-  if (lastColon <= 0 || lastColon === value.length - 1) {
-    return { error: translateText("请按 地址:端口 格式填写") };
-  }
-
-  const targetIp = value.slice(0, lastColon).trim();
-  const portText = value.slice(lastColon + 1).trim();
-  if (!/^\d+$/.test(portText)) {
-    return { error: translateText("端口必须在 1-65535 之间") };
-  }
-  return { targetIp, targetPort: Number(portText) };
+  const first = v.indexOf(":"), last = v.lastIndexOf(":");
+  if (first !== last) return { error: translateText("IPv6 地址请使用 [地址]:端口 格式") };
+  if (last <= 0 || last === v.length - 1) return { error: translateText("请按 地址:端口 格式填写") };
+  const targetIp = v.slice(0, last).trim(), portText = v.slice(last + 1).trim();
+  return /^\d+$/.test(portText) ? { targetIp, targetPort: Number(portText) } : { error: translateText("端口必须在 1-65535 之间") };
 }

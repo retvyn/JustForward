@@ -1,10 +1,9 @@
 import { getFormatLocale, t as translateText } from "@/i18n";
 import { useEffect, useRef, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { WarningIcon, ArrowsClockwiseIcon, DatabaseIcon, SpinnerGapIcon } from "@phosphor-icons/react";
-import { Button } from "@/components/ui/button";
-import { IconSwitch } from "@/components/ui/icon-switch";
-import type { DatabaseHealth } from "@shared/databaseHealth";
+import { WarningIcon, ArrowsClockwiseIcon, DatabaseIcon } from "@phosphor-icons/react";
+import { SpinButton } from "@/lib/pagePrimitives";
+import type { DatabaseHealth } from "@shared/const";
 
 const DB_LABELS: Record<string, string> = { postgresql: "PostgreSQL", mysql: "MySQL", sqlite: "SQLite" };
 
@@ -12,17 +11,9 @@ export function DatabaseUnavailableView({ health, checking, onRetry }: { health:
   return (
     <main className="bg-paper-grid flex min-h-screen items-center justify-center bg-background px-5 py-12 text-foreground">
       <section className="geist-card w-full max-w-2xl p-6 sm:p-8" role="alert">
-        <div className="mb-5 border-b border-border pb-4">
-          <div className="flex items-center gap-2">
-            <WarningIcon className="h-5 w-5 shrink-0 text-destructive" />
-            <h1 className="font-heading text-[20px] font-[450] tracking-[-0.03em]">{translateText("数据库暂时不可用")}</h1>
-          </div>
-        </div>
+        <div className="mb-5 flex items-center gap-2 border-b border-border pb-4"><WarningIcon className="h-5 w-5 shrink-0 text-destructive" /><h1 className="font-heading text-[20px] font-[450] tracking-[-0.03em]">{translateText("数据库暂时不可用")}</h1></div>
         <div className="space-y-3 rounded-[4px] border border-border bg-background bg-clip-padding p-4">
-          <div className="flex items-center gap-2 font-mono text-xs uppercase tracking-[0.04em] text-muted-foreground">
-            <DatabaseIcon className="h-3.5 w-3.5 text-foreground" />
-            {DB_LABELS[health.databaseType || ""] || translateText("数据库")}
-          </div>
+          <div className="flex items-center gap-2 font-mono text-xs uppercase tracking-[0.04em] text-muted-foreground"><DatabaseIcon className="h-3.5 w-3.5 text-foreground" />{DB_LABELS[health.databaseType || ""] || translateText("数据库")}</div>
           <div>
             <p className="geist-eyebrow text-muted-foreground">{translateText("异常原因")}</p>
             <p className="mt-1 break-words text-sm font-[450] text-foreground">{translateText(health.reason?.message || "数据库服务暂时无法访问")}</p>
@@ -35,12 +26,7 @@ export function DatabaseUnavailableView({ health, checking, onRetry }: { health:
             {health.checkedAt && <span>{translateText("最近检查：")}{new Date(health.checkedAt).toLocaleString(getFormatLocale())}</span>}
           </div>
         </div>
-        <div className="mt-5 flex flex-wrap items-center gap-3">
-          <Button type="button" disabled={checking} onClick={onRetry}>
-            <IconSwitch active={checking} activeIcon={<SpinnerGapIcon className={`h-3.5 w-3.5 ${checking ? "justforward-icon-spin" : ""}`} />} inactiveIcon={<ArrowsClockwiseIcon className="h-3.5 w-3.5" />} />
-            {checking ? translateText("检查中") : translateText("重新检查")}
-          </Button>
-        </div>
+        <div className="mt-5"><SpinButton type="button" pending={checking} icon={<ArrowsClockwiseIcon className="h-3.5 w-3.5" />} iconClassName="h-3.5 w-3.5" disabled={checking} onClick={onRetry}>{checking ? translateText("检查中") : translateText("重新检查")}</SpinButton></div>
       </section>
     </main>
   );

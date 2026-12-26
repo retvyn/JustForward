@@ -12,11 +12,14 @@
 
 ## 核心特性
 
-- **JustForward 自研原生内核转发引擎**（Linux `5.10+`，支持端口转发与多入口 × 多出口专线隧道）：基于内核 TC FullNAT（5 秒 FIB/MAC 缓存、内核路由 `prefsrc` 源地址匹配、安全校验和合并、`BPF_F_NO_COMMON_LRU`）、**Sockmap 零拷贝 TCP** 与可选 **XDP UDP 高 PPS 直转**（`JUSTFORWARD_ENABLE_XDP=1` 按需开启，默认关闭以兼顾云服务器 VirtIO 网卡稳定性）；按主机协议屏蔽、PROXY Protocol v1/v2、跨 IPv4/IPv6 及本机回环落地需求全自动无感切换内核直通与智能分段，支持双网卡/多 IP 策略路由透明转发、宿主防火墙自动放行、五元组源端口复用（兼容小端口 NAT 机）、Per-CPU 无锁计费、统一 EDT 限速与 `exec` 原地升级不断流。
+- **JustForward 自研原生内核转发引擎**（支持 Linux `5.10+`，兼容 `6.x`（如 `6.12`）与 `7.x` 主流内核，覆盖端口转发与多入口 × 多出口专线隧道）：
+  - **高性能内核直通**：基于内核 TC FullNAT（5 秒 FIB/MAC 缓存、内核路由 `prefsrc` 源地址匹配、安全校验和合并、`BPF_F_NO_COMMON_LRU` 抗锁争用与 pinned map `exec` 原地升级不断流重注）、**Sockmap 零拷贝 TCP** 与可选 **XDP UDP 高 PPS 直转**（`JUSTFORWARD_ENABLE_XDP=1` 按需开启，默认关闭以兼顾云服务器 VirtIO 网卡稳定性）。
+  - **原生负载均衡与自适应延迟分载**：内核与数据面原生支持主备、轮询、累计权重 Weyl 调度、源 IP 哈希及基于 EWMA RTT 的**自适应延迟流量分载（`latency`）**；后端健康变化时执行**选择性零断流故障切换**（健康后端既有连接不断流），并支持多跳中继容灾（`failover`）。
+  - **智能透明兜底**：按主机协议屏蔽、PROXY Protocol v1/v2、跨 IPv4/IPv6 及本机回环落地需求全自动无感切换内核直通与智能分段，支持双网卡/多 IP 策略路由透明转发、宿主防火墙自动放行、五元组源端口复用（兼容小端口 NAT 机）、Per-CPU 无锁计费与统一 EDT 限速。
 - **开箱即用的多核与高 BDP 网络调优**：Agent 安装与运行态自动为多队列网卡保留/配置 `root mq` + 每 TX 队列独立无锁 `fq` 子队列（避免全局单锁瓶颈），并按内核能力自动配置 BBR、32 MiB 高 BDP 缓冲窗口、`tcp_slow_start_after_idle=0` 与 `tcp_mtu_probing=1`；不支持的旧内核或受限容器仅在面板置灰禁用原生引擎，不阻断普通或落地主机安装 Agent。
-- **零外部依赖 Rust 高性能数据面（`justforward-dataplane`）**：支持 Linux `SO_REUSEPORT` 多核 Reactor 与 `recvmmsg`/`sendmmsg` 批量 UDP、O(1) 代际 `ConnSlab` 与零堆分配直写快路径、运行时 SIMD（`AVX2`/`SSE2`、`NEON`）加速首包 HTTP/SOCKS/TLS 协议识别与 PROXY Protocol v1/v2，并内置容器内存分档连接/缓冲上限防 OOM。
-- **多引擎隧道与负载均衡**：除 JustForward 原生引擎外，完整集成加固 GOST、加固 Realm、`iptables`、`nftables` 与 `socat`，支持多入口/多出口隧道、链式多跳、主备/轮询/随机/源 IP 哈希负载均衡、实时延迟/测速与故障自动切换。
-- **双端口隔离与在线运维**：默认严格隔离 Web 管理端口（`54321`）与 Agent 加密通信端口（`54322`），内置 SQLite 并支持在线无缝迁移至 MySQL / PostgreSQL、面板在线热升级、Agent 原地 `exec` 升级、多面板共存管理与中英双语界面。
+- **零外部依赖 Rust 高性能数据面（`justforward-dataplane`）**：支持 Linux `SO_REUSEPORT` 多核 Reactor、`recvmmsg`/`sendmmsg` 批量 UDP、O(1) 代际 `ConnSlab` 与零堆分配直写快路径、运行时 SIMD（`AVX2`/`SSE2`、`NEON`）加速首包 HTTP/SOCKS/TLS 协议识别与 PROXY Protocol v1/v2、`SO_MARK`/`SO_BINDTODEVICE` 出口策略路由隔离、DDNS UDP 零黑洞平滑切流与有界半开探测超时，并内置容器内存分档连接/缓冲上限防 OOM。
+- **多引擎隧道与转发生态**：除 JustForward 原生引擎外，完整集成加固 GOST、加固 Realm、`iptables`、`nftables` 与 `socat`，支持多入口/多出口拓扑、链式多跳、主备/轮询/随机/源 IP 哈希/延迟均衡、实时延迟/测速与故障自动切换。
+- **双端口隔离、安全加固与在线运维**：默认严格隔离 Web 管理端口（`54321`）与 Agent 加密通信端口（`54322`），内置 `challenge-v2`（AES-256-CTR + HMAC-SHA256）抗重放认证、`Origin` / `Sec-Fetch-Site` 跨源 CSRF 纵深防护、单点会话租约、全链路流量/API 幂等性保障及 Z3 SMT / TLA+ 形式化不变量验证；内置 SQLite 并支持在线无缝迁移至 MySQL / PostgreSQL、面板在线热升级、Agent 原地 `exec` 升级、多面板共存管理与中英双语界面。
 
 ## 面板安装（Docker Compose）
 

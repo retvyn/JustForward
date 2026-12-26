@@ -42,8 +42,11 @@ jobs:
       - name: Shell syntax, static hygiene, version, TypeScript and production build checks
         run: |
           bash -n scripts/*.sh
-          sh -n scripts/install-agent.sh scripts/migrate-agent-legacy.sh scripts/docker-entrypoint.sh
+          sh -n scripts/install-agent.sh scripts/docker-entrypoint.sh
+          sh -eu scripts/install-agent.sh --help >/dev/null
           shellcheck -S error scripts/build-*.sh scripts/patch-*.sh scripts/docker-entrypoint.sh
+          # SC3040: set -o pipefail in scripts/install-agent.sh is explicitly guarded by BASH_VERSION.
+          shellcheck -s sh -S warning -e SC3040 scripts/install-agent.sh
           pnpm check:versions
           pnpm check:hygiene
           pnpm typecheck
@@ -77,13 +80,13 @@ jobs:
         with:
           components: clippy,rustfmt
 
-      - name: Clippy, debug tests, release tests, and locked release build
+      - name: Format, clippy, debug tests, release tests, and locked release build
         run: |
-          cd dataplane
-          cargo clippy --all-targets --locked -- -D warnings
-          cargo test --locked
-          cargo test --release --locked
-          cargo build --release --locked
+          cargo fmt --check --manifest-path dataplane/Cargo.toml
+          cargo clippy --all-targets --locked --manifest-path dataplane/Cargo.toml -- -D warnings
+          cargo test --locked --manifest-path dataplane/Cargo.toml
+          cargo test --release --locked --manifest-path dataplane/Cargo.toml
+          cargo build --release --locked --manifest-path dataplane/Cargo.toml
 
       - name: Upload compiled dataplane binary for cross-language Go<->Rust contract E2E
         uses: actions/upload-artifact@v7
@@ -115,7 +118,9 @@ jobs:
           path: dataplane/target/release
 
       - name: Run Agent Go fmt, vet, race tests, live Go<->Rust contract E2E, and smoke fuzzing
+        shell: bash
         run: |
+          set -euo pipefail
           chmod +x dataplane/target/release/justforward-dataplane
           cd agent
           unformatted="$(gofmt -l .)"
@@ -126,8 +131,12 @@ jobs:
           fi
           go vet ./...
           go test -race -count=1 ./...
-          go test -fuzz=FuzzIPAccessMatcher -fuzztime=3s -run=^$ .
-          go test -fuzz=FuzzConsumeProxyProtocol -fuzztime=3s -run=^$ .
+          fuzz_targets="$(go test -list '^Fuzz' . | grep '^Fuzz')"
+          test -n "$fuzz_targets"
+          for fuzz in $fuzz_targets; do
+            echo "Running fuzz smoke pass: ${fuzz}"
+            go test -fuzz="^${fuzz}$" -fuzztime=3s -run=^$ .
+          done
 
   runtime-patches:
     runs-on: ubuntu-latest

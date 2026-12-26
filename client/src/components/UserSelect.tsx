@@ -1,14 +1,15 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { CaretDownIcon, CaretLeftIcon, CaretRightIcon, CaretUpIcon, CheckIcon, MagnifyingGlassIcon } from "@phosphor-icons/react";
 import { useAuth } from "@/_core/hooks/useAuth";
-import { Button } from "@/components/ui/button";
-import { IconSwitch } from "@/components/ui/icon-switch";
-import { Input } from "@/components/ui/input";
-import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { Button, IconSwitch, Input, Popover, PopoverContent, PopoverTrigger } from "@/components/ui";
 import { t } from "@/i18n";
 import { trpc } from "@/lib/trpc";
 import { cn } from "@/lib/utils";
-import { userOptionDetail, userOptionLabel } from "@/lib/userSelection";
+
+type UserOption = { id: number; username: string; name?: string | null; email?: string | null; displayRemark?: string | null };
+const userOptionLabel = (u: UserOption) => { const n = u.name || u.username; return u.displayRemark ? `${n} · ${u.displayRemark}` : n; };
+const userOptionDetail = (u: UserOption) => [u.name && u.name !== u.username ? u.username : null, u.email !== u.username ? u.email : null, `#${u.id}`].filter(Boolean).join(" · ");
+export const ruleOwnerOptionIds = (rules: Array<{ userId?: number | null }>, selected?: number) => [...new Set([selected, ...rules.map((r) => Number(r.userId))].filter((id): id is number => Number.isSafeInteger(id) && Number(id) > 0))].slice(0, 100).sort((a, b) => a - b);
 
 type Props = { id?: string; value: string; onValueChange: (value: string) => void; specialOptions?: Array<{ value: string; label: string }>; excludeUserId?: number; placeholder?: string; className?: string };
 

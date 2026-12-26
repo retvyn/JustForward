@@ -11,6 +11,7 @@ static __always_inline int jf_rewrite_v4(
 	__u8 proto,
 	__u32 l3_off,
 	__u32 l4_off,
+	__u8 old_ttl,
 	__be32 old_src,
 	__be32 new_src,
 	__be32 old_dst,
@@ -24,6 +25,17 @@ static __always_inline int jf_rewrite_v4(
 	__u32 l3_csum_off = l3_off + 10; /* offsetof(struct iphdr, check) */
 	__u32 l4_csum_off = proto == IPPROTO_TCP ? (l4_off + 16) : (l4_off + 6);
 	__u64 mmzero = (proto == IPPROTO_UDP) ? BPF_F_MARK_MANGLED_0 : 0;
+
+	/* Strictly decrement IPv4 TTL on forwarded packets to guarantee loop freedom. */
+	if (old_ttl > 1U) {
+		__u8 new_ttl = old_ttl - 1U;
+		__u16 old_tp = (__u16)old_ttl | ((__u16)proto << 8);
+		__u16 new_tp = (__u16)new_ttl | ((__u16)proto << 8);
+		if (bpf_l3_csum_replace(skb, l3_csum_off, old_tp, new_tp, 2) < 0)
+			return -1;
+		if (bpf_skb_store_bytes(skb, l3_off + 8, &new_ttl, sizeof(new_ttl), 0) < 0)
+			return -1;
+	}
 
 	if (old_src != new_src || old_dst != new_dst) {
 		__be32 old_ips[2] = { old_src, old_dst };
@@ -63,6 +75,7 @@ static __always_inline int jf_rewrite_v6(
 	__u8 proto,
 	__u32 l3_off,
 	__u32 l4_off,
+	__u8 old_hop_limit,
 	const struct jf_ip_addr *old_src,
 	const struct jf_ip_addr *new_src,
 	const struct jf_ip_addr *old_dst,
@@ -74,6 +87,13 @@ static __always_inline int jf_rewrite_v6(
 {
 	__u32 l4_csum_off = proto == IPPROTO_TCP ? (l4_off + 16) : (l4_off + 6);
 	__u64 mmzero = (proto == IPPROTO_UDP) ? BPF_F_MARK_MANGLED_0 : 0;
+
+	/* Strictly decrement IPv6 Hop Limit on forwarded packets to guarantee loop freedom. */
+	if (old_hop_limit > 1U) {
+		__u8 new_hl = old_hop_limit - 1U;
+		if (bpf_skb_store_bytes(skb, l3_off + 7, &new_hl, sizeof(new_hl), 0) < 0)
+			return -1;
+	}
 
 	sc->v6_old_ips[0] = *old_src;
 	sc->v6_old_ips[1] = *old_dst;
@@ -171,6 +191,43 @@ static __always_inline int jf_fib_resolve(
 	return JF_FIB_RES_FAIL;
 }
 
+static __always_inline int jf_resolve_cached_fib(
+	struct __sk_buff *skb,
+	struct jf_tc_scratch *sc,
+	__u8 family,
+	__u8 proto,
+	const struct jf_ip_addr *src_ip,
+	const struct jf_ip_addr *dst_ip,
+	__be16 sport,
+	__be16 dport,
+	__u32 forced_ifindex,
+	__u64 now_ns,
+	__u8 *fib_valid,
+	__u32 *fib_out_ifindex,
+	__u32 fib_macs[3],
+	__u64 *fib_ts_ns,
+	__u32 *out_ifindex)
+{
+	if (*fib_valid && *fib_out_ifindex != 0 && jf_ns_elapsed(now_ns, *fib_ts_ns) < JF_FIB_CACHE_TTL_NS) {
+		*out_ifindex = *fib_out_ifindex;
+		jf_copy_mac12_words(sc->macs, fib_macs);
+		return JF_FIB_RES_DIRECT;
+	}
+	int res = jf_fib_resolve(skb, sc, family, proto, src_ip, dst_ip, sport, dport, forced_ifindex, out_ifindex);
+	if (res == JF_FIB_RES_DIRECT) {
+		*fib_valid = 0;
+		jf_compiler_barrier();
+		*fib_out_ifindex = *out_ifindex;
+		jf_copy_mac12_words(fib_macs, sc->macs);
+		*fib_ts_ns = now_ns;
+		jf_compiler_barrier();
+		*fib_valid = 1;
+	} else if (res == JF_FIB_RES_NO_NEIGH && *fib_valid) {
+		*fib_valid = 0;
+	}
+	return res;
+}
+
 static __always_inline __u32 jf_next_rr_index(__u32 rule_id)
 {
 	__u32 *cur = bpf_map_lookup_elem(&jf_lb_rr_map, &rule_id);
@@ -185,113 +242,150 @@ static __always_inline __u32 jf_next_rr_index(__u32 rule_id)
 	return 0U;
 }
 
-static __always_inline int jf_pick_backend(
-	const struct jf_rule_val *rule,
-	__u8 family,
-	const struct jf_ip_addr *client_ip,
-	__u32 flow_hash,
-	struct jf_backend_val *out)
+/* Global BPF subprogram (BTF_FUNC_GLOBAL, scalar-only args, Linux >= 5.6 / 5.10 safe):
+ * Verified independently by the kernel BPF verifier so weighted backend selection NEVER
+ * multiplies state complexity with caller IPv4/IPv6/TCP/UDP/FIB/NAT paths. */
+__attribute__((noinline))
+int jf_pick_backend_fn(
+	__u32 rule_id,
+	__u32 start_and_count,
+	__u32 strat_and_family,
+	__u32 total_w,
+	__u32 flow_hash)
 {
-	__u32 count = rule->backend_count;
+	__u32 sc_key = 0;
+	struct jf_tc_scratch *sc = bpf_map_lookup_elem(&jf_scratch_map, &sc_key);
+	if (!sc)
+		return -1;
+
+	__u32 backend_start = start_and_count & 0xFFFFU;
+	__u32 count = (start_and_count >> 16) & 0xFFFFU;
+	__u8 strat = (__u8)(strat_and_family & 0xFFU);
+	__u8 family = (__u8)((strat_and_family >> 8) & 0xFFU);
+
 	if (count == 0)
 		return -1;
 	if (count > JF_MAX_BACKENDS_PER_RULE)
 		count = JF_MAX_BACKENDS_PER_RULE;
 
-	__u32 start = 0;
-	if (count > 1) {
-		__u8 strat = rule->lb_strategy;
-		if (strat == JF_LB_FALLBACK) {
-			start = 0;
-		} else if (strat == JF_LB_ROUND_ROBIN) {
-			start = jf_next_rr_index(rule->rule_id) % count;
-		} else if (strat == JF_LB_RANDOM) {
-			start = bpf_get_prandom_u32() % count;
-		} else if (strat == JF_LB_IP_HASH) {
-			__u32 iph = client_ip->v[0] ^ client_ip->v[1] ^ client_ip->v[2] ^ client_ip->v[3];
-			iph ^= iph >> 16;
-			iph *= 0x85ebca6bU;
-			iph ^= iph >> 13;
-			start = iph % count;
-		} else {
-			start = flow_hash % count;
+	/* Pass 1: cumulative-weight selection across healthy matching-family backends.
+	 * jf_backends_map[slot].weight stores per-family cumulative healthy weight (0 = unhealthy). */
+	if (total_w > 0U) {
+		__u32 pick = 0;
+		if (count > 1 && strat != JF_LB_FALLBACK) {
+			if (strat == JF_LB_ROUND_ROBIN || strat == JF_LB_LATENCY) {
+				__u32 rr = jf_next_rr_index(rule_id);
+				if (strat == JF_LB_LATENCY || total_w > count)
+					pick = (__u32)(((__u64)(rr * 2654435761U) * (__u64)total_w) >> 32);
+				else
+					pick = rr % total_w;
+			} else if (strat == JF_LB_RANDOM) {
+				pick = bpf_get_prandom_u32() % total_w;
+			} else if (strat == JF_LB_IP_HASH) {
+				__u32 iph = sc->src_ip.v[0] ^ sc->src_ip.v[1] ^ sc->src_ip.v[2] ^ sc->src_ip.v[3];
+				iph ^= iph >> 16;
+				iph *= 0x85ebca6bU;
+				iph ^= iph >> 13;
+				pick = iph % total_w;
+			} else {
+				pick = flow_hash % total_w;
+			}
+		}
+
+		for (__u32 i = 0; i < JF_MAX_BACKENDS_PER_RULE; i++) {
+			if (i >= count)
+				break;
+			__u32 idx = backend_start + i;
+			struct jf_backend_val *b = bpf_map_lookup_elem(&jf_backends_map, &idx);
+			if (b && b->healthy && b->port != 0 && b->family == family && pick < b->weight) {
+				sc->backend = *b;
+				sc->chosen_slot = idx + 1U;
+				return 0;
+			}
 		}
 	}
 
-	/* Pass 1: healthy backend with matching address family. */
+	/* Pass 2: fallback when all backends are marked unhealthy (total_w == 0) or during a brief
+	 * concurrent weight transition; pick any valid matching-family backend. */
+	__u32 fb_start = (strat == JF_LB_FALLBACK || count <= 1) ? 0U : (flow_hash % count);
 	for (__u32 i = 0; i < JF_MAX_BACKENDS_PER_RULE; i++) {
 		if (i >= count)
 			break;
-		__u32 idx = rule->backend_start + ((start + i) % count);
-		struct jf_backend_val *b = bpf_map_lookup_elem(&jf_backends_map, &idx);
-		if (b && b->healthy && b->port != 0 && b->family == family) {
-			*out = *b;
-			return 0;
-		}
-	}
-
-	/* Pass 2: fallback to any backend with matching family if all were marked unhealthy. */
-	for (__u32 i = 0; i < JF_MAX_BACKENDS_PER_RULE; i++) {
-		if (i >= count)
-			break;
-		__u32 idx = rule->backend_start + ((start + i) % count);
+		__u32 idx = backend_start + ((fb_start + i) % count);
 		struct jf_backend_val *b = bpf_map_lookup_elem(&jf_backends_map, &idx);
 		if (b && b->port != 0 && b->family == family) {
-			*out = *b;
+			sc->backend = *b;
+			sc->chosen_slot = idx + 1U;
 			return 0;
 		}
 	}
 	return -1;
 }
 
-/* Allocate a NAT source port with 5-tuple reuse using per-CPU scratch key. */
-static __always_inline __be16 jf_alloc_snat_port(
-	struct jf_tc_scratch *sc,
-	__u8 proto,
-	__u8 family,
-	const struct jf_ip_addr *backend_ip,
-	__be16 backend_port,
-	const struct jf_ip_addr *snat_ip,
-	__be16 client_port,
+/* Global BPF subprogram (scalar-only args, verified independently):
+ * Allocates a NAT source port with 5-tuple reuse and stale-generation reclamation.
+ * Caller initializes sc->backend_ip, sc->snat_ip; result is written to sc->snat_port. */
+__attribute__((noinline))
+int jf_alloc_snat_port_fn(
+	__u32 proto_and_family,
+	__u32 ports_packed,
 	__u32 hash,
 	__u64 now_ns)
 {
+	__u32 sc_key = 0;
+	struct jf_tc_scratch *sc = bpf_map_lookup_elem(&jf_scratch_map, &sc_key);
+	if (!sc)
+		return -1;
+
+	__u8 proto = (__u8)(proto_and_family & 0xFFU);
+	__u8 family = (__u8)((proto_and_family >> 8) & 0xFFU);
+	__be16 backend_port = (__be16)(ports_packed & 0xFFFFU);
+	__be16 client_port = (__be16)((ports_packed >> 16) & 0xFFFFU);
+
 	__builtin_memset(&sc->rev_key, 0, sizeof(sc->rev_key));
 	sc->rev_key.proto = proto;
 	sc->rev_key.family = family;
 	sc->rev_key.backend_port = backend_port;
-	sc->rev_key.backend_ip = *backend_ip;
-	sc->rev_key.snat_ip = *snat_ip;
+	sc->rev_key.backend_ip = sc->backend_ip;
+	sc->rev_key.snat_ip = sc->snat_ip;
 
 	__u16 client_host = bpf_ntohs(client_port);
 	if (client_host >= 1024 && !jf_is_local_port_reserved(client_host)) {
 		sc->rev_key.snat_port = client_port;
 		struct jf_nat_rev_val *ex = bpf_map_lookup_elem(&jf_nat_rev_map, &sc->rev_key);
-		if (!ex || jf_ns_elapsed(now_ns, ex->last_seen_ns) > jf_nat_idle_timeout_ns(proto, ex->tcp_state))
-			return client_port;
+		if (!ex || jf_ns_elapsed(now_ns, ex->last_seen_ns) > jf_nat_idle_timeout_ns(proto, ex->tcp_state) ||
+		    !jf_rule_gen_check(ex->rule_id, ex->generation, NULL)) {
+			sc->snat_port = client_port;
+			return 0;
+		}
 	}
 
 	__u32 cfg_key = 0;
 	struct jf_nat_config *cfg = bpf_map_lookup_elem(&jf_nat_config_map, &cfg_key);
 	__u32 pool_start = 56000;
 	__u32 pool_len = 4096;
-	if (cfg && cfg->pool_start >= 1024 && cfg->pool_len > 0 && cfg->pool_start + cfg->pool_len <= 65535) {
+	if (cfg && cfg->pool_start >= 1024U && cfg->pool_len > 0U && cfg->pool_len <= 65536U &&
+	    cfg->pool_start + cfg->pool_len <= 65536U) {
 		pool_start = cfg->pool_start;
 		pool_len = cfg->pool_len;
 	}
 
 	__u32 base = hash % pool_len;
 	for (__u32 i = 0; i < JF_NAT_PROBE_STEPS; i++) {
-		__u16 cand_host = (__u16)(pool_start + ((base + i * 7U) % pool_len));
+		__u16 cand_host = (__u16)(pool_start + ((base + i) % pool_len));
 		if (jf_is_local_port_reserved(cand_host))
 			continue;
 		__be16 cand_be = bpf_htons(cand_host);
 		sc->rev_key.snat_port = cand_be;
 		struct jf_nat_rev_val *ex = bpf_map_lookup_elem(&jf_nat_rev_map, &sc->rev_key);
-		if (!ex || jf_ns_elapsed(now_ns, ex->last_seen_ns) > jf_nat_idle_timeout_ns(proto, ex->tcp_state))
-			return cand_be;
+		if (!ex || jf_ns_elapsed(now_ns, ex->last_seen_ns) > jf_nat_idle_timeout_ns(proto, ex->tcp_state) ||
+		    !jf_rule_gen_check(ex->rule_id, ex->generation, NULL)) {
+			sc->snat_port = cand_be;
+			return 0;
+		}
 	}
-	return 0;
+	sc->snat_port = 0;
+	return -1;
 }
 
 static __always_inline __u8 jf_next_tcp_state(__u8 cur, int is_syn, int is_fin_or_rst)
@@ -328,6 +422,7 @@ int jf_tc_ingress(struct __sk_buff *skb)
 
 	__u8 family = 0;
 	__u8 proto = 0;
+	__u8 ttl_or_hl = 0;
 	__u32 l3_off = sizeof(struct ethhdr);
 	__u32 l4_off = 0;
 	__be16 sport = 0, dport = 0;
@@ -340,42 +435,31 @@ int jf_tc_ingress(struct __sk_buff *skb)
 		struct iphdr *iph = (void *)(eth + 1);
 		if ((void *)(iph + 1) > data_end)
 			return TC_ACT_OK;
-		if (iph->version != 4 || iph->ihl < 5)
+		if (iph->version != 4 || iph->ihl < 5 || iph->ttl <= 1)
 			return TC_ACT_OK;
 		if ((bpf_ntohs(iph->frag_off) & 0x3FFF) != 0)
 			return TC_ACT_OK;
 		family = AF_INET;
 		proto = iph->protocol;
+		ttl_or_hl = iph->ttl;
 		l4_off = l3_off + ((__u32)iph->ihl * 4U);
 		sc->src_ip.v[0] = iph->saddr;
 		sc->dst_ip.v[0] = iph->daddr;
 		sc->src_ip.v[1] = 0; sc->src_ip.v[2] = 0; sc->src_ip.v[3] = 0;
 		sc->dst_ip.v[1] = 0; sc->dst_ip.v[2] = 0; sc->dst_ip.v[3] = 0;
 
-		if (iph->ihl == 5) {
-			if (proto == IPPROTO_UDP && (void *)((struct udphdr *)(iph + 1) + 1) <= data_end) {
-				struct udphdr *uh = (void *)(iph + 1);
-				sport = uh->source;
-				dport = uh->dest;
-				udp_has_csum = uh->check != 0;
-				l4_loaded = 1;
-			} else if (proto == IPPROTO_TCP && (void *)((struct tcphdr *)(iph + 1) + 1) <= data_end) {
-				struct tcphdr *th = (void *)(iph + 1);
-				sport = th->source;
-				dport = th->dest;
-				tcp_syn = th->syn;
-				tcp_fin_rst = th->fin | th->rst;
-				l4_loaded = 1;
-			}
-		}
+		if (iph->ihl == 5)
+			l4_loaded = jf_try_load_l4_direct(
+				(void *)(iph + 1), data_end, proto, &sport, &dport, &udp_has_csum, &tcp_syn, &tcp_fin_rst);
 	} else {
 		struct ipv6hdr *ip6 = (void *)(eth + 1);
 		if ((void *)(ip6 + 1) > data_end)
 			return TC_ACT_OK;
-		if (ip6->version != 6)
+		if (ip6->version != 6 || ip6->hop_limit <= 1)
 			return TC_ACT_OK;
 		family = AF_INET6;
 		proto = ip6->nexthdr;
+		ttl_or_hl = ip6->hop_limit;
 		l4_off = l3_off + sizeof(struct ipv6hdr);
 		#pragma unroll
 		for (int i = 0; i < 4; i++) {
@@ -383,20 +467,8 @@ int jf_tc_ingress(struct __sk_buff *skb)
 			sc->dst_ip.v[i] = ip6->daddr[i];
 		}
 
-		if (proto == IPPROTO_UDP && (void *)((struct udphdr *)(ip6 + 1) + 1) <= data_end) {
-			struct udphdr *uh = (void *)(ip6 + 1);
-			sport = uh->source;
-			dport = uh->dest;
-			udp_has_csum = uh->check != 0;
-			l4_loaded = 1;
-		} else if (proto == IPPROTO_TCP && (void *)((struct tcphdr *)(ip6 + 1) + 1) <= data_end) {
-			struct tcphdr *th = (void *)(ip6 + 1);
-			sport = th->source;
-			dport = th->dest;
-			tcp_syn = th->syn;
-			tcp_fin_rst = th->fin | th->rst;
-			l4_loaded = 1;
-		}
+		l4_loaded = jf_try_load_l4_direct(
+			(void *)(ip6 + 1), data_end, proto, &sport, &dport, &udp_has_csum, &tcp_syn, &tcp_fin_rst);
 	}
 
 	if (proto != IPPROTO_UDP && proto != IPPROTO_TCP)
@@ -416,7 +488,7 @@ int jf_tc_ingress(struct __sk_buff *skb)
 				return TC_ACT_OK;
 			sport = th.source;
 			dport = th.dest;
-			tcp_syn = th.syn;
+			tcp_syn = (th.syn && !th.ack) ? 1 : 0;
 			tcp_fin_rst = th.fin | th.rst;
 		}
 	}
@@ -443,42 +515,29 @@ int jf_tc_ingress(struct __sk_buff *skb)
 		sc->rev_key.snat_ip = sc->dst_ip;
 
 		struct jf_nat_rev_val *rev = bpf_map_lookup_elem(&jf_nat_rev_map, &sc->rev_key);
-		if (rev && jf_ns_elapsed(now_ns, rev->last_seen_ns) <= jf_nat_idle_timeout_ns(proto, rev->tcp_state)) {
+		if (rev && jf_rule_gen_check(rev->rule_id, rev->generation, &rate_limited) &&
+		    jf_ns_elapsed(now_ns, rev->last_seen_ns) <= jf_nat_idle_timeout_ns(proto, rev->tcp_state)) {
 			sc->new_src_ip = rev->orig_dst_ip;
 			sc->new_dst_ip = rev->client_ip;
 			new_sport = rev->orig_dst_port;
 			new_dport = rev->client_port;
 			rule_id = rev->rule_id;
-			rate_limited = rev->rate_limited;
+			if (rev->rate_limited != rate_limited)
+				rev->rate_limited = rate_limited;
 			__u32 in_ifindex = rev->ingress_ifindex;
 
 			/* Resolve FIB/MAC (cached or fresh) BEFORE rewriting any packet bytes. */
-			if (rev->fib_valid && rev->fib_out_ifindex != 0 && jf_ns_elapsed(now_ns, rev->fib_ts_ns) < JF_FIB_CACHE_TTL_NS) {
-				out_ifindex = rev->fib_out_ifindex;
-				jf_copy_mac12_words(sc->macs, rev->fib_macs);
-				fib_res = JF_FIB_RES_DIRECT;
-			} else {
-				fib_res = jf_fib_resolve(skb, sc, family, proto,
-					&sc->new_src_ip, &sc->new_dst_ip, new_sport, new_dport, in_ifindex, &out_ifindex);
-				if (fib_res == JF_FIB_RES_FAIL)
-					return TC_ACT_OK;
-				if (fib_res == JF_FIB_RES_DIRECT) {
-					rev->fib_valid = 0;
-					jf_compiler_barrier();
-					rev->fib_out_ifindex = out_ifindex;
-					jf_copy_mac12_words(rev->fib_macs, sc->macs);
-					rev->fib_ts_ns = now_ns;
-					jf_compiler_barrier();
-					rev->fib_valid = 1;
-				} else if (rev->fib_valid) {
-					rev->fib_valid = 0;
-				}
-			}
+			fib_res = jf_resolve_cached_fib(skb, sc, family, proto,
+				&sc->new_src_ip, &sc->new_dst_ip, new_sport, new_dport, in_ifindex, now_ns,
+				&rev->fib_valid, &rev->fib_out_ifindex, rev->fib_macs, &rev->fib_ts_ns, &out_ifindex);
+			if (fib_res == JF_FIB_RES_FAIL)
+				return TC_ACT_OK;
 
-			/* Lazy cache-line-friendly writes (skip write within 1s / unchanged TCP state). */
-			if (jf_ns_elapsed(now_ns, rev->last_seen_ns) >= JF_LAST_SEEN_SYNC_NS)
-				rev->last_seen_ns = now_ns;
+			/* Do NOT refresh rev->last_seen_ns on reverse-only UDP packets so unidirectional
+			 * zombie UDP flows expire cleanly (active client UDP streams refresh rev every 30s). */
 			if (proto == IPPROTO_TCP) {
+				if (jf_ns_elapsed(now_ns, rev->last_seen_ns) >= JF_LAST_SEEN_SYNC_NS)
+					rev->last_seen_ns = now_ns;
 				__u8 next_st = jf_next_tcp_state(rev->tcp_state, tcp_syn, tcp_fin_rst);
 				if (next_st != rev->tcp_state)
 					rev->tcp_state = next_st;
@@ -525,6 +584,31 @@ int jf_tc_ingress(struct __sk_buff *skb)
 
 	if (fwd && fwd->rule_id == rule_id && fwd->generation == rule_gen &&
 	    jf_ns_elapsed(now_ns, fwd->last_seen_ns) <= jf_nat_idle_timeout_ns(proto, fwd->tcp_state)) {
+		int evict_failover = (rule->backend_count > 1 && rule->total_weight > 0U &&
+			!jf_backend_slot_healthy(fwd->backend_slot, &fwd->backend_ip, fwd->backend_port));
+		int evict_tcp_reopen = (proto == IPPROTO_TCP && tcp_syn && fwd->tcp_state == JF_TCP_STATE_CLOSING);
+		if (evict_failover || evict_tcp_reopen) {
+			/* Evict stale reverse NAT entry immediately so SNAT port is freed and dead/old
+			 * backend packets cannot leak back into the client stream after failover/reopen. */
+			__builtin_memset(&sc->rev_key, 0, sizeof(sc->rev_key));
+			sc->rev_key.proto = proto;
+			sc->rev_key.family = family;
+			sc->rev_key.backend_port = fwd->backend_port;
+			sc->rev_key.snat_port = fwd->snat_port;
+			sc->rev_key.backend_ip = fwd->backend_ip;
+			sc->rev_key.snat_ip = fwd->snat_ip;
+			bpf_map_delete_elem(&jf_nat_rev_map, &sc->rev_key);
+			if (evict_failover && proto == IPPROTO_TCP && !tcp_syn) {
+				bpf_map_delete_elem(&jf_nat_fwd_map, &sc->fwd_key);
+				return TC_ACT_OK;
+			}
+			fwd = NULL;
+		}
+	} else {
+		fwd = NULL;
+	}
+
+	if (fwd) {
 		sc->new_dst_ip = fwd->backend_ip;
 		new_dport = fwd->backend_port;
 		sc->new_src_ip = fwd->snat_ip;
@@ -532,27 +616,11 @@ int jf_tc_ingress(struct __sk_buff *skb)
 		__u32 forced_egress = fwd->egress_ifindex;
 
 		/* Resolve FIB/MAC (cached or fresh) BEFORE rewriting any packet bytes. */
-		if (fwd->fib_valid && fwd->fib_out_ifindex != 0 && jf_ns_elapsed(now_ns, fwd->fib_ts_ns) < JF_FIB_CACHE_TTL_NS) {
-			out_ifindex = fwd->fib_out_ifindex;
-			jf_copy_mac12_words(sc->macs, fwd->fib_macs);
-			fib_res = JF_FIB_RES_DIRECT;
-		} else {
-			fib_res = jf_fib_resolve(skb, sc, family, proto,
-				&sc->new_src_ip, &sc->new_dst_ip, new_sport, new_dport, forced_egress, &out_ifindex);
-			if (fib_res == JF_FIB_RES_FAIL)
-				return TC_ACT_OK;
-			if (fib_res == JF_FIB_RES_DIRECT) {
-				fwd->fib_valid = 0;
-				jf_compiler_barrier();
-				fwd->fib_out_ifindex = out_ifindex;
-				jf_copy_mac12_words(fwd->fib_macs, sc->macs);
-				fwd->fib_ts_ns = now_ns;
-				jf_compiler_barrier();
-				fwd->fib_valid = 1;
-			} else if (fwd->fib_valid) {
-				fwd->fib_valid = 0;
-			}
-		}
+		fib_res = jf_resolve_cached_fib(skb, sc, family, proto,
+			&sc->new_src_ip, &sc->new_dst_ip, new_sport, new_dport, forced_egress, now_ns,
+			&fwd->fib_valid, &fwd->fib_out_ifindex, fwd->fib_macs, &fwd->fib_ts_ns, &out_ifindex);
+		if (fib_res == JF_FIB_RES_FAIL)
+			return TC_ACT_OK;
 
 		/* Lazy writes: skip cache-line invalidation within 1s / unchanged TCP state. */
 		if (jf_ns_elapsed(now_ns, fwd->last_seen_ns) >= JF_LAST_SEEN_SYNC_NS)
@@ -591,13 +659,19 @@ int jf_tc_ingress(struct __sk_buff *skb)
 		goto do_rewrite_redirect;
 	}
 
+	/* SYN-only TCP admission guard: reject stray ACK/FIN/RST/SYN+ACK from polluting NAT tables. */
+	if (proto == IPPROTO_TCP && !tcp_syn)
+		return TC_ACT_OK;
+
 	/* New flow creation: resolve backend + SINGLE FIB lookup BEFORE allocating NAT or mutating packet. */
 	__u32 h = sc->src_ip.v[0] ^ sc->src_ip.v[3] ^ ((__u32)sport << 16) ^ (__u32)dport ^ rule_id;
 	h ^= h >> 16;
 	h *= 0x85ebca6bU;
 	h ^= h >> 13;
 
-	if (jf_pick_backend(rule, family, &sc->src_ip, h, &sc->backend) < 0)
+	__u32 start_and_count = (rule->backend_start & 0xFFFFU) | ((rule->backend_count & 0xFFFFU) << 16);
+	__u32 strat_and_family = (__u32)rule->lb_strategy | ((__u32)family << 8);
+	if (jf_pick_backend_fn(rule_id, start_and_count, strat_and_family, rule->total_weight, h) < 0)
 		return TC_ACT_OK;
 	if (sc->backend.family != family)
 		return TC_ACT_OK;
@@ -633,9 +707,11 @@ int jf_tc_ingress(struct __sk_buff *skb)
 			sc->snat_ip = sc->dst_ip;
 	}
 
-	__be16 snat_port = jf_alloc_snat_port(sc, proto, family, &sc->backend_ip, backend_port, &sc->snat_ip, sport, h, now_ns);
-	if (snat_port == 0)
+	__u32 proto_and_family = (__u32)proto | ((__u32)family << 8);
+	__u32 ports_packed = (__u32)backend_port | ((__u32)sport << 16);
+	if (jf_alloc_snat_port_fn(proto_and_family, ports_packed, h, now_ns) < 0)
 		return TC_ACT_SHOT;
+	__be16 snat_port = sc->snat_port;
 
 	__u8 st = proto == IPPROTO_TCP ? jf_next_tcp_state(JF_TCP_STATE_NONE, tcp_syn, tcp_fin_rst) : JF_TCP_STATE_NONE;
 
@@ -650,6 +726,7 @@ int jf_tc_ingress(struct __sk_buff *skb)
 
 	__builtin_memset(&sc->rev_val, 0, sizeof(sc->rev_val));
 	sc->rev_val.rule_id = rule_id;
+	sc->rev_val.generation = rule_gen;
 	sc->rev_val.ingress_ifindex = skb->ingress_ifindex;
 	sc->rev_val.client_port = sport;
 	sc->rev_val.orig_dst_port = dport;
@@ -673,6 +750,7 @@ int jf_tc_ingress(struct __sk_buff *skb)
 	sc->fwd_val.rev_touch_ns = now_ns;
 	sc->fwd_val.backend_ip = sc->backend_ip;
 	sc->fwd_val.snat_ip = sc->snat_ip;
+	sc->fwd_val.backend_slot = sc->chosen_slot;
 	if (fib_res == JF_FIB_RES_DIRECT) {
 		sc->fwd_val.fib_out_ifindex = out_ifindex;
 		jf_copy_mac12_words(sc->fwd_val.fib_macs, sc->macs);
@@ -689,10 +767,10 @@ int jf_tc_ingress(struct __sk_buff *skb)
 
 do_rewrite_redirect:;
 	int rw_err = (family == AF_INET)
-		? jf_rewrite_v4(skb, proto, l3_off, l4_off,
+		? jf_rewrite_v4(skb, proto, l3_off, l4_off, ttl_or_hl,
 			sc->src_ip.v[0], sc->new_src_ip.v[0], sc->dst_ip.v[0], sc->new_dst_ip.v[0],
 			sport, new_sport, dport, new_dport, udp_has_csum)
-		: jf_rewrite_v6(skb, sc, proto, l3_off, l4_off,
+		: jf_rewrite_v6(skb, sc, proto, l3_off, l4_off, ttl_or_hl,
 			&sc->src_ip, &sc->new_src_ip, &sc->dst_ip, &sc->new_dst_ip,
 			sport, new_sport, dport, new_dport);
 	if (rw_err < 0)

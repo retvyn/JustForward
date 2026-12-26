@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
@@ -33,6 +34,8 @@ const (
 	speedUDPSize         = 1200
 	maxLinkSpeedSeenKeys = 1024
 	maxLinkSpeedSessions = 64
+	diagDedupTTL         = 5 * time.Minute
+	maxDiagDedupKeys     = 2048
 )
 
 type lookingGlassTask struct {
@@ -45,6 +48,7 @@ type lookingGlassTask struct {
 	Port              int      `json:"port"`
 	CreatedAt         string   `json:"createdAt"`
 }
+
 type lookingGlassResult struct {
 	TaskID            string   `json:"taskId"`
 	Method            string   `json:"method"`
@@ -60,12 +64,14 @@ type lookingGlassResult struct {
 	FinishedAt        string   `json:"finishedAt"`
 	Error             string   `json:"error,omitempty"`
 }
+
 type iperf3Task struct {
 	TaskID    string `json:"taskId"`
 	Op        string `json:"op"`
 	Port      int    `json:"port"`
 	CreatedAt string `json:"createdAt"`
 }
+
 type iperf3Result struct {
 	TaskID    string `json:"taskId"`
 	Op        string `json:"op"`
@@ -77,6 +83,7 @@ type iperf3Result struct {
 	UpdatedAt string `json:"updatedAt,omitempty"`
 	Error     string `json:"error,omitempty"`
 }
+
 type iperf3Process struct {
 	taskID               string
 	port                 int
@@ -88,10 +95,12 @@ type iperf3Process struct {
 	doneOnce, exitedOnce sync.Once
 	lastActivity         atomic.Int64
 }
+
 type selfTestJob struct {
 	cfg  Config
 	test selfTest
 }
+
 type linkSpeedComponent struct {
 	Kind       string          `json:"kind"`
 	Port       int             `json:"port"`
@@ -103,6 +112,7 @@ type linkSpeedComponent struct {
 	KeyPEM     string          `json:"keyPem"`
 	Config     json.RawMessage `json:"config"`
 }
+
 type linkSpeedTask struct {
 	TaskID     string               `json:"taskId"`
 	JobID      string               `json:"jobId"`
@@ -115,22 +125,25 @@ type linkSpeedTask struct {
 	Target     string               `json:"target"`
 	Components []linkSpeedComponent `json:"components"`
 }
+
 type linkSpeedSession struct {
 	ctx             context.Context
 	cancel          context.CancelFunc
 	mu              sync.Mutex
 	closed, running bool
+	closedAt        time.Time
 	ports           []int
 	fwPorts         []hostFirewallPortSpec
 	cleanup         []func()
-	evictTimer      *time.Timer
 }
+
 type speedSample struct {
 	Direction string  `json:"direction"`
 	ElapsedMs int64   `json:"elapsedMs"`
 	Bytes     uint64  `json:"bytes"`
 	Mbps      float64 `json:"mbps"`
 }
+
 type speedMeasurement struct {
 	Bytes       uint64  `json:"bytes"`
 	DurationMs  int64   `json:"durationMs"`
@@ -142,14 +155,17 @@ type speedMeasurement struct {
 	LossPercent float64 `json:"lossPercent,omitempty"`
 	JitterMs    float64 `json:"jitterMs,omitempty"`
 }
+
 type speedTCPUpdate struct {
 	Sample *speedSample      `json:"sample,omitempty"`
 	Result *speedMeasurement `json:"result,omitempty"`
 }
+
 type speedUDPReply struct {
 	Result speedMeasurement `json:"result"`
 	Done   bool             `json:"done"`
 }
+
 type speedMeter struct {
 	start, last      time.Time
 	bytes, lastBytes uint64
@@ -158,6 +174,7 @@ type speedMeter struct {
 	direction        string
 	emit             func(speedSample)
 }
+
 type speedUDPStats struct {
 	mu                                 sync.Mutex
 	first, last, lastArrival, sampleAt time.Time
@@ -168,6 +185,7 @@ type speedUDPStats struct {
 	peer                               string
 	started, done                      bool
 }
+
 type cappedOutputBuf struct {
 	mu          sync.Mutex
 	limit, keep int
@@ -180,77 +198,124 @@ func (b *cappedOutputBuf) appendLine(line string) {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	lim := b.limit
-	if lim <= 0 {
-		lim = 32000
-	}
-	if b.keep <= 0 {
-		if len(b.text) >= lim {
-			return
-		}
-		if b.text == "" {
-			b.text = line
-		} else {
-			b.text += "\n" + line
-		}
-		if len(b.text) > lim {
-			b.text = b.text[:lim] + "\n... 输出已截断"
-		}
+	lim := cmp.Or(b.limit, 32000)
+	if b.keep <= 0 && len(b.text) >= lim {
 		return
 	}
-	keep := min(b.keep, lim)
-	if len(line) > keep {
-		line = line[len(line)-keep:]
+	if b.keep > 0 && len(line) > min(b.keep, lim) {
+		line = line[len(line)-min(b.keep, lim):]
 	}
-	if b.text == "" {
-		b.text = line
-	} else {
-		b.text += "\n" + line
+	if b.text != "" {
+		b.text += "\n"
 	}
-	if len(b.text) > lim {
-		b.text = "... 输出已截断\n" + b.text[len(b.text)-keep:]
+	if b.text += line; len(b.text) > lim {
+		if b.keep > 0 {
+			b.text = "... 输出已截断\n" + b.text[len(b.text)-min(b.keep, lim):]
+		} else {
+			b.text = b.text[:lim] + "\n... 输出已截断"
+		}
 	}
 }
+
 func (b *cappedOutputBuf) Write(p []byte) (int, error) {
-	withLock(&b.mu, func() {
-		if rem := mapBool(b.limit > 0, b.limit, 2000) - len(b.text); rem > 0 {
-			b.text += string(p[:min(rem, len(p))])
-		}
-	})
+	b.mu.Lock()
+	if rem := cmp.Or(b.limit, 2000) - len(b.text); rem > 0 {
+		b.text += string(p[:min(rem, len(p))])
+	}
+	b.mu.Unlock()
 	return len(p), nil
 }
-func (b *cappedOutputBuf) string() (s string) {
-	withLock(&b.mu, func() { s = strings.TrimSpace(b.text) })
+
+func (b *cappedOutputBuf) string() string {
+	b.mu.Lock()
+	s := strings.TrimSpace(b.text)
+	b.mu.Unlock()
 	return s
 }
 
 var (
-	selfTestQueue                 = make(chan selfTestJob, 256)
-	selfTestWorkersOnce           sync.Once
-	selfTestInFlightMu            sync.Mutex
-	selfTestInFlight              = map[int]bool{}
-	selfTestImmediatePullInFlight int32
-	linkSpeedSessionsMu           sync.Mutex
-	linkSpeedSessions             = map[string]*linkSpeedSession{}
-	linkSpeedSeen                 = map[string]time.Time{}
-	linkSpeedClosed               bool
+	linkSpeedSessionsMu sync.Mutex
+	linkSpeedSessions   = map[string]*linkSpeedSession{}
+	linkSpeedSeen       = map[string]time.Time{}
+	linkSpeedClosed     bool
+	diagDedup           = struct {
+		mu                     sync.Mutex
+		selfTestQueue          chan selfTestJob
+		selfTestWorkersOnce    sync.Once
+		lgInFlight             map[string]bool
+		lgDone                 map[string]time.Time
+		selfTestInFlight       map[int]bool
+		selfTestDone           map[int]time.Time
+		linkSpeedClaimInFlight map[string]bool
+	}{
+		selfTestQueue:          make(chan selfTestJob, 256),
+		lgInFlight:             map[string]bool{},
+		lgDone:                 map[string]time.Time{},
+		selfTestInFlight:       map[int]bool{},
+		selfTestDone:           map[int]time.Time{},
+		linkSpeedClaimInFlight: map[string]bool{},
+	}
 )
+
+func claimDiagDedup[K comparable](inFlight map[K]bool, done map[K]time.Time, key K) bool {
+	now := time.Now()
+	diagDedup.mu.Lock()
+	defer diagDedup.mu.Unlock()
+	if exp, ok := done[key]; ok {
+		if now.Before(exp) {
+			return false
+		}
+		delete(done, key)
+	}
+	if inFlight[key] {
+		return false
+	}
+	inFlight[key] = true
+	return true
+}
+
+func completeDiagDedup[K comparable](inFlight map[K]bool, done map[K]time.Time, key K) {
+	now := time.Now()
+	diagDedup.mu.Lock()
+	delete(inFlight, key)
+	if len(done) >= maxDiagDedupKeys {
+		maps.DeleteFunc(done, func(_ K, exp time.Time) bool { return now.After(exp) })
+		if len(done) >= maxDiagDedupKeys {
+			clear(done)
+		}
+	}
+	done[key] = now.Add(diagDedupTTL)
+	diagDedup.mu.Unlock()
+}
 
 func postDiagnosticReport(cfg Config, path, errKey string, result any) {
 	if err := post(cfg, path, map[string]any{"result": result}, &map[string]any{}); err != nil {
-		doIf(isTransientAgentCommError(err), func() { logAgentCommError(errKey, err) })
-		doIf(!isTransientAgentCommError(err), func() { logf("%s report failed: %v", errKey, err) })
+		if isTransientAgentCommError(err) {
+			logAgentCommError(errKey, err)
+		} else {
+			logf("%s report failed: %v", errKey, err)
+		}
 	}
 }
+
 func handleLookingGlassTask(cfg Config, task lookingGlassTask) {
+	if taskID := strings.TrimSpace(task.TaskID); taskID != "" {
+		if !claimDiagDedup(diagDedup.lgInFlight, diagDedup.lgDone, taskID) {
+			return
+		}
+		defer completeDiagDedup(diagDedup.lgInFlight, diagDedup.lgDone, taskID)
+	}
 	postDiagnosticReport(cfg, "/api/agent/looking-glass-result", "looking-glass-result", runLookingGlassTask(cfg, task))
 }
+
 func handleIperf3Task(cfg Config, task iperf3Task) {
 	postDiagnosticReport(cfg, "/api/agent/iperf3-result", "iperf3-result", runIperf3Task(cfg, task))
 }
+
 func missingNetworkToolMessage(tool string) string {
 	return fmt.Sprintf("Agent 主机缺少 %s 工具，无法执行该网络测试。请安装 %s 后重试。", tool, tool)
 }
+
 func scanCmdPipes(cmd *exec.Cmd, onLine func(string), onErr func(error)) (*sync.WaitGroup, error) {
 	outP, e1 := cmd.StdoutPipe()
 	errP, e2 := cmd.StderrPipe()
@@ -264,8 +329,7 @@ func scanCmdPipes(cmd *exec.Cmd, onLine func(string), onErr func(error)) (*sync.
 		return nil, fmt.Errorf("pipe failed: %v %v", e1, e2)
 	}
 	if err := cmd.Start(); err != nil {
-		_ = outP.Close()
-		_ = errP.Close()
+		_, _ = outP.Close(), errP.Close()
 		return nil, err
 	}
 	var wg sync.WaitGroup
@@ -277,7 +341,9 @@ func scanCmdPipes(cmd *exec.Cmd, onLine func(string), onErr func(error)) (*sync.
 		for sc.Scan() {
 			onLine(sc.Text())
 		}
-		doIf(sc.Err() != nil && onErr != nil, func() { onErr(sc.Err()) })
+		if sc.Err() != nil && onErr != nil {
+			onErr(sc.Err())
+		}
 	}
 	go scan(outP)
 	go scan(errP)
@@ -285,25 +351,49 @@ func scanCmdPipes(cmd *exec.Cmd, onLine func(string), onErr func(error)) (*sync.
 }
 
 // iperf3 & Looking Glass.
+func reuseRunningIperf3Locked(task iperf3Task, port int) (iperf3Result, bool) {
+	p := iperf3Server
+	if p == nil || iperf3Closed || agentShuttingDown.Load() || isChannelClosed(p.exited) ||
+		((task.TaskID == "" || p.taskID != task.TaskID) && (port <= 0 || p.port != port)) {
+		return iperf3Result{}, false
+	}
+	p.lastActivity.Store(monotonicNowNs())
+	pid := 0
+	if p.cmd != nil && p.cmd.Process != nil {
+		pid = p.cmd.Process.Pid
+	}
+	return iperf3Result{TaskID: task.TaskID, Op: "start", Port: p.port, Status: "running", Output: p.out.string(), PID: pid, StartedAt: p.startedAt.Format(time.RFC3339Nano), UpdatedAt: time.Now().Format(time.RFC3339Nano)}, true
+}
+
 func runIperf3Task(cfg Config, task iperf3Task) iperf3Result {
-	nowStr := func() string { return time.Now().Format(time.RFC3339Nano) }
 	errRes := func(port int, msg string) iperf3Result {
-		return iperf3Result{TaskID: task.TaskID, Op: task.Op, Port: port, Status: "error", Output: msg, Error: msg, UpdatedAt: nowStr()}
+		return iperf3Result{TaskID: task.TaskID, Op: task.Op, Port: port, Status: "error", Output: msg, Error: msg, UpdatedAt: time.Now().Format(time.RFC3339Nano)}
 	}
 	port := task.Port
 	if port < 0 || port > 65535 {
 		return errRes(port, "iperf3 端口必须在 1-65535 之间")
 	}
 	if task.Op == "stop" {
-		var old *iperf3Process
 		out := "iperf3 服务端未在运行"
-		withLock(&iperf3Mu, func() {
-			old, iperf3Server = iperf3Server, nil
-			doIf(old != nil, func() { out = old.stopLocked("用户从面板停止 iperf3 服务端") })
-		})
-		doIf(old != nil, func() { waitSignalOrTimeout(old.exited, 3*time.Second) })
-		return iperf3Result{TaskID: task.TaskID, Op: task.Op, Port: port, Status: "stopped", Output: out, UpdatedAt: nowStr()}
+		iperf3Mu.Lock()
+		old := iperf3Server
+		iperf3Server = nil
+		if old != nil {
+			out = old.stopLocked("用户从面板停止 iperf3 服务端")
+		}
+		iperf3Mu.Unlock()
+		if old != nil {
+			waitSignalOrTimeout(old.exited, 3*time.Second)
+		}
+		return iperf3Result{TaskID: task.TaskID, Op: task.Op, Port: port, Status: "stopped", Output: out, UpdatedAt: time.Now().Format(time.RFC3339Nano)}
 	}
+	// C-05: Idempotent iperf3 start — reuse an already-running matching server instead of killing it.
+	iperf3Mu.Lock()
+	if res, ok := reuseRunningIperf3Locked(task, port); ok {
+		iperf3Mu.Unlock()
+		return res
+	}
+	iperf3Mu.Unlock()
 	if port == 0 {
 		ln, err := net.Listen("tcp", ":0")
 		if err != nil {
@@ -316,6 +406,10 @@ func runIperf3Task(cfg Config, task iperf3Task) iperf3Result {
 	}
 	iperf3Mu.Lock()
 	for iperf3Server != nil && !iperf3Closed && !agentShuttingDown.Load() {
+		if res, ok := reuseRunningIperf3Locked(task, task.Port); ok {
+			iperf3Mu.Unlock()
+			return res
+		}
 		old := iperf3Server
 		iperf3Server = nil
 		old.stopLocked("启动新的 iperf3 服务端，已停止旧实例")
@@ -338,11 +432,16 @@ func runIperf3Task(cfg Config, task iperf3Task) iperf3Result {
 	p := &iperf3Process{taskID: task.TaskID, port: port, cfg: cfg, cmd: cmd, startedAt: now, out: cappedOutputBuf{limit: 32000, keep: 24000, text: "iperf3 服务端已启动，等待客户端连接..."}, done: make(chan struct{}), exited: make(chan struct{})}
 	p.lastActivity.Store(monotonicNowNs())
 	wg, err := scanCmdPipes(cmd, p.appendLine, func(err error) {
-		doIf(!strings.Contains(strings.ToLower(err.Error()), "closed"), func() { p.appendLine(fmt.Sprintf("读取 iperf3 输出失败：%v", err)) })
+		if !strings.Contains(strings.ToLower(err.Error()), "closed") {
+			p.appendLine(fmt.Sprintf("读取 iperf3 输出失败：%v", err))
+		}
 	})
 	if err != nil {
 		iperf3Mu.Unlock()
-		return errRes(port, mapBool(errors.Is(err, exec.ErrNotFound), missingNetworkToolMessage("iperf3"), fmt.Sprintf("iperf3 服务端启动失败：%v", err)))
+		if errors.Is(err, exec.ErrNotFound) {
+			return errRes(port, missingNetworkToolMessage("iperf3"))
+		}
+		return errRes(port, fmt.Sprintf("iperf3 服务端启动失败：%v", err))
 	}
 	iperf3Server = p
 	iperf3Mu.Unlock()
@@ -374,19 +473,28 @@ func runIperf3Task(cfg Config, task iperf3Task) iperf3Result {
 		p.doneOnce.Do(func() { close(p.done) })
 		p.detachAndReport(status, errText, "")
 	}()
-	return iperf3Result{TaskID: task.TaskID, Op: "start", Port: port, Status: "running", Output: p.out.string(), PID: cmd.Process.Pid, StartedAt: now.Format(time.RFC3339Nano), UpdatedAt: nowStr()}
+	return iperf3Result{TaskID: task.TaskID, Op: "start", Port: port, Status: "running", Output: p.out.string(), PID: cmd.Process.Pid, StartedAt: now.Format(time.RFC3339Nano), UpdatedAt: time.Now().Format(time.RFC3339Nano)}
 }
+
 func shutdownIperf3Server(reason string) {
-	var srv *iperf3Process
-	withLock(&iperf3Mu, func() { iperf3Closed, srv, iperf3Server = true, iperf3Server, nil })
-	doIf(srv != nil, func() { srv.stopLocked(reason); waitSignalOrTimeout(srv.exited, 3*time.Second) })
+	iperf3Mu.Lock()
+	iperf3Closed = true
+	srv := iperf3Server
+	iperf3Server = nil
+	iperf3Mu.Unlock()
+	if srv != nil {
+		srv.stopLocked(reason)
+		waitSignalOrTimeout(srv.exited, 3*time.Second)
+	}
 }
+
 func (p *iperf3Process) appendLine(line string) {
 	if strings.TrimSpace(line) != "" {
 		p.lastActivity.Store(monotonicNowNs())
 		p.out.appendLine(line)
 	}
 }
+
 func (p *iperf3Process) stopLocked(reason string) string {
 	p.appendLine(reason)
 	if p.cmd != nil && p.cmd.Process != nil {
@@ -395,16 +503,21 @@ func (p *iperf3Process) stopLocked(reason string) string {
 	p.doneOnce.Do(func() { close(p.done) })
 	return p.out.string()
 }
+
 func (p *iperf3Process) detachAndReport(status, errText, stopReason string) {
 	var res *iperf3Result
-	withLock(&iperf3Mu, func() {
-		if iperf3Server == p {
-			doIf(stopReason != "", func() { p.stopLocked(stopReason) })
-			iperf3Server = nil
-			res = &iperf3Result{TaskID: p.taskID, Op: "stop", Port: p.port, Status: status, Output: p.out.string(), StartedAt: p.startedAt.Format(time.RFC3339Nano), UpdatedAt: time.Now().Format(time.RFC3339Nano), Error: errText}
+	iperf3Mu.Lock()
+	if iperf3Server == p {
+		if stopReason != "" {
+			p.stopLocked(stopReason)
 		}
-	})
-	doIf(res != nil, func() { postDiagnosticReport(p.cfg, "/api/agent/iperf3-result", "iperf3-status", *res) })
+		iperf3Server = nil
+		res = &iperf3Result{TaskID: p.taskID, Op: "stop", Port: p.port, Status: status, Output: p.out.string(), StartedAt: p.startedAt.Format(time.RFC3339Nano), UpdatedAt: time.Now().Format(time.RFC3339Nano), Error: errText}
+	}
+	iperf3Mu.Unlock()
+	if res != nil {
+		postDiagnosticReport(p.cfg, "/api/agent/iperf3-result", "iperf3-status", *res)
+	}
 }
 
 func runLookingGlassTask(cfg Config, task lookingGlassTask) lookingGlassResult {
@@ -423,32 +536,45 @@ func runLookingGlassTask(cfg Config, task lookingGlassTask) lookingGlassResult {
 		if task.Port > 65535 {
 			return fail("TCP 测试端口必须在 1-65535 之间")
 		}
-		res.Port = mapBool(task.Port <= 0, 443, task.Port)
+		res.Port = cmp.Or(task.Port, 443)
 		addr := net.JoinHostPort(res.ResolvedAddress, strconv.Itoa(res.Port))
 		res.Output = fmt.Sprintf("正在测试 TCP %s ...", addr)
 		postDiagnosticReport(cfg, "/api/agent/looking-glass-progress", "looking-glass-progress", res)
 		es := time.Now()
 		lat, ok := tcpLatency(res.ResolvedAddress, res.Port, 10*time.Second)
 		res.DurationMs, res.FinishedAt = int(time.Since(es).Milliseconds()), time.Now().Format(time.RFC3339Nano)
-		c := mapBool(ok, 0, 1)
-		res.Output, res.ExitCode = mapBool(ok, fmt.Sprintf("TCP %s 连接成功\n连接延迟: %d ms", addr, lat), fmt.Sprintf("TCP %s 连接失败或超时\n耗时: %d ms", addr, res.DurationMs)), &c
+		c := 1
+		if ok {
+			c, res.Output = 0, fmt.Sprintf("TCP %s 连接成功\n连接延迟: %d ms", addr, lat)
+		} else {
+			res.Output = fmt.Sprintf("TCP %s 连接失败或超时\n耗时: %d ms", addr, res.DurationMs)
+		}
+		res.ExitCode = &c
 		return res
 	}
 	ipv6 := strings.HasSuffix(task.Method, "6")
 	if ipv6 != (ip.To4() == nil) {
-		return fail(mapBool(ipv6, "IPv6 测试需要合法的 IPv6 地址", "IPv4 测试需要合法的 IPv4 地址"))
+		if ipv6 {
+			return fail("IPv6 测试需要合法的 IPv6 地址")
+		}
+		return fail("IPv4 测试需要合法的 IPv4 地址")
 	}
-	fam := mapBool(ipv6, "-6", "-4")
-	cmds := map[string][]string{
-		"ping": {"ping", fam, "-c", "4", "-W", "3", "--", ip.String()}, "ping6": {"ping", fam, "-c", "4", "-W", "3", "--", ip.String()},
-		"traceroute": {"traceroute", fam, "-n", "-m", "20", "-w", "2", "--", ip.String()}, "traceroute6": {"traceroute", fam, "-n", "-m", "20", "-w", "2", "--", ip.String()},
-		"mtr": {"mtr", fam, "--report", "--report-cycles", "10", "--no-dns", "--", ip.String()}, "mtr6": {"mtr", fam, "--report", "--report-cycles", "10", "--no-dns", "--", ip.String()},
+	fam := "-4"
+	if ipv6 {
+		fam = "-6"
 	}
-	spec := cmds[task.Method]
-	if len(spec) == 0 {
+	var cmdName string
+	var args []string
+	switch strings.TrimSuffix(task.Method, "6") {
+	case "ping":
+		cmdName, args = "ping", []string{fam, "-c", "4", "-W", "3", "--", ip.String()}
+	case "traceroute":
+		cmdName, args = "traceroute", []string{fam, "-n", "-m", "20", "-w", "2", "--", ip.String()}
+	case "mtr":
+		cmdName, args = "mtr", []string{fam, "--report", "--report-cycles", "10", "--no-dns", "--", ip.String()}
+	default:
 		return fail(fmt.Sprintf("不支持的网络测试方法: %s", task.Method))
 	}
-	cmdName, args := spec[0], spec[1:]
 	res.Output = fmt.Sprintf("Agent 已开始执行 %s 测试\n目标: %s", task.Method, res.ResolvedAddress)
 	postDiagnosticReport(cfg, "/api/agent/looking-glass-progress", "looking-glass-progress", res)
 	if _, err := exec.LookPath(cmdName); err != nil {
@@ -459,21 +585,23 @@ func runLookingGlassTask(cfg Config, task lookingGlassTask) lookingGlassResult {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	es, base := time.Now(), res
+	es, base, outBuf := time.Now(), res, cappedOutputBuf{limit: 32000}
 	var rmu sync.Mutex
-	outBuf := cappedOutputBuf{limit: 32000}
 	report := func(fb string) {
-		withLock(&rmu, func() {
-			snap, txt := base, outBuf.string()
-			snap.Output, snap.DurationMs = mapBool(txt == "", fb, txt), int(time.Since(es).Milliseconds())
-			postDiagnosticReport(cfg, "/api/agent/looking-glass-progress", "looking-glass-progress", snap)
-		})
+		rmu.Lock()
+		snap := base
+		snap.Output, snap.DurationMs = cmp.Or(outBuf.string(), fb), int(time.Since(es).Milliseconds())
+		postDiagnosticReport(cfg, "/api/agent/looking-glass-progress", "looking-glass-progress", snap)
+		rmu.Unlock()
 	}
 	cmd := exec.CommandContext(ctx, cmdName, args...)
 	configureKillableCommand(cmd)
 	wg, err := scanCmdPipes(cmd, func(line string) { outBuf.appendLine(line); report("命令正在执行，等待输出...") }, nil)
 	if err != nil {
-		return fail(mapBool(errors.Is(err, exec.ErrNotFound), missingNetworkToolMessage(cmdName), fmt.Sprintf("网络测试工具 %s 启动失败：%v", cmdName, err)))
+		if errors.Is(err, exec.ErrNotFound) {
+			return fail(missingNetworkToolMessage(cmdName))
+		}
+		return fail(fmt.Sprintf("网络测试工具 %s 启动失败：%v", cmdName, err))
 	}
 	readDone := make(chan struct{})
 	go func() { wg.Wait(); close(readDone) }()
@@ -485,11 +613,9 @@ func runLookingGlassTask(cfg Config, task lookingGlassTask) lookingGlassResult {
 		}
 		select {
 		case <-tk.C:
-			if agentShuttingDown.Load() || agentSuperseded.Load() {
-				cancel()
-				continue
+			if !agentShuttingDown.Load() && !agentSuperseded.Load() {
+				report(fmt.Sprintf("命令正在执行，已运行 %ds...", int(time.Since(es).Seconds())))
 			}
-			report(fmt.Sprintf("命令正在执行，已运行 %ds...", int(time.Since(es).Seconds())))
 		case <-readDone:
 			done = true
 		case <-ctx.Done():
@@ -507,30 +633,16 @@ func runLookingGlassTask(cfg Config, task lookingGlassTask) lookingGlassResult {
 		if ee, ok := werr.(*exec.ExitError); ok {
 			code = ee.ExitCode()
 		}
-		doIf(txt == "", func() { txt = werr.Error() })
+		txt = cmp.Or(txt, werr.Error())
 	}
-	doIf(timedOut && !strings.Contains(txt, "超时"), func() { txt = strings.TrimSpace(txt + "\n命令执行超时") })
+	if timedOut && !strings.Contains(txt, "超时") {
+		txt = strings.TrimSpace(txt + "\n命令执行超时")
+	}
 	report(txt)
-	res.Output, res.ExitCode, res.TimedOut, res.DurationMs, res.FinishedAt = mapBool(strings.TrimSpace(txt) == "", "命令没有返回输出", strings.TrimSpace(txt)), &code, timedOut, int(time.Since(es).Milliseconds()), time.Now().Format(time.RFC3339Nano)
+	res.Output, res.ExitCode, res.TimedOut, res.DurationMs, res.FinishedAt = cmp.Or(strings.TrimSpace(txt), "命令没有返回输出"), &code, timedOut, int(time.Since(es).Milliseconds()), time.Now().Format(time.RFC3339Nano)
 	return res
 }
 
-// Self-Test Poller & Workers.
-func pullSelfTestsOnce(cfg Config, errKey string) int {
-	var resp selfTestResp
-	if err := post(cfg, "/api/agent/selftest-pull", map[string]any{}, &resp); err != nil {
-		logAgentCommError(errKey, err)
-		return 0
-	}
-	each(resp.SelfTests, func(t selfTest) { enqueueSelfTest(cfg, t) })
-	return len(resp.SelfTests)
-}
-func triggerImmediateSelfTestPull(cfg Config) {
-	if !agentShuttingDown.Load() && !agentSuperseded.Load() && atomic.CompareAndSwapInt32(&selfTestImmediatePullInFlight, 0, 1) {
-		defer atomic.StoreInt32(&selfTestImmediatePullInFlight, 0)
-		pullSelfTestsOnce(cfg, "selftest-pull-sse")
-	}
-}
 func sleepInterruptibleOnShutdown(d time.Duration) bool {
 	if agentShuttingDown.Load() || agentSuperseded.Load() {
 		return false
@@ -549,54 +661,34 @@ func sleepInterruptibleOnShutdown(d time.Duration) bool {
 		case <-tm.C:
 			return !agentShuttingDown.Load() && !agentSuperseded.Load()
 		case <-sig:
-			if agentShuttingDown.Load() || agentSuperseded.Load() {
-				return false
-			}
 		}
 	}
 }
-func selfTestPoller(cfg Config) {
-	for activeUntil := (time.Time{}); !agentShuttingDown.Load() && !agentSuperseded.Load(); {
-		if !agentEventStreamConnected.Load() && pullSelfTestsOnce(cfg, "selftest-pull") > 0 {
-			activeUntil = time.Now().Add(selfTestActiveWindow)
-		}
-		sleepDur := selfTestIdlePollInterval
-		if !agentEventStreamConnected.Load() && time.Now().Before(activeUntil) {
-			sleepDur = selfTestActivePollInterval
-		}
-		if !sleepInterruptibleOnShutdown(sleepDur) {
-			return
-		}
-	}
-}
+
+// Self-Test Workers (C-12 deduplicated by TestID in-flight + bounded TTL cache).
 func enqueueSelfTest(cfg Config, t selfTest) {
-	if t.TestID <= 0 || agentShuttingDown.Load() || agentSuperseded.Load() {
+	if t.TestID <= 0 || agentShuttingDown.Load() || agentSuperseded.Load() || !claimDiagDedup(diagDedup.selfTestInFlight, diagDedup.selfTestDone, t.TestID) {
 		return
 	}
-	dup := false
-	withLock(&selfTestInFlightMu, func() {
-		dup = selfTestInFlight[t.TestID]
-		doIf(!dup, func() { selfTestInFlight[t.TestID] = true })
-	})
-	if dup {
-		return
-	}
-	selfTestWorkersOnce.Do(func() {
+	diagDedup.selfTestWorkersOnce.Do(func() {
 		for range 16 {
 			go func() {
-				for job := range selfTestQueue {
+				for job := range diagDedup.selfTestQueue {
 					handleSelfTest(job.cfg, job.test)
-					withLock(&selfTestInFlightMu, func() { delete(selfTestInFlight, job.test.TestID) })
+					completeDiagDedup(diagDedup.selfTestInFlight, diagDedup.selfTestDone, job.test.TestID)
 				}
 			}()
 		}
 	})
 	select {
-	case selfTestQueue <- selfTestJob{cfg, t}:
+	case diagDedup.selfTestQueue <- selfTestJob{cfg, t}:
 	default:
-		withLock(&selfTestInFlightMu, func() { delete(selfTestInFlight, t.TestID) })
+		diagDedup.mu.Lock()
+		delete(diagDedup.selfTestInFlight, t.TestID)
+		diagDedup.mu.Unlock()
 	}
 }
+
 func enqueueSelfTestsAfterActions(cfg Config, tests []selfTest, actionDone []<-chan struct{}) {
 	if len(tests) == 0 || agentShuttingDown.Load() || agentSuperseded.Load() {
 		return
@@ -618,9 +710,58 @@ func enqueueSelfTestsAfterActions(cfg Config, tests []selfTest, actionDone []<-c
 		go run()
 	}
 }
+
 func selfTestDependsOnRuntime(t selfTest) bool {
 	return slices.Contains([]string{"tunnel", "tunnel-hop", "forward-via-tunnel", "forward-via-tunnel-entry", "forward-chain"}, strings.ToLower(strings.TrimSpace(t.Kind)))
 }
+
+func runSelfTestProbeLoop(t selfTest, probe func(string, int, time.Duration) (int, bool, string)) (int, bool, string, bool) {
+	minAtt, win := 1, time.Duration(0)
+	if selfTestDependsOnRuntime(t) {
+		minAtt, win = 4, 20*time.Second
+		if t.runtimeActionsWaited {
+			win = 5 * time.Second
+		}
+	}
+	st := time.Now()
+	var lat int
+	var ok bool
+	var resolved string
+	for att := 0; ; att++ {
+		if att > 0 {
+			d := min(time.Duration(att)*250*time.Millisecond, 750*time.Millisecond)
+			if win > 0 {
+				if rem := win - time.Since(st); rem <= 0 {
+					break
+				} else {
+					d = min(d, rem)
+				}
+			}
+			if !sleepInterruptibleOnShutdown(d) {
+				return 0, false, "", false
+			}
+		}
+		if agentShuttingDown.Load() || agentSuperseded.Load() {
+			return 0, false, "", false
+		}
+		to := 1500 * time.Millisecond
+		if win > 0 {
+			if rem := win - time.Since(st); rem <= 0 {
+				break
+			} else {
+				to = min(to, rem)
+			}
+		}
+		if lat, ok, resolved = probe(t.TargetIP, t.TargetPort, to); ok || (att+1 >= minAtt && (win <= 0 || time.Since(st) >= win)) {
+			break
+		}
+	}
+	if !ok {
+		lat = 0
+	}
+	return lat, ok, resolved, true
+}
+
 func handleSelfTest(cfg Config, t selfTest) {
 	rm, rp, method := strings.ToLower(strings.TrimSpace(t.Method)), strings.ToLower(strings.TrimSpace(t.Protocol)), "tcp"
 	if rm == "ping_tcp" || rm == "icmp_tcp" || (rm == "" && (rp == "ping_tcp" || rp == "icmp_tcp")) {
@@ -633,149 +774,114 @@ func handleSelfTest(cfg Config, t selfTest) {
 	var lat int
 	var ok bool
 	var resolved, msg string
-	if method == "ping" {
+	lbl := t.TargetIP
+	if t.TargetPort > 0 {
+		lbl = net.JoinHostPort(t.TargetIP, strconv.Itoa(t.TargetPort))
+	}
+	resSuffix := func(res string) string {
+		if res != "" && res != normalizeNetworkTargetHost(t.TargetIP) {
+			return "，解析到 " + res
+		}
+		return ""
+	}
+	switch method {
+	case "ping", "ping_tcp":
 		var detail string
 		lat, ok, detail = pingLatency(t.TargetIP, 1500*time.Millisecond)
 		if net.ParseIP(detail) != nil {
 			resolved = detail
 		}
-		msg = mapBool(ok, fmt.Sprintf("目标 %s ICMP Ping可达，延迟 %dms", t.TargetIP, lat),
-			fmt.Sprintf("目标 %s ICMP Ping未收到响应或无法执行：%s%s", t.TargetIP, detail, mapBool(normalizeRuntimeProtocol(t.Protocol) == "udp", "；不代表 UDP 端口不通", "")))
-	} else if method == "ping_tcp" {
-		var detail string
-		lat, ok, detail = pingLatency(t.TargetIP, 1500*time.Millisecond)
-		if net.ParseIP(detail) != nil {
-			resolved = detail
-		}
-		if ok && lat > 0 {
+		if ok && (method == "ping" || lat > 0) {
 			msg = fmt.Sprintf("目标 %s ICMP Ping可达，延迟 %dms", t.TargetIP, lat)
-		} else {
-			minAtt, win, st := mapBool(selfTestDependsOnRuntime(t), 4, 1), mapBool(selfTestDependsOnRuntime(t), mapBool(t.runtimeActionsWaited, 5*time.Second, 20*time.Second), time.Duration(0)), time.Now()
-			for att := 0; ; att++ {
-				if att > 0 {
-					d := min(time.Duration(att)*250*time.Millisecond, 750*time.Millisecond)
-					if win > 0 {
-						if rem := win - time.Since(st); rem <= 0 {
-							break
-						} else {
-							d = min(d, rem)
-						}
-					}
-					if !sleepInterruptibleOnShutdown(d) {
-						return
-					}
-				}
-				if agentShuttingDown.Load() || agentSuperseded.Load() {
-					return
-				}
-				to := 1500 * time.Millisecond
-				if win > 0 {
-					if rem := win - time.Since(st); rem <= 0 {
-						break
-					} else {
-						to = min(to, rem)
-					}
-				}
-				lat, ok, resolved = connectTCPFallbackResolved(t.TargetIP, t.TargetPort, to)
-				if ok || (att+1 >= minAtt && (win <= 0 || time.Since(st) >= win)) {
-					break
-				}
+		} else if method == "ping" {
+			udpNote := ""
+			if normalizeRuntimeProtocol(t.Protocol) == "udp" {
+				udpNote = "；不代表 UDP 端口不通"
 			}
-			lbl := mapBool(t.TargetPort > 0, net.JoinHostPort(t.TargetIP, strconv.Itoa(t.TargetPort)), t.TargetIP)
-			lat = mapBool(ok, lat, 0)
+			msg = fmt.Sprintf("目标 %s ICMP Ping未收到响应或无法执行：%s%s", t.TargetIP, detail, udpNote)
+		} else {
+			var completed bool
+			if lat, ok, resolved, completed = runSelfTestProbeLoop(t, connectTCPFallbackResolved); !completed {
+				return
+			}
 			if ok {
-				msg = fmt.Sprintf("目标 %s ICMP不可达，已回退 TCP/Connect 可达，延迟 %dms%s", lbl, lat, mapBool(resolved != "" && resolved != normalizeNetworkTargetHost(t.TargetIP), "，解析到 "+resolved, ""))
+				msg = fmt.Sprintf("目标 %s ICMP不可达，已回退 TCP/Connect 可达，延迟 %dms%s", lbl, lat, resSuffix(resolved))
 			} else {
 				msg = fmt.Sprintf("目标 %s ICMP 及 TCP/Connect 均不可达或超时", lbl)
 			}
 		}
-	} else {
-		minAtt, win, st := mapBool(selfTestDependsOnRuntime(t), 4, 1), mapBool(selfTestDependsOnRuntime(t), mapBool(t.runtimeActionsWaited, 5*time.Second, 20*time.Second), time.Duration(0)), time.Now()
-		for att := 0; ; att++ {
-			if att > 0 {
-				d := min(time.Duration(att)*250*time.Millisecond, 750*time.Millisecond)
-				if win > 0 {
-					if rem := win - time.Since(st); rem <= 0 {
-						break
-					} else {
-						d = min(d, rem)
-					}
-				}
-				if !sleepInterruptibleOnShutdown(d) {
-					return
-				}
-			}
-			if agentShuttingDown.Load() || agentSuperseded.Load() {
-				return
-			}
-			to := 1500 * time.Millisecond
-			if win > 0 {
-				if rem := win - time.Since(st); rem <= 0 {
-					break
-				} else {
-					to = min(to, rem)
-				}
-			}
-			lat, ok, resolved = pick(method == "connect", connectLatencyResolved, tcpLatencyResolved)(t.TargetIP, t.TargetPort, to)
-			if ok || (att+1 >= minAtt && (win <= 0 || time.Since(st) >= win)) {
-				break
-			}
+	default:
+		probeFn, kindLbl := tcpLatencyResolved, "TCP"
+		if method == "connect" {
+			probeFn, kindLbl = connectLatencyResolved, "连接"
 		}
-		lbl, kindLbl := mapBool(t.TargetPort > 0, net.JoinHostPort(t.TargetIP, strconv.Itoa(t.TargetPort)), t.TargetIP), mapBool(method == "connect", "连接", "TCP")
-		lat, msg = mapBool(ok, lat, 0), mapBool(ok, fmt.Sprintf("目标 %s %s可达，延迟 %dms%s", lbl, kindLbl, lat, mapBool(resolved != "" && resolved != normalizeNetworkTargetHost(t.TargetIP), "，解析到 "+resolved, "")), fmt.Sprintf("目标 %s %s不可达或超时", lbl, kindLbl))
+		var completed bool
+		if lat, ok, resolved, completed = runSelfTestProbeLoop(t, probeFn); !completed {
+			return
+		}
+		if ok {
+			msg = fmt.Sprintf("目标 %s %s可达，延迟 %dms%s", lbl, kindLbl, lat, resSuffix(resolved))
+		} else {
+			msg = fmt.Sprintf("目标 %s %s不可达或超时", lbl, kindLbl)
+		}
 	}
 	pl := map[string]any{"testId": t.TestID, "targetReachable": ok, "latencyMs": lat, "message": msg}
-	doIf(resolved != "", func() { pl["resolvedTargetIp"] = resolved })
+	if resolved != "" {
+		pl["resolvedTargetIp"] = resolved
+	}
 	if err := post(cfg, "/api/agent/selftest-result", pl, &map[string]any{}); err != nil {
-		doIf(isTransientAgentCommError(err), func() { logAgentCommError("selftest-result", err) })
-		doIf(!isTransientAgentCommError(err), func() {
+		if isTransientAgentCommError(err) {
+			logAgentCommError("selftest-result", err)
+		} else {
 			logRateLimited("selftest-report-failed", agentReportLogInterval, "selftest report failed test=%d: %v", t.TestID, err)
-		})
+		}
 	}
 }
 
 // Link Speed Tests (TCP & UDP).
 func stopAllLinkSpeedSessions() {
-	var ss []*linkSpeedSession
-	withLock(&linkSpeedSessionsMu, func() {
-		linkSpeedClosed, ss = true, slices.Collect(maps.Values(linkSpeedSessions))
-		for _, s := range ss {
-			if s != nil && s.evictTimer != nil {
-				s.evictTimer.Stop()
-				s.evictTimer = nil
-			}
+	linkSpeedSessionsMu.Lock()
+	linkSpeedClosed = true
+	ss := slices.Collect(maps.Values(linkSpeedSessions))
+	clear(linkSpeedSessions)
+	clear(linkSpeedSeen)
+	clear(diagDedup.linkSpeedClaimInFlight)
+	linkSpeedSessionsMu.Unlock()
+	for _, s := range ss {
+		if s != nil {
+			s.close()
 		}
-		clear(linkSpeedSessions)
-		clear(linkSpeedSeen)
-	})
-	each(ss, func(s *linkSpeedSession) { doIf(s != nil, func() { s.close() }) })
+	}
 }
+
 func (s *linkSpeedSession) addCleanup(fn func()) {
 	if fn == nil {
 		return
 	}
-	var runNow bool
-	withLock(&s.mu, func() {
-		if s.closed {
-			runNow = true
-		} else {
-			s.cleanup = append(s.cleanup, fn)
-		}
-	})
+	s.mu.Lock()
+	runNow := s.closed
+	if !runNow {
+		s.cleanup = append(s.cleanup, fn)
+	}
+	s.mu.Unlock()
 	if runNow {
 		fn()
 	}
 }
+
 func (s *linkSpeedSession) close() {
 	s.cancel()
 	var cl []func()
-	withLock(&s.mu, func() {
-		doIf(!s.closed, func() { s.closed, cl, s.cleanup = true, s.cleanup, nil })
-	})
+	s.mu.Lock()
+	if !s.closed {
+		s.closed, s.closedAt, cl, s.cleanup = true, time.Now(), s.cleanup, nil
+	}
+	s.mu.Unlock()
 	for i := len(cl) - 1; i >= 0; i-- {
 		cl[i]()
 	}
 }
+
 func speedReport(cfg Config, task linkSpeedTask, res map[string]any, retries int) error {
 	res["taskId"], res["jobId"] = task.TaskID, task.JobID
 	var err error
@@ -786,6 +892,20 @@ func speedReport(cfg Config, task linkSpeedTask, res map[string]any, retries int
 	}
 	return err
 }
+
+func pruneExpiredLinkSpeedSessionsLocked(now time.Time) {
+	maps.DeleteFunc(linkSpeedSeen, func(_ string, at time.Time) bool { return now.Sub(at) > 4*time.Minute })
+	maps.DeleteFunc(linkSpeedSessions, func(_ string, s *linkSpeedSession) bool {
+		if s == nil {
+			return true
+		}
+		s.mu.Lock()
+		expired := s.closed && !s.closedAt.IsZero() && now.Sub(s.closedAt) >= 3*time.Minute
+		s.mu.Unlock()
+		return expired
+	})
+}
+
 func handleLinkSpeedTask(cfg Config, task linkSpeedTask) {
 	if len(task.JobID) != 36 || len(task.TaskID) != 36 || len(task.Token) != 64 || (task.Protocol != "tcp" && task.Protocol != "udp") ||
 		task.Duration < 3 || task.Duration > 30 || task.RateMbps < 0 || task.RateMbps > 1_000_000 || len(task.Components) > 80 ||
@@ -795,49 +915,57 @@ func handleLinkSpeedTask(cfg Config, task linkSpeedTask) {
 		_ = speedReport(cfg, task, map[string]any{"state": "error", "error": "invalid speed test task"}, 3)
 		return
 	}
+	// C-14: Pre-claim deduplication & active-run check BEFORE POSTing /api/agent/link-speed-claim.
+	linkSpeedSessionsMu.Lock()
+	if linkSpeedClosed || agentShuttingDown.Load() {
+		linkSpeedSessionsMu.Unlock()
+		return
+	}
+	pruneExpiredLinkSpeedSessionsLocked(time.Now())
+	if _, seen := linkSpeedSeen[task.TaskID]; seen || diagDedup.linkSpeedClaimInFlight[task.TaskID] {
+		linkSpeedSessionsMu.Unlock()
+		return
+	}
+	if cur := linkSpeedSessions[task.JobID]; cur != nil {
+		if task.Op == "prepare" {
+			linkSpeedSessionsMu.Unlock()
+			return
+		}
+		if task.Op == "run" {
+			cur.mu.Lock()
+			busy := cur.closed || cur.running
+			cur.mu.Unlock()
+			if busy {
+				linkSpeedSessionsMu.Unlock()
+				return
+			}
+		}
+	}
+	diagDedup.linkSpeedClaimInFlight[task.TaskID] = true
+	linkSpeedSessionsMu.Unlock()
+	defer func() {
+		linkSpeedSessionsMu.Lock()
+		delete(diagDedup.linkSpeedClaimInFlight, task.TaskID)
+		linkSpeedSessionsMu.Unlock()
+	}()
+
 	var claim struct {
 		Allowed bool `json:"allowed"`
 	}
 	if err := post(cfg, "/api/agent/link-speed-claim", map[string]any{"jobId": task.JobID, "taskId": task.TaskID}, &claim); err != nil || !claim.Allowed {
 		return
 	}
-	evictLocked := func(jobID string, sess *linkSpeedSession) {
-		if linkSpeedClosed || linkSpeedSessions[jobID] != sess {
-			return
-		}
-		if sess.evictTimer != nil {
-			sess.evictTimer.Stop()
-		}
-		sess.evictTimer = time.AfterFunc(3*time.Minute, func() {
-			withLock(&linkSpeedSessionsMu, func() {
-				if linkSpeedSessions[jobID] == sess {
-					delete(linkSpeedSessions, jobID)
-				}
-			})
-		})
-	}
-	evict := func(jobID string, sess *linkSpeedSession) {
-		withLock(&linkSpeedSessionsMu, func() { evictLocked(jobID, sess) })
-	}
 	linkSpeedSessionsMu.Lock()
 	if linkSpeedClosed || agentShuttingDown.Load() {
 		linkSpeedSessionsMu.Unlock()
 		return
 	}
-	maps.DeleteFunc(linkSpeedSeen, func(_ string, at time.Time) bool { return time.Since(at) > 4*time.Minute })
 	if _, seen := linkSpeedSeen[task.TaskID]; seen {
 		linkSpeedSessionsMu.Unlock()
 		return
 	}
 	if len(linkSpeedSeen) >= maxLinkSpeedSeenKeys {
-		allKeys := slices.Collect(maps.Keys(linkSpeedSeen))
-		slices.SortFunc(allKeys, func(x, y string) int {
-			return linkSpeedSeen[x].Compare(linkSpeedSeen[y])
-		})
-		drop := max(len(allKeys)/4, 1)
-		for _, k := range allKeys[:min(drop, len(allKeys))] {
-			delete(linkSpeedSeen, k)
-		}
+		pruneTimeMapLocked(linkSpeedSeen, time.Now(), 4*time.Minute, maxLinkSpeedSeenKeys*3/4)
 	}
 	linkSpeedSeen[task.TaskID] = time.Now()
 	sess := linkSpeedSessions[task.JobID]
@@ -847,7 +975,6 @@ func handleLinkSpeedTask(cfg Config, task linkSpeedTask) {
 			sess = &linkSpeedSession{ctx: ctx, cancel: cancel}
 			if len(linkSpeedSessions) < maxLinkSpeedSessions {
 				linkSpeedSessions[task.JobID] = sess
-				evictLocked(task.JobID, sess)
 			}
 		}
 		linkSpeedSessionsMu.Unlock()
@@ -867,7 +994,11 @@ func handleLinkSpeedTask(cfg Config, task linkSpeedTask) {
 		}
 		ctx, cancel := context.WithDeadline(context.Background(), time.UnixMilli(task.ExpiresAt))
 		var ports []int
-		each(task.Components, func(c linkSpeedComponent) { ports = appendIf(ports, validActionPort(c.Port), c.Port) })
+		for _, c := range task.Components {
+			if validActionPort(c.Port) {
+				ports = append(ports, c.Port)
+			}
+		}
 		fwPorts := linkSpeedComponentFirewallSpecs(task.Protocol, task.Components)
 		sess = &linkSpeedSession{ctx: ctx, cancel: cancel, ports: ports, fwPorts: fwPorts}
 		if len(fwPorts) > 0 {
@@ -878,7 +1009,7 @@ func handleLinkSpeedTask(cfg Config, task linkSpeedTask) {
 			})
 		}
 		linkSpeedSessions[task.JobID] = sess
-		go func() { <-ctx.Done(); sess.close(); evict(task.JobID, sess) }()
+		go func() { <-ctx.Done(); sess.close() }()
 	}
 	linkSpeedSessionsMu.Unlock()
 	if sess == nil {
@@ -899,24 +1030,30 @@ func handleLinkSpeedTask(cfg Config, task linkSpeedTask) {
 		if len(sess.fwPorts) > 0 && sess.ctx.Err() == nil {
 			reconcileHostFirewallPortsIfChanged()
 		}
-		doIf(sess.ctx.Err() == nil, func() { _ = speedReport(cfg, task, map[string]any{"state": "ready"}, 3) })
+		if sess.ctx.Err() == nil {
+			_ = speedReport(cfg, task, map[string]any{"state": "ready"}, 3)
+		}
 		return
 	}
-	started := false
-	withLock(&sess.mu, func() {
-		doIf(!sess.closed && !sess.running, func() { sess.running, started = true, true })
-	})
+	sess.mu.Lock()
+	started := !sess.closed && !sess.running
+	if started {
+		sess.running = true
+	}
+	sess.mu.Unlock()
 	if !started {
 		return
 	}
-	updates, reportsDone, uClosed := make(chan speedSample, 640), make(chan struct{}), false
-	var umu sync.Mutex
+	updates, reportsDone := make(chan speedSample, 640), make(chan struct{})
 	go func() {
 		defer close(reportsDone)
 		tk, batch := time.NewTicker(500*time.Millisecond), make([]speedSample, 0, 64)
 		defer tk.Stop()
 		flush := func() {
-			doIf(len(batch) > 0, func() { _ = speedReport(cfg, task, map[string]any{"samples": batch}, 1); batch = batch[:0] })
+			if len(batch) > 0 {
+				_ = speedReport(cfg, task, map[string]any{"samples": batch}, 1)
+				batch = batch[:0]
+			}
 		}
 		for {
 			select {
@@ -925,37 +1062,37 @@ func handleLinkSpeedTask(cfg Config, task linkSpeedTask) {
 					flush()
 					return
 				}
-				batch = append(batch, s)
-				doIf(len(batch) == 64, flush)
+				if batch = append(batch, s); len(batch) == 64 {
+					flush()
+				}
 			case <-tk.C:
 				flush()
 			}
 		}
 	}()
 	emit := func(s speedSample) {
-		withLock(&umu, func() {
-			doIf(!uClosed, func() {
-				select {
-				case updates <- s:
-				default:
-				}
-			})
-		})
+		select {
+		case updates <- s:
+		default:
+		}
 	}
-	results, runErr := map[string]speedMeasurement{}, error(nil)
-	for _, dir := range []string{"upload", "download"} {
+	results, runErr, runFn := map[string]speedMeasurement{}, error(nil), runSpeedTCP
+	if task.Protocol == "udp" {
+		runFn = runSpeedUDP
+	}
+	for _, dir := range [2]string{"upload", "download"} {
 		if runErr = sess.ctx.Err(); runErr != nil {
 			break
 		}
 		emit(speedSample{Direction: dir})
-		r, err := pick(task.Protocol == "udp", runSpeedUDP, runSpeedTCP)(sess.ctx, task, dir, emit)
+		r, err := runFn(sess.ctx, task, dir, emit)
 		if runErr = err; runErr != nil {
 			break
 		}
 		results[dir] = r
 		_ = speedReport(cfg, task, map[string]any{dir: r}, 1)
 	}
-	withLock(&umu, func() { uClosed = true; close(updates) })
+	close(updates)
 	waitSignalOrTimeout(reportsDone, 3*time.Second)
 	if runErr != nil {
 		fail(runErr)
@@ -963,23 +1100,22 @@ func handleLinkSpeedTask(cfg Config, task linkSpeedTask) {
 	}
 	_ = speedReport(cfg, task, map[string]any{"state": "completed", "upload": results["upload"], "download": results["download"]}, 3)
 }
+
 func linkSpeedGostListenProtocol(raw json.RawMessage, fallback string) string {
-	if len(raw) > 0 {
-		var cfg struct {
-			Services []struct {
-				Listener struct {
-					Type string `json:"type"`
-				} `json:"listener"`
-			} `json:"services"`
-		}
-		if json.Unmarshal(raw, &cfg) == nil && len(cfg.Services) > 0 {
-			switch strings.ToLower(strings.TrimSpace(cfg.Services[0].Listener.Type)) {
-			case "udp", "quic", "kcp", "dtls":
-				return "udp"
-			case "":
-			default:
-				return "tcp"
-			}
+	var cfg struct {
+		Services []struct {
+			Listener struct {
+				Type string `json:"type"`
+			} `json:"listener"`
+		} `json:"services"`
+	}
+	if len(raw) > 0 && json.Unmarshal(raw, &cfg) == nil && len(cfg.Services) > 0 {
+		switch strings.ToLower(strings.TrimSpace(cfg.Services[0].Listener.Type)) {
+		case "udp", "quic", "kcp", "dtls":
+			return "udp"
+		case "":
+		default:
+			return "tcp"
 		}
 	}
 	if normalizeRuntimeProtocol(fallback) == "udp" {
@@ -987,6 +1123,7 @@ func linkSpeedGostListenProtocol(raw json.RawMessage, fallback string) string {
 	}
 	return "tcp"
 }
+
 func linkSpeedComponentFirewallSpecs(taskProtocol string, comps []linkSpeedComponent) []hostFirewallPortSpec {
 	var specs []hostFirewallPortSpec
 	for _, c := range comps {
@@ -1003,21 +1140,22 @@ func linkSpeedComponentFirewallSpecs(taskProtocol string, comps []linkSpeedCompo
 	}
 	return specs
 }
+
 func activeLinkSpeedFirewallPorts() []hostFirewallPortSpec {
 	linkSpeedSessionsMu.Lock()
 	defer linkSpeedSessionsMu.Unlock()
-	if linkSpeedClosed || len(linkSpeedSessions) == 0 {
+	if linkSpeedClosed {
 		return nil
 	}
 	var out []hostFirewallPortSpec
 	for _, s := range linkSpeedSessions {
-		if s == nil || len(s.fwPorts) == 0 || (s.ctx != nil && s.ctx.Err() != nil) {
-			continue
+		if s != nil && len(s.fwPorts) > 0 && (s.ctx == nil || s.ctx.Err() == nil) {
+			out = append(out, s.fwPorts...)
 		}
-		out = append(out, s.fwPorts...)
 	}
 	return out
 }
+
 func linkSpeedPortReady(port int, listenHost, proto string) bool {
 	if !validActionPort(port) {
 		return false
@@ -1036,34 +1174,30 @@ func linkSpeedPortReady(port int, listenHost, proto string) bool {
 		return true
 	}
 	if normProto == "tcp" {
-		dialHost := strings.TrimSpace(listenHost)
-		if dialHost == "" {
-			dialHost = "127.0.0.1"
-		}
-		c, err := net.DialTimeout("tcp", net.JoinHostPort(dialHost, strconv.Itoa(port)), 100*time.Millisecond)
-		if err == nil {
+		if c, err := net.DialTimeout("tcp", net.JoinHostPort(cmp.Or(strings.TrimSpace(listenHost), "127.0.0.1"), strconv.Itoa(port)), 100*time.Millisecond); err == nil {
 			_ = c.Close()
 			return true
 		}
 	}
 	return false
 }
+
 func waitLinkSpeedPortReady(ctx context.Context, port int, listenHost, proto string, done <-chan error, out *cappedOutputBuf, timeout time.Duration) error {
-	if timeout <= 0 {
-		timeout = 5 * time.Second
-	}
-	deadline := time.NewTimer(timeout)
+	deadline := time.NewTimer(cmp.Or(timeout, 5*time.Second))
 	defer stopProtocolGuardRateTimer(deadline)
 	poll := time.NewTicker(25 * time.Millisecond)
 	defer poll.Stop()
+	exitErr := func(err error) error {
+		msg := ""
+		if out != nil {
+			msg = out.string()
+		}
+		return fmt.Errorf("测速转发组件退出: %v %s", err, msg)
+	}
 	for {
 		select {
 		case err := <-done:
-			msg := ""
-			if out != nil {
-				msg = out.string()
-			}
-			return fmt.Errorf("测速转发组件退出: %v %s", err, msg)
+			return exitErr(err)
 		case <-ctx.Done():
 			return ctx.Err()
 		default:
@@ -1071,22 +1205,14 @@ func waitLinkSpeedPortReady(ctx context.Context, port int, listenHost, proto str
 		if linkSpeedPortReady(port, listenHost, proto) {
 			select {
 			case err := <-done:
-				msg := ""
-				if out != nil {
-					msg = out.string()
-				}
-				return fmt.Errorf("测速转发组件退出: %v %s", err, msg)
+				return exitErr(err)
 			default:
 				return nil
 			}
 		}
 		select {
 		case err := <-done:
-			msg := ""
-			if out != nil {
-				msg = out.string()
-			}
-			return fmt.Errorf("测速转发组件退出: %v %s", err, msg)
+			return exitErr(err)
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-deadline.C:
@@ -1095,55 +1221,44 @@ func waitLinkSpeedPortReady(ctx context.Context, port int, listenHost, proto str
 		}
 	}
 }
+
 func closeWriteConn(c net.Conn) {
 	if hc, ok := c.(interface{ CloseWrite() error }); ok {
 		_ = hc.CloseWrite()
 	}
 }
+
 func listenSpeedUDP(address string, bufBytes int) (*net.UDPConn, error) {
 	la, err := net.ResolveUDPAddr("udp", address)
 	if err != nil {
 		return nil, err
 	}
 	c, err := net.ListenUDP("udp", la)
-	doIf(err == nil && bufBytes > 0, func() { _ = c.SetReadBuffer(bufBytes); _ = c.SetWriteBuffer(bufBytes) })
+	if err == nil && bufBytes > 0 {
+		_, _ = c.SetReadBuffer(bufBytes), c.SetWriteBuffer(bufBytes)
+	}
 	return c, err
 }
+
 func prepareLinkSpeedComponent(s *linkSpeedSession, task linkSpeedTask, c linkSpeedComponent) error {
-	if c.Port < 1 || c.Port > 65535 || (c.ListenHost != "" && c.ListenHost != "127.0.0.1") {
+	if !validActionPort(c.Port) || (c.ListenHost != "" && c.ListenHost != "127.0.0.1") {
 		return errors.New("invalid test listener")
 	}
 	if s.ctx.Err() != nil || agentShuttingDown.Load() {
 		return context.Canceled
 	}
 	addr := net.JoinHostPort(c.ListenHost, strconv.Itoa(c.Port))
-	acceptTCP := func(ln net.Listener, fn func(net.Conn)) {
+	acceptBounded := func(ln net.Listener, fn func(net.Conn)) {
 		slots := make(chan struct{}, 8)
-		var backoff time.Duration
-		for {
-			conn, err := ln.Accept()
-			if err != nil {
-				if s.ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
-					return
-				}
-				backoff = min(max(backoff*2, 5*time.Millisecond), 500*time.Millisecond)
-				t := time.NewTimer(backoff)
-				select {
-				case <-s.ctx.Done():
-					stopProtocolGuardRateTimer(t)
-					return
-				case <-t.C:
-				}
-				continue
-			}
-			backoff = 0
+		acceptWithRetry(ln, s.ctx.Done(), func(time.Duration, error) {}, func(conn net.Conn) {
 			select {
 			case slots <- struct{}{}:
-				go func() { defer func() { <-slots }(); fn(conn) }()
+				defer func() { <-slots }()
+				fn(conn)
 			default:
 				_ = conn.Close()
 			}
-		}
+		})
 	}
 	switch c.Kind {
 	case "receiver":
@@ -1155,7 +1270,7 @@ func prepareLinkSpeedComponent(s *linkSpeedSession, task linkSpeedTask, c linkSp
 			return err
 		}
 		s.addCleanup(func() { _ = ln.Close() })
-		go acceptTCP(ln, func(conn net.Conn) { serveSpeedTCP(s.ctx, task, conn) })
+		go acceptBounded(ln, func(conn net.Conn) { serveSpeedTCP(s.ctx, task, conn) })
 		return nil
 	case "proxy":
 		if !speedAddressValid(c.Target) {
@@ -1177,39 +1292,29 @@ func prepareLinkSpeedComponent(s *linkSpeedSession, task linkSpeedTask, c linkSp
 			ln = tls.NewListener(ln, &tls.Config{Certificates: []tls.Certificate{pair}, MinVersion: tls.VersionTLS12})
 		}
 		s.addCleanup(func() { _ = ln.Close() })
-		go acceptTCP(ln, func(cl net.Conn) {
+		go acceptBounded(ln, func(cl net.Conn) {
 			defer cl.Close()
 			defer context.AfterFunc(s.ctx, func() { _ = cl.Close() })()
 			dl := time.Now().Add(time.Duration(min(max(task.Duration, 3)+60, 180)) * time.Second)
 			_ = cl.SetDeadline(dl)
 			nd := &net.Dialer{Timeout: 5 * time.Second}
-			up, err := pick(c.TLSClient, (&tls.Dialer{NetDialer: nd, Config: &tls.Config{InsecureSkipVerify: true, ServerName: c.ServerName, MinVersion: tls.VersionTLS12}}).DialContext, nd.DialContext)(s.ctx, "tcp", c.Target)
+			var up net.Conn
+			var err error
+			if c.TLSClient {
+				up, err = (&tls.Dialer{NetDialer: nd, Config: &tls.Config{InsecureSkipVerify: true, ServerName: c.ServerName, MinVersion: tls.VersionTLS12}}).DialContext(s.ctx, "tcp", c.Target)
+			} else {
+				up, err = nd.DialContext(s.ctx, "tcp", c.Target)
+			}
 			if err != nil {
 				return
 			}
 			defer up.Close()
 			defer context.AfterFunc(s.ctx, func() { _ = up.Close() })()
 			_ = up.SetDeadline(dl)
-			done := make(chan struct{})
-			go func() {
-				_, _ = io.Copy(up, cl)
-				closeWriteConn(up)
-				close(done)
-			}()
-			_, _ = io.Copy(cl, up)
-			closeWriteConn(cl)
-			drainTimer := time.NewTimer(5 * time.Second)
-			select {
-			case <-done:
-				stopProtocolGuardRateTimer(drainTimer)
-			case <-drainTimer.C:
-				_, _ = cl.Close(), up.Close()
-				<-done
-			case <-s.ctx.Done():
-				stopProtocolGuardRateTimer(drainTimer)
-				_, _ = cl.Close(), up.Close()
-				<-done
-			}
+			relayTCPHalfClose(s.ctx.Done(), nil, cl, up,
+				func(*atomic.Int64) error { _, e := io.Copy(up, cl); return e },
+				func(*atomic.Int64) error { _, e := io.Copy(cl, up); return e },
+			)
 		})
 		return nil
 	case "gost":
@@ -1222,13 +1327,14 @@ func prepareLinkSpeedComponent(s *linkSpeedSession, task linkSpeedTask, c linkSp
 		}
 		s.addCleanup(func() { _ = os.RemoveAll(dir) })
 		bin, _ := resolveGostRuntimeBinary()
+		if bin = strings.TrimSpace(bin); bin == "" {
+			return errors.New("justforward-runtime (gost) binary not found")
+		}
 		cp := filepath.Join(dir, "config.json")
-		if err := runErr(func() error {
-			return errIf(strings.TrimSpace(bin) == "", "justforward-runtime (gost) binary not found")
-		}, func() error { return os.WriteFile(cp, []byte(c.Config), 0600) }); err != nil {
+		if err := os.WriteFile(cp, []byte(c.Config), 0600); err != nil {
 			return err
 		}
-		cmd, out := exec.CommandContext(s.ctx, strings.TrimSpace(bin), "-C", cp), cappedOutputBuf{limit: 2000}
+		cmd, out := exec.CommandContext(s.ctx, bin, "-C", cp), cappedOutputBuf{limit: 2000}
 		cmd.Env, cmd.Stdout, cmd.Stderr = append(envWithoutProxyVars(os.Environ()), "GODEBUG=disablethp=1"), &out, &out
 		configureKillableCommand(cmd)
 		configureSpeedProcess(cmd)
@@ -1248,6 +1354,7 @@ func prepareLinkSpeedComponent(s *linkSpeedSession, task linkSpeedTask, c linkSp
 		return errors.New("unsupported speed test component")
 	}
 }
+
 func startSpeedUDPProxy(s *linkSpeedSession, address, target string) error {
 	conn, err := listenSpeedUDP(address, 4<<20)
 	if err != nil {
@@ -1281,19 +1388,18 @@ func startSpeedUDPProxy(s *linkSpeedSession, address, target string) error {
 				if out, err = net.DialUDP("udp", nil, ta); err != nil {
 					continue
 				}
-				_ = out.SetReadBuffer(4 << 20)
-				_ = out.SetWriteBuffer(4 << 20)
+				_, _ = out.SetReadBuffer(4<<20), out.SetWriteBuffer(4<<20)
 				ss[peer.String()] = out
 				s.addCleanup(func() { _ = out.Close() })
 				wg.Add(1)
 				go func(o *net.UDPConn, p *net.UDPAddr) {
 					defer wg.Done()
 					for b := make([]byte, 65535); ; {
-						if rn, rerr := o.Read(b); rerr != nil {
+						rn, rerr := o.Read(b)
+						if rerr != nil {
 							return
-						} else {
-							_, _ = conn.WriteToUDP(b[:rn], p)
 						}
+						_, _ = conn.WriteToUDP(b[:rn], p)
 					}
 				}(out, peer)
 			}
@@ -1302,26 +1408,26 @@ func startSpeedUDPProxy(s *linkSpeedSession, address, target string) error {
 	}()
 	return nil
 }
+
 func (m *speedMeter) add(n int) {
 	now := time.Now()
 	if n > 0 && !m.started {
 		m.start, m.last, m.started = now, now, true
 	}
 	m.bytes += uint64(n)
-	if !m.started {
+	if !m.started || now.Sub(m.last) < speedSampleInterval {
 		return
 	}
-	if now.Sub(m.last) >= speedSampleInterval {
-		if el := now.Sub(m.last).Seconds(); el > 0 {
-			mbps := float64(m.bytes-m.lastBytes) * 8 / el / 1e6
-			m.peak = max(m.peak, mbps)
-			if m.emit != nil {
-				m.emit(speedSample{m.direction, now.Sub(m.start).Milliseconds(), m.bytes, mbps})
-			}
-			m.last, m.lastBytes = now, m.bytes
+	if el := now.Sub(m.last).Seconds(); el > 0 {
+		mbps := float64(m.bytes-m.lastBytes) * 8 / el / 1e6
+		m.peak = max(m.peak, mbps)
+		if m.emit != nil {
+			m.emit(speedSample{m.direction, now.Sub(m.start).Milliseconds(), m.bytes, mbps})
 		}
+		m.last, m.lastBytes = now, m.bytes
 	}
 }
+
 func (m *speedMeter) result() speedMeasurement {
 	m.add(0)
 	if m.start.IsZero() {
@@ -1329,8 +1435,9 @@ func (m *speedMeter) result() speedMeasurement {
 	}
 	dur := max(time.Since(m.start).Milliseconds(), int64(1))
 	mbps := float64(m.bytes) * 8 / float64(dur) / 1000
-	return speedMeasurement{Bytes: m.bytes, DurationMs: dur, Mbps: mbps, PeakMbps: mapBool(m.peak == 0, mbps, m.peak)}
+	return speedMeasurement{Bytes: m.bytes, DurationMs: dur, Mbps: mbps, PeakMbps: max(m.peak, mbps)}
 }
+
 func readSpeedFrames(c net.Conn, m *speedMeter) error {
 	buf := make([]byte, 64*1024)
 	var hdr [4]byte
@@ -1356,11 +1463,9 @@ func readSpeedFrames(c net.Conn, m *speedMeter) error {
 		}
 	}
 }
+
 func sendSpeedFrames(ctx context.Context, c net.Conn, dur time.Duration, rateMbps float64) error {
-	stopCancel := context.AfterFunc(ctx, func() {
-		_ = c.SetWriteDeadline(time.Now())
-	})
-	defer stopCancel()
+	defer context.AfterFunc(ctx, func() { _ = c.SetWriteDeadline(time.Now()) })()
 	writeF := func(d []byte) error {
 		var h [4]byte
 		binary.BigEndian.PutUint32(h[:], uint32(len(d)))
@@ -1368,14 +1473,12 @@ func sendSpeedFrames(ctx context.Context, c net.Conn, dur time.Duration, rateMbp
 		_, err := (&net.Buffers{h[:], d}).WriteTo(c)
 		return err
 	}
-	data := make([]byte, mapBool(rateMbps > 0, min(max(int(rateMbps*1e6/8/20), 1024), 64*1024), 64*1024))
+	chunkSize := 64 * 1024
+	if rateMbps > 0 {
+		chunkSize = min(max(int(rateMbps*1e6/8/20), 1024), 64*1024)
+	}
+	data := make([]byte, chunkSize)
 	_, _ = rand.Read(data)
-	var paceTimer *time.Timer
-	defer func() {
-		if paceTimer != nil {
-			stopProtocolGuardRateTimer(paceTimer)
-		}
-	}()
 	for st, tot := time.Now(), uint64(0); time.Since(st) < dur; {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -1386,15 +1489,11 @@ func sendSpeedFrames(ctx context.Context, c net.Conn, dur time.Duration, rateMbp
 		tot += uint64(len(data))
 		if rateMbps > 0 {
 			if d := time.Until(st.Add(time.Duration(float64(tot) * 8 / rateMbps / 1e6 * float64(time.Second)))); d > 0 {
-				if paceTimer == nil {
-					paceTimer = time.NewTimer(d)
-				} else {
-					stopProtocolGuardRateTimer(paceTimer)
-					paceTimer.Reset(d)
-				}
+				t := time.NewTimer(d)
 				select {
-				case <-paceTimer.C:
+				case <-t.C:
 				case <-ctx.Done():
+					stopProtocolGuardRateTimer(t)
 					return ctx.Err()
 				}
 			}
@@ -1402,6 +1501,7 @@ func sendSpeedFrames(ctx context.Context, c net.Conn, dur time.Duration, rateMbp
 	}
 	return writeF(nil)
 }
+
 func serveSpeedTCP(ctx context.Context, task linkSpeedTask, conn net.Conn) {
 	defer conn.Close()
 	defer context.AfterFunc(ctx, func() { _ = conn.Close() })()
@@ -1414,24 +1514,24 @@ func serveSpeedTCP(ctx context.Context, task linkSpeedTask, conn net.Conn) {
 		return
 	}
 	_ = conn.SetDeadline(time.Time{})
+	drainPeer := func() {
+		closeWriteConn(conn)
+		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		_, _ = io.Copy(io.Discard, io.LimitReader(conn, 1024))
+	}
 	if hdr[64] == 'U' {
-		sampleCh := make(chan speedSample, 1)
-		writerDone := make(chan struct{})
+		sampleCh, writerDone := make(chan speedSample, 1), make(chan struct{})
 		var writeFailed atomic.Bool
 		go func() {
 			defer close(writerDone)
 			for s := range sampleCh {
-				if writeFailed.Load() {
-					continue
-				}
-				payload, err := json.Marshal(speedTCPUpdate{Sample: &s})
-				if err != nil {
-					continue
-				}
-				payload = append(payload, '\n')
-				_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
-				if _, err := conn.Write(payload); err != nil {
-					writeFailed.Store(true)
+				if !writeFailed.Load() {
+					if payload, err := json.Marshal(speedTCPUpdate{Sample: &s}); err == nil {
+						_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+						if _, err := conn.Write(append(payload, '\n')); err != nil {
+							writeFailed.Store(true)
+						}
+					}
 				}
 			}
 		}()
@@ -1456,27 +1556,22 @@ func serveSpeedTCP(ctx context.Context, task linkSpeedTask, conn net.Conn) {
 		if rerr == nil && !writeFailed.Load() {
 			r := m.result()
 			if payload, err := json.Marshal(speedTCPUpdate{Result: &r}); err == nil {
-				payload = append(payload, '\n')
 				_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
-				_, _ = conn.Write(payload)
+				_, _ = conn.Write(append(payload, '\n'))
 			}
-			closeWriteConn(conn)
-			_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
-			_, _ = io.Copy(io.Discard, io.LimitReader(conn, 1024))
+			drainPeer()
 		}
-	} else if hdr[64] == 'D' {
-		if sendSpeedFrames(ctx, conn, time.Duration(task.Duration)*time.Second, task.RateMbps) == nil {
-			closeWriteConn(conn)
-			_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
-			_, _ = io.Copy(io.Discard, io.LimitReader(conn, 1024))
-		}
+	} else if hdr[64] == 'D' && sendSpeedFrames(ctx, conn, time.Duration(task.Duration)*time.Second, task.RateMbps) == nil {
+		drainPeer()
 	}
 }
+
 func speedAddressValid(target string) bool {
 	h, p, err := net.SplitHostPort(target)
 	n, _ := strconv.Atoi(p)
 	return err == nil && strings.TrimSpace(h) != "" && validActionPort(n)
 }
+
 func runSpeedTCP(ctx context.Context, task linkSpeedTask, dir string, emit func(speedSample)) (speedMeasurement, error) {
 	var zero speedMeasurement
 	if !speedAddressValid(task.Target) {
@@ -1485,17 +1580,14 @@ func runSpeedTCP(ctx context.Context, task linkSpeedTask, dir string, emit func(
 	var conn net.Conn
 	var err error
 	for attempt := range 5 {
-		if conn, err = (&net.Dialer{Timeout: 3 * time.Second}).DialContext(ctx, "tcp", task.Target); err == nil {
+		if conn, err = (&net.Dialer{Timeout: 3 * time.Second}).DialContext(ctx, "tcp", task.Target); err == nil || attempt == 4 {
 			break
 		}
-		if attempt == 4 {
-			break
-		}
-		retryTimer := time.NewTimer(300 * time.Millisecond)
+		t := time.NewTimer(300 * time.Millisecond)
 		select {
-		case <-retryTimer.C:
+		case <-t.C:
 		case <-ctx.Done():
-			stopProtocolGuardRateTimer(retryTimer)
+			stopProtocolGuardRateTimer(t)
 			return zero, ctx.Err()
 		}
 	}
@@ -1505,10 +1597,14 @@ func runSpeedTCP(ctx context.Context, task linkSpeedTask, dir string, emit func(
 	defer conn.Close()
 	defer context.AfterFunc(ctx, func() { _ = conn.Close() })()
 	_ = conn.SetDeadline(time.Now().Add(speedTCPIdleTimeout))
-	if _, err = io.WriteString(conn, task.Token+mapBool(dir == "download", "D", "U")); err != nil {
-		return zero, err
+	dirCode := "U"
+	if dir == "download" {
+		dirCode = "D"
 	}
 	var ack [1]byte
+	if _, err = io.WriteString(conn, task.Token+dirCode); err != nil {
+		return zero, err
+	}
 	if _, err = io.ReadFull(conn, ack[:]); err != nil || ack[0] != 1 {
 		return zero, fmt.Errorf("链路接收端无响应: %v", err)
 	}
@@ -1527,9 +1623,7 @@ func runSpeedTCP(ctx context.Context, task linkSpeedTask, dir string, emit func(
 		err error
 	}
 	sendCtx, cancelSend := context.WithCancel(ctx)
-	defer cancelSend()
 	done := make(chan res, 1)
-	waitDone := true
 	go func() {
 		br := bufio.NewReader(io.LimitReader(conn, 4<<20))
 		for {
@@ -1558,34 +1652,30 @@ func runSpeedTCP(ctx context.Context, task linkSpeedTask, dir string, emit func(
 			}
 		}
 	}()
-	defer func() {
+	sendErr := sendSpeedFrames(sendCtx, conn, time.Duration(task.Duration)*time.Second, task.RateMbps)
+	if sendErr == nil {
+		closeWriteConn(conn)
+	} else {
 		cancelSend()
 		_ = conn.Close()
-		if waitDone {
-			<-done
+		final := <-done
+		if final.err == nil {
+			return final.r, nil
 		}
-	}()
-	if err := sendSpeedFrames(sendCtx, conn, time.Duration(task.Duration)*time.Second, task.RateMbps); err != nil {
-		select {
-		case r := <-done:
-			waitDone = false
-			if r.err == nil {
-				return r.r, nil
-			}
-			return zero, r.err
-		default:
-			return zero, err
-		}
+		return zero, sendErr
 	}
-	closeWriteConn(conn)
 	select {
-	case r := <-done:
-		waitDone = false
-		return r.r, r.err
+	case final := <-done:
+		cancelSend()
+		return final.r, final.err
 	case <-ctx.Done():
+		cancelSend()
+		_ = conn.Close()
+		<-done
 		return zero, ctx.Err()
 	}
 }
+
 func (s *speedUDPStats) record(seq uint64, sender int64, n int, peer string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1598,24 +1688,37 @@ func (s *speedUDPStats) record(seq uint64, sender int64, n int, peer string) boo
 	}
 	s.seen[idx] |= mask
 	now := time.Now()
-	doIf(s.first.IsZero(), func() { s.first, s.sampleAt, s.peer = now, now, peer })
-	doIf(!s.lastArrival.IsZero(), func() {
+	if s.first.IsZero() {
+		s.first, s.sampleAt, s.peer = now, now, peer
+	}
+	if !s.lastArrival.IsZero() {
 		s.jitter += (math.Abs(float64(now.Sub(s.lastArrival).Nanoseconds()-(sender-s.lastSender))/1e6) - s.jitter) / 16
-	})
+	}
 	s.lastArrival, s.lastSender, s.last, s.bytes, s.packets = now, sender, now, s.bytes+uint64(n), s.packets+1
 	if el := now.Sub(s.sampleAt).Seconds(); el >= speedSampleInterval.Seconds() {
 		s.peak, s.sampleAt, s.sampleBytes = max(s.peak, float64(s.bytes-s.sampleBytes)*8/el/1e6), now, s.bytes
 	}
 	return true
 }
+
 func (s *speedUDPStats) result(sent uint64, durMs int64) speedMeasurement {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	durMs = mapBool(durMs >= 1, durMs, max(s.last.Sub(s.first).Milliseconds(), int64(1)))
-	lost := mapBool(sent > s.packets, sent-s.packets, uint64(0))
+	if durMs < 1 {
+		durMs = max(s.last.Sub(s.first).Milliseconds(), int64(1))
+	}
+	var lost uint64
+	if sent > s.packets {
+		lost = sent - s.packets
+	}
 	mbps := float64(s.bytes) * 8 / float64(durMs) / 1000
-	return speedMeasurement{s.bytes, durMs, mbps, mapBool(s.peak == 0, mbps, s.peak), s.packets, sent, lost, mapBool(sent > 0, float64(lost)*100/float64(max(sent, 1)), 0.0), s.jitter}
+	var lossPct float64
+	if sent > 0 {
+		lossPct = float64(lost) * 100 / float64(sent)
+	}
+	return speedMeasurement{s.bytes, durMs, mbps, max(s.peak, mbps), s.packets, sent, lost, lossPct, s.jitter}
 }
+
 func speedUDPPacket(tok []byte, op byte, seq uint64, ts int64, payload []byte) []byte {
 	pkt := make([]byte, speedUDPHeader+len(payload))
 	copy(pkt, tok)
@@ -1625,9 +1728,11 @@ func speedUDPPacket(tok []byte, op byte, seq uint64, ts int64, payload []byte) [
 	copy(pkt[speedUDPHeader:], payload)
 	return pkt
 }
+
 func validSpeedUDP(pkt, tok []byte) bool {
 	return len(pkt) >= speedUDPHeader && len(tok) == 32 && subtle.ConstantTimeCompare(pkt[:32], tok) == 1
 }
+
 func sendSpeedUDP(ctx context.Context, dur int, rate float64, write func([]byte) error, tok []byte, op byte) (uint64, time.Duration, error) {
 	if dur <= 0 {
 		return 0, 0, nil
@@ -1656,27 +1761,16 @@ func sendSpeedUDP(ctx context.Context, dur int, rate float64, write func([]byte)
 		}
 	}
 }
+
 func newSpeedUDPStats(t linkSpeedTask) *speedUDPStats {
 	rate := t.RateMbps
 	if math.IsNaN(rate) || math.IsInf(rate, 0) || rate < 0 {
 		rate = 0
-	} else if rate > 1000 {
-		rate = 1000
 	}
-	dur := t.Duration
-	if dur < 0 {
-		dur = 0
-	} else if dur > 30 {
-		dur = 30
-	}
-	words := (int(rate*1e6/8/speedUDPSize*float64(dur+2)) + 1087) / 64
-	if words < 16 {
-		words = 16
-	} else if words > 65536 {
-		words = 65536
-	}
+	words := min(max((int(min(rate, 1000)*1e6/8/speedUDPSize*float64(min(max(t.Duration, 0), 30)+2))+1087)/64, 16), 65536)
 	return &speedUDPStats{seen: make([]uint64, words)}
 }
+
 func startSpeedUDPReceiver(s *linkSpeedSession, task linkSpeedTask, address string) error {
 	tok, err := hex.DecodeString(task.Token)
 	if err != nil {
@@ -1711,39 +1805,48 @@ func startSpeedUDPReceiver(s *linkSpeedSession, task linkSpeedTask, address stri
 			case 'U':
 				up.record(seq, ts, n, peer.String())
 			case 'S', 'F':
-				ok := false
-				withLock(&up.mu, func() { ok = up.peer == "" || up.peer == peer.String() })
-				doIf(ok, func() { reply(peer, up.result(seq, mapBool(pkt[32] == 'F', ts, int64(0))), pkt[32] == 'F') })
+				up.mu.Lock()
+				ok := up.peer == "" || up.peer == peer.String()
+				up.mu.Unlock()
+				if ok {
+					durMs := int64(0)
+					if pkt[32] == 'F' {
+						durMs = ts
+					}
+					reply(peer, up.result(seq, durMs), pkt[32] == 'F')
+				}
 			case 'D':
 				start := false
 				if s.ctx.Err() == nil {
-					withLock(&dn.mu, func() {
-						if !dn.started {
-							dn.started, dn.peer, start = true, peer.String(), true
-						}
-					})
+					dn.mu.Lock()
+					if !dn.started {
+						dn.started, dn.peer, start = true, peer.String(), true
+					}
+					dn.mu.Unlock()
 				}
 				if start {
 					wg.Add(1)
 					go func(p *net.UDPAddr) {
 						defer wg.Done()
 						sent, el, _ := sendSpeedUDP(s.ctx, task.Duration, task.RateMbps, func(b []byte) error { _, e := conn.WriteToUDP(b, p); return e }, tok, 'd')
-						withLock(&dn.mu, func() { dn.sent, dn.done, dn.first, dn.last = sent, true, time.Now().Add(-el), time.Now() })
+						dn.mu.Lock()
+						dn.sent, dn.done, dn.first, dn.last = sent, true, time.Now().Add(-el), time.Now()
+						dn.mu.Unlock()
 					}(peer)
 				}
 			case 'Q':
-				var ok, done bool
-				var sent uint64
-				var dur int64
-				withLock(&dn.mu, func() {
-					ok, done, sent, dur = dn.peer == peer.String(), dn.done, dn.sent, dn.last.Sub(dn.first).Milliseconds()
-				})
-				doIf(ok, func() { reply(peer, speedMeasurement{SentPackets: sent, DurationMs: dur}, done) })
+				dn.mu.Lock()
+				ok, done, sent, dur := dn.peer == peer.String(), dn.done, dn.sent, dn.last.Sub(dn.first).Milliseconds()
+				dn.mu.Unlock()
+				if ok {
+					reply(peer, speedMeasurement{SentPackets: sent, DurationMs: dur}, done)
+				}
 			}
 		}
 	}()
 	return nil
 }
+
 func runSpeedUDP(ctx context.Context, task linkSpeedTask, dir string, emit func(speedSample)) (speedMeasurement, error) {
 	var zero speedMeasurement
 	tok, err := hex.DecodeString(task.Token)
@@ -1759,8 +1862,7 @@ func runSpeedUDP(ctx context.Context, task linkSpeedTask, dir string, emit func(
 		return zero, err
 	}
 	defer conn.Close()
-	_ = conn.SetReadBuffer(4 << 20)
-	_ = conn.SetWriteBuffer(4 << 20)
+	_, _ = conn.SetReadBuffer(4<<20), conn.SetWriteBuffer(4<<20)
 	defer context.AfterFunc(ctx, func() { _ = conn.Close() })()
 	sendCtl := func(op byte, seq uint64, ts int64) { _, _ = conn.Write(speedUDPPacket(tok, op, seq, ts, nil)) }
 	buf, connected := make([]byte, 65535), false
@@ -1792,8 +1894,7 @@ func runSpeedUDP(ctx context.Context, task linkSpeedTask, dir string, emit func(
 			err error
 		}
 		sctx, scancel := context.WithCancel(ctx)
-		done := make(chan sr, 1)
-		waitSender := true
+		done, waitSender := make(chan sr, 1), true
 		go func() {
 			n, el, e := sendSpeedUDP(sctx, task.Duration, task.RateMbps, func(b []byte) error { _, e := conn.Write(b); return e }, tok, 'U')
 			done <- sr{n, el, e}
@@ -1813,18 +1914,13 @@ func runSpeedUDP(ctx context.Context, task linkSpeedTask, dir string, emit func(
 				if cur.err != nil {
 					return zero, cur.err
 				}
-				sent, finAt = &cur, time.Now().Add(time.Second)
+				sent, finAt, lastQ = &cur, time.Now().Add(time.Second), time.Now()
 				sendCtl('F', cur.p, cur.el.Milliseconds())
-				lastQ = time.Now()
 			case <-ctx.Done():
 				return zero, ctx.Err()
 			default:
 			}
-			queryInterval := speedSampleInterval
-			if sent != nil {
-				queryInterval = 150 * time.Millisecond
-			}
-			if time.Since(lastQ) >= queryInterval {
+			if (sent != nil && time.Since(lastQ) >= 150*time.Millisecond) || (sent == nil && time.Since(lastQ) >= speedSampleInterval) {
 				if sent != nil {
 					sendCtl('F', sent.p, sent.el.Milliseconds())
 				} else {
@@ -1853,13 +1949,16 @@ func runSpeedUDP(ctx context.Context, task linkSpeedTask, dir string, emit func(
 		if ctx.Err() != nil {
 			return zero, ctx.Err()
 		}
-		doIf(time.Since(lastQ) >= 300*time.Millisecond, func() {
-			hd := false
-			withLock(&stats.mu, func() { hd = stats.packets > 0 })
-			doIf(!hd, func() { sendCtl('D', 0, 0) })
+		if time.Since(lastQ) >= 300*time.Millisecond {
+			stats.mu.Lock()
+			hd := stats.packets > 0
+			stats.mu.Unlock()
+			if !hd {
+				sendCtl('D', 0, 0)
+			}
 			sendCtl('Q', 0, 0)
 			lastQ = time.Now()
-		})
+		}
 		_ = conn.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
 		if n, rerr := conn.Read(buf); rerr == nil && validSpeedUDP(buf[:n], tok) {
 			if buf[32] == 'd' {
@@ -1868,14 +1967,19 @@ func runSpeedUDP(ctx context.Context, task linkSpeedTask, dir string, emit func(
 				var rep speedUDPReply
 				if json.Unmarshal(buf[speedUDPHeader:n], &rep) == nil && rep.Done {
 					rem = rep
-					doIf(drain.IsZero(), func() { drain = time.Now().Add(400 * time.Millisecond) })
+					if drain.IsZero() {
+						drain = time.Now().Add(400 * time.Millisecond)
+					}
 				}
 			}
 		}
 		emitDelta(stats.result(0, 0).Bytes, speedSampleInterval)
 		if !drain.IsZero() && time.Now().After(drain) {
 			r := stats.result(rem.Result.SentPackets, rem.Result.DurationMs)
-			return r, mapBool(r.Packets == 0, errors.New("UDP 下载未收到数据"), error(nil))
+			if r.Packets == 0 {
+				return r, errors.New("UDP 下载未收到数据")
+			}
+			return r, nil
 		}
 	}
 	return zero, errors.New("UDP 下载结果超时")

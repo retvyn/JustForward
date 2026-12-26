@@ -1,15 +1,9 @@
 import { useSyncExternalStore } from "react";
 
-function subscribeVisibility(onChange: () => void) {
+const subscribe = (onChange: () => void) => {
   if (typeof document === "undefined") return () => {};
   document.addEventListener("visibilitychange", onChange);
   return () => document.removeEventListener("visibilitychange", onChange);
-}
-
-function getVisibilitySnapshot() {
-  return typeof document === "undefined" ? true : document.visibilityState === "visible";
-}
-
-export function usePageVisible(serverSnapshot = true) {
-  return useSyncExternalStore(subscribeVisibility, getVisibilitySnapshot, () => serverSnapshot);
-}
+};
+const snapshot = () => (typeof document === "undefined" ? true : document.visibilityState === "visible");
+export const usePageVisible = (serverSnapshot = true) => useSyncExternalStore(subscribe, snapshot, () => serverSnapshot);

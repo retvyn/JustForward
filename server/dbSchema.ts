@@ -1,12 +1,10 @@
 import type { Pool } from "mysql2/promise";
 import type pg from "pg";
-import type { SqliteDatabase } from "./databaseDrivers";
-import { getDatabaseKind, getPool, getPostgresPool, getSqlite } from "./dbRuntime";
+import { getDatabaseKind, getPool, getPostgresPool, getSqlite, type SqliteDatabase } from "./dbRuntime";
 
 export type ColumnType = "id" | "text" | "longtext" | "varchar" | "int" | "bigint" | "real" | "bool" | "epoch";
 export type ColumnDef = { name: string; type: ColumnType; notNull?: boolean; primaryKey?: boolean; default?: string | number | boolean | null | "now"; length?: number };
 export type TableDef = { name: string; columns: ColumnDef[]; unique?: string[][]; indexes?: string[][] };
-
 export const MIGRATION_TABLES = [
   "users", "hosts", "agent_installations", "tunnels", "tunnel_exit_nodes", "tunnel_hops",
   "forward_rule_tunnel_exits", "forward_rules", "forward_groups", "forward_group_members", "forward_group_events",
@@ -18,7 +16,6 @@ export const MIGRATION_TABLES = [
   "user_host_permissions", "user_tunnel_permissions", "user_forward_group_permissions",
   "system_settings", "config_audit_events",
 ] as const;
-
 const TYPE_MAP: Record<string, ColumnType> = { I: "id", t: "text", L: "longtext", v: "varchar", i: "int", b: "bigint", r: "real", B: "bool", e: "epoch" };
 function tbl(name: string, spec: string, unique?: string[][], indexes?: string[][]): TableDef {
   const columns: ColumnDef[] = spec.split(",").map((tok) => {
@@ -36,7 +33,6 @@ function tbl(name: string, spec: string, unique?: string[][], indexes?: string[]
   });
   return { name, columns, ...(unique ? { unique } : {}), ...(indexes ? { indexes } : {}) };
 }
-
 const tables: TableDef[] = [
   tbl("resource_traffic_baselines", "id,groupId:i!,ruleId:i!,hostId:i!,bytesIn:b!=0,bytesOut:b!=0,dailyIn:b!=0,dailyOut:b!=0,resetDay:e!,resetAt:e!", [["groupId","ruleId","hostId"]], [["ruleId"]]),
   tbl("operations_traffic_daily", "id,dayStart:e!,ruleId:i!,hostId:i!,userId:i!,logicalRuleId:i!,resourceKey:v64!,ruleName:v255!,hostName:v255!,resourceName:v255!,bytesIn:b!=0,bytesOut:b!=0,connections:b!=0", [["dayStart","ruleId","hostId","userId","resourceKey"]], [["dayStart","userId"],["logicalRuleId","dayStart"],["hostId","dayStart"],["resourceKey","dayStart"]]),
@@ -47,6 +43,7 @@ const tables: TableDef[] = [
   tbl("probe_counter_snapshots", "id,kind:v16!,refId:i!,hostId:i!,probeKey:v64!,epoch:v64!,totalCount:i!,totalSuccesses:i!,batchCount:i!,batchSuccesses:i!,recordedAt:e!=@", [["hostId","kind","refId","probeKey","epoch","totalCount"]], [["kind","refId","recordedAt"],["recordedAt"]]),
   tbl("users", "id,username:t!,password:t!,googleSubject:v255,googleEmail:v254,googleLinkedAt:e,name:t,email:t,emailVerified:B!=F,emailVerifiedAt:e,displayRemark:t,avatar:t,avatarChangeDay:v16,avatarChangeCount:i!=0,role:v32!=\"user\",accountEnabled:B!=T,mustChangePassword:B!=F,canAddRules:B!=F,forwardAccessPauseReason:v64,maxRules:i!=0,maxPorts:i!=0,allowedForwardTypes:t,allowJustForwardTunnel:B!=F,gostRateLimitIn:i!=0,gostRateLimitOut:i!=0,maxConnections:i!=0,maxIPs:i!=0,balanceCents:b!=0,manualCanAddRules:B!=F,manualMaxRules:i!=0,manualMaxPorts:i!=0,manualMaxConnections:i!=0,manualMaxIPs:i!=0,manualAllowJustForwardTunnel:B!=F,manualGostRateLimitIn:i!=0,manualGostRateLimitOut:i!=0,manualTrafficLimit:b!=0,manualExpiresAt:e,trafficLimit:b!=0,trafficUsed:b!=0,trafficBillingResetBytes:b!=0,expiresAt:e,trafficAutoReset:B!=F,trafficResetDay:i!=1,lastTrafficReset:e,lastAutoTrafficReset:e,telegramId:t,telegramUsername:t,telegramFirstName:t,telegramLastName:t,discordId:v32,discordUsername:t,discordLinkedAt:e,discordLastSeenAt:e,discordAnnouncementSubscribed:B!=F,ruleTableLayout:t,hostTableLayout:t,discordBindCode:v64,discordBindCodeExpiresAt:e,discordLoginCode:v64,discordLoginCodeExpiresAt:e,telegramLinkedAt:e,telegramLastSeenAt:e,telegramAnnouncementSubscribed:B!=F,telegramBindCode:t,telegramBindCodeExpiresAt:e,telegramLoginCode:t,telegramLoginCodeExpiresAt:e,browserSessionToken:t,mobileSessionToken:t,telegramSessionToken:t,createdAt:e!=@,updatedAt:e!=@,lastSignedIn:e!=@", [["username"],["googleSubject"],["telegramId"],["telegramBindCode"],["telegramLoginCode"],["discordId"],["discordBindCode"],["discordLoginCode"]]),
   tbl("auth_sessions", "id,sid:v80!,userId:i!,kind:v32!=\"browser\",expiresAt:e!,revokedAt:e,revokeReason:v64,createdAt:e!=@,lastSeenAt:e!=@", [["sid"]], [["userId"],["userId","kind"],["expiresAt"],["revokedAt"]]),
+  tbl("api_idempotency_keys", "id,key:v128!,scope:v64!,userId:i!,requestHash:v64!,responseJson:L,createdAt:e!=@,expiresAt:e!", [["scope","key"]], [["expiresAt"],["userId","scope"]]),
   tbl("hosts", "id,name:t!,ip:t!,ipv4:t,ipv6:t,hostType:v32!=\"slave\",ipv4Addresses:t,ipv6Addresses:t,preferredIpv4:t,preferredIpv6:t,agentToken:t,agentInstallationId:v64,entryIp:t,tunnelEntryIp:t,osInfo:t,cpuInfo:t,agentPanelUrlEnabled:B!=F,agentPanelUrl:t,memoryTotal:b,agentVersion:t,mimicAvailable:B,mimicVersion:t,mimicStatus:v64,mimicMessage:t,mimicCheckedAt:e,mimicRuntimeStatus:v32,mimicRuntimeMessage:t,mimicRuntimeCheckedAt:e,agentBootId:v128,agentBootedAt:e,agentProcessId:i,agentProcessStartedAt:e,agentLastReceivedRevision:b!=0,agentLastAppliedRevision:b!=0,agentLastReceivedHash:v64,agentLastAppliedHash:v64,agentRecoveryStartedAt:e,agentRecoveryCompletedAt:e,agentRecoveryExpected:i!=0,agentRecoveryReady:i!=0,agentUpgradeRequested:B!=F,agentUpgradeTargetVersion:t,agentUpgradeReleaseVersion:t,agentUpgradeRequestedAt:e,purchasedAt:e,stoppedAt:e,renewalCostCents:b,renewalCurrency:v3,billingCycleMonths:i!=1,billingMonth:i!=1,billingDay:i!=1,expiryHandling:v24!=\"none\",trafficLimit:b!=0,trafficMeasureMode:v16!=\"both\",trafficFailoverEnabled:B!=F,trafficFailoverThresholdPercent:i!=100,trafficFailoverExcluded:B!=F,trafficShutdownEnabled:B!=F,trafficShutdownThresholdPercent:i!=100,trafficShutdownTriggered:B!=F,hostStatusNotifyEnabled:B!=T,resourceAlertConfig:t,telegramTrafficAlertEnabled:B!=F,trafficAlertThresholdPercent:i!=20,telegramRenewalReminderEnabled:B!=F,renewalReminderDays:i!=3,trafficAutoReset:B!=F,trafficResetDay:i!=1,lastTrafficReset:e,ddnsEnabled:B!=F,ddnsDomain:t,ddnsRecordType:v8!=\"A\",ddnsIpVersion:v8!=\"ipv4\",ddnsAddressMode:v16!=\"primary\",lastDdnsValue:t,lastDdnsAt:e,lastDdnsError:t,networkInterface:t,sortOrder:i!=0,geoCountryCodeOverride:v2,geoCountryCode:v8,geoCountryName:t,geoRegion:t,geoEmoji:v16,geoLatitudeMicro:i,geoLongitudeMicro:i,geoUpdatedAt:e,portRangeStart:i,portRangeEnd:i,portAllowlist:t,blockHttp:B!=F,blockSocks:B!=F,blockTls:B!=F,isOnline:B!=F,lastHeartbeat:e,userId:i!,createdAt:e!=@,updatedAt:e!=@", undefined, [["userId"],["userId","sortOrder"],["userId","createdAt"],["agentToken"],["isOnline","lastHeartbeat"],["trafficFailoverExcluded"]]),
   tbl("forward_rules", "id,hostId:i!,name:t!,forwardType:v32!=\"iptables\",justforwardTcpMode:v16!=\"sockmap\",protocol:v16!=\"both\",gostMode:v32!=\"direct\",gostRelayHost:t,gostRelayPort:i,tunnelId:i,tunnelExitPort:i,forwardGroupId:i,forwardGroupRuleId:i,forwardGroupMemberId:i,isForwardGroupTemplate:B!=F,sourcePort:i!,targetIp:t!,targetPort:i!,rateLimitMbps:i!=0,trafficLimit:b!=0,trafficMode:v16!=\"both\",expiresAt:e,ruleLimitReason:v32,adminManaged:B!=F,quotaUsedIn:b,quotaUsedOut:b,telegramErrorNotifyEnabled:B!=F,blockHttp:B!=F,blockSocks:B!=F,blockTls:B!=F,proxyProtocolReceive:B!=F,proxyProtocolSend:B!=F,proxyProtocolExitReceive:B!=F,proxyProtocolExitSend:B!=F,proxyProtocolVersion:i!=1,tcpFastOpen:B!=F,zeroCopy:B!=F,udpOverTcp:B!=F,udpOverTcpPort:i,protocolBlockReason:t,isEnabled:B!=T,failoverEnabled:B!=F,failoverTargets:t,failoverStrategy:v32!=\"fallback\",failoverSeconds:i!=60,recoverSeconds:i!=120,autoFailback:B!=T,disabledByTunnel:B!=F,disabledByGroup:B!=F,disabledByUser:B!=F,isRunning:B!=F,pendingDelete:B!=F,runtimeDiagnostic:t,sortOrder:i!=0,userId:i!,createdAt:e!=@,updatedAt:e!=@", undefined, [["hostId"],["hostId","createdAt"],["hostId","sourcePort","pendingDelete","isEnabled"],["userId"],["userId","sortOrder"],["userId","createdAt"],["userId","pendingDelete","createdAt"],["tunnelId"],["forwardGroupId"],["forwardGroupId","isForwardGroupTemplate","pendingDelete"],["forwardGroupRuleId"],["forwardGroupRuleId","pendingDelete"],["forwardGroupMemberId"],["forwardGroupMemberId","pendingDelete"]]),
   tbl("forward_groups", "id,name:t!,remark:t,groupType:v32!=\"host\",groupMode:v32!=\"failover\",exitStrategy:v32!=\"round_robin\",entryGroupId:i,forwardType:v32!=\"iptables\",justforwardTcpMode:v16!=\"sockmap\",failoverRuntimeInheritanceEnabled:B!=F,domain:t,recordType:v16!=\"A\",sourcePort:i!=1,protocol:v16!=\"both\",targetIp:t!,targetPort:i!=1,rateLimitMbps:i!=0,trafficMultiplier:i!=100,portRangeStart:i,portRangeEnd:i,proxyProtocolReceive:B!=F,proxyProtocolSend:B!=F,proxyProtocolExitReceive:B!=F,proxyProtocolExitSend:B!=F,proxyProtocolVersion:i!=1,tcpFastOpen:B!=F,zeroCopy:B!=F,udpOverTcp:B!=F,udpOverTcpPort:i,failoverEnabled:B!=F,failoverTargets:t,failoverStrategy:v32!=\"fallback\",failoverSeconds:i!=60,recoverSeconds:i!=120,chinaHealthCheckEnabled:B!=F,chinaHealthCheckTarget:t,telegramSwitchNotifyEnabled:B!=F,ddnsAutoResolveEnabled:B!=T,autoFailback:B!=T,isEnabled:B!=T,activeMemberId:i,lastDdnsValue:t,lastDdnsAt:e,lastFailoverAt:e,lastStatus:v32!=\"unknown\",lastMessage:t,sortOrder:i!=0,userId:i!,createdAt:e!=@,updatedAt:e!=@", undefined, [["userId"],["userId","sortOrder"],["userId","createdAt"],["isEnabled"],["activeMemberId"],["entryGroupId"]]),
@@ -57,12 +54,12 @@ const tables: TableDef[] = [
   tbl("tunnel_hops", "id,tunnelId:i!,seq:i!,hostId:i!,listenPort:i!=0,mimicPort:i!=0,connectHost:t", [["tunnelId","seq"]], [["tunnelId"],["hostId"]]),
   tbl("forward_rule_tunnel_exits", "id,ruleId:i!,tunnelId:i!,exitNodeId:i!,exitSeq:i!,exitHostId:i!,tunnelExitPort:i!,createdAt:e!=@,updatedAt:e!=@", [["ruleId","exitNodeId"],["ruleId","exitSeq"]], [["ruleId"],["tunnelId"],["exitHostId"],["exitHostId","tunnelExitPort"]]),
   tbl("host_metrics", "id,hostId:i!,cpuUsage:i,load1:r,load5:r,load15:r,memoryUsage:i,memoryUsed:b,swapUsage:i,swapUsed:b,swapTotal:b,networkIn:b,networkOut:b,diskUsage:i,diskUsed:b,diskTotal:b,uptime:b,recordedAt:e!=@", undefined, [["hostId","recordedAt"],["recordedAt","hostId"]]),
-  tbl("host_traffic_counters", "id,hostId:i!,bytesIn:b!=0,bytesOut:b!=0,lastSystemIn:b,lastSystemOut:b,lastDeltaIn:b!=0,lastDeltaOut:b!=0,lastReportedAt:e,resetAt:e,createdAt:e!=@,updatedAt:e!=@", [["hostId"]], [["updatedAt"],["lastReportedAt"]]),
+  tbl("host_traffic_counters", "id,hostId:i!,bytesIn:b!=0,bytesOut:b!=0,lastSystemIn:b,lastSystemOut:b,lastDeltaIn:b!=0,lastDeltaOut:b!=0,lastAgentBootId:v128,lastReportedAt:e,resetAt:e,createdAt:e!=@,updatedAt:e!=@", [["hostId"]], [["updatedAt"],["lastReportedAt"]]),
   tbl("user_traffic_counters", "id,userId:i!,bytesIn:b!=0,bytesOut:b!=0,connections:i!=0,createdAt:e!=@,updatedAt:e!=@", [["userId"]], [["updatedAt"]]),
   tbl("forward_rule_traffic_counters", "id,ruleId:i!,hostId:i!,userId:i!,bytesIn:b!=0,bytesOut:b!=0,connections:i!=0,createdAt:e!=@,updatedAt:e!=@", [["ruleId","hostId"]], [["userId"],["ruleId"],["hostId"],["updatedAt"]]),
   tbl("traffic_stats", "id,ruleId:i!,hostId:i!,bytesIn:b!=0,bytesOut:b!=0,connections:i!=0,recordedAt:e!=@", undefined, [["ruleId","recordedAt"],["hostId","recordedAt"],["recordedAt","ruleId"],["recordedAt","hostId"]]),
   tbl("traffic_stat_buckets", "id,bucketStart:e!,bucketMinutes:i!=30,userId:i!,ruleId:i!,hostId:i!,bytesIn:b!=0,bytesOut:b!=0,connections:i!=0,updatedAt:e!=@", [["bucketStart","bucketMinutes","ruleId","hostId"]], [["userId","bucketStart"],["bucketStart","userId"],["bucketMinutes","bucketStart"],["bucketMinutes","userId","bucketStart"],["bucketMinutes","ruleId","bucketStart"],["bucketMinutes","hostId","bucketStart"],["ruleId","bucketStart"],["hostId","bucketStart"]]),
-  tbl("agent_traffic_reports", "id,hostId:i!,producerId:v128,reportId:v128!,receivedAt:e!=@", [["hostId","reportId"],["hostId","producerId"]], [["receivedAt"]]),
+  tbl("agent_traffic_reports", "id,hostId:i!,producerId:v128,reportId:v128!,receivedAt:e!=@", [["hostId","reportId"]], [["receivedAt"],["hostId","producerId"]]),
   tbl("tunnel_latency_stats", "id,tunnelId:i!,seriesKey:v64,seriesLabel:t,latencyMs:i,isTimeout:B!=F,probeCount:i!=1,probeSuccesses:i!=0,recordedAt:e!=@", undefined, [["tunnelId","recordedAt"],["tunnelId","seriesKey","recordedAt"],["recordedAt","tunnelId"]]),
   tbl("forward_group_latency_stats", "id,groupId:i!,latencyMs:i,isTimeout:B!=F,probeCount:i!=1,probeSuccesses:i!=0,recordedAt:e!=@", undefined, [["groupId","recordedAt"],["recordedAt","groupId"]]),
   tbl("ip_geo_cache", "id,address:v253!,resolvedAddress:v64!,geoCountryCode:v8!,geoCountryName:t,geoRegion:t,geoEmoji:v16,geoLatitudeMicro:i,geoLongitudeMicro:i,provider:v32!=\"ipapi.co\",fetchedAt:e!=@,expiresAt:e!", [["address"]], [["resolvedAddress"],["expiresAt"]]),
@@ -74,11 +71,9 @@ const tables: TableDef[] = [
   tbl("system_settings", "key:v191!*,value:L,updatedAt:e!=@"),
   tbl("config_audit_events", "id,resourceType:v32!,resourceId:i!,hostId:i,action:v32!,source:v64!=\"system\",actorUserId:i,actorName:t,requestId:v64,requestPath:t,beforeJson:t,afterJson:t,diffJson:t,configHash:v64!,createdAt:e!=@", undefined, [["resourceType","resourceId","id"],["hostId","id"],["actorUserId","id"]]),
 ];
-
 const SEED_SETTINGS = [["authCaptchaEnabled", "true"], ["authCaptchaProvider", "random"], ["allowPrivateRuleTargets", "false"], ["sequentialPortAllocation", "true"]] as const;
 const BACKFILL_MARKER = "last-auto-traffic-reset-backfill-v1";
 export const getDatabaseTableDefs = (): readonly TableDef[] => tables;
-
 type SchemaKind = "mysql" | "sqlite" | "postgresql";
 const q = (k: SchemaKind, id: string) => (k === "mysql" ? `\`${id.replace(/`/g, "``")}\`` : `"${id.replace(/"/g, "\"\"")}"`);
 const idxName = (pre: string, t: string, cols: string[]) => `${pre}_${t}_${cols.join("_")}`.slice(0, 60);
@@ -138,6 +133,8 @@ async function ensureMysqlSchema(pool: Pool) {
     }
   }
   if (addCol || addIdx || wide) console.info(`[DatabaseSchema] MySQL schema updated columns=${addCol} indexes=${addIdx} widened=${wide}`);
+  const legacyProdIdx = idxName("uniq", "agent_traffic_reports", ["hostId", "producerId"]);
+  await pool.query(`ALTER TABLE ${q("mysql", "agent_traffic_reports")} DROP INDEX ${q("mysql", legacyProdIdx)}`).catch(() => undefined);
   for (const [k, v] of SEED_SETTINGS) await pool.execute("INSERT INTO system_settings (`key`, value, updatedAt) VALUES (?, ?, UNIX_TIMESTAMP()) ON DUPLICATE KEY UPDATE `key` = `key`", [k, v]);
   const [rows] = await pool.query<any[]>("SELECT `key` FROM `system_settings` WHERE `key` = ? LIMIT 1", [BACKFILL_MARKER]);
   if (!rows.length) {
@@ -164,6 +161,7 @@ async function ensurePostgresqlSchema(pool: pg.Pool) {
     }
   }
   if (addT || addC || addI) console.info(`[DatabaseSchema] PostgreSQL schema updated tables=${addT} columns=${addC} indexes=${addI}`);
+  await pool.query(`DROP INDEX IF EXISTS ${q("postgresql", idxName("uniq", "agent_traffic_reports", ["hostId", "producerId"]))}`).catch(() => undefined);
   await pool.query(`INSERT INTO system_settings ("key", value, "updatedAt") VALUES ${SEED_SETTINGS.map((_, i) => `($${i * 2 + 1}, $${i * 2 + 2}, EXTRACT(EPOCH FROM NOW())::INT)`).join(", ")} ON CONFLICT ("key") DO NOTHING`, SEED_SETTINGS.flatMap(([k, v]) => [k, v]));
   await pool.query(`WITH claimed AS (INSERT INTO "system_settings" ("key", value, "updatedAt") VALUES ($1, '1', EXTRACT(EPOCH FROM NOW())::INT) ON CONFLICT ("key") DO NOTHING RETURNING "key") UPDATE "users" SET "lastAutoTrafficReset" = "lastTrafficReset" WHERE "lastAutoTrafficReset" IS NULL AND "lastTrafficReset" IS NOT NULL AND EXISTS (SELECT 1 FROM claimed)`, [BACKFILL_MARKER]);
 }
@@ -177,6 +175,7 @@ function ensureSqliteSchema(sqlite: SqliteDatabase) {
       for (const cs of groups) sqlite.exec(`CREATE ${pre === "uniq" ? "UNIQUE " : ""}INDEX IF NOT EXISTS ${q("sqlite", idxName(pre, t.name, cs))} ON ${q("sqlite", t.name)} (${cs.map((c) => q("sqlite", c)).join(", ")})`);
     }
   }
+  sqlite.exec(`DROP INDEX IF EXISTS ${q("sqlite", idxName("uniq", "agent_traffic_reports", ["hostId", "producerId"]))}`);
   const ins = sqlite.prepare("INSERT OR IGNORE INTO system_settings (key, value, updatedAt) VALUES (?, ?, unixepoch())");
   for (const [k, v] of SEED_SETTINGS) ins.run(k, v);
   sqlite.transaction(() => {

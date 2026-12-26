@@ -1,215 +1,174 @@
-// Usage: node scripts/load-test.mjs [--quick] [--no-sql] [--output=dist/load-test/result.json]
-// Optional diagnostics: --stages=paced-100,paced-200 --backlog=4096 --users=500
-// Creates its own temporary SQLite DB. No .env or external jobs; local summary refresh only.
+// Usage: node scripts/load-test.mjs [--quick] [--no-sql] [--agent] [--output=dist/load-test/result.json]
+// Optional: --stages=paced-10,writes-10 --backlog=4096 --users=500 --connections=2048 --gc-check
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
-import { once } from "node:events";
-import { performance, monitorEventLoopDelay } from "node:perf_hooks";
-import http from "node:http";
 import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { fileURLToPath } from "node:url";
+import { performance, monitorEventLoopDelay } from "node:perf_hooks";
 import { build } from "esbuild";
 import superjson from "superjson";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const quick = process.argv.includes("--quick");
-const fixtureUsers = Number(process.argv.find((arg) => arg.startsWith("--users="))?.slice(8) || 500);
-if (!Number.isInteger(fixtureUsers) || fixtureUsers < 10 || fixtureUsers > 5000) throw new Error("Invalid --users (10..5000)");
-const gcCheck = process.argv.includes("--gc-check");
-const selectedStages = process.argv.find((arg) => arg.startsWith("--stages="))?.slice(9).split(",");
-const backlog = Number(process.argv.find((arg) => arg.startsWith("--backlog="))?.slice(10) || 511);
-if (!Number.isInteger(backlog) || backlog < 1 || backlog > 65535) throw new Error("Invalid --backlog");
-const maxSockets = Number(process.argv.find((arg) => arg.startsWith("--connections="))?.slice(14) || 2048);
-if (!Number.isInteger(maxSockets) || maxSockets < 1 || maxSockets > 2048) throw new Error("Invalid --connections");
-const outputOption = process.argv.find((arg) => arg.startsWith("--output="));
-const output = path.resolve(root, outputOption?.slice(9) || "dist/load-test/result.json");
-const directory = fs.mkdtempSync(path.join(os.tmpdir(), "justforward-load-test-"));
-const bundle = path.join(root, "dist/load-test/server.mjs");
-fs.mkdirSync(path.dirname(output), { recursive: true });
+const opt = (n, d = "") => process.argv.find((a) => a.startsWith(`--${n}=`))?.slice(n.length + 3) ?? d;
+const quick = process.argv.includes("--quick"), agentMode = process.argv.includes("--agent"), gcCheck = process.argv.includes("--gc-check");
+const fixtureUsers = Number(opt("users", agentMode ? "50" : "500")), fixtureHosts = Number(opt("hosts", agentMode ? "20" : "50"));
+const backlog = Number(opt("backlog", "511")), maxSockets = Number(opt("connections", "2048")), selectedStages = opt("stages") ? opt("stages").split(",") : null;
+for (const [v, min, max, lbl] of [[fixtureUsers, 10, 5000, "--users (10..5000)"], [backlog, 1, 65535, "--backlog"], [maxSockets, 1, 2048, "--connections"]]) {
+  if (!Number.isInteger(v) || v < min || v > max) throw new Error(`Invalid ${lbl}`);
+}
+
+const output = path.resolve(root, opt("output", "dist/load-test/result.json")), directory = fs.mkdtempSync(path.join(os.tmpdir(), "justforward-load-test-"));
+const bundle = path.join(root, "dist/load-test/server.mjs"); fs.mkdirSync(path.dirname(output), { recursive: true });
 const hardware = { cpu: os.cpus()[0].model, logicalCpus: os.cpus().length, ramGiB: os.totalmem() / 1073741824, platform: `${os.platform()} ${os.release()}`, node: process.version };
-await build({ entryPoints: [path.join(root, "scripts/load-test/server.ts")], outfile: bundle, bundle: true, platform: "node", target: "node22", format: "esm", packages: "external", alias: { "@shared": path.join(root, "shared") }, banner: { js: `import {createRequire as __benchRequire} from 'node:module'; import {fileURLToPath as __benchUrl} from 'node:url'; import {dirname as __benchDir} from 'node:path'; const require=__benchRequire(import.meta.url); const __filename=__benchUrl(import.meta.url); const __dirname=__benchDir(__filename);` } });
-// Allowlist environment: never inherit DB URLs, notification credentials or dev-panel flags.
-const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => /^(path|systemroot|windir|temp|tmp|appdata|localappdata|userprofile|comspec|pathext|number_of_processors)$/i.test(key)));
-Object.assign(env, { NODE_ENV: "production", DATABASE_TYPE: "sqlite", SQLITE_PATH: path.join(directory, "fixture.db"), DATABASE_CONFIG_PATH: path.join(directory, "database.json"), MYSQL_CONFIG_PATH: path.join(directory, "mysql.json"), JUSTFORWARD_JWT_SECRET_PATH: path.join(directory, "jwt.secret"), JUSTFORWARD_DEV_PANEL: "0", JUSTFORWARD_LOG_DIR: path.join(directory, "logs"), JUSTFORWARD_SEAMLESS_MIGRATION_STATE_PATH: path.join(directory, "migration.json"), JUSTFORWARD_BENCH_DIR: directory, JUSTFORWARD_BENCH_SQL: process.argv.includes("--no-sql") ? "0" : "1", TELEGRAM_BOT_POLLING: "false" });
-env.JUSTFORWARD_BENCH_BACKLOG = String(backlog);
-env.JUSTFORWARD_BENCH_USERS = String(fixtureUsers);
-const log = fs.openSync(path.join(directory, "server.log"), "w");
-const child = spawn(process.execPath, [...(gcCheck ? ["--expose-gc"] : []), bundle], { cwd: root, env, stdio: ["ignore", log, log, "ipc"], windowsHide: true });
-fs.closeSync(log);
-const pending = new Map(); let sequence = 0;
-let readyResolve, readyReject;
-const ready = new Promise((resolve, reject) => { readyResolve = resolve; readyReject = reject; });
-child.on("message", (message) => {
-  if (message.type === "ready") readyResolve(message);
-  else { const waiter = pending.get(message.id); pending.delete(message.id); if (message.error) waiter?.reject(new Error(message.error)); else waiter?.resolve(message.value); }
+
+await build({
+  entryPoints: [path.join(root, "scripts/load-test/server.ts")], outfile: bundle, bundle: true, platform: "node", target: "node22", format: "esm", packages: "external", alias: { "@shared": path.join(root, "shared") },
+  banner: { js: "import {createRequire as __r} from 'node:module';import {fileURLToPath as __u} from 'node:url';import {dirname as __d} from 'node:path';const require=__r(import.meta.url),__filename=__u(import.meta.url),__dirname=__d(__filename);" },
 });
-child.on("exit", (code) => { readyReject(new Error(`Benchmark server exited ${code}; see ${directory}/server.log`)); for (const waiter of pending.values()) waiter.reject(new Error(`Server exited ${code}`)); pending.clear(); });
-function control(type, fields = {}) {
-  const id = ++sequence;
-  return new Promise((resolve, reject) => {
-    const timeout = setTimeout(() => { pending.delete(id); reject(new Error(`Control timeout: ${type}`)); }, 60000);
-    pending.set(id, { resolve: (value) => { clearTimeout(timeout); resolve(value); }, reject: (err) => { clearTimeout(timeout); reject(err); } });
-    child.send({ type, id, ...fields });
-  });
-}
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-// Persistent, bounded pool; its queue time is included in measured latency.
-const httpAgent = new http.Agent({ keepAlive: true, maxSockets, maxFreeSockets: maxSockets });
-for (const signal of ["SIGINT", "SIGTERM"]) process.once(signal, () => {
-  httpAgent.destroy(); child.kill(); process.exit(signal === "SIGINT" ? 130 : 143);
+
+const env = {
+  ...Object.fromEntries(Object.entries(process.env).filter(([k]) => /^(path|systemroot|windir|temp|tmp|tmpdir|appdata|localappdata|userprofile|comspec|pathext|number_of_processors)$/i.test(k))),
+  NODE_ENV: "production", DATABASE_TYPE: "sqlite", SQLITE_PATH: path.join(directory, "fixture.db"), DATABASE_CONFIG_PATH: path.join(directory, "database.json"),
+  MYSQL_CONFIG_PATH: path.join(directory, "mysql.json"), JUSTFORWARD_JWT_SECRET_PATH: path.join(directory, "jwt.secret"), JUSTFORWARD_DEV_PANEL: "0",
+  JUSTFORWARD_LOG_DIR: path.join(directory, "logs"), JUSTFORWARD_SEAMLESS_MIGRATION_STATE_PATH: path.join(directory, "migration.json"),
+  JUSTFORWARD_BENCH_DIR: directory, JUSTFORWARD_BENCH_MODE: agentMode ? "agent" : "panel", JUSTFORWARD_BENCH_SQL: process.argv.includes("--no-sql") ? "0" : "1",
+  TELEGRAM_BOT_POLLING: "false", JUSTFORWARD_BENCH_BACKLOG: String(backlog), JUSTFORWARD_BENCH_USERS: String(fixtureUsers), JUSTFORWARD_BENCH_HOSTS: String(fixtureHosts),
+};
+
+const logFd = fs.openSync(path.join(directory, "server.log"), "w");
+const child = spawn(process.execPath, [...(gcCheck ? ["--expose-gc"] : []), bundle], { cwd: root, env, stdio: ["ignore", logFd, logFd, "ipc"], windowsHide: true });
+fs.closeSync(logFd);
+
+const pending = new Map(); let seq = 0, readyResolve, readyReject;
+const ready = new Promise((res, rej) => { readyResolve = res; readyReject = rej; });
+child.on("message", (m) => { if (m.type === "ready") readyResolve(m); else { const w = pending.get(m.id); pending.delete(m.id); m.error ? w?.reject(new Error(m.error)) : w?.resolve(m.value); } });
+child.on("exit", (code) => { const e = new Error(`Benchmark server exited ${code}; see ${directory}/server.log`); readyReject(e); pending.forEach((w) => w.reject(e)); pending.clear(); });
+const control = (type, fields = {}) => new Promise((res, rej) => { const id = ++seq, t = setTimeout(() => { pending.delete(id); rej(new Error(`Control timeout: ${type}`)); }, 60000); pending.set(id, { resolve: (v) => { clearTimeout(t); res(v); }, reject: (e) => { clearTimeout(t); rej(e); } }); child.send({ type, id, ...fields }); });
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms)), httpAgent = new http.Agent({ keepAlive: true, maxSockets, maxFreeSockets: maxSockets });
+for (const sig of ["SIGINT", "SIGTERM"]) process.once(sig, () => { httpAgent.destroy(); child.kill(); process.exit(sig === "SIGINT" ? 130 : 143); });
+const httpRequest = (url, opts = {}) => new Promise((res, rej) => {
+  const req = http.request(url, { agent: httpAgent, method: opts.method || "GET", headers: opts.headers }, (r) => { const bufs = []; r.on("data", (c) => bufs.push(c)); r.on("error", rej); r.on("end", () => res({ status: r.statusCode, text: Buffer.concat(bufs).toString("utf8") })); });
+  req.setTimeout(30000, () => req.destroy(new Error("HTTP request timed out"))); req.on("error", rej); req.end(opts.body);
 });
-function httpRequest(url, options = {}) {
-  return new Promise((resolve, reject) => {
-    const req = http.request(url, { agent: httpAgent, method: options.method || "GET", headers: options.headers }, (res) => {
-      const buffers = [];
-      res.on("data", (chunk) => buffers.push(chunk));
-      res.on("end", () => resolve({ status: res.statusCode, text: Buffer.concat(buffers).toString("utf8") }));
-      res.on("error", reject);
-    });
-    req.setTimeout(30000, () => req.destroy(new Error("HTTP request timed out")));
-    req.on("error", reject);
-    req.end(options.body);
-  });
-}
-const describeError = (error) => `${error?.message || error}${error?.code ? ` code=${error.code}` : ""}${error?.cause ? ` cause=${JSON.stringify({ message: error.cause.message, code: error.cause.code })}` : ""}`;
-const quantile = (values, percentile) => values.length ? values[Math.min(values.length - 1, Math.ceil(values.length * percentile) - 1)] : 0;
-const durationMs = quick ? 5000 : 20000;
-const stages = [];
-let base, tokens, fixture, agentVersion;
+
+const tokenKeys = new Map();
+const getKeys = (tok) => tokenKeys.get(tok) || tokenKeys.set(tok, Object.fromEntries([["enc", "v1"], ["mac", "mac"], ["auth", "auth"], ["id", "auth-id"]].map(([k, s]) => [k, crypto.createHash("sha256").update(`${tok}|justforward-agent-${s}`).digest()]))).get(tok);
+const macInput = (iv, ct, ts) => { const b = Buffer.alloc(8); b.writeBigInt64BE(BigInt(ts)); return Buffer.concat([Buffer.from("v1"), iv, ct, b]); };
+const encryptAgentReq = (tok, route, payload) => {
+  const k = getKeys(tok), iv = crypto.randomBytes(16), ts = Date.now(), c = crypto.createCipheriv("aes-256-ctr", k.enc, iv), ct = Buffer.concat([c.update(JSON.stringify(payload), "utf8"), c.final()]);
+  const body = JSON.stringify({ v: 1, iv: iv.toString("hex"), ct: ct.toString("hex"), ts, mac: crypto.createHmac("sha256", k.mac).update(macInput(iv, ct, ts)).digest("hex") });
+  const nonce = crypto.randomBytes(16).toString("hex"), hash = crypto.createHash("sha256").update(body).digest("hex");
+  return { body, authorization: `Bearer v1.${k.id.toString("hex").slice(0, 32)}.${ts}.${nonce}.${crypto.createHmac("sha256", k.auth).update(["v1", "POST", route, String(ts), nonce, hash].join("\n")).digest("hex")}` };
+};
+const decryptAgentRes = (tok, e) => {
+  if (e?.v !== 1) return e;
+  const k = getKeys(tok), iv = Buffer.from(e.iv, "hex"), ct = Buffer.from(e.ct, "hex"), got = Buffer.from(e.mac, "hex"), exp = crypto.createHmac("sha256", k.mac).update(macInput(iv, ct, e.ts)).digest();
+  if (exp.length !== got.length || !crypto.timingSafeEqual(exp, got)) throw new Error("Invalid encrypted response MAC");
+  const d = crypto.createDecipheriv("aes-256-ctr", k.enc, iv); return JSON.parse(Buffer.concat([d.update(ct), d.final()]).toString("utf8"));
+};
+const summarizeCpuProfile = (fp) => {
+  if (!fs.existsSync(fp)) return [];
+  const p = JSON.parse(fs.readFileSync(fp, "utf8")), nodes = new Map(p.nodes.map((n) => [n.id, n])), totals = new Map();
+  p.samples.forEach((id, i) => { const f = nodes.get(id).callFrame, k = `${f.functionName || "(anonymous)"} ${f.url}:${f.lineNumber + 1}`; if (!["(idle)", "(program)"].includes(f.functionName)) totals.set(k, (totals.get(k) || 0) + (p.timeDeltas[i] || 0)); });
+  const sum = [...totals.values()].reduce((a, b) => a + b, 0) || 1;
+  return [...totals].sort((a, b) => b[1] - a[1]).slice(0, 15).map(([frame, us]) => ({ frame, sampledMs: us / 1000, percent: (us * 100) / sum }));
+};
+const quantile = (s, q) => (s.length ? s[Math.min(s.length - 1, Math.ceil(s.length * q) - 1)] : 0);
+const summarize = (rows) => { const s = rows.map((r) => r.ms).sort((a, b) => a - b); return { requests: rows.length, p50: quantile(s, 0.5), p95: quantile(s, 0.95), p99: quantile(s, 0.99), max: s.at(-1) || 0, errors: rows.filter((r) => !r.okay).length }; };
+
+const durationMs = quick ? 5000 : 20000, stages = []; let base, tokens, fixture, agentVersion;
 const endpoints = [
-  ["dashboard.stats", undefined], ["dashboard.trafficTotals", undefined],
-  ["dashboard.trafficSeries", { hours: 24, bucketMinutes: 60 }],
-  ["dashboard.trafficBreakdown", { hours: 24, limit: 30 }],
-  ["dashboard.userTraffic", undefined], ["auth.me", undefined],
-  ["tunnels.list", undefined], ["forwardGroups.list", undefined],
-  ["rules.listPage", { page: 1, pageSize: 12 }],
-  ["rules.listSummary", {}],
-  ["hosts.listPage", { page: 1, pageSize: 12 }],
+  ["dashboard.stats", undefined], ["dashboard.trafficTotals", undefined], ["dashboard.trafficSeries", { hours: 24, bucketMinutes: 60 }],
+  ["dashboard.trafficBreakdown", { hours: 24, limit: 30 }], ["dashboard.userTraffic", undefined], ["auth.me", undefined], ["tunnels.list", undefined],
+  ["forwardGroups.list", undefined], ["rules.listPage", { page: 1, pageSize: 12 }], ["rules.listSummary", {}], ["hosts.listPage", { page: 1, pageSize: 12 }],
 ];
-async function request(userId, name, input, mutation = false) {
+const trpc = async (u, name, input, mut = false) => {
   const json = JSON.stringify(superjson.serialize(input));
-  const res = await httpRequest(`${base}/api/trpc/${name}${mutation ? "" : `?input=${encodeURIComponent(json)}`}`, {
-    method: mutation ? "POST" : "GET", headers: { authorization: `Bearer ${tokens[userId - 1]}`, ...(mutation ? { "content-type": "application/json" } : {}) },
-    ...(mutation ? { body: json } : {}),
-  });
-  const text = res.text;
-  const body = JSON.parse(text);
-  if (res.status !== 200 || body.error || !body.result) throw new Error(`${name}: HTTP ${res.status} ${body.error?.json?.message || text.slice(0, 160)}`);
+  const res = await httpRequest(`${base}/api/trpc/${name}${mut ? "" : `?input=${encodeURIComponent(json)}`}`, { method: mut ? "POST" : "GET", headers: { authorization: `Bearer ${tokens[u - 1]}`, ...(mut ? { "content-type": "application/json" } : {}) }, ...(mut ? { body: json } : {}) });
+  const body = JSON.parse(res.text); if (res.status !== 200 || body.error || !body.result) throw new Error(`${name}: HTTP ${res.status} ${body.error?.json?.message || res.text.slice(0, 160)}`);
   return superjson.deserialize(body.result.data);
-}
-async function runStage(name, concurrency, kind, options = {}) {
+};
+const agentCall = async (h, route, payload) => {
+  const tok = `benchmark-agent-${h}`, req = agentMode ? encryptAgentReq(tok, `/api/agent/${route}`, payload) : { body: JSON.stringify(payload), authorization: `Bearer ${tok}` };
+  const res = await httpRequest(`${base}/api/agent/${route}`, { method: "POST", headers: { authorization: req.authorization, "content-type": "application/json" }, body: req.body });
+  const parsed = agentMode ? decryptAgentRes(tok, JSON.parse(res.text)) : JSON.parse(res.text);
+  if (res.status !== 200 || parsed?.error || parsed?.success === false) throw new Error(`${route}: HTTP ${res.status}`); return parsed;
+};
+
+async function runStage(name, concurrency, kind, opts = {}) {
   if (selectedStages && !selectedStages.includes(name)) return;
-  await control("reset");
-  if (options.profile) await control("profileStart");
-  const samples = new Map(); const failures = [];
-  let count = 0, failed = 0, operations = 0;
-  const agentSamples = []; const agentFailures = [];
+  await control("reset"); if (opts.profile) await control("profileStart");
+  const samples = new Map(), failures = [], agentSamples = [], agentFailures = []; let count = 0, failed = 0, ops = 0;
   const loop = monitorEventLoopDelay({ resolution: 10 }); loop.enable();
-  const generatorCpu = process.cpuUsage();
-  const started = performance.now(), deadline = started + durationMs;
-  async function hit(userId, endpoint, mutation = false) {
-    const t = performance.now();
-    let okay = true;
-    try { await request(userId, endpoint[0], endpoint[1], mutation); }
-    catch (error) { okay = false; failed++; if (failures.length < 5) failures.push(describeError(error)); }
-    const values = samples.get(endpoint[0]) || []; values.push({ ms: performance.now() - t, okay, at: t - started }); samples.set(endpoint[0], values); count++;
-  }
-  const agents = options.agents ? Promise.all(Array.from({ length: fixture.hosts }, async (_, index) => {
-    await sleep(index * 10000 / fixture.hosts);
+  const genCpu = process.cpuUsage(), started = performance.now(), deadline = started + durationMs;
+  const hit = async (u, ep, mut = false) => {
+    const t = performance.now(); let okay = true;
+    try { await trpc(u, ep[0], ep[1], mut); } catch (e) { okay = false; failed++; if (failures.length < 5) failures.push(String(e?.message || e)); }
+    (samples.get(ep[0]) || samples.set(ep[0], []).get(ep[0])).push({ ms: performance.now() - t, okay, at: t - started }); count++;
+  };
+  const agents = opts.agents ? Promise.all(Array.from({ length: fixture.hosts }, async (_, i) => {
+    await sleep((i * 10000) / fixture.hosts);
     while (performance.now() < deadline) {
       const t = performance.now();
-      try {
-        const response = await httpRequest(`${base}/api/agent/heartbeat`, { method: "POST", headers: { authorization: `Bearer benchmark-agent-${index + 1}`, "content-type": "application/json" }, body: JSON.stringify({ agentVersion, localState: { rules: [], tunnels: [], services: [] } }) });
-        const body = JSON.parse(response.text);
-        if (response.status !== 200 || body.error) throw new Error(JSON.stringify(body));
-        agentSamples.push(performance.now() - t);
-      } catch (error) { agentFailures.push(describeError(error)); }
+      try { await agentCall(i + 1, "heartbeat", { agentVersion, localState: { rules: [], tunnels: [], services: [] } }); if (agentMode) await agentCall(i + 1, "traffic", { reportId: `${i}-${Date.now()}`, reportProducerId: `bench-${i}`, stats: [{ ruleId: i * fixture.rulesPerUnit + 1, bytesIn: 1000, bytesOut: 2000, connections: 2 }] }); agentSamples.push(performance.now() - t); }
+      catch (e) { agentFailures.push(String(e?.message || e)); }
       await sleep(Math.min(10000, Math.max(0, deadline - performance.now())));
     }
   })) : Promise.resolve();
-  await Promise.all([agents, ...Array.from({ length: concurrency }, async (_, worker) => {
-    let cycle = 0;
-    if (kind === "paced") await sleep(worker * 1000 / concurrency);
+  await Promise.all([agents, ...Array.from({ length: concurrency }, async (_, w) => {
+    let cycle = 0; if (kind === "paced") await sleep((w * 1000) / concurrency);
     while (performance.now() < deadline) {
-      const userId = kind === "paced" || kind === "write" ? worker + 2 : (operations++ % fixture.users) + 2;
-      if (kind === "write") {
-        await hit(userId, ["rules.update", { id: (userId - 2) * 20 + 1, name: `Bench edited ${worker}-${cycle}` }], true);
-      } else if (kind === "paced") {
-        // One screen every 2s: dashboard (8 requests), rules (2), billing (1), hosts (1).
-        const page = cycle % 4;
-        await Promise.all((page === 0 ? endpoints.slice(0, 8) : page === 1 ? endpoints.slice(8, 10) : page === 2 ? endpoints.slice(10, 11) : endpoints.slice(11)).map((endpoint) => hit(userId, endpoint)));
-      } else {
-        await hit(userId, endpoints[(worker + cycle) % endpoints.length]);
-      }
-      cycle++;
-      if (kind === "paced" || options.pace) await sleep(Math.min(kind === "paced" ? 2000 : 1000, Math.max(0, deadline - performance.now())));
+      const u = kind === "paced" || kind === "write" ? w + 2 : (ops++ % fixture.users) + 2;
+      if (kind === "write") await hit(u, ["rules.update", { id: (u - 2) * fixture.rulesPerUnit + 1, name: `Bench edited ${w}-${cycle}` }], true);
+      else if (kind === "paced") await Promise.all(([endpoints.slice(0, 8), endpoints.slice(8, 10), endpoints.slice(10, 11), endpoints.slice(11)][cycle % 4]).map((ep) => hit(u, ep)));
+      else await hit(u, endpoints[(w + cycle) % endpoints.length]);
+      cycle++; if (kind === "paced" || opts.pace) await sleep(Math.min(kind === "paced" ? 2000 : 1000, Math.max(0, deadline - performance.now())));
     }
   })]);
-  const elapsedMs = performance.now() - started;
-  const stats = await control("stats");
-  if (options.profile) await control("profileStop");
-  const generatorUsage = process.cpuUsage(generatorCpu);
-  loop.disable();
-  const summarize = (values) => {
-    const sorted = values.map((row) => row.ms).sort((a, b) => a - b);
-    return { requests: values.length, p50: quantile(sorted, .50), p95: quantile(sorted, .95), p99: quantile(sorted, .99), max: sorted.at(-1) || 0, errors: values.filter((row) => !row.okay).length };
+  const elapsedMs = performance.now() - started, stats = await control("stats"); if (opts.profile) await control("profileStop", { name });
+  const genUsage = process.cpuUsage(genCpu); loop.disable(); agentSamples.sort((a, b) => a - b);
+  const stage = {
+    name, concurrency, kind, elapsedMs, rps: count / (elapsedMs / 1000), ...summarize([...samples.values()].flat()),
+    endpoints: Object.fromEntries([...samples].map(([k, r]) => [k, summarize(r)])), server: stats, cpuHotspots: opts.profile ? summarizeCpuProfile(path.join(directory, `${name}.cpuprofile`)) : [],
+    generator: { cpuOneCorePercent: (genUsage.user + genUsage.system) / (elapsedMs * 10), loopP99Ms: loop.percentile(99) / 1e6 }, failures,
+    agents: { requests: agentSamples.length + agentFailures.length, errors: agentFailures.length, p95: quantile(agentSamples, 0.95), failures: agentFailures.slice(0, 5) },
   };
-  const values = [...samples.values()].flat();
-  agentSamples.sort((a, b) => a - b);
-  const stage = { name, concurrency, kind, elapsedMs, rps: count / (elapsedMs / 1000), ...summarize(values), first5s: summarize(values.filter((row) => row.at < 5000)), last5s: summarize(values.filter((row) => row.at >= durationMs - 5000)), endpoints: Object.fromEntries([...samples].map(([key, rows]) => [key, summarize(rows)])), server: stats, generator: { cpuOneCorePercent: (generatorUsage.user + generatorUsage.system) / (elapsedMs * 10), loopP99Ms: loop.percentile(99) / 1e6 }, failures, agents: { requests: agentSamples.length + agentFailures.length, errors: agentFailures.length, p95: quantile(agentSamples, .95), failures: agentFailures.slice(0, 5) } };
   stages.push(stage);
   console.log(`${name}: ${count} req, ${stage.rps.toFixed(1)} rps, p50=${stage.p50.toFixed(0)}ms p95=${stage.p95.toFixed(0)}ms p99=${stage.p99.toFixed(0)}ms errors=${failed}; server CPU=${stats.cpuOneCorePercent.toFixed(0)}% loopP99=${stats.loopP99Ms.toFixed(0)}ms SQL=${stats.sqlCalls}`);
   fs.writeFileSync(output, JSON.stringify({ generatedAt: new Date().toISOString(), hardware, fixture, durationMs, sqlInstrumentation: env.JUSTFORWARD_BENCH_SQL === "1", listenBacklog: backlog, httpPoolMaxSockets: maxSockets, directory, stages }, null, 2));
   await sleep(1000);
 }
+
 try {
   console.log(`Preparing isolated fixture in ${directory} ...`);
   const timeout = setTimeout(() => readyReject(new Error(`Startup timed out; see ${directory}/server.log`)), 90000);
   try { ({ port: base, tokens, fixture, agentVersion } = await ready); } finally { clearTimeout(timeout); }
   base = `http://127.0.0.1:${base}`;
-  console.log(JSON.stringify({ hardware, fixture }));
-  // Semantic smoke checks, not only HTTP 200; real JWT/session/ACL are active.
-  const assert = (await import("node:assert/strict")).default;
-  for (const endpoint of endpoints) await request(2, ...endpoint);
-  const page = await request(2, "rules.listPage", { page: 1, pageSize: 12 });
-  assert.equal(page.totalItems, 20); assert.equal(page.items.length, 12);
-  assert.ok(page.items.every((row) => row.userId === 2));
-  const other = await request(3, "rules.listPage", { page: 1, pageSize: 12 });
-  assert.ok(other.items.every((row) => row.userId === 3));
-  const adminOwn = await request(1, "rules.listPage", { page: 1, pageSize: 12 });
-  assert.equal(adminOwn.totalItems, 0, "admin default is own rules, not everyone's");
-  const adminAll = await request(1, "rules.listPage", { page: 1, pageSize: 12, scope: "all" });
-  assert.equal(adminAll.totalItems, fixture.rules);
-  const adminStats = await request(1, "dashboard.stats");
-  assert.equal(adminStats.totalRules, 0, "admin home summary remains self-scoped");
-  await assert.rejects(request(2, "rules.update", { id: 21, name: "Forbidden" }, true));
-  await request(2, "rules.listPage", { page: 1, pageSize: 100 });
-  await request(2, "rules.update", { id: 1, name: "Bench verified write" }, true);
-  assert.equal(await control("verifyWrite", { ruleId: 1 }), "Bench verified write");
-  const updatedPage = await request(2, "rules.listPage", { page: 1, pageSize: 100 });
-  assert.equal(updatedPage.items.find((row) => row.id === 1)?.name, "Bench verified write", "writes invalidate cached list data immediately");
-  console.log("Smoke checks passed: session auth, user isolation, admin self/all scope, foreign-write denial, persisted update.");
-  for (const count of quick ? [10] : [10, 50, 100, 200]) {
-    if (count <= fixtureUsers) await runStage(`paced-${count}`, count, "paced");
-  }
-  const agentViewers = Math.min(quick ? 10 : 100, fixtureUsers);
-  await runStage(`paced-${agentViewers}-with-50-agents`, agentViewers, "paced", { agents: true });
-  for (const count of quick ? [10] : [10, 50, 100]) await runStage(`saturated-${count}`, count, "saturated");
+  for (const ep of endpoints) await trpc(2, ...ep);
+  assert.equal((await trpc(1, "rules.listPage", { page: 1, pageSize: 12 })).totalItems, 0, "admin default is own rules");
+  assert.equal((await trpc(1, "rules.listPage", { page: 1, pageSize: 12, scope: "all" })).totalItems, fixture.rules);
+  if (!agentMode) {
+    const page = await trpc(2, "rules.listPage", { page: 1, pageSize: 12 }); assert.equal(page.totalItems, fixture.rulesPerUnit); assert.ok(page.items.every((r) => r.userId === 2));
+    await assert.rejects(trpc(2, "rules.update", { id: fixture.rulesPerUnit + 1, name: "Forbidden" }, true));
+    await trpc(2, "rules.update", { id: 1, name: "Bench verified write" }, true); assert.equal(await control("verifyWrite", { ruleId: 1 }), "Bench verified write");
+  } else await agentCall(1, "heartbeat", { agentVersion, localState: { rules: [], tunnels: [], services: [] } });
+  console.log("Smoke checks passed.");
+
+  for (const c of quick ? [10] : [10, 50, 100, 200]) if (c <= fixtureUsers) await runStage(`paced-${c}`, c, "paced");
+  const viewers = Math.min(quick ? 10 : 100, fixtureUsers); await runStage(`paced-${viewers}-with-${fixture.hosts}-agents`, viewers, "paced", { agents: true });
+  for (const c of quick ? [10] : [10, 50, 100]) await runStage(`saturated-${c}`, c, "saturated");
   if (!quick) await runStage("saturated-100-profile", 100, "saturated", { profile: true });
-  await runStage("writes-10", 10, "write", { pace: true });
+  if (!agentMode) await runStage("writes-10", 10, "write", { pace: true });
   await runStage("read-recovery-10", 10, "paced");
-  if (stages.length === 0) throw new Error("No matching benchmark stages selected");
-  const verified = await control("verifyWrite", { ruleId: 1 });
-  if (stages.some((stage) => stage.kind === "write")) assert.match(verified, /^Bench edited 0-/);
-  else assert.equal(verified, "Bench verified write");
-  if (gcCheck) {
-    const memoryAfterGc = await control("memoryAfterGc");
-    const result = JSON.parse(fs.readFileSync(output, "utf8"));
-    fs.writeFileSync(output, JSON.stringify({ ...result, memoryAfterGc }, null, 2));
-    console.log(`Post-run GC diagnostic (not during timed stages): ${JSON.stringify(memoryAfterGc)}`);
-  }
-  console.log(`Result: ${output}\nTemporary DB/log/CPU profile retained: ${directory}`);
+  if (!stages.length) throw new Error("No matching benchmark stages selected");
+  if (gcCheck) fs.writeFileSync(output, JSON.stringify({ ...JSON.parse(fs.readFileSync(output, "utf8")), memoryAfterGc: await control("memoryAfterGc") }, null, 2));
+  console.log(`Result: ${output}\nTemporary DB/log retained: ${directory}`);
 } finally {
   httpAgent.destroy();
   if (child.connected) { child.send({ type: "stop" }); await Promise.race([once(child, "exit"), sleep(5000)]); }

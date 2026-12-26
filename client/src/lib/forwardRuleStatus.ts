@@ -1,5 +1,5 @@
 import { t as translateText } from "@/i18n";
-import { LINK_PROBE_FRESH_MS, LINK_PROBE_MAX_FUTURE_SKEW_MS } from "@shared/linkProbePolicy";
+import { LINK_PROBE_FRESH_MS, LINK_PROBE_MAX_FUTURE_SKEW_MS } from "@shared/diagnostics";
 
 export type ForwardRuleVisualState = "disabled" | "running" | "pending" | "error";
 export type ForwardGroupConfigStatus = "available" | "pending" | "unavailable" | "error" | "disabled";

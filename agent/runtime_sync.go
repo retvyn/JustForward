@@ -28,84 +28,58 @@ import (
 const realmRuntimeServiceName = "justforward-realm-runtime"
 
 var (
-	gostAPIDir, realmAPIDir, realmBinaryPath   = "/run/justforward-agent/gost-api", primaryRealmAPIDir, primaryRealmBinaryPath
-	realmSupportsUnixAPIFn, runCmdT, cacheSvc  = realmBinarySupportsUnixAPI, commandCombinedOutputWithTimeout, cacheManagedServiceActivity
-	realmCapCacheMu, realmRuntimeMu            sync.Mutex
-	realmCapCache                              = map[string][3]int64{}
-	realmDynamicEndpoints                      = map[string]PortForwardSpec{}
-	realmDynamicSyncedGeneration               uint64
-	realmRehydrateInFlight, realmRehydratePend atomic.Bool
-	rustDataplane                              = &rustDataplaneClient{pending: map[uint64]chan rustDataplaneMessage{}, activeRules: map[string]guardRule{}}
-	unixClientPoolMu                           sync.Mutex
-	unixClientPool                             = map[unixClientPoolKey]pooledUnixClientEntry{}
+	gostAPIDir, realmAPIDir, realmBinaryPath = "/run/justforward-agent/gost-api", primaryRealmAPIDir, primaryRealmBinaryPath
+	realmRt                                  = struct {
+		capMu, mu         sync.Mutex
+		capCache          map[string][3]int64
+		endpoints         map[string]PortForwardSpec
+		syncedGen         uint64
+		rehydrateInFlight atomic.Bool
+		rehydratePend     atomic.Bool
+	}{
+		capCache:  map[string][3]int64{},
+		endpoints: map[string]PortForwardSpec{},
+	}
+	rustDataplane = &rustDataplaneClient{pending: map[uint64]chan rustDataplaneMessage{}, activeRules: map[string]guardRule{}}
+	unixPool      = struct {
+		mu sync.Mutex
+		m  map[string]struct {
+			mtime int64
+			api   unixAPIClient
+			tr    *http.Transport
+		}
+	}{m: map[string]struct {
+		mtime int64
+		api   unixAPIClient
+		tr    *http.Transport
+	}{}}
+	errGostFullRestartRequired = errors.New("gost full restart required")
 )
-
-type unixClientPoolKey struct {
-	sock        string
-	gost        bool
-	modTimeNano int64
-}
-
-type pooledUnixClientEntry struct {
-	api       unixAPIClient
-	transport *http.Transport
-	lastUsed  int64
-}
-
-func closeAllPooledUnixClients() {
-	var toClose []*http.Transport
-	unixClientPoolMu.Lock()
-	for _, entry := range unixClientPool {
-		toClose = append(toClose, entry.transport)
-	}
-	clear(unixClientPool)
-	unixClientPoolMu.Unlock()
-	for _, tr := range toClose {
-		if tr != nil {
-			tr.CloseIdleConnections()
-		}
-	}
-}
-func closePooledUnixClientsForSocket(sock string) {
-	cleanSock := filepath.Clean(strings.TrimSpace(sock))
-	if cleanSock == "" || cleanSock == "." {
-		return
-	}
-	var toClose []*http.Transport
-	unixClientPoolMu.Lock()
-	for k, entry := range unixClientPool {
-		if k.sock == cleanSock {
-			toClose = append(toClose, entry.transport)
-			delete(unixClientPool, k)
-		}
-	}
-	unixClientPoolMu.Unlock()
-	for _, tr := range toClose {
-		if tr != nil {
-			tr.CloseIdleConnections()
-		}
-	}
-}
 
 type unixAPIClient struct {
 	client     *http.Client
 	pfx, label string
 	gost       bool
 }
+
 type unixAPIError struct {
 	label        string
 	status, code int
 }
+
 type gostOp struct {
 	method, col, name string
 	obj, prev         map[string]any
 }
+
 type realmEndpointSnapshot struct {
 	ID, Listen, Remote string
 	TCPListening       bool `json:"tcp_listening"`
 	UDPListening       bool `json:"udp_listening"`
 }
+
 type realmEndpointsResp struct{ Endpoints []realmEndpointSnapshot }
+
 type rustDataplaneGuardStat struct {
 	RuleID   int    `json:"ruleId"`
 	Port     int    `json:"port"`
@@ -117,6 +91,7 @@ type rustDataplaneGuardStat struct {
 	Conns    uint64 `json:"conns"`
 	Epoch    string `json:"epoch"`
 }
+
 type rustDataplaneMessage struct {
 	Type         string                   `json:"type"`
 	Error        string                   `json:"error,omitempty"`
@@ -129,6 +104,7 @@ type rustDataplaneMessage struct {
 	TunnelID     int                      `json:"tunnelId,omitempty"`
 	ListenPort   int                      `json:"listenPort,omitempty"`
 }
+
 type rustDataplaneClient struct {
 	syncMu, mu, rpcMu               sync.Mutex
 	enabled, processAlive, stopping atomic.Bool
@@ -146,25 +122,23 @@ type rustDataplaneClient struct {
 	nextStartAllowedAt              time.Time
 }
 
-func when(c bool, fn func()) { doIf(c, fn) }
-func eachMap[K comparable, V any](m map[K]V, fn func(K, V)) {
-	for k, v := range m {
-		fn(k, v)
-	}
+func runCmdT(d time.Duration, b string, a ...string) ([]byte, error) {
+	return commandCombinedOutputWithTimeout(d, b, a...)
 }
-func withMu(mu sync.Locker, fn func())              { mu.Lock(); defer mu.Unlock(); fn() }
+
 func unmarshalJSON(b []byte, dst any) bool          { return json.Unmarshal(b, dst) == nil }
 func asMap(v any) map[string]any                    { m, _ := v.(map[string]any); return m }
 func gostSvcs(m map[string]any) []any               { s, _ := m["services"].([]any); return s }
-func noopTrue() bool                                { return true }
 func gid(r, p int) string                           { return guardID(guardRule{RuleID: r, ListenPort: p}) }
 func (e *unixAPIError) Error() string               { return fmt.Sprintf("%s %d/%d", e.label, e.status, e.code) }
 func localGostAPI(s string) (unixAPIClient, func()) { return unixClient(s, true) }
 func realmSock(s string) string                     { return filepath.Join(realmAPIDir, s+".sock") }
 func realmTunnelExitSocketPath() string             { return realmSock(realmTunnelExitServiceName) }
+
 func epID(p int, pr string) string {
 	return fmt.Sprintf("jf-port-%d-%s", p, normalizeForwardProtocol(pr))
 }
+
 func stopRustDataplane()                           { rustDataplane.stop() }
 func (c *rustDataplaneClient) isEnabled() bool     { return c != nil && c.enabled.Load() }
 func (c *rustDataplaneClient) live() bool          { return c.isEnabled() && c.processAlive.Load() }
@@ -172,92 +146,123 @@ func (c *rustDataplaneClient) disableAndFallback() { c.stop(); c.stopping.Store(
 func hasHealthyAdoptedRealmSharedService() bool    { return adoptedRealm(false) }
 func hasHealthyAdoptedRealmTunnelService() bool    { return adoptedRealm(true) }
 func removeDynamicRealmEndpoint(p int, pr string)  { rmRealmLanes(p, pr, realmRemovalLanes(pr)) }
+
 func isGostPath(s, p string) bool {
 	return (s == runtimeServiceName && p == runtimeConfigPath) || (s == tunnelRuntimeServiceName && p == tunnelRuntimeConfigPath)
 }
+
 func (a unixAPIClient) delEP(c context.Context, id string) {
 	_, _ = a.request(c, "DELETE", "/endpoints/"+url.PathEscape(id), nil)
 }
+
 func (a unixAPIClient) getJSON(c context.Context, p string, d any) bool {
 	b, e := a.request(c, "GET", p, nil)
 	return e == nil && unmarshalJSON(b, d)
 }
+
 func (c *rustDataplaneClient) syncGuards(cfg Config, r, d []guardRule) ([]guardRule, error) {
 	c.syncMu.Lock()
 	defer c.syncMu.Unlock()
 	return c.syncGuardsLocked(cfg, r, d)
 }
+
 func normalizedGostManagedServiceName(s, p string) string {
-	s = strings.TrimSpace(s)
-	return mapBool(s != "", s, mapBool(p == runtimeConfigPath, runtimeServiceName, mapBool(p == tunnelRuntimeConfigPath, tunnelRuntimeServiceName, "")))
+	if s = strings.TrimSpace(s); s != "" {
+		return s
+	}
+	if p == runtimeConfigPath {
+		return runtimeServiceName
+	}
+	if p == tunnelRuntimeConfigPath {
+		return tunnelRuntimeServiceName
+	}
+	return ""
 }
-func newUnixTransport(sock string) *http.Transport {
-	d := &net.Dialer{Timeout: 3 * time.Second}
-	return &http.Transport{
-		DialContext:           func(c context.Context, _, _ string) (net.Conn, error) { return d.DialContext(c, "unix", sock) },
-		MaxIdleConns:          4,
-		MaxIdleConnsPerHost:   4,
-		IdleConnTimeout:       60 * time.Second,
-		ResponseHeaderTimeout: 30 * time.Second,
+
+func closePooledUnixClientsForSocket(sock string) {
+	clean := filepath.Clean(strings.TrimSpace(sock))
+	if clean == "" || clean == "." {
+		return
+	}
+	var trs []*http.Transport
+	unixPool.mu.Lock()
+	for k, e := range unixPool.m {
+		if strings.HasPrefix(k, clean+"\x00") {
+			trs = append(trs, e.tr)
+			delete(unixPool.m, k)
+		}
+	}
+	unixPool.mu.Unlock()
+	for _, tr := range trs {
+		tr.CloseIdleConnections()
 	}
 }
+
+func closeAllPooledUnixClients() {
+	unixPool.mu.Lock()
+	trs := make([]*http.Transport, 0, len(unixPool.m))
+	for _, e := range unixPool.m {
+		trs = append(trs, e.tr)
+	}
+	clear(unixPool.m)
+	unixPool.mu.Unlock()
+	for _, tr := range trs {
+		tr.CloseIdleConnections()
+	}
+}
+
 func unixClient(sock string, gost bool) (unixAPIClient, func()) {
-	cleanSock := filepath.Clean(strings.TrimSpace(sock))
-	if info, err := os.Stat(cleanSock); err == nil && info != nil && info.Mode()&os.ModeSocket != 0 {
-		key := unixClientPoolKey{sock: cleanSock, gost: gost, modTimeNano: info.ModTime().UnixNano()}
-		nowNano := monotonicNowNs()
-		unixClientPoolMu.Lock()
-		if entry, ok := unixClientPool[key]; ok {
-			entry.lastUsed = nowNano
-			unixClientPool[key] = entry
-			unixClientPoolMu.Unlock()
-			return entry.api, func() {}
+	pfx, label, kind := "", "Realm", "r"
+	if gost {
+		pfx, label, kind = "/config", "GOST", "g"
+	}
+	makeClient := func(path string) (unixAPIClient, *http.Transport) {
+		d := &net.Dialer{Timeout: 3 * time.Second}
+		tr := &http.Transport{
+			DialContext:           func(c context.Context, _, _ string) (net.Conn, error) { return d.DialContext(c, "unix", path) },
+			MaxIdleConns:          4,
+			MaxIdleConnsPerHost:   4,
+			IdleConnTimeout:       60 * time.Second,
+			ResponseHeaderTimeout: 30 * time.Second,
 		}
-		var evicted []*http.Transport
-		for k, entry := range unixClientPool {
-			if k.sock == cleanSock && k.gost == gost {
-				evicted = append(evicted, entry.transport)
-				delete(unixClientPool, k)
-			}
+		return unixAPIClient{&http.Client{Transport: tr, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, pfx, label, gost}, tr
+	}
+	clean := filepath.Clean(strings.TrimSpace(sock))
+	if info, err := os.Stat(clean); err == nil && info.Mode()&os.ModeSocket != 0 {
+		key, mtime := clean+"\x00"+kind, info.ModTime().UnixNano()
+		unixPool.mu.Lock()
+		if e, ok := unixPool.m[key]; ok && e.mtime == mtime {
+			unixPool.mu.Unlock()
+			return e.api, func() {}
 		}
-		for len(unixClientPool) >= 8 {
-			var oldestKey unixClientPoolKey
-			var oldestTS int64
-			first := true
-			for k, entry := range unixClientPool {
-				if first || entry.lastUsed < oldestTS {
-					oldestKey, oldestTS, first = k, entry.lastUsed, false
-				}
-			}
-			if !first {
-				evicted = append(evicted, unixClientPool[oldestKey].transport)
-				delete(unixClientPool, oldestKey)
-			} else {
+		var evict []*http.Transport
+		if old, ok := unixPool.m[key]; ok {
+			evict = append(evict, old.tr)
+			delete(unixPool.m, key)
+		}
+		if len(unixPool.m) >= 8 {
+			for k, e := range unixPool.m {
+				evict = append(evict, e.tr)
+				delete(unixPool.m, k)
 				break
 			}
 		}
-		tr := newUnixTransport(cleanSock)
-		api := unixAPIClient{
-			client: &http.Client{
-				Transport:     tr,
-				CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-			},
-			pfx:   mapBool(gost, "/config", ""),
-			label: mapBool(gost, "GOST", "Realm"),
-			gost:  gost,
-		}
-		unixClientPool[key] = pooledUnixClientEntry{api: api, transport: tr, lastUsed: nowNano}
-		unixClientPoolMu.Unlock()
-		for _, oldTr := range evicted {
-			if oldTr != nil {
-				oldTr.CloseIdleConnections()
-			}
+		api, tr := makeClient(clean)
+		unixPool.m[key] = struct {
+			mtime int64
+			api   unixAPIClient
+			tr    *http.Transport
+		}{mtime, api, tr}
+		unixPool.mu.Unlock()
+		for _, oldTr := range evict {
+			oldTr.CloseIdleConnections()
 		}
 		return api, func() {}
 	}
-	tr := newUnixTransport(sock)
-	return unixAPIClient{&http.Client{Transport: tr, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, mapBool(gost, "/config", ""), mapBool(gost, "GOST", "Realm"), gost}, tr.CloseIdleConnections
+	api, tr := makeClient(sock)
+	return api, tr.CloseIdleConnections
 }
+
 func unixDo(sock string, gost bool, d time.Duration, fn func(context.Context, unixAPIClient) error) error {
 	api, closeIdle := unixClient(sock, gost)
 	defer closeIdle()
@@ -265,6 +270,7 @@ func unixDo(sock string, gost bool, d time.Duration, fn func(context.Context, un
 	defer cancel()
 	return fn(ctx, api)
 }
+
 func (api unixAPIClient) request(ctx context.Context, method, path string, obj any) ([]byte, error) {
 	var body io.Reader
 	if obj != nil {
@@ -302,53 +308,56 @@ func (api unixAPIClient) request(ctx context.Context, method, path string, obj a
 	}
 	return data, nil
 }
+
 func (api unixAPIClient) pollGet(ctx context.Context, path string) ([]byte, error) {
 	dl := time.Now().Add(2 * time.Second)
 	for {
 		data, err := api.request(ctx, "GET", path, nil)
-		if err == nil || time.Now().After(dl) || ctx.Err() != nil || !(errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ECONNREFUSED) || strings.Contains(err.Error(), "no such file") || strings.Contains(err.Error(), "connection refused")) {
+		if err == nil || time.Now().After(dl) || ctx.Err() != nil || !(isDeadUnixSocketError(err) || strings.Contains(err.Error(), "no such file") || strings.Contains(err.Error(), "connection refused")) {
 			return data, err
 		}
-		t := time.NewTimer(50 * time.Millisecond)
-		select {
-		case <-t.C:
-		case <-ctx.Done():
-			stopProtocolGuardRateTimer(t)
+		if !sleepCtx(ctx, 50*time.Millisecond) {
 			return nil, ctx.Err()
 		}
 	}
 }
+
 func probeUnixJSON(sock, path string, d time.Duration, gost bool, dst any) bool {
 	info, err := os.Stat(strings.TrimSpace(sock))
 	if err != nil || info.IsDir() {
 		return false
 	}
-	attempts := pick(d >= 1500*time.Millisecond, 2, 1)
+	attempts := 1
+	if d >= 1500*time.Millisecond {
+		attempts = 2
+	}
 	for i := range attempts {
 		if unixDo(sock, gost, d, func(c context.Context, a unixAPIClient) error {
-			return pick[error](a.getJSON(c, path, dst), nil, os.ErrInvalid)
+			if a.getJSON(c, path, dst) {
+				return nil
+			}
+			return os.ErrInvalid
 		}) == nil {
 			return true
 		}
-		if i+1 < attempts {
-			if !sleepInterruptibleOnShutdown(150 * time.Millisecond) {
-				return false
-			}
+		if i+1 < attempts && !sleepInterruptibleOnShutdown(150*time.Millisecond) {
+			return false
 		}
 	}
 	return false
 }
 
-var errGostFullRestartRequired = errors.New("gost full restart required")
-
 func isDeadUnixSocketError(err error) bool {
 	return errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ENOENT)
 }
+
 func gostHasSock(c map[string]any, sock string, emptyPfx bool) bool {
 	a := asMap(c["api"])
 	return a["addr"] == "unix://"+sock && (!emptyPfx || strings.TrimRight(strings.TrimSpace(asStr(a["pathPrefix"])), "/") == "")
 }
+
 func normalizedGostValue(value any) any { return normalizedGostValueWithScope(value, false, false) }
+
 func normalizedGostValueWithScope(value any, inForwarder, inForwarderNode bool) any {
 	switch v := value.(type) {
 	case map[string]any:
@@ -357,37 +366,53 @@ func normalizedGostValueWithScope(value any, inForwarder, inForwarderNode bool) 
 			if meta, ok := item.(map[string]any); k == "metadata" && ok {
 				norm, col := make(map[string]any, len(meta)), false
 				for nk, nv := range meta {
-					prev, ex := norm[strings.ToLower(nk)]
-					col, norm[strings.ToLower(nk)] = col || (ex && !reflect.DeepEqual(prev, nv)), nv
+					lk := strings.ToLower(nk)
+					if prev, ex := norm[lk]; ex && !reflect.DeepEqual(prev, nv) {
+						col = true
+					}
+					norm[lk] = nv
 				}
-				when(len(meta) > 0, func() { out[k] = pick[any](col, meta, norm) })
+				if len(meta) > 0 {
+					if col {
+						out[k] = meta
+					} else {
+						out[k] = norm
+					}
+				}
 			} else if h, ok := item.(map[string]any); !(inForwarderNode && (k == "connector" || k == "dialer") && ok && len(h) == 1 && (h["type"] == "tcp" || h["type"] == "udp")) {
 				dur := slices.Contains([]string{"failTimeout", "timeout", "reload", "ttl", "validity"}, k)
 				if s, ok := item.(string); dur && ok {
-					d, err := time.ParseDuration(s)
-					when(err == nil, func() { item = float64(d) })
+					if d, err := time.ParseDuration(s); err == nil {
+						item = float64(d)
+					}
 				}
-				n := normalizedGostValueWithScope(item, k == "forwarder", inForwarder && k == "nodes")
-				when(n != nil && !((dur || k == "maxFails") && item == float64(0)), func() { out[k] = n })
+				if n := normalizedGostValueWithScope(item, k == "forwarder", inForwarder && k == "nodes"); n != nil && !((dur || k == "maxFails") && item == float64(0)) {
+					out[k] = n
+				}
 			}
 		}
-		return pick[any](len(out) == 0, nil, out)
+		if len(out) == 0 {
+			return nil
+		}
+		return out
 	case []any:
+		if len(v) == 0 {
+			return nil
+		}
 		out := make([]any, len(v))
 		for i, it := range v {
 			out[i] = normalizedGostValueWithScope(it, false, inForwarderNode)
 		}
-		return pick[any](len(out) == 0, nil, out)
+		return out
 	case string:
-		return pick[any](v == "", nil, v)
+		if v == "" {
+			return nil
+		}
+		return v
 	}
 	return value
 }
 
-// prepareGostAPIPayload converts Go struct time.Duration strings (e.g.
-// selector.failTimeout = "15s") outside untyped "metadata" maps into integer
-// nanoseconds before sending JSON to GOST's Unix HTTP API, because GOST's
-// HTTP API uses encoding/json without Viper's string-duration decode hook.
 func prepareGostAPIPayload(value any) any {
 	switch v := value.(type) {
 	case map[string]any:
@@ -415,6 +440,7 @@ func prepareGostAPIPayload(value any) any {
 	}
 	return value
 }
+
 func checkGostGlobalSyncEligible(live, desired map[string]any) string {
 	for _, p := range [2][2]map[string]any{{live, desired}, {desired, live}} {
 		for k, val := range p[0] {
@@ -425,24 +451,28 @@ func checkGostGlobalSyncEligible(live, desired map[string]any) string {
 	}
 	return ""
 }
+
 func planGostDelta(live, desired map[string]any) ([]gostOp, string, error) {
 	if reason := checkGostGlobalSyncEligible(live, desired); reason != "" {
 		return nil, reason, nil
 	}
-	unhealthySvcs := map[string]bool{}
+	unhealthy := map[string]bool{}
 	for _, it := range gostSvcs(live) {
 		m := asMap(it)
 		if name, _ := m["name"].(string); name != "" {
 			if st := asMap(m["status"])["state"]; st == "closed" || st == "failed" {
-				unhealthySvcs[name] = true
+				unhealthy[name] = true
 			}
 		}
 	}
 	objs := func(cfg map[string]any, col string) (map[string]map[string]any, error) {
 		res := map[string]map[string]any{}
+		if cfg[col] == nil {
+			return res, nil
+		}
 		items, ok := cfg[col].([]any)
 		if !ok {
-			return res, pick[error](cfg[col] == nil, nil, fmt.Errorf("invalid GOST %s list", col))
+			return res, fmt.Errorf("invalid GOST %s list", col)
 		}
 		for _, raw := range items {
 			obj, ok := raw.(map[string]any)
@@ -451,112 +481,148 @@ func planGostDelta(live, desired map[string]any) ([]gostOp, string, error) {
 				return nil, fmt.Errorf("invalid or duplicate GOST %s object", col)
 			}
 			res[name] = maps.Clone(obj)
-			when(col == "services", func() { delete(res[name], "status") })
+			if col == "services" {
+				delete(res[name], "status")
+			}
 		}
 		return res, nil
 	}
 	var ops [9][]gostOp
 	idx := [3][3]int{{1, 2, 8}, {3, 4, 7}, {6, 5, 0}}
 	for ci, col := range [3]string{"limiters", "chains", "services"} {
-		old, e1 := objs(live, col)
-		next, e2 := objs(desired, col)
-		if err := pick(e1 != nil, e1, e2); err != nil {
+		old, err := objs(live, col)
+		if err != nil {
 			return nil, "", err
 		}
-		add := func(s int, m, n string) {
-			ops[idx[ci][s]] = append(ops[idx[ci][s]], gostOp{m, col, n, pick(m == "DELETE", old[n], next[n]), pick(m == "PUT", old[n], nil)})
+		next, err := objs(desired, col)
+		if err != nil {
+			return nil, "", err
 		}
-		each(slices.Sorted(maps.Keys(old)), func(n string) { when(next[n] == nil, func() { add(2, "DELETE", n) }) })
+		for _, n := range slices.Sorted(maps.Keys(old)) {
+			if next[n] == nil {
+				ops[idx[ci][2]] = append(ops[idx[ci][2]], gostOp{"DELETE", col, n, old[n], nil})
+			}
+		}
 		for _, n := range slices.Sorted(maps.Keys(next)) {
-			when(old[n] == nil, func() { add(0, "POST", n) })
-			when(old[n] != nil && ((col == "services" && unhealthySvcs[n]) || !reflect.DeepEqual(normalizedGostValue(old[n]), normalizedGostValue(next[n]))), func() { add(1, "PUT", n) })
+			if old[n] == nil {
+				ops[idx[ci][0]] = append(ops[idx[ci][0]], gostOp{"POST", col, n, next[n], nil})
+			} else if (col == "services" && unhealthy[n]) || !reflect.DeepEqual(normalizedGostValue(old[n]), normalizedGostValue(next[n])) {
+				ops[idx[ci][1]] = append(ops[idx[ci][1]], gostOp{"PUT", col, n, next[n], old[n]})
+			}
 		}
 	}
 	return slices.Concat(ops[:]...), "", nil
 }
+
 func removeGostServicesForPortViaAPI(svc string, port int, proto string) bool {
-	svc = sanitizeServiceName(svc)
-	if svc == "" || !validActionPort(port) {
+	if svc = sanitizeServiceName(svc); svc == "" || !validActionPort(port) {
 		return false
 	}
 	sock := gostAPIDir + "/" + svc + ".sock"
-	info, err := os.Stat(sock)
-	if err != nil || info.IsDir() {
+	if info, err := os.Stat(sock); err != nil || info.IsDir() {
 		return false
 	}
 	removed := false
-	err = unixDo(sock, true, 5*time.Second, func(ctx context.Context, api unixAPIClient) error {
+	err := unixDo(sock, true, 5*time.Second, func(ctx context.Context, api unixAPIClient) error {
 		liveData, err := api.pollGet(ctx, "")
+		if err != nil {
+			return err
+		}
 		var live map[string]any
-		if err != nil || !unmarshalJSON(liveData, &live) {
-			return pick(err != nil, err, errors.New("invalid live GOST config"))
+		if !unmarshalJSON(liveData, &live) {
+			return errors.New("invalid live GOST config")
 		}
 		for _, it := range gostSvcs(live) {
 			m := asMap(it)
-			name, _ := m["name"].(string)
-			addr, _ := m["addr"].(string)
+			name, addr := asStr(m["name"]), asStr(m["addr"])
 			lProto := asStr(asMap(m["listener"])["type"])
 			if lProto == "" {
 				lProto = asStr(asMap(m["handler"])["type"])
 			}
-			if name == "" || addrPort(addr) != port || !runtimeProtocolsOverlap(normalizeRuntimeProtocol(lProto), proto) {
-				continue
-			}
-			if _, derr := api.request(ctx, "DELETE", "/services/"+url.PathEscape(name), nil); derr == nil {
-				removed = true
+			if name != "" && addrPort(addr) == port && runtimeProtocolsOverlap(normalizeRuntimeProtocol(lProto), proto) {
+				if _, derr := api.request(ctx, "DELETE", "/services/"+url.PathEscape(name), nil); derr == nil {
+					removed = true
+				}
 			}
 		}
 		return nil
 	})
 	return err == nil && removed
 }
+
 func applyGostDelta(ctx context.Context, api unixAPIClient, ops []gostOp, setRestore func(func() bool)) error {
 	var undo []gostOp
 	isCode := func(err error, c int) bool { var e *unixAPIError; return errors.As(err, &e) && e.code == c }
 	pathOf := func(o gostOp) string {
-		return pick(o.method == "POST", "/"+o.col, "/"+o.col+"/"+url.PathEscape(o.name))
+		if o.method == "POST" {
+			return "/" + o.col
+		}
+		return "/" + o.col + "/" + url.PathEscape(o.name)
+	}
+	payloadOf := func(o gostOp) any {
+		if o.method == "DELETE" {
+			return nil
+		}
+		return prepareGostAPIPayload(o.obj)
 	}
 	restoreFn := func() bool {
 		rctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		ok := true
 		for _, op := range slices.Backward(undo) {
-			_, err := api.request(rctx, op.method, pathOf(op), pick[any](op.method == "DELETE", nil, prepareGostAPIPayload(op.obj)))
+			_, err := api.request(rctx, op.method, pathOf(op), payloadOf(op))
 			ok = ok && (err == nil || (op.method == "DELETE" && isCode(err, 40004)) || (op.method == "POST" && isCode(err, 40002)))
 		}
 		api.client.CloseIdleConnections()
 		return ok
 	}
-	when(setRestore != nil, func() { setRestore(restoreFn) })
+	if setRestore != nil {
+		setRestore(restoreFn)
+	}
 	inv := map[string]string{"DELETE": "POST", "PUT": "PUT", "POST": "DELETE"}
 	for _, op := range ops {
-		if _, err := api.request(ctx, op.method, pathOf(op), pick[any](op.method == "DELETE", nil, prepareGostAPIPayload(op.obj))); !(op.method == "DELETE" && isCode(err, 40004)) {
-			u := gostOp{inv[op.method], op.col, op.name, pick(op.method == "PUT", op.prev, pick[map[string]any](op.method == "DELETE", op.obj, nil)), nil}
-			when(!(op.method == "POST" && isCode(err, 40002)), func() { undo = append(undo, u) })
-			if err != nil {
-				when(setRestore == nil, func() { restoreFn() })
-				return fmt.Errorf("%s %s/%s: %w", strings.ToLower(op.method), op.col, op.name, err)
+		_, err := api.request(ctx, op.method, pathOf(op), payloadOf(op))
+		if op.method == "DELETE" && isCode(err, 40004) {
+			continue
+		}
+		if !(op.method == "POST" && isCode(err, 40002)) {
+			var uObj map[string]any
+			if op.method == "PUT" {
+				uObj = op.prev
+			} else if op.method == "DELETE" {
+				uObj = op.obj
 			}
+			undo = append(undo, gostOp{inv[op.method], op.col, op.name, uObj, nil})
+		}
+		if err != nil {
+			if setRestore == nil {
+				restoreFn()
+			}
+			return fmt.Errorf("%s %s/%s: %w", strings.ToLower(op.method), op.col, op.name, err)
 		}
 	}
 	return nil
 }
+
 func protectGostRuntimeRollback(tx *managedConfigTransaction) {
-	if tx != nil {
-		for _, b := range tx.backups {
-			svc := normalizedGostManagedServiceName(b.spec.ServiceName, b.spec.Path)
-			var prev, des map[string]any
-			if sock := gostAPIDir + "/" + svc + ".sock"; isGostPath(svc, b.spec.Path) && unmarshalJSON(b.previous, &prev) && unmarshalJSON(readBytes(b.spec.Path), &des) && gostHasSock(prev, sock, false) && gostHasSock(des, sock, false) && managedServiceActive(svc) && len(gostSvcs(des)) > 0 {
-				tx.setRuntimeRestore(b.spec.Path, noopTrue)
-			}
+	if tx == nil {
+		return
+	}
+	for _, b := range tx.backups {
+		svc := normalizedGostManagedServiceName(b.spec.ServiceName, b.spec.Path)
+		var prev, des map[string]any
+		if sock := gostAPIDir + "/" + svc + ".sock"; isGostPath(svc, b.spec.Path) && unmarshalJSON(b.previous, &prev) && unmarshalJSON(readBytes(b.spec.Path), &des) && gostHasSock(prev, sock, false) && gostHasSock(des, sock, false) && managedServiceActive(svc) && len(gostSvcs(des)) > 0 {
+			tx.setRuntimeRestore(b.spec.Path, func() bool { return true })
 		}
 	}
 }
+
 func syncGostRuntimeNative(tx *managedConfigTransaction, forceRestart bool, message *actionMessage) bool {
 	if tx == nil || len(tx.backups) == 0 {
 		for _, p := range [2][2]string{{runtimeServiceName, runtimeConfigPath}, {tunnelRuntimeServiceName, tunnelRuntimeConfigPath}} {
-			hw, err := gostConfigHasActiveWork(readBytes(p[1]))
-			when(err == nil && !hw, func() { stopManagedGostRuntime(p[0]) })
+			if hw, err := gostConfigHasActiveWork(readBytes(p[1])); err == nil && !hw {
+				stopManagedGostRuntime(p[0])
+			}
 		}
 		return true
 	}
@@ -579,26 +645,27 @@ func syncGostRuntimeNative(tx *managedConfigTransaction, forceRestart bool, mess
 				continue
 			}
 			if sock := gostAPIDir + "/" + svc + ".sock"; b.hadPrevious && unmarshalJSON(b.previous, &prev) && gostHasSock(des, sock, true) && gostHasSock(prev, sock, true) && managedServiceActive(svc) {
-				tx.setRuntimeRestore(path, noopTrue)
+				tx.setRuntimeRestore(path, func() bool { return true })
 				err := unixDo(sock, true, 30*time.Second, func(ctx context.Context, api unixAPIClient) error {
 					liveData, err := api.pollGet(ctx, "")
-					if err != nil || !unmarshalJSON(liveData, &live) {
-						return pick(err != nil, err, errors.New("GOST local API unavailable: invalid live config"))
+					if err != nil {
+						return err
+					}
+					if !unmarshalJSON(liveData, &live) {
+						return errors.New("GOST local API unavailable: invalid live config")
 					}
 					ops, reason, err := planGostDelta(live, des)
 					if reason != "" {
 						_ = os.Remove(path + ".sha256")
 						return fmt.Errorf("%w: %s", errGostFullRestartRequired, reason)
 					}
-					setR := func(r func() bool) { tx.setRuntimeRestore(path, r) }
-					when(err == nil && len(ops) > 0, func() { err = applyGostDelta(ctx, api, ops, setR) })
+					if err == nil && len(ops) > 0 {
+						err = applyGostDelta(ctx, api, ops, func(r func() bool) { tx.setRuntimeRestore(path, r) })
+					}
 					return err
 				})
-				if handled = err == nil; err != nil {
-					needRestart := errors.Is(err, errGostFullRestartRequired) || !managedServiceActive(svc) || isDeadUnixSocketError(err)
-					if !needRestart {
-						return fail("GOST incremental sync failed service=%s (live runtime preserved): %v", svc, err)
-					}
+				if handled = err == nil; err != nil && !errors.Is(err, errGostFullRestartRequired) && managedServiceActive(svc) && !isDeadUnixSocketError(err) {
+					return fail("GOST incremental sync failed service=%s (live runtime preserved): %v", svc, err)
 				}
 			}
 		}
@@ -616,12 +683,14 @@ func syncGostRuntimeNative(tx *managedConfigTransaction, forceRestart bool, mess
 	}
 	return true
 }
+
 func parseRealmEPID(id string) (int, string, bool) {
 	rest, ok := strings.CutPrefix(id, "jf-port-")
 	i := strings.LastIndexByte(rest, '-')
 	p, pr := atoi(rest[:max(i, 0)]), rest[min(max(i+1, 0), len(rest)):]
 	return p, pr, ok && i > 0 && validActionPort(p) && (pr == "tcp" || pr == "udp" || pr == "both")
 }
+
 func realmBinarySupportsUnixAPI(binary string) bool {
 	clean := filepath.Clean(strings.TrimSpace(binary))
 	info, err := os.Stat(clean)
@@ -629,9 +698,9 @@ func realmBinarySupportsUnixAPI(binary string) bool {
 		return false
 	}
 	mtime, size := info.ModTime().UnixNano(), info.Size()
-	realmCapCacheMu.Lock()
-	c := realmCapCache[clean]
-	realmCapCacheMu.Unlock()
+	realmRt.capMu.Lock()
+	c := realmRt.capCache[clean]
+	realmRt.capMu.Unlock()
 	if c[2] != 0 && c[0] == mtime && c[1] == size {
 		return c[2] == 2
 	}
@@ -642,192 +711,231 @@ func realmBinarySupportsUnixAPI(binary string) bool {
 		if supported {
 			val = 2
 		}
-		realmCapCacheMu.Lock()
-		if len(realmCapCache) >= 32 {
-			clear(realmCapCache)
+		realmRt.capMu.Lock()
+		if len(realmRt.capCache) >= 32 {
+			clear(realmRt.capCache)
 		}
-		realmCapCache[clean] = [3]int64{mtime, size, val}
-		realmCapCacheMu.Unlock()
+		realmRt.capCache[clean] = [3]int64{mtime, size, val}
+		realmRt.capMu.Unlock()
 	}
 	return supported
 }
+
 func buildRealmAPIEndpointPayload(id string, s PortForwardSpec) map[string]any {
-	lh := mapBool(s.BindIP == "", mapBool(hostSupportsIPv6Fn(), "[::0]", "0.0.0.0"), mapBool(isIPv6Host(s.BindIP), "["+s.BindIP+"]", s.BindIP))
+	lh := s.BindIP
+	if lh == "" {
+		if hostSupportsIPv6Fn() {
+			lh = "[::0]"
+		} else {
+			lh = "0.0.0.0"
+		}
+	} else if isIPv6Host(lh) {
+		lh = "[" + lh + "]"
+	}
 	noT := s.ListenTransport == "" && s.RemoteTransport == ""
 	netCfg := map[string]any{"no_tcp": s.Protocol == "udp" && noT, "use_udp": (s.Protocol == "udp" || s.Protocol == "both") && noT, "ipv6_only": false, "tcp_timeout": 10, "udp_timeout": 60, "tcp_keepalive": 30, "tcp_keepalive_probe": 5, "send_proxy": s.ProxyProtocolSend, "send_proxy_version": normalizeProxyProtocolVersion(s.ProxyProtocolVersion), "accept_proxy": s.ProxyProtocolReceive, "accept_proxy_timeout": 5}
-	p := map[string]any{"id": id, "listen": fmt.Sprintf("%s:%d", lh, s.ListenPort), "remote": net.JoinHostPort(s.TargetHost, fmt.Sprintf("%d", s.TargetPort)), "network": netCfg}
-	eachMap(map[string]string{"listen_interface": mapBool(!isLoopbackBindHost(s.BindIP), s.InterfaceName, ""), "listen_transport": s.ListenTransport, "remote_transport": s.RemoteTransport}, func(k, v string) { when(v != "", func() { p[k] = v }) })
+	p := map[string]any{"id": id, "listen": fmt.Sprintf("%s:%d", lh, s.ListenPort), "remote": net.JoinHostPort(s.TargetHost, itoa(s.TargetPort)), "network": netCfg}
+	if !isLoopbackBindHost(s.BindIP) && s.InterfaceName != "" {
+		p["listen_interface"] = s.InterfaceName
+	}
+	if s.ListenTransport != "" {
+		p["listen_transport"] = s.ListenTransport
+	}
+	if s.RemoteTransport != "" {
+		p["remote_transport"] = s.RemoteTransport
+	}
 	if len(s.ExtraRemotes) > 0 {
-		p["extra_remotes"], p["balance"], p["failover"], netCfg["failover"] = slices.Clone(s.ExtraRemotes), mapBool(s.Balance != "", s.Balance, "roundrobin: 1"+strings.Repeat(", 1", len(s.ExtraRemotes))), true, true
+		bal := s.Balance
+		if bal == "" {
+			bal = "roundrobin: 1" + strings.Repeat(", 1", len(s.ExtraRemotes))
+		}
+		p["extra_remotes"], p["balance"], p["failover"], netCfg["failover"] = slices.Clone(s.ExtraRemotes), bal, true, true
 	}
 	return p
 }
+
 func adoptedRealm(tunnel bool) bool {
-	kind, svc, n := mapBool(tunnel, "realm-tunnel", "realm-shared"), mapBool(tunnel, realmTunnelExitServiceName, realmRuntimeServiceName), 0
-	each(scanOrphanedManagedProcesses(), func(p orphanedManagedProcess) { when(p.Kind == kind && p.ServiceName == svc, func() { n++ }) })
+	kind, svc, n := "realm-shared", realmRuntimeServiceName, 0
+	if tunnel {
+		kind, svc = "realm-tunnel", realmTunnelExitServiceName
+	}
+	for _, p := range scanOrphanedManagedProcesses() {
+		if p.Kind == kind && p.ServiceName == svc {
+			n++
+		}
+	}
 	var p struct{ Code int }
-	return n == 1 && (!tunnel || bytes.Contains(readBytes(orphanRealmTunnelExitConfigPath), []byte("[[endpoints]]"))) && probeUnixJSON(filepath.Join(orphanRealmAPIDir, svc+".sock"), "/health", 2*time.Second, false, &p) && p.Code == 0
+	return n == 1 && (!tunnel || bytes.Contains(readBytes(realmTunnelExitConfigPath), []byte("[[endpoints]]"))) && probeUnixJSON(realmSock(svc), "/health", 2*time.Second, false, &p) && p.Code == 0
 }
-func cacheRealmEP(p int, pr string, a bool) {
-	cacheSvc(realmProcessName(p, pr), a)
-	when(runtimeProtocolsOverlap(pr, "tcp"), func() { cacheSvc(fmt.Sprintf("justforward-realm-%d", p), a) })
-}
-func clearLane(p int, l string) string {
-	id := epID(p, l)
-	delete(realmDynamicEndpoints, id)
-	cacheSvc(realmProcessName(p, l), false)
-	return id
-}
-func hasTrackedRealmOverlap(port int, proto string) bool {
-	hit, m := false, protoMask(proto)
-	eachMap(realmDynamicEndpoints, func(_ string, e PortForwardSpec) { hit = hit || (e.ListenPort == port && protoMask(e.Protocol)&m != 0) })
-	return hit
-}
+
 func hasTrackedRealmCoverage(port int, proto string) bool {
 	want := protoMask(proto)
 	if want == 0 {
 		return false
 	}
 	var covered uint8
-	eachMap(realmDynamicEndpoints, func(_ string, e PortForwardSpec) {
-		when(e.ListenPort == port, func() { covered |= protoMask(e.Protocol) })
-	})
+	for _, e := range realmRt.endpoints {
+		if e.ListenPort == port {
+			covered |= protoMask(e.Protocol)
+		}
+	}
 	return covered&want == want
 }
+
 func realmLiveEndpoints(d time.Duration) []realmEndpointSnapshot {
 	var p realmEndpointsResp
 	probeUnixJSON(realmSock(realmRuntimeServiceName), "/endpoints", d, false, &p)
 	return p.Endpoints
 }
-func startRealmUnixService(svc, binary, sock string, args []string, forceRestart, startOrUpd bool) error {
+
+func startRealmUnixService(svc, binary, sock string, args []string, forceRestart bool) error {
 	if err := os.MkdirAll(realmAPIDir, 0700); err != nil {
 		return err
 	}
-	sig := fmt.Sprintf("%x", sha256.Sum256([]byte(binary+"\x00"+strings.Join(args, "\x00"))))
-	err := pick(startOrUpd, func() error { return processSupervisor.startOrUpdate(svc, binary, args, sig) }, func() error { return startOrRestartSupervisedService(svc, binary, args, sig, forceRestart) })()
-	poll := func(c context.Context, a unixAPIClient) error { _, e := a.pollGet(c, "/health"); return e }
-	when(err == nil, func() { err = unixDo(sock, false, 5*time.Second, poll) })
-	when(err == nil, func() { cacheSvc(svc, true) })
+	sig := sha256Hex([]byte(binary + "\x00" + strings.Join(args, "\x00")))
+	err := processSupervisor.startProcess(svc, binary, args, sig, forceRestart)
+	if err == nil {
+		err = unixDo(sock, false, 5*time.Second, func(c context.Context, a unixAPIClient) error {
+			_, e := a.pollGet(c, "/health")
+			return e
+		})
+	}
 	return err
 }
-func syncRealmMissing(ctx context.Context, api unixAPIClient, updateCache bool, skip func(PortForwardSpec) bool) bool {
-	if len(realmDynamicEndpoints) == 0 {
+
+func syncRealmMissing(ctx context.Context, api unixAPIClient, ignoreGetErr bool, skip func(PortForwardSpec) bool) bool {
+	if len(realmRt.endpoints) == 0 {
 		return true
 	}
 	var resp realmEndpointsResp
-	if !api.getJSON(ctx, "/endpoints", &resp) && !updateCache {
+	if !api.getJSON(ctx, "/endpoints", &resp) && !ignoreGetErr {
 		return false
 	}
 	ok := true
-	for _, k := range slices.Sorted(maps.Keys(realmDynamicEndpoints)) {
-		tr, has := realmDynamicEndpoints[k], func(e realmEndpointSnapshot) bool { return e.ID == k }
-		if (skip == nil || !skip(tr)) && !slices.ContainsFunc(resp.Endpoints, has) {
+	for _, k := range slices.Sorted(maps.Keys(realmRt.endpoints)) {
+		tr := realmRt.endpoints[k]
+		if (skip == nil || !skip(tr)) && !slices.ContainsFunc(resp.Endpoints, func(e realmEndpointSnapshot) bool { return e.ID == k }) {
 			_, err := api.request(ctx, "PUT", "/endpoints/"+url.PathEscape(k), buildRealmAPIEndpointPayload(k, tr))
-			when(updateCache, func() { cacheRealmEP(tr.ListenPort, tr.Protocol, err == nil) })
 			ok = ok && err == nil
 		}
 	}
 	return ok
 }
+
 func triggerDynamicRealmRehydrate() {
-	realmRehydratePend.Store(true)
-	for realmRehydratePend.Load() && realmRehydrateInFlight.CompareAndSwap(false, true) {
-		for i, retry := 0, true; i < 8 && (retry || realmRehydratePend.Load()); i++ {
-			realmRehydratePend.Store(false)
+	realmRt.rehydratePend.Store(true)
+	for realmRt.rehydratePend.Load() && realmRt.rehydrateInFlight.CompareAndSwap(false, true) {
+		for i, retry := 0, true; i < 8 && (retry || realmRt.rehydratePend.Load()); i++ {
+			realmRt.rehydratePend.Store(false)
 			var invalidateCache bool
-			realmRuntimeMu.Lock()
+			realmRt.mu.Lock()
 			gen, active := processSupervisor.generation(realmRuntimeServiceName)
-			if retry = false; !active || gen == 0 || len(realmDynamicEndpoints) == 0 {
-				realmDynamicSyncedGeneration = pick(active && gen > 0, gen, uint64(0))
+			retry = false
+			if !active || gen == 0 || len(realmRt.endpoints) == 0 {
+				if active && gen > 0 {
+					realmRt.syncedGen = gen
+				} else {
+					realmRt.syncedGen = 0
+				}
 			} else {
 				synced := false
 				err := unixDo(realmSock(realmRuntimeServiceName), false, 10*time.Second, func(ctx context.Context, api unixAPIClient) error {
 					_, err := api.pollGet(ctx, "/health")
-					when(err == nil, func() { synced = syncRealmMissing(ctx, api, true, nil) })
+					if err == nil {
+						synced = syncRealmMissing(ctx, api, true, nil)
+					}
 					return err
 				})
 				lg, la := processSupervisor.generation(realmRuntimeServiceName)
-				when(synced && la && lg == gen, func() { realmDynamicSyncedGeneration = gen })
-				invalidateCache = err == nil
-				retry = la && lg > 0 && lg != gen
+				if synced && la && lg == gen {
+					realmRt.syncedGen = gen
+				}
+				invalidateCache, retry = err == nil, la && lg > 0 && lg != gen
 			}
-			realmRuntimeMu.Unlock()
+			realmRt.mu.Unlock()
 			if invalidateCache {
 				invalidateLocalRuntimeReadinessCache()
 			}
 		}
-		realmRehydrateInFlight.Store(false)
+		realmRt.rehydrateInFlight.Store(false)
 	}
 }
+
 func applyDynamicRealmEndpoint(binary string, spec PortForwardSpec) error {
-	realmRuntimeMu.Lock()
-	defer realmRuntimeMu.Unlock()
+	realmRt.mu.Lock()
+	defer realmRt.mu.Unlock()
 	processSupervisor.setOnRestart(realmRuntimeServiceName, triggerDynamicRealmRehydrate)
-	sock, active := realmSock(realmRuntimeServiceName), processSupervisor.isActive(realmRuntimeServiceName)
-	if adopted := !active && adoptedRealm(false); !adopted {
-		if !active {
-			reclaimOrphanedManagedServiceByName(realmRuntimeServiceName)
-			closePooledUnixClientsForSocket(sock)
-			_ = os.Remove(sock)
-			realmDynamicSyncedGeneration = 0
-		}
-		if err := startRealmUnixService(realmRuntimeServiceName, binary, sock, []string{"--api-unix", sock}, false, true); err != nil {
+	sock := realmSock(realmRuntimeServiceName)
+	if !processSupervisor.isActive(realmRuntimeServiceName) && !adoptedRealm(false) {
+		reclaimOrphanedManagedServiceByName(realmRuntimeServiceName)
+		_ = os.Remove(sock)
+		realmRt.syncedGen = 0
+		if err := startRealmUnixService(realmRuntimeServiceName, binary, sock, []string{"--api-unix", sock}, false); err != nil {
 			return err
 		}
 	}
 	return unixDo(sock, false, 10*time.Second, func(ctx context.Context, api unixAPIClient) error {
 		p, m := spec.ListenPort, protoMask(spec.Protocol)
-		ov := func(t PortForwardSpec) bool { return t.ListenPort == p && protoMask(t.Protocol)&m != 0 }
-		allSynced, targetID := syncRealmMissing(ctx, api, false, ov), epID(p, spec.Protocol)
-		each(realmRemovalLanes(spec.Protocol), func(o string) { when(o != spec.Protocol, func() { api.delEP(ctx, clearLane(p, o)) }) })
+		allSynced := syncRealmMissing(ctx, api, false, func(t PortForwardSpec) bool { return t.ListenPort == p && protoMask(t.Protocol)&m != 0 })
+		targetID := epID(p, spec.Protocol)
+		for _, o := range realmRemovalLanes(spec.Protocol) {
+			if o != spec.Protocol {
+				id := epID(p, o)
+				delete(realmRt.endpoints, id)
+				api.delEP(ctx, id)
+			}
+		}
 		if _, err := api.request(ctx, "PUT", "/endpoints/"+url.PathEscape(targetID), buildRealmAPIEndpointPayload(targetID, spec)); err != nil {
 			return err
 		}
-		realmDynamicEndpoints[targetID] = spec
-		gen, act := processSupervisor.generation(realmRuntimeServiceName)
-		when(act && gen > 0 && allSynced, func() { realmDynamicSyncedGeneration = gen })
-		cacheRealmEP(p, spec.Protocol, true)
+		realmRt.endpoints[targetID] = spec
+		if gen, act := processSupervisor.generation(realmRuntimeServiceName); act && gen > 0 && allSynced {
+			realmRt.syncedGen = gen
+		}
 		return nil
 	})
 }
+
 func rmRealmLanes(port int, proto string, lanes []string) {
 	if !validActionPort(port) || len(lanes) == 0 {
 		return
 	}
-	realmRuntimeMu.Lock()
-	defer realmRuntimeMu.Unlock()
-	each(lanes, func(l string) { clearLane(port, l) })
-	when(runtimeProtocolsOverlap(proto, "tcp") && !hasTrackedRealmOverlap(port, "tcp"), func() { cacheSvc(fmt.Sprintf("justforward-realm-%d", port), false) })
+	realmRt.mu.Lock()
+	defer realmRt.mu.Unlock()
+	for _, l := range lanes {
+		delete(realmRt.endpoints, epID(port, l))
+	}
 	sock, stopShared := realmSock(realmRuntimeServiceName), false
 	if info, err := os.Stat(sock); err == nil && !info.IsDir() {
 		_ = unixDo(sock, false, 5*time.Second, func(ctx context.Context, api unixAPIClient) error {
-			each(lanes, func(l string) { api.delEP(ctx, epID(port, l)) })
+			for _, l := range lanes {
+				api.delEP(ctx, epID(port, l))
+			}
 			var resp realmEndpointsResp
-			stopShared = len(realmDynamicEndpoints) == 0 && api.getJSON(ctx, "/endpoints", &resp) && len(resp.Endpoints) == 0
+			stopShared = len(realmRt.endpoints) == 0 && api.getJSON(ctx, "/endpoints", &resp) && len(resp.Endpoints) == 0
 			return nil
 		})
 	} else {
-		stopShared = len(realmDynamicEndpoints) == 0 && (processSupervisor.isActive(realmRuntimeServiceName) || adoptedRealm(false))
+		stopShared = len(realmRt.endpoints) == 0 && (processSupervisor.isActive(realmRuntimeServiceName) || adoptedRealm(false))
 	}
 	if stopShared {
-		processSupervisor.stop(realmRuntimeServiceName)
-		reclaimOrphanedManagedServiceByName(realmRuntimeServiceName)
-		closePooledUnixClientsForSocket(sock)
-		_ = os.Remove(sock)
-		realmDynamicSyncedGeneration = 0
-		cacheSvc(realmRuntimeServiceName, false)
+		stopSupervisedService(realmRuntimeServiceName, sock)
+		realmRt.syncedGen = 0
 	}
 }
+
 func isDynamicRealmPortActive(port int, proto string) bool {
 	supGen, supActive := processSupervisor.generation(realmRuntimeServiceName)
 	if !validActionPort(port) || (!supActive && !adoptedRealm(false)) {
 		return false
 	}
-	realmRuntimeMu.Lock()
-	synced := supActive && supGen > 0 && realmDynamicSyncedGeneration == supGen
-	hit, needRehydrate := synced && hasTrackedRealmCoverage(port, proto), !synced && supActive && supGen > 0 && len(realmDynamicEndpoints) > 0
-	realmRuntimeMu.Unlock()
-	when(!hit && needRehydrate, func() { go triggerDynamicRealmRehydrate() })
+	realmRt.mu.Lock()
+	synced := supActive && supGen > 0 && realmRt.syncedGen == supGen
+	hit, needRehydrate := synced && hasTrackedRealmCoverage(port, proto), !synced && supActive && supGen > 0 && len(realmRt.endpoints) > 0
+	realmRt.mu.Unlock()
+	if !hit && needRehydrate {
+		go triggerDynamicRealmRehydrate()
+	}
 	if hit {
 		return true
 	}
@@ -845,72 +953,88 @@ func isDynamicRealmPortActive(port int, proto string) bool {
 	}
 	return (!wantTCP || hasTCP) && (!wantUDP || hasUDP)
 }
+
 func pruneUndesiredDynamicRealmEndpoints(isDesired, isProt func(int, string) bool) {
 	stale := map[string]PortForwardSpec{}
 	add := func(p int, pr string) {
-		when(validActionPort(p) && (isDesired == nil || !isDesired(p, pr)) && (isProt == nil || !isProt(p, pr)), func() { stale[epID(p, pr)] = PortForwardSpec{ListenPort: p, Protocol: pr} })
+		if validActionPort(p) && (isDesired == nil || !isDesired(p, pr)) && (isProt == nil || !isProt(p, pr)) {
+			stale[epID(p, pr)] = PortForwardSpec{ListenPort: p, Protocol: pr}
+		}
 	}
-	withMu(&realmRuntimeMu, func() {
-		eachMap(realmDynamicEndpoints, func(_ string, e PortForwardSpec) { add(e.ListenPort, e.Protocol) })
-	})
-	each(realmLiveEndpoints(3*time.Second), func(ep realmEndpointSnapshot) { p, pr, ok := parseRealmEPID(ep.ID); when(ok, func() { add(p, pr) }) })
-	eachMap(stale, func(_ string, s PortForwardSpec) {
+	realmRt.mu.Lock()
+	for _, e := range realmRt.endpoints {
+		add(e.ListenPort, e.Protocol)
+	}
+	realmRt.mu.Unlock()
+	for _, ep := range realmLiveEndpoints(3 * time.Second) {
+		if p, pr, ok := parseRealmEPID(ep.ID); ok {
+			add(p, pr)
+		}
+	}
+	for _, s := range stale {
 		rmRealmLanes(s.ListenPort, s.Protocol, []string{normalizeRuntimeProtocol(s.Protocol)})
-	})
+	}
 }
+
 func syncRealmTunnelExitRuntimeDynamic(binary, cfgPath string, forceRestart bool) error {
-	sock, reload := realmTunnelExitSocketPath(), func(c context.Context, a unixAPIClient) error { _, e := a.request(c, "POST", "/reload", nil); return e }
+	sock := realmTunnelExitSocketPath()
 	if !forceRestart && (processSupervisor.isActive(realmTunnelExitServiceName) || adoptedRealm(true)) {
-		err := unixDo(sock, false, 20*time.Second, reload)
+		err := unixDo(sock, false, 20*time.Second, func(c context.Context, a unixAPIClient) error {
+			_, e := a.request(c, "POST", "/reload", nil)
+			return e
+		})
 		if err == nil {
-			cacheSvc(realmTunnelExitServiceName, true)
 			return nil
 		}
-		// Never kill a live Realm tunnel exit daemon on a reload validation/conflict error
-		// (e.g. HTTP 409) or transient control-socket timeout — keep existing tunnels alive
-		// and report the reload error so rollback/retry can handle it cleanly.
 		if (processSupervisor.isActive(realmTunnelExitServiceName) || adoptedRealm(true)) && !isDeadUnixSocketError(err) {
 			return fmt.Errorf("realm tunnel exit live reload failed (daemon preserved): %w", err)
 		}
 		forceRestart = true
 	}
 	reclaimOrphanedManagedServiceByName(realmTunnelExitServiceName)
-	closePooledUnixClientsForSocket(sock)
 	_ = os.Remove(sock)
-	return startRealmUnixService(realmTunnelExitServiceName, binary, sock, []string{"-c", cfgPath, "--api-unix", sock}, forceRestart, false)
+	return startRealmUnixService(realmTunnelExitServiceName, binary, sock, []string{"-c", cfgPath, "--api-unix", sock}, forceRestart)
 }
+
 func resolveRustDataplaneBinary() string {
 	if raw := strings.TrimSpace(os.Getenv("JUSTFORWARD_DATAPLANE_BIN")); raw != "" {
-		return mapBool(!slices.Contains([]string{"off", "0", "false", "disabled", "go"}, strings.ToLower(raw)) && isExecutableFile(raw), raw, "")
+		if !slices.Contains([]string{"off", "0", "false", "disabled", "go"}, strings.ToLower(raw)) && isExecutableFile(raw) {
+			return raw
+		}
+		return ""
 	}
-	exe, err := os.Executable()
-	cand := mapBool(err == nil && strings.TrimSpace(exe) != "", filepath.Join(filepath.Dir(exe), "justforward-dataplane"), "")
-	if cand != "" && isExecutableFile(cand) {
-		return cand
+	var cands []string
+	if exe, err := os.Executable(); err == nil && strings.TrimSpace(exe) != "" {
+		cands = append(cands, filepath.Join(filepath.Dir(exe), "justforward-dataplane"))
 	}
-	if dp := strings.TrimSpace(dataplaneBinaryPath); dp != "" && isExecutableFile(dp) {
-		return dp
+	cands = append(cands, strings.TrimSpace(dataplaneBinaryPath), primaryDataplaneBinaryPath)
+	if i := slices.IndexFunc(cands, func(p string) bool { return p != "" && isExecutableFile(p) }); i >= 0 {
+		return cands[i]
 	}
-	return mapBool(isExecutableFile(primaryDataplaneBinaryPath), primaryDataplaneBinaryPath, "")
+	return ""
 }
+
 func enableRustDataplaneIfAvailable() bool {
-	bin, c := resolveRustDataplaneBinary(), rustDataplane
+	bin := resolveRustDataplaneBinary()
 	if bin != "" {
-		c.mu.Lock()
-		c.binaryPath = bin
-		c.consecutiveStartFails = 0
-		c.nextStartAllowedAt = time.Time{}
-		c.mu.Unlock()
-		c.stopping.Store(false)
-		c.enabled.Store(true)
+		rustDataplane.mu.Lock()
+		rustDataplane.binaryPath, rustDataplane.consecutiveStartFails, rustDataplane.nextStartAllowedAt = bin, 0, time.Time{}
+		rustDataplane.mu.Unlock()
+		rustDataplane.stopping.Store(false)
+		rustDataplane.enabled.Store(true)
 	}
 	return bin != ""
 }
+
 func (c *rustDataplaneClient) activeGuardRules() []guardRule {
-	var out []guardRule
-	when(c.live(), func() { withMu(&c.mu, func() { out = slices.Collect(maps.Values(c.activeRules)) }) })
-	return out
+	if !c.live() {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.Collect(maps.Values(c.activeRules))
 }
+
 func (c *rustDataplaneClient) readLoop(cmd *exec.Cmd, stdout io.Reader, exited chan struct{}) {
 	defer close(exited)
 	sc := bufio.NewScanner(stdout)
@@ -924,11 +1048,18 @@ func (c *rustDataplaneClient) readLoop(cmd *exec.Cmd, stdout io.Reader, exited c
 			c.mu.Lock()
 			cfg, rule := c.lastCfg, c.activeRules[gid(msg.RuleID, msg.ListenPort)]
 			c.mu.Unlock()
-			enqueueProtocolBlockReport(cfg, pick(rule.RuleID != 0, rule, guardRule{RuleID: msg.RuleID, TunnelID: msg.TunnelID, ListenPort: msg.ListenPort}), msg.Protocol)
+			if rule.RuleID == 0 {
+				rule = guardRule{RuleID: msg.RuleID, TunnelID: msg.TunnelID, ListenPort: msg.ListenPort}
+			}
+			enqueueProtocolBlockReport(cfg, rule, msg.Protocol)
 		} else if msg.Type == "ack" || msg.Type == "stats" {
-			var ch chan rustDataplaneMessage
-			withMu(&c.mu, func() { ch = c.pending[msg.ID]; delete(c.pending, msg.ID) })
-			when(ch != nil, func() { ch <- msg })
+			c.mu.Lock()
+			ch := c.pending[msg.ID]
+			delete(c.pending, msg.ID)
+			c.mu.Unlock()
+			if ch != nil {
+				ch <- msg
+			}
 		}
 	}
 	if sc.Err() != nil && cmd.Process != nil {
@@ -946,8 +1077,7 @@ func (c *rustDataplaneClient) readLoop(cmd *exec.Cmd, stdout io.Reader, exited c
 				c.enabled.Store(false)
 			} else {
 				c.consecutiveStartFails++
-				backoff := min(time.Second<<min(c.consecutiveStartFails-1, 5), 30*time.Second)
-				c.nextStartAllowedAt = time.Now().Add(backoff)
+				c.nextStartAllowedAt = time.Now().Add(min(time.Second<<min(c.consecutiveStartFails-1, 5), 30*time.Second))
 			}
 		}
 		c.cmd, c.stdin, c.exited, c.activeRules = nil, nil, nil, map[string]guardRule{}
@@ -965,6 +1095,7 @@ func (c *rustDataplaneClient) readLoop(cmd *exec.Cmd, stdout io.Reader, exited c
 		go syncProtocolGuards(fbCfg, fbRules)
 	}
 }
+
 func drainDataplaneStderr(r io.ReadCloser) {
 	if r == nil {
 		return
@@ -973,15 +1104,19 @@ func drainDataplaneStderr(r io.ReadCloser) {
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 4096), 64*1024)
 	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if line != "" {
+		if line := strings.TrimSpace(sc.Text()); line != "" {
 			logRateLimited("dataplane-stderr", 5*time.Second, "rust dataplane stderr: %s", compactLogOutput(line))
 		}
 	}
 }
+
 func (c *rustDataplaneClient) call(op string, guards []guardRule, allowStart bool) (rustDataplaneMessage, *exec.Cmd, error) {
 	id, ch := c.nextID.Add(1), make(chan rustDataplaneMessage, 1)
-	payload, err := json.Marshal(pick[any](guards != nil, map[string]any{"op": op, "id": id, "guards": guards}, map[string]any{"op": op, "id": id}))
+	reqBody := map[string]any{"op": op, "id": id}
+	if guards != nil {
+		reqBody["guards"] = guards
+	}
+	payload, err := json.Marshal(reqBody)
 	c.rpcMu.Lock()
 	c.mu.Lock()
 	if err == nil && (c.stopping.Load() || !c.enabled.Load() || agentShuttingDown.Load() || agentSuperseded.Load()) {
@@ -991,32 +1126,29 @@ func (c *rustDataplaneClient) call(op string, guards []guardRule, allowStart boo
 		if allowStart && c.binaryPath == "" {
 			c.binaryPath = resolveRustDataplaneBinary()
 		}
-		if !allowStart || c.binaryPath == "" {
-			err = errors.New(mapBool(!allowStart, "rust dataplane not running", "rust dataplane binary unavailable"))
-		} else if !c.nextStartAllowedAt.IsZero() && time.Now().Before(c.nextStartAllowedAt) {
+		switch {
+		case !allowStart:
+			err = errors.New("rust dataplane not running")
+		case c.binaryPath == "":
+			err = errors.New("rust dataplane binary unavailable")
+		case !c.nextStartAllowedAt.IsZero() && time.Now().Before(c.nextStartAllowedAt):
 			err = errors.New("rust dataplane crash-loop backoff active")
-		} else {
+		default:
 			cmd := exec.Command(c.binaryPath, "--stdio")
 			configureSpeedProcess(cmd)
 			in, e1 := cmd.StdinPipe()
 			out, e2 := cmd.StdoutPipe()
 			errPipe, e3 := cmd.StderrPipe()
-			err = errors.Join(e1, e2, e3)
-			if err == nil {
+			if err = errors.Join(e1, e2, e3); err == nil {
 				err = cmd.Start()
 			}
 			if err != nil {
 				c.consecutiveStartFails++
-				backoff := min(time.Second<<min(c.consecutiveStartFails-1, 5), 30*time.Second)
-				c.nextStartAllowedAt = time.Now().Add(backoff)
-				if in != nil {
-					_ = in.Close()
-				}
-				if out != nil {
-					_ = out.Close()
-				}
-				if errPipe != nil {
-					_ = errPipe.Close()
+				c.nextStartAllowedAt = time.Now().Add(min(time.Second<<min(c.consecutiveStartFails-1, 5), 30*time.Second))
+				for _, cl := range []io.Closer{in, out, errPipe} {
+					if cl != nil {
+						_ = cl.Close()
+					}
 				}
 			} else {
 				c.cmd, c.stdin, c.exited = cmd, in, make(chan struct{})
@@ -1037,7 +1169,11 @@ func (c *rustDataplaneClient) call(op string, guards []guardRule, allowStart boo
 	}
 	_, err = stdin.Write(append(payload, '\n'))
 	c.rpcMu.Unlock()
-	defer withMu(&c.mu, func() { delete(c.pending, id) })
+	defer func() {
+		c.mu.Lock()
+		delete(c.pending, id)
+		c.mu.Unlock()
+	}()
 	if err != nil {
 		return rustDataplaneMessage{}, usedCmd, err
 	}
@@ -1052,8 +1188,7 @@ func (c *rustDataplaneClient) call(op string, guards []guardRule, allowStart boo
 			return rustDataplaneMessage{}, usedCmd, errors.New("rust dataplane pipe closed")
 		}
 		c.mu.Lock()
-		c.consecutiveStartFails = 0
-		c.nextStartAllowedAt = time.Time{}
+		c.consecutiveStartFails, c.nextStartAllowedAt = 0, time.Time{}
 		c.mu.Unlock()
 		return msg, usedCmd, nil
 	case <-exited:
@@ -1073,43 +1208,47 @@ func (c *rustDataplaneClient) call(op string, guards []guardRule, allowStart boo
 		return rustDataplaneMessage{}, usedCmd, fmt.Errorf("rust dataplane %s timed out", op)
 	}
 }
+
 func (c *rustDataplaneClient) syncGuardsLocked(cfg Config, readyRules, allDesired []guardRule) ([]guardRule, error) {
-	var closed bool
-	withMu(&protocolGuardMu, func() { closed = protocolGuardsClosed })
+	protocolGuardMu.Lock()
+	closed := protocolGuardsClosed
+	protocolGuardMu.Unlock()
 	if !c.isEnabled() || closed || agentShuttingDown.Load() || agentSuperseded.Load() {
 		return nil, errors.New("rust dataplane disabled or closed")
 	}
 	c.mu.Lock()
 	c.lastCfg, c.lastDesired = cfg, slices.Clone(allDesired)
 	prevSnap, emptyIdle := maps.Clone(c.activeRules), len(readyRules) == 0 && !c.processAlive.Load()
-	when(emptyIdle, func() { c.activeRules = map[string]guardRule{} })
+	if emptyIdle {
+		c.activeRules = map[string]guardRule{}
+	}
 	c.mu.Unlock()
 	if emptyIdle {
 		return slices.Collect(maps.Values(prevSnap)), nil
 	}
-	enrichedRules := make([]guardRule, len(readyRules))
+	enriched := make([]guardRule, len(readyRules))
 	for i, r := range readyRules {
-		if strings.EqualFold(strings.TrimSpace(r.EngineMode), "justforward_sockmap") {
-			if shPath, metaPath, ok := justforwardSockmapPaths(); ok {
-				r.SockhashMapPath = shPath
-				r.SockMetaMapPath = metaPath
-			}
-			if r.MarkValue == 0 && r.RuleID > 0 {
-				r.MarkValue = justforwardRuleMark(uint32(r.RuleID))
-			}
-		}
-		enrichedRules[i] = r
+		enriched[i] = enrichGuardRuleForJustForwardSockmap(r)
 	}
-	readyRules = enrichedRules
-
+	readyRules = enriched
 	stoppedGo := stopProtocolGuardsMatching(func(guardRule) bool { return true })
 	match, seen := c.processAlive.Load() && len(stoppedGo) == 0 && len(readyRules) == len(prevSnap), map[string]bool{}
 	for _, r := range readyRules {
 		id := guardID(r)
 		pr, ok := prevSnap[id]
-		match = match && !seen[id] && ok && guardRoutingSignature(pr) == guardRoutingSignature(r) && normalizeProtocolGuardRateLimit(pr.LimitIn) == normalizeProtocolGuardRateLimit(r.LimitIn) && normalizeProtocolGuardRateLimit(pr.LimitOut) == normalizeProtocolGuardRateLimit(r.LimitOut) && normalizeProtocolGuardRateLimitScope(pr.RateLimitScope, pr.RuleID, pr.ListenPort) == normalizeProtocolGuardRateLimitScope(r.RateLimitScope, r.RuleID, r.ListenPort)
+		sameSig := ok && guardRoutingSignature(pr) == guardRoutingSignature(r)
+		sameListener := ok && c.processAlive.Load() &&
+			pr.ListenPort == r.ListenPort &&
+			iptablesAgentAddress(pr.BindAddress) == iptablesAgentAddress(r.BindAddress) &&
+			normalizeRuntimeProtocol(pr.Protocol) == normalizeRuntimeProtocol(r.Protocol) &&
+			strings.EqualFold(strings.TrimSpace(pr.EngineMode), strings.TrimSpace(r.EngineMode)) &&
+			pr.BackendPort == r.BackendPort &&
+			strings.EqualFold(strings.TrimSpace(pr.BackendForwardType), strings.TrimSpace(r.BackendForwardType))
+		match = match && !seen[id] && sameSig && max(pr.LimitIn, 0) == max(r.LimitIn, 0) && max(pr.LimitOut, 0) == max(r.LimitOut, 0) && normalizeProtocolGuardRateLimitScope(pr.RateLimitScope, pr.RuleID, pr.ListenPort) == normalizeProtocolGuardRateLimitScope(r.RateLimitScope, r.RuleID, r.ListenPort)
 		seen[id] = true
-		when(!ok || guardRoutingSignature(pr) != guardRoutingSignature(r), func() { prepareProtocolGuardPort(r) })
+		if !sameListener {
+			prepareProtocolGuardPort(r)
+		}
 	}
 	if match {
 		return nil, nil
@@ -1118,22 +1257,30 @@ func (c *rustDataplaneClient) syncGuardsLocked(cfg Config, readyRules, allDesire
 	if err != nil {
 		return nil, err
 	}
-	nextActive, ag := make(map[string]guardRule, len(readyRules)), resp.ActiveGuards
-	each(readyRules, func(r guardRule) { id := guardID(r); when(slices.Contains(ag, id), func() { nextActive[id] = r }) })
+	nextActive := make(map[string]guardRule, len(readyRules))
+	for _, r := range readyRules {
+		if id := guardID(r); slices.Contains(resp.ActiveGuards, id) {
+			nextActive[id] = r
+		}
+	}
 	c.mu.Lock()
 	prevActive, valid := c.activeRules, !c.stopping.Load() && c.live() && c.cmd != nil && c.cmd == usedCmd
-	when(valid, func() { c.activeRules = nextActive })
+	if valid {
+		c.activeRules = nextActive
+	}
 	c.mu.Unlock()
 	if !valid {
 		return nil, errors.New("rust dataplane stopped")
 	}
 	var stopped []guardRule
-	eachMap(prevActive, func(id string, o guardRule) {
-		n, ok := nextActive[id]
-		when(!ok || o.BackendPort != n.BackendPort || !strings.EqualFold(strings.TrimSpace(o.BackendForwardType), strings.TrimSpace(n.BackendForwardType)), func() { stopped = append(stopped, o) })
-	})
+	for id, o := range prevActive {
+		if n, ok := nextActive[id]; !ok || o.BackendPort != n.BackendPort || !strings.EqualFold(strings.TrimSpace(o.BackendForwardType), strings.TrimSpace(n.BackendForwardType)) {
+			stopped = append(stopped, o)
+		}
+	}
 	return stopped, nil
 }
+
 func (c *rustDataplaneClient) stopGuardsMatching(match func(guardRule) bool) []guardRule {
 	c.syncMu.Lock()
 	defer c.syncMu.Unlock()
@@ -1142,11 +1289,19 @@ func (c *rustDataplaneClient) stopGuardsMatching(match func(guardRule) bool) []g
 	}
 	c.mu.Lock()
 	var kept []guardRule
-	eachMap(c.activeRules, func(_ string, r guardRule) { when(!match(r), func() { kept = append(kept, r) }) })
+	for _, r := range c.activeRules {
+		if !match(r) {
+			kept = append(kept, r)
+		}
+	}
 	keptDes, cfg, same := slices.DeleteFunc(slices.Clone(c.lastDesired), match), c.lastCfg, len(kept) == len(c.activeRules)
-	each(kept, func(r guardRule) {
-		when(!same && !slices.ContainsFunc(keptDes, func(d guardRule) bool { return guardID(d) == guardID(r) }), func() { keptDes = append(keptDes, r) })
-	})
+	if !same {
+		for _, r := range kept {
+			if !slices.ContainsFunc(keptDes, func(d guardRule) bool { return guardID(d) == guardID(r) }) {
+				keptDes = append(keptDes, r)
+			}
+		}
+	}
 	c.mu.Unlock()
 	if same {
 		return nil
@@ -1154,6 +1309,7 @@ func (c *rustDataplaneClient) stopGuardsMatching(match func(guardRule) bool) []g
 	res, _ := c.syncGuardsLocked(cfg, kept, keptDes)
 	return res
 }
+
 func (c *rustDataplaneClient) isRuleReady(state localRuleState, readiness *localRuntimeReadiness) (bool, bool) {
 	port := atoi(state.Port)
 	if !c.live() || state.RuleID <= 0 || port <= 0 {
@@ -1164,6 +1320,7 @@ func (c *rustDataplaneClient) isRuleReady(state localRuleState, readiness *local
 	c.mu.Unlock()
 	return ok, ok && (!guardTCPEnabled(guardRule{Protocol: state.Protocol}) || guardTCPEnabled(rule)) && (!guardUDPEnabled(guardRule{Protocol: state.Protocol}) || guardUDPEnabled(rule)) && protocolGuardBackendReady(rule, readiness)
 }
+
 func (c *rustDataplaneClient) trafficSnapshot(states []localRuleState) map[string]nativeTrafficSample {
 	isG := func(s localRuleState) bool {
 		ft := strings.TrimSpace(s.ForwardType)
@@ -1177,30 +1334,30 @@ func (c *rustDataplaneClient) trafficSnapshot(states []localRuleState) map[strin
 		return nil
 	}
 	byID, out := make(map[string]rustDataplaneGuardStat, len(resp.Guards)), make(map[string]nativeTrafficSample, len(resp.Guards))
-	each(resp.Guards, func(g rustDataplaneGuardStat) { byID[gid(g.RuleID, g.Port)] = g })
+	for _, g := range resp.Guards {
+		byID[gid(g.RuleID, g.Port)] = g
+	}
 	for _, st := range states {
-		if g, ok := byID[gid(st.RuleID, parseStatePort(st.Port))]; isG(st) && ok && strings.TrimSpace(g.Epoch) != "" {
-			isJF := strings.EqualFold(strings.TrimSpace(st.ForwardType), "justforward")
-			if isJF || normalizeRuntimeProtocol(g.Protocol) == normalizeRuntimeProtocol(st.Protocol) {
-				out[st.Port] = nativeTrafficSample{counters: trafficCounters{In: g.In, Out: g.Out, Connections: g.Conns}, epoch: fmt.Sprintf("%x", sha256.Sum256([]byte(strings.TrimSpace(g.Epoch)))), source: trafficSourceGuardNative}
+		if g, ok := byID[gid(st.RuleID, atoi(st.Port))]; isG(st) && ok && strings.TrimSpace(g.Epoch) != "" {
+			if strings.EqualFold(strings.TrimSpace(st.ForwardType), "justforward") || normalizeRuntimeProtocol(g.Protocol) == normalizeRuntimeProtocol(st.Protocol) {
+				out[st.Port] = nativeTrafficSample{counters: trafficCounters{In: g.In, Out: g.Out, Connections: g.Conns}, epoch: sha256Hex([]byte(strings.TrimSpace(g.Epoch))), source: trafficSourceGuardNative}
 			}
 		}
 	}
 	return out
 }
+
 func (c *rustDataplaneClient) stop() {
 	c.mu.Lock()
 	c.stopping.Store(true)
 	c.enabled.Store(false)
 	cmd, stdin, exited := c.cmd, c.stdin, c.exited
 	c.activeRules = map[string]guardRule{}
-	c.consecutiveStartFails = 0
-	c.nextStartAllowedAt = time.Time{}
+	c.consecutiveStartFails, c.nextStartAllowedAt = 0, time.Time{}
 	c.mu.Unlock()
-	sd := "{\"op\":\"shutdown\",\"id\":0}\n"
 	if cmd != nil && stdin != nil {
 		if c.rpcMu.TryLock() {
-			_, _ = stdin.Write([]byte(sd))
+			_, _ = stdin.Write([]byte("{\"op\":\"shutdown\",\"id\":0}\n"))
 			_ = stdin.Close()
 			c.rpcMu.Unlock()
 		} else {

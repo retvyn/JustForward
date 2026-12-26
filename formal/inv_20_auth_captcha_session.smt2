@@ -1,0 +1,73 @@
+; Invariant 20: Session Revocation vs claimSessionLease Atomic Race Freedom (CEX-8) & Single-Use CAPTCHA Consumption
+; Source: server/_core/context.ts:66-112, server/repositories/sessionRepository.ts:10-63, server/authCaptcha.ts:95-145
+(set-logic QF_LIA)
+(declare-const sid Int)
+(declare-const tok_ver_0 Int)
+(declare-const req_ver Int)
+(declare-const tok_ver_1 Int)
+(declare-const revoked_1 Bool)
+(declare-const acct_enabled_1 Bool)
+(declare-const lease_1 Int) ; 0 = null/cleared, > 0 = session ID holding lease
+(assert (> sid 0))
+(assert (>= tok_ver_0 1))
+(assert (= req_ver tok_ver_0))
+(assert (>= tok_ver_1 tok_ver_0))
+(assert (>= lease_1 0))
+(declare-const revoke_occurred Bool)
+(assert (=> revoke_occurred
+  (and revoked_1 (= lease_1 0) (or (> tok_ver_1 tok_ver_0) (not acct_enabled_1)))))
+(declare-const has_other_lease Bool)
+(assert (= has_other_lease (and (> lease_1 0) (distinct lease_1 sid))))
+(declare-const legacy_granted Bool)
+(declare-const lease_after_legacy Int)
+(assert (= legacy_granted (not has_other_lease)))
+(assert (= lease_after_legacy (ite legacy_granted sid lease_1)))
+(declare-const fixed_granted Bool)
+(declare-const lease_after_fixed Int)
+(assert (= fixed_granted
+  (and (not revoked_1) acct_enabled_1 (= tok_ver_1 req_ver) (not has_other_lease))))
+(assert (= lease_after_fixed (ite fixed_granted sid lease_1)))
+(declare-const ch_ip Int) (declare-const ch_purpose Int) (declare-const ch_exp Int)
+(declare-const ch_exists_0 Bool)
+(declare-const ch_exists_1 Bool)
+(declare-const t_c1 Int) (declare-const ip_c1 Int) (declare-const purp_c1 Int) (declare-const ans_c1 Bool)
+(declare-const t_c2 Int) (declare-const ip_c2 Int) (declare-const purp_c2 Int) (declare-const ans_c2 Bool)
+(assert ch_exists_0)
+(assert (>= t_c1 0))
+(assert (>= t_c2 t_c1))
+(declare-const captcha_accept_1 Bool)
+(assert (= ch_exists_1 false))
+(assert (= captcha_accept_1
+  (and ch_exists_0 (< t_c1 ch_exp) (= ip_c1 ch_ip) (= purp_c1 ch_purpose) ans_c1)))
+(declare-const captcha_accept_2 Bool)
+(assert (= captcha_accept_2
+  (and ch_exists_1 (< t_c2 ch_exp) (= ip_c2 ch_ip) (= purp_c2 ch_purpose) ans_c2)))
+(declare-const TS_REPLAY_TTL Int)
+(assert (= TS_REPLAY_TTL 600000))
+(declare-const t_ts1 Int) (declare-const t_ts2 Int)
+(declare-const ts_exp Int) (declare-const ts_replay_blocked Bool)
+(assert (and (>= t_ts1 0) (>= t_ts2 t_ts1)))
+(assert (= ts_exp (+ t_ts1 TS_REPLAY_TTL)))
+(assert (= ts_replay_blocked (> ts_exp t_ts2)))
+(check-sat) ; non-vacuity
+; Theorem 1: CEX-8 resurrection witness — after revocation clears lease_1=0, legacy claimSessionLease grants and rewrites lease=sid
+(push)
+(assert (not (=> revoke_occurred
+                 (and legacy_granted (= lease_after_legacy sid)))))
+(check-sat) (pop)
+; Theorem 2: Fixed atomic claimSessionLease NEVER resurrects a revoked, disabled, or stale-tokenVersion session
+(push)
+(assert (not (=> (or revoke_occurred revoked_1 (not acct_enabled_1) (distinct tok_ver_1 req_ver))
+                 (and (not fixed_granted) (= lease_after_fixed lease_1)
+                      (=> revoke_occurred (= lease_after_fixed 0))))))
+(check-sat) (pop)
+; Theorem 3: Local CAPTCHA is strictly single-use — second verifyLocalChallenge ALWAYS fails, and expired/wrong-IP/wrong-purpose attempts ALWAYS fail
+(push)
+(assert (not (and (not captcha_accept_2)
+                  (=> (or (>= t_c1 ch_exp) (distinct ip_c1 ch_ip) (distinct purp_c1 ch_purpose) (not ans_c1))
+                      (not captcha_accept_1)))))
+(check-sat) (pop)
+; Theorem 4: Turnstile token replay within 600000ms (10 min) replay TTL is ALWAYS blocked
+(push)
+(assert (not (=> (< (- t_ts2 t_ts1) TS_REPLAY_TTL) ts_replay_blocked)))
+(check-sat) (pop)

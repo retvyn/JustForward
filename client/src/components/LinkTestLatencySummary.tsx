@@ -1,19 +1,17 @@
-import { t as translateText, useLanguage } from "@/i18n";
-import { translateErrorNotificationText } from "@/i18n/messages";
-import { LatencyRating } from "@/components/LatencyRating";
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { normalizeCountryCode } from "@/lib/countryFeatures";
-import type { LinkTestNodeMeta } from "@/lib/linkTestNodeMeta";
-import { cn } from "@/lib/utils";
 import { useEffect, useMemo, useRef, type ReactNode } from "react";
 import { SpinnerGapIcon } from "@phosphor-icons/react";
+import { t, useLanguage } from "@/i18n";
+import { translateErrorNotificationText } from "@/i18n/messages";
+import { LatencyRating } from "@/components/LatencyRating";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui";
+import { normalizeCountryCode, type LinkTestNodeMeta } from "@/lib/linkTestNodeMeta";
+import { cn } from "@/lib/utils";
 
 type ProbeHopMeta = { message?: string | null; method?: string | null; groupKey?: string | null; groupLabel?: string | null; fromHostId?: number | null; toHostId?: number | null; hopIndex?: number | null; hopCount?: number | null };
-export type LinkTestDetail = ProbeHopMeta & { success: boolean; latencyMs: number | null; hopLabel?: string | null; routeLabel?: string | null; pending?: boolean | null };
-export type ParsedLinkTestMessage = { kind?: string; message: string; details: LinkTestDetail[]; totalLatencyMs: number | null; tunnelProbeTimedOut?: boolean };
+type LinkTestDetail = ProbeHopMeta & { success: boolean; latencyMs: number | null; hopLabel?: string | null; routeLabel?: string | null; pending?: boolean | null };
+type ParsedLinkTestMessage = { kind?: string; message: string; details: LinkTestDetail[]; totalLatencyMs: number | null; tunnelProbeTimedOut?: boolean };
 type ProbeSegment = ProbeHopMeta & { from: string; to: string; fromMeta?: LinkTestNodeMeta; toMeta?: LinkTestNodeMeta; success: boolean; latencyMs: number | null; pending?: boolean; idle?: boolean; latencyLabel?: string | null };
 export type LinkTestPlannedSegment = ProbeHopMeta & { from: string; to: string; fromMeta?: LinkTestNodeMeta; toMeta?: LinkTestNodeMeta; success?: boolean; latencyMs?: number | null; pending?: boolean | null };
-export type LinkTestEndpointIds = { fromHostId: number | null; toHostId: number | null; hopIndex: number | null; hopCount: number | null };
 type ReconstructedChain = { key: string; entrySegments: ProbeSegment[]; convergenceLabel: string; convergenceMeta?: LinkTestNodeMeta; restSegments: ProbeSegment[] };
 type IndexedProbeEdge = { index: number; segment: ProbeSegment; fromKey: string; toKey: string };
 
@@ -27,8 +25,10 @@ const withMetaLabel = (m: LinkTestNodeMeta | undefined, fb: string) => String(m?
 const uniqLabels = (vals: string[]) => Array.from(new Set(vals.map((v) => String(v || "").trim()).filter(Boolean)));
 const formatMs = (v: number | null | undefined) => { if (!isNum(v)) return "--"; const r = Math.round(Number(v) * 10) / 10; return `${Number.isInteger(r) ? r.toFixed(0) : r.toFixed(1)} ms`; };
 const TONES = { testing: { line: "bg-foreground/60", text: "text-foreground", badge: "border-border text-foreground" }, idle: { line: "bg-border", text: "text-muted-foreground", badge: "border-border text-muted-foreground" }, ok: { line: "bg-[#297a3a]/70 dark:bg-[#3dd68c]/70", text: "text-[var(--ink-terminal)]", badge: "border-[#297a3a]/30 text-[var(--ink-terminal)] dark:border-[#3dd68c]/30" }, failed: { line: "bg-destructive/70", text: "text-destructive", badge: "border-destructive/30 text-destructive" } } as const;
-const SpinLabel = ({ text }: { text: string }) => <span className="inline-flex items-center gap-1"><SpinnerGapIcon aria-hidden="true" className="h-3 w-3 shrink-0 animate-spin motion-reduce:animate-none" />{translateText(text)}</span>;
+const SpinLabel = ({ text }: { text: string }) => <span className="inline-flex items-center gap-1"><SpinnerGapIcon aria-hidden="true" className="h-3 w-3 shrink-0 animate-spin motion-reduce:animate-none" />{t(text)}</span>;
 const LatVal = (latencyMs: number | null | undefined) => <LatencyRating latencyMs={latencyMs} emptyText="--" icon="none" className="text-sm" />;
+const TIP_FOCUS_CLS = "cursor-help focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50";
+const SCROLL_X_CLS = "min-w-0 max-w-full overflow-x-auto overscroll-x-contain pb-1";
 
 export function parseLinkTestMessage(raw: unknown): ParsedLinkTestMessage {
   const text = typeof raw === "string" ? raw.trim() : "";
@@ -39,12 +39,11 @@ export function parseLinkTestMessage(raw: unknown): ParsedLinkTestMessage {
       const details: LinkTestDetail[] = Array.isArray(src.details) ? src.details.map((it: any) => ({ success: !!it?.success, latencyMs: typeof it?.latencyMs === "number" ? it.latencyMs : null, message: strOrNull(it?.message), hopLabel: strOrNull(it?.hopLabel), routeLabel: strOrNull(it?.routeLabel), method: strOrNull(it?.method), pending: it?.pending === true, groupKey: strOrNull(it?.groupKey), groupLabel: strOrNull(it?.groupLabel), fromHostId: posInt(it?.fromHostId), toHostId: posInt(it?.toHostId), hopIndex: nonNegInt(it?.hopIndex), hopCount: posInt(it?.hopCount) })) : [];
       return { kind: typeof src.kind === "string" ? src.kind : undefined, message: strOrNull(src.message) ?? strOrNull(src.error) ?? strOrNull(src.reason) ?? "", details, totalLatencyMs: typeof src.totalLatencyMs === "number" ? src.totalLatencyMs : null, tunnelProbeTimedOut: src.tunnelProbeTimedOut === true };
     }
-  } catch { /* Plain text legacy results */ }
+  } catch {}
   return { message: text, details: [], totalLatencyMs: null };
 }
-export const hasPendingLinkTestDetails = (parsed: ParsedLinkTestMessage | null | undefined) => (parsed?.details || []).some((d) => d.pending === true);
-export const formatLinkTestRoute = (detail: LinkTestDetail) => String(detail.routeLabel || detail.hopLabel || "链路").trim().replace(/^第\s*\d+\s*跳\s*/, "");
-export function shortNodeLabel(value: string, maxLength = 14) {
+const formatLinkTestRoute = (d: LinkTestDetail) => String(d.routeLabel || d.hopLabel || "链路").trim().replace(/^第\s*\d+\s*跳\s*/, "");
+function shortNodeLabel(value: string, maxLength = 14) {
   const text = String(value || "").trim() || "-", chars = Array.from(text);
   if (chars.length <= maxLength) return text;
   if (maxLength <= 4) return `${chars.slice(0, Math.max(1, maxLength - 1)).join("")}…`;
@@ -63,8 +62,8 @@ function currentTotalBacksPlannedResult(parsed: ParsedLinkTestMessage, planned: 
 function endpointKeys(label: string, meta?: LinkTestNodeMeta) {
   const keys = new Set<string>();
   for (const raw of [label, cleanLabel(label), meta?.label, ...String(meta?.address || "").split(/\s*\/\s*/)]) {
-    const t = String(raw || "").trim();
-    if (t) for (const c of [t, t.replace(/^目标\s+/i, "").trim(), t.replace(/^\[/, "").replace(/\]$/, "").trim()]) { const k = normEp(c); if (k) keys.add(k); }
+    const s = String(raw || "").trim();
+    if (s) for (const c of [s, s.replace(/^目标\s+/i, "").trim(), s.replace(/^\[/, "").replace(/\]$/, "").trim()]) { const k = normEp(c); if (k) keys.add(k); }
   }
   return keys;
 }
@@ -76,13 +75,13 @@ function parseRouteEndpoints(detail: LinkTestDetail, idx: number) {
   const route = formatLinkTestRoute(detail).replace(/\s+/g, " ").trim(), parts = route.split(/\s*(?:->|→|=>|至|到)\s*/).map((s) => s.trim()).filter(Boolean);
   if (parts.length >= 2) return { from: cleanLabel(parts[0]), to: parts.slice(1).map(cleanLabel).join(" -> ") };
   const m = String(detail.hopLabel || "").replace(/\s+/g, " ").trim().match(/(?:(?:入口|出口)\s*)?(?:\d+\s*\/\s*\d+\s*)?(.+?)\s*->\s*(.+)$/);
-  return m ? { from: cleanLabel(m[1]), to: cleanLabel(m[2]) } : { from: idx === 0 ? translateText("入口") : translateText("节点 {0}", [idx + 1]), to: route && route !== "链路" ? route : translateText("节点 {0}", [idx + 2]) };
+  return m ? { from: cleanLabel(m[1]), to: cleanLabel(m[2]) } : { from: idx === 0 ? t("入口") : t("节点 {0}", [idx + 1]), to: route && route !== "链路" ? route : t("节点 {0}", [idx + 2]) };
 }
-export function getLinkTestDetailEndpointIds(detail: LinkTestDetail): LinkTestEndpointIds {
+function detailEndpointIds(detail: LinkTestDetail) {
   let fromHostId = posInt(detail.fromHostId), toHostId = posInt(detail.toHostId), hopIndex = nonNegInt(detail.hopIndex), hopCount = posInt(detail.hopCount);
   for (const label of [detail.hopLabel, detail.routeLabel].map((v) => String(v || "").replace(/\s+/g, " ").trim()).filter(Boolean)) {
     if (hopIndex === null || hopCount === null) { const m = label.match(/^(\d+)\s*\/\s*(\d+)(?:\s|$)/); if (m) { hopIndex = Number(m[1]) - 1; hopCount = Number(m[2]); } }
-    if (fromHostId === null || toHostId === null) { const e = label.match(/(?:^|\s)(\d+)\s*->\s*(\d+)(?:\s|$)/); if (e) { if (fromHostId === null) fromHostId = posInt(e[1]); if (toHostId === null) toHostId = posInt(e[2]); } }
+    if (fromHostId === null || toHostId === null) { const e = label.match(/(?:^|\s)(\d+)\s*->\s*(\d+)(?:\s|$)/); if (e) { fromHostId ??= posInt(e[1]); toHostId ??= posInt(e[2]); } }
   }
   return { fromHostId, toHostId, hopIndex, hopCount };
 }
@@ -115,14 +114,14 @@ function buildProbeSegments(inp: { parsed: ParsedLinkTestMessage; fallbackLatenc
   const details = inp.parsed.details || [];
   const resMeta = (hid: number | null, label: string, preferId: boolean, allowAlias = true) => { const a = hid ? lookupMeta(inp.nodeMeta, String(hid)) : undefined, b = allowAlias ? lookupMeta(inp.nodeMeta, label) : undefined; return preferId ? (a || b) : (b || a); };
   const detailSegs = (allowAlias = true) => details.map((d, i): ProbeSegment => {
-    const ep = parseRouteEndpoints(d, i), ids = getLinkTestDetailEndpointIds(d), fromMeta = resMeta(ids.fromHostId, ep.from, true, allowAlias), toMeta = resMeta(ids.toHostId, ep.to, true, allowAlias);
+    const ep = parseRouteEndpoints(d, i), ids = detailEndpointIds(d), fromMeta = resMeta(ids.fromHostId, ep.from, true, allowAlias), toMeta = resMeta(ids.toHostId, ep.to, true, allowAlias);
     return { from: withMetaLabel(fromMeta, ep.from), to: withMetaLabel(toMeta, ep.to), ...ids, fromMeta, toMeta, success: !!d.success, latencyMs: d.success && hasLat(d) ? d.latencyMs : null, message: d.message || null, method: d.method || null, pending: d.pending === true, idle: false, groupKey: d.groupKey || null, groupLabel: d.groupLabel || null };
   });
   const planned = (inp.plannedSegments || []).map((s) => ({ ...s, from: cleanLabel(s.from), to: cleanLabel(s.to), groupKey: s.groupKey || null, groupLabel: s.groupLabel || null, fromHostId: posInt(s.fromHostId), toHostId: posInt(s.toHostId), hopIndex: nonNegInt(s.hopIndex), hopCount: posInt(s.hopCount) })).filter((s) => s.from && s.to && !isSelfLoop(s.from, s.to));
   const hasGrouped = planned.some((s) => !!s.groupKey);
   if (details.length > 0 && !(planned.length > 0 && (hasGrouped || details.length <= planned.length))) return detailSegs();
   if (planned.length > 0) {
-    const recs = details.map((detail, index) => { const ep = parseRouteEndpoints(detail, index), ids = getLinkTestDetailEndpointIds(detail); return { detail, index, ep, ids, fM: resMeta(ids.fromHostId, ep.from, false), tM: resMeta(ids.toHostId, ep.to, false) }; });
+    const recs = details.map((detail, index) => { const ep = parseRouteEndpoints(detail, index), ids = detailEndpointIds(detail); return { detail, index, ep, ids, fM: resMeta(ids.fromHostId, ep.from, false), tM: resMeta(ids.toHostId, ep.to, false) }; });
     const used = new Set<number>(), multiHop0 = planned.filter((p) => p.hopIndex === 0).length;
     const epOk = (pL: string, pM: LinkTestNodeMeta | undefined, pId: number | null, dL: string, dM: LinkTestNodeMeta | undefined, dId: number | null) => pId !== null && dId !== null ? pId === dId : epLabelsMatch(pL, pM, dL, dM);
     const rendered = planned.map((seg, idx): ProbeSegment => {
@@ -137,13 +136,13 @@ function buildProbeSegments(inp: { parsed: ParsedLinkTestMessage; fallbackLatenc
     });
     return details.length > 0 && used.size !== details.length && !hasGrouped ? detailSegs(false) : rendered;
   }
-  const src = inp.sourceLabel || translateText("源节点"), dst = inp.targetLabel || translateText("目的节点"), fromMeta = lookupMeta(inp.nodeMeta, src), toMeta = lookupMeta(inp.nodeMeta, dst);
+  const src = inp.sourceLabel || t("源节点"), dst = inp.targetLabel || t("目的节点"), fromMeta = lookupMeta(inp.nodeMeta, src), toMeta = lookupMeta(inp.nodeMeta, dst);
   return [{ from: withMetaLabel(fromMeta, src), to: withMetaLabel(toMeta, dst), fromMeta, toMeta, success: inp.isTesting ? true : inp.isSuccess, latencyMs: !inp.isTesting && inp.isSuccess && isNum(inp.fallbackLatencyMs) ? Number(inp.fallbackLatencyMs) : null, message: !inp.isTesting && !inp.isSuccess ? inp.parsed.message || null : null, method: null, pending: inp.isTesting, idle: !inp.isTesting && !inp.isSuccess && !inp.parsed.message && !isNum(inp.fallbackLatencyMs), groupKey: null, groupLabel: null }];
 }
 function reconstructMultiHopChains(segments: ProbeSegment[]): ReconstructedChain[] | null {
   if (segments.length < 2) return null;
   const byLabel = new Map<string, Set<number>>(), uniqId = new Map<string, number>();
-  const recId = (hid: number | null | undefined, l: string) => { const id = posInt(hid), n = normEp(l); if (!id || !n) return; let s = byLabel.get(n); if (!s) byLabel.set(n, (s = new Set())); s.add(id); };
+  const recId = (hid: number | null | undefined, l: string) => { const id = posInt(hid), n = normEp(l); if (!id || !n) return; (byLabel.get(n) || (byLabel.set(n, new Set()), byLabel.get(n)!)).add(id); };
   for (const s of segments) { recId(s.fromHostId, s.from); recId(s.toHostId, s.to); }
   for (const [l, ids] of byLabel) if (ids.size === 1) uniqId.set(l, Array.from(ids)[0]);
   const resKey = (hid: number | null | undefined, l: string) => { const id = posInt(hid); if (id) return `host:${id}`; const n = normEp(l), inf = n ? uniqId.get(n) : undefined; return inf ? `host:${inf}` : n; };
@@ -156,7 +155,7 @@ function reconstructMultiHopChains(segments: ProbeSegment[]): ReconstructedChain
     if (!fromKey || !toKey || fromKey === toKey) return;
     addNode(fromKey); addNode(toKey);
     const edge: IndexedProbeEdge = { index, segment, fromKey, toKey }; edges.push(edge);
-    const list = out.get(fromKey); if (list) list.push(edge); else out.set(fromKey, [edge]);
+    (out.get(fromKey) || (out.set(fromKey, []), out.get(fromKey)!)).push(edge);
     inDeg.set(toKey, (inDeg.get(toKey) || 0) + 1);
   });
   if (edges.length < 2) return null;
@@ -192,13 +191,10 @@ function getInitialConvergedEntry(segments: ProbeSegment[]) {
 }
 export function extractLinkTestFailureReason(parsed: ParsedLinkTestMessage): string {
   const seen = new Set<string>(), reasons: string[] = [];
-  for (const d of parsed.details || []) {
-    const raw = typeof d.message === "string" ? d.message.trim() : "";
-    if (!d.pending && !d.success && raw && raw !== "未收到探测结果") { const tr = translateErrorNotificationText(raw); if (!seen.has(tr)) { seen.add(tr); reasons.push(tr); } }
-  }
+  for (const d of parsed.details || []) { const raw = typeof d.message === "string" ? d.message.trim() : ""; if (!d.pending && !d.success && raw && raw !== "未收到探测结果") { const tr = translateErrorNotificationText(raw); if (!seen.has(tr)) { seen.add(tr); reasons.push(tr); } } }
   return reasons.length ? reasons.join("; ") : parsed.message.trim() ? translateErrorNotificationText(parsed.message.trim()) : "";
 }
-export function getLinkTestTotalLatency(inp: { parsed: ParsedLinkTestMessage; fallbackLatencyMs?: number | null; isSuccess: boolean }) {
+function getTotalLatency(inp: { parsed: ParsedLinkTestMessage; fallbackLatencyMs?: number | null; isSuccess: boolean }) {
   if (isNum(inp.parsed.totalLatencyMs)) return Number(inp.parsed.totalLatencyMs);
   const adj = getMultiSourceTotal(inp.parsed.details || []);
   if (isNum(adj)) return Number(adj);
@@ -207,21 +203,20 @@ export function getLinkTestTotalLatency(inp: { parsed: ParsedLinkTestMessage; fa
   return inp.isSuccess && isNum(inp.fallbackLatencyMs) ? Number(inp.fallbackLatencyMs) : null;
 }
 
-export function LinkTestProbeView({ parsed, fallbackLatencyMs, isSuccess, isTesting, sourceLabel = translateText("入口"), targetLabel = translateText("目标"), nodeMeta, nodeTooltips, plannedSegments, ignorePlannedResultsWhenDetailsPresent = false, compactFrom = 4, roomyNodes = false, mobileStacked = true, wrapDesktopRows = true, className }: {
+export function LinkTestProbeView({ parsed, fallbackLatencyMs, isSuccess, isTesting, sourceLabel = t("入口"), targetLabel = t("目标"), nodeMeta, nodeTooltips, plannedSegments, ignorePlannedResultsWhenDetailsPresent = false, compactFrom = 4, roomyNodes = false, mobileStacked = true, wrapDesktopRows = true, className }: {
   parsed: ParsedLinkTestMessage; fallbackLatencyMs?: number | null; isSuccess: boolean; isTesting: boolean; sourceLabel?: string; targetLabel?: string; nodeMeta?: Record<string, LinkTestNodeMeta | undefined>; nodeTooltips?: Record<string, ReactNode>; plannedSegments?: LinkTestPlannedSegment[]; ignorePlannedResultsWhenDetailsPresent?: boolean; compactFrom?: number; roomyNodes?: boolean; mobileStacked?: boolean; wrapDesktopRows?: boolean; className?: string;
 }) {
   const language = useLanguage();
   const effectivePlanned = useMemo(() => {
     if (!ignorePlannedResultsWhenDetailsPresent || (!isTesting && !(parsed.details || []).length)) return plannedSegments;
     const backedIdx = isTesting ? -1 : currentTotalBacksPlannedResult(parsed, plannedSegments || []);
-    return plannedSegments?.map((s, idx) => idx === backedIdx ? s : { ...s, success: parsed.tunnelProbeTimedOut ? false : undefined, latencyMs: null, message: parsed.tunnelProbeTimedOut ? translateText("探测超时") : null, pending: false });
+    return plannedSegments?.map((s, idx) => idx === backedIdx ? s : { ...s, success: parsed.tunnelProbeTimedOut ? false : undefined, latencyMs: null, message: parsed.tunnelProbeTimedOut ? t("探测超时") : null, pending: false });
   }, [ignorePlannedResultsWhenDetailsPresent, isTesting, language, parsed, plannedSegments]);
   const rawSegs = useMemo(() => buildProbeSegments({ parsed, fallbackLatencyMs, isSuccess, isTesting, sourceLabel, targetLabel, nodeMeta, plannedSegments: effectivePlanned }), [effectivePlanned, fallbackLatencyMs, isSuccess, isTesting, language, nodeMeta, parsed, sourceLabel, targetLabel]);
   const cacheRef = useRef<{ key: string; segs: ProbeSegment[] } | null>(null), topoKey = useMemo(() => `${language}|${rawSegs.map(segKey).join("|")}`, [language, rawSegs]);
   useEffect(() => { if (isTesting) cacheRef.current = null; }, [isTesting]);
   const segments = useMemo(() => mergeSegsWithCache(rawSegs, !isTesting && cacheRef.current?.key === topoKey ? cacheRef.current.segs : []), [isTesting, rawSegs, topoKey]);
   useEffect(() => { if (!isTesting && topoKey && segments.length && segments.some((s) => segHasConcrete(s) && !s.pending)) cacheRef.current = { key: topoKey, segs: segments.map((s) => ({ ...s })) }; }, [isTesting, segments, topoKey]);
-
   const effectiveTesting = isTesting || segments.some((s) => s.pending), branchKey = segments.length > 1 ? segments[0]?.groupKey || null : null;
   const branchSegs = branchKey && segments.every((s) => s.groupKey === branchKey) ? segments : [], isBranch = branchSegs.length > 1;
   const converged = !isBranch ? getInitialConvergedEntry(segments) : null, isNonLinear = segments.some((s, i) => i > 0 && s.from !== segments[i - 1].to);
@@ -233,12 +228,11 @@ export function LinkTestProbeView({ parsed, fallbackLatencyMs, isSuccess, isTest
   const hasResult = effectiveTesting || segments.some(segHasConcrete), compactPath = segments.length >= compactFrom, densePath = segments.length >= 6;
   const shouldWrap = wrapDesktopRows && segments.length >= 5 && !isBranch, shouldStretch = !shouldWrap && segments.length <= Math.max(3, compactFrom);
   const desktopRows = shouldWrap ? Array.from({ length: Math.ceil(segments.length / 2) }, (_, i) => segments.slice(i * 2, i * 2 + 2)) : [segments];
-
   const getSegState = (seg: ProbeSegment) => {
     const testing = effectiveTesting && !!seg.pending, missing = seg.message === "未收到探测结果", idle = !testing && (!!seg.idle || missing), ok = testing || seg.success;
     const raw = testing || seg.pending ? "探测中" : missing ? "未收到结果" : idle ? "等待探测" : seg.latencyLabel ? seg.latencyLabel : ok && isNum(seg.latencyMs) ? formatMs(seg.latencyMs) : ok ? "--" : isTimeoutMsg(seg.message) ? "超时" : "失败";
     const tone = TONES[testing ? "testing" : idle ? "idle" : ok ? "ok" : "failed"];
-    return { testing, idle, ok, label: testing ? <SpinLabel text={raw} /> : translateText(raw), labelText: translateText(raw), lineClass: tone.line, textClass: tone.text, badgeClass: tone.badge };
+    return { testing, idle, ok, label: testing ? <SpinLabel text={raw} /> : t(raw), labelText: t(raw), lineClass: tone.line, textClass: tone.text, badgeClass: tone.badge };
   };
   const chainSummaries = (chains || []).map((c) => {
     const eSt = c.entrySegments.map(getSegState), rSt = c.restSegments.map(getSegState), allS = [...c.entrySegments, ...c.restSegments], allSt = [...eSt, ...rSt];
@@ -249,102 +243,84 @@ export function LinkTestProbeView({ parsed, fallbackLatencyMs, isSuccess, isTest
   });
   const okChainLats = chainSummaries.filter((s) => s.latencyMs !== null).map((s) => Number(s.latencyMs));
   const multiFallback = !effectiveTesting && isMultiChain && !isNum(parsed.totalLatencyMs) && isSuccess && segments.every((s) => !s.idle && !s.pending) && okChainLats.length > 0 ? Math.max(...okChainLats) : null;
-  const totalLatency = effectiveTesting ? null : branchTotal ?? multiFallback ?? getLinkTestTotalLatency({ parsed, fallbackLatencyMs, isSuccess });
-
-  const renderFlag = (meta?: LinkTestNodeMeta) => {
-    const cc = normalizeCountryCode(meta?.countryCode);
-    return cc ? (
-      <span
-        aria-label={cc}
-        className="inline-flex h-4 min-w-6 items-center justify-center rounded-[2px] border border-border bg-secondary bg-clip-padding px-1 font-mono text-[10px] font-normal leading-none tracking-[0.06em] uppercase tabular-nums text-muted-foreground [text-box:trim-both_cap_alphabetic]"
-      >
-        {cc}
-      </span>
-    ) : (
-      <span className="inline-block h-4 w-6" aria-hidden="true" />
-    );
-  };
-  const wrapTip = (card: ReactNode, tip: ReactNode) => tip ? <Tooltip><TooltipTrigger asChild>{card}</TooltipTrigger><TooltipContent collisionPadding={12} className="max-w-[320px] p-3 text-xs">{tip}</TooltipContent></Tooltip> : card;
+  const totalLatency = effectiveTesting ? null : branchTotal ?? multiFallback ?? getTotalLatency({ parsed, fallbackLatencyMs, isSuccess });
+  const renderFlag = (meta?: LinkTestNodeMeta) => { const cc = normalizeCountryCode(meta?.countryCode); return cc ? <span aria-label={cc} className="inline-flex h-4 min-w-6 items-center justify-center rounded-[2px] border border-border bg-secondary bg-clip-padding px-1 font-mono text-[10px] font-normal leading-none tracking-[0.06em] uppercase tabular-nums text-muted-foreground [text-box:trim-both_cap_alphabetic]">{cc}</span> : <span className="inline-block h-4 w-6" aria-hidden="true" />; };
+  const wrapTip = (card: ReactNode, tip: ReactNode) => (tip ? <Tooltip><TooltipTrigger asChild>{card}</TooltipTrigger><TooltipContent collisionPadding={12} className="max-w-[320px] p-3 text-xs">{tip}</TooltipContent></Tooltip> : card);
   const nodeView = (label: string, segMeta?: LinkTestNodeMeta) => { const meta = segMeta || lookupMeta(nodeMeta, label), region = String(meta?.region || "").trim(), addr = String(meta?.address || "").trim(); return { meta, region, title: [label, addr, region].filter(Boolean).join(" / ") || label, tip: lookupTooltip(nodeTooltips, label, meta) }; };
   const renderNode = (label: string, segMeta?: LinkTestNodeMeta, opts?: { wide?: boolean; centered?: boolean }) => {
     const { meta, region, title, tip } = nodeView(label, segMeta), wide = opts?.wide === true, centered = opts?.centered === true;
     const wCls = wide ? (roomyNodes ? "max-w-[228px]" : "max-w-[208px]") : centered ? (roomyNodes ? "max-w-[168px]" : "max-w-[144px]") : shouldStretch ? (segments.length >= 3 ? "max-w-[104px]" : segments.length >= 2 ? "max-w-[144px]" : roomyNodes ? "max-w-[176px]" : "max-w-[128px]") : roomyNodes ? (shouldWrap || densePath ? "max-w-[128px]" : compactPath ? "max-w-[160px]" : "max-w-[176px]") : (densePath ? "max-w-[88px]" : compactPath ? "max-w-[104px]" : "max-w-[128px]");
     const maxLen = wide ? (roomyNodes ? 28 : 24) : centered ? (roomyNodes ? 18 : 14) : shouldStretch ? (segments.length >= 3 ? 11 : segments.length >= 2 ? 14 : roomyNodes ? 18 : 14) : (shouldWrap ? 15 : roomyNodes ? 18 : 14);
-    const card = <div className={cn("relative z-10 rounded-[4px] border border-border bg-card bg-clip-padding px-3 py-2 text-center text-[13px] font-[450]", wCls, tip && "cursor-help focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50")} tabIndex={tip ? 0 : undefined}><span className="block truncate" title={title}>{shortNodeLabel(label, maxLen)}</span></div>;
+    const card = <div className={cn("relative z-10 rounded-[4px] border border-border bg-card bg-clip-padding px-3 py-2 text-center text-[13px] font-[450]", wCls, tip && TIP_FOCUS_CLS)} tabIndex={tip ? 0 : undefined}><span className="block truncate" title={title}>{shortNodeLabel(label, maxLen)}</span></div>;
     return <div className={cn("flex shrink-0 flex-col items-center gap-1", centered && "pb-6")}><div className="flex h-5 items-center justify-center text-[11px] font-[450] leading-5 text-muted-foreground" title={region || undefined}>{renderFlag(meta)}</div>{wrapTip(card, tip)}</div>;
   };
-  const renderMobileNode = (label: string, segMeta?: LinkTestNodeMeta) => { const { meta, title, tip } = nodeView(label, segMeta); return wrapTip(<div className={cn("mx-auto flex w-full max-w-[18rem] items-center justify-center gap-2 rounded-[4px] border border-border bg-card bg-clip-padding px-3 py-2 text-[13px] font-[450]", tip && "cursor-help focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50")} title={title} tabIndex={tip ? 0 : undefined}><span className="flex h-4 w-6 shrink-0 items-center justify-center">{renderFlag(meta)}</span><span className="min-w-0 truncate">{shortNodeLabel(label, 22)}</span></div>, tip); };
-  const renderDesktopConn = (seg: ProbeSegment, key: string, wCls = "min-w-[88px] flex-1", showLabel = true, centered = false, pill = true) => { const { testing, ok, label, labelText, lineClass, textClass, badgeClass } = getSegState(seg); return <div key={key} className={cn("relative h-px bg-border", centered ? "self-center" : "mt-[44px]", wCls)}><div className={cn("absolute inset-x-0 top-0 h-px", lineClass, testing && "animate-pulse")} />{showLabel && <span className={cn(pill ? "absolute left-1/2 top-[-2rem] max-w-[8rem] -translate-x-1/2 truncate rounded-full border bg-card bg-clip-padding px-2 py-1 text-center font-mono text-[11px] font-normal leading-none tabular-nums" : "absolute left-1/2 top-[-2rem] max-w-[18rem] -translate-x-1/2 whitespace-normal text-center font-mono text-[11px] font-normal leading-tight tabular-nums", pill ? badgeClass : textClass)} title={pill ? (labelText || undefined) : undefined}>{label || (pill ? "\u00a0" : ok ? "--" : translateText("失败"))}</span>}</div>; };
-  const renderMobileConn = (seg: ProbeSegment, key: string, showLabel = true, hCls = "h-12") => { const { testing, ok, label, lineClass, badgeClass } = getSegState(seg); return <div key={key} className={cn("relative mx-auto flex max-w-[18rem] items-center justify-center", hCls)}><div className={cn("absolute bottom-1 top-1 w-px", lineClass, testing && "animate-pulse")} />{showLabel && <span className={cn("relative max-w-[16rem] whitespace-normal rounded-full border bg-card bg-clip-padding px-2 py-1 text-center font-mono text-[11px] font-normal leading-none tabular-nums", badgeClass)}>{label || (ok ? "--" : translateText("失败"))}</span>}</div>; };
-  const renderBranchLine = (seg: ProbeSegment, i: number, mobile = false) => <div key={`${mobile ? "mobile" : "desktop"}-branch-${seg.from}-${seg.to}-${i}`} className={cn(mobile ? "space-y-2" : "flex min-w-[22rem] items-start justify-center px-2 py-3")}>{mobile ? renderMobileNode(seg.from, seg.fromMeta) : renderNode(seg.from, seg.fromMeta)}{mobile ? renderMobileConn(seg, `mobile-branch-line-${i}`, true, "h-10") : renderDesktopConn(seg, `desktop-branch-line-${i}`, "min-w-[80px] flex-1", true, false, false)}{mobile ? renderMobileNode(seg.to, seg.toMeta) : renderNode(seg.to, seg.toMeta)}</div>;
-  const renderMobileLinear = (lin: ProbeSegment[], pfx: string, first = true) => <div className="space-y-0">{lin.map((s, i) => <div key={`${pfx}-${s.from}-${s.to}-${i}`}>{first && i === 0 ? renderMobileNode(s.from, s.fromMeta) : null}{renderMobileConn(s, `${pfx}-line-${i}`)}{renderMobileNode(s.to, s.toMeta || lin[i + 1]?.fromMeta)}</div>)}</div>;
-  const renderEntryGroup = (entries: ProbeSegment[], mobile = false) => <div className={cn("relative z-10 rounded-[8px] border border-border bg-card bg-clip-padding text-[13px] font-[450]", mobile ? "mx-auto w-full max-w-[18rem] px-3 py-2" : "flex min-h-[72px] min-w-[208px] max-w-[264px] flex-col justify-center self-center px-3 py-2")} title={entries.map((s) => s.from).join(" / ")}><div className="max-h-[12rem] space-y-1 overflow-y-auto pr-1">{entries.map((s, i) => { const { ok, label, textClass } = getSegState(s); return <div key={`entry-group-${s.from}-${s.to}-${i}`} className={cn("flex min-w-0 items-center justify-between gap-2 rounded-[4px] px-1 py-1 leading-tight", textClass)} title={s.message ? `${s.from} · ${translateText(s.message)}` : s.from}><span className="flex min-w-0 items-center gap-2"><span className="flex h-4 w-6 shrink-0 items-center justify-center">{renderFlag(s.fromMeta)}</span><span className="min-w-0 truncate">{shortNodeLabel(s.from, 18)}</span></span><span className="shrink-0 font-mono text-[11px] font-normal tabular-nums">{label || (ok ? "--" : translateText("失败"))}</span></div>; })}</div></div>;
+  const renderMobileNode = (label: string, segMeta?: LinkTestNodeMeta) => { const { meta, title, tip } = nodeView(label, segMeta); return wrapTip(<div className={cn("mx-auto flex w-full max-w-[18rem] items-center justify-center gap-2 rounded-[4px] border border-border bg-card bg-clip-padding px-3 py-2 text-[13px] font-[450]", tip && TIP_FOCUS_CLS)} title={title} tabIndex={tip ? 0 : undefined}><span className="flex h-4 w-6 shrink-0 items-center justify-center">{renderFlag(meta)}</span><span className="min-w-0 truncate">{shortNodeLabel(label, 22)}</span></div>, tip); };
+  const renderDesktopConn = (seg: ProbeSegment, key: string, wCls = "min-w-[88px] flex-1", showLabel = true, centered = false, pill = true) => { const { testing, ok, label, labelText, lineClass, textClass, badgeClass } = getSegState(seg); return <div key={key} className={cn("relative h-px bg-border", centered ? "self-center" : "mt-[44px]", wCls)}><div className={cn("absolute inset-x-0 top-0 h-px", lineClass, testing && "animate-pulse")} />{showLabel && <span className={cn(pill ? "absolute left-1/2 top-[-2rem] max-w-[8rem] -translate-x-1/2 truncate rounded-full border bg-card bg-clip-padding px-2 py-1 text-center font-mono text-[11px] font-normal leading-none tabular-nums" : "absolute left-1/2 top-[-2rem] max-w-[18rem] -translate-x-1/2 whitespace-normal text-center font-mono text-[11px] font-normal leading-tight tabular-nums", pill ? badgeClass : textClass)} title={pill ? (labelText || undefined) : undefined}>{label || (pill ? "\u00a0" : ok ? "--" : t("失败"))}</span>}</div>; };
+  const renderMobileConn = (seg: ProbeSegment, key: string, showLabel = true, hCls = "h-12") => { const { testing, ok, label, lineClass, badgeClass } = getSegState(seg); return <div key={key} className={cn("relative mx-auto flex max-w-[18rem] items-center justify-center", hCls)}><div className={cn("absolute bottom-1 top-1 w-px", lineClass, testing && "animate-pulse")} />{showLabel && <span className={cn("relative max-w-[16rem] whitespace-normal rounded-full border bg-card bg-clip-padding px-2 py-1 text-center font-mono text-[11px] font-normal leading-none tabular-nums", badgeClass)}>{label || (ok ? "--" : t("失败"))}</span>}</div>; };
+  const renderBranchLine = (seg: ProbeSegment, i: number, mobile = false) => <div key={`${mobile ? "m" : "d"}-br-${seg.from}-${seg.to}-${i}`} className={cn(mobile ? "space-y-2" : "flex min-w-[22rem] items-start justify-center px-2 py-3")}>{mobile ? renderMobileNode(seg.from, seg.fromMeta) : renderNode(seg.from, seg.fromMeta)}{mobile ? renderMobileConn(seg, `m-br-l-${i}`, true, "h-10") : renderDesktopConn(seg, `d-br-l-${i}`, "min-w-[80px] flex-1", true, false, false)}{mobile ? renderMobileNode(seg.to, seg.toMeta) : renderNode(seg.to, seg.toMeta)}</div>;
+  const renderMobileLinear = (lin: ProbeSegment[], pfx: string, first = true) => <div className="space-y-0">{lin.map((s, i) => <div key={`${pfx}-${s.from}-${s.to}-${i}`}>{first && i === 0 ? renderMobileNode(s.from, s.fromMeta) : null}{renderMobileConn(s, `${pfx}-l-${i}`)}{renderMobileNode(s.to, s.toMeta || lin[i + 1]?.fromMeta)}</div>)}</div>;
+  const renderEntryGroup = (entries: ProbeSegment[], mobile = false) => <div className={cn("relative z-10 rounded-[8px] border border-border bg-card bg-clip-padding text-[13px] font-[450]", mobile ? "mx-auto w-full max-w-[18rem] px-3 py-2" : "flex min-h-[72px] min-w-[208px] max-w-[264px] flex-col justify-center self-center px-3 py-2")} title={entries.map((s) => s.from).join(" / ")}><div className="max-h-[12rem] space-y-1 overflow-y-auto pr-1">{entries.map((s, i) => { const { ok, label, textClass } = getSegState(s); return <div key={`eg-${s.from}-${s.to}-${i}`} className={cn("flex min-w-0 items-center justify-between gap-2 rounded-[4px] px-1 py-1 leading-tight", textClass)} title={s.message ? `${s.from} · ${t(s.message)}` : s.from}><span className="flex min-w-0 items-center gap-2"><span className="flex h-4 w-6 shrink-0 items-center justify-center">{renderFlag(s.fromMeta)}</span><span className="min-w-0 truncate">{shortNodeLabel(s.from, 18)}</span></span><span className="shrink-0 font-mono text-[11px] font-normal tabular-nums">{label || (ok ? "--" : t("失败"))}</span></div>; })}</div></div>;
   const renderChainRow = (c: ReconstructedChain, ci: number, mobile = false) => {
     const { entrySegments: es, restSegments: rs, convergenceLabel: conv, convergenceMeta: cMeta } = c;
     if (es.length >= 2) {
-      const sts = es.map(getSegState), conn: ProbeSegment = { ...es[0], from: translateText("入口组"), to: conv, toMeta: cMeta, success: sts.some((s) => s.ok), latencyMs: null, message: null, method: null, pending: sts.some((s) => s.testing), idle: sts.every((s) => s.idle), groupKey: null, groupLabel: null, latencyLabel: null }, wide = rs.length <= 1;
-      return mobile ? <div className="space-y-0">{renderEntryGroup(es, true)}{renderMobileConn(conn, `mobile-chain-${ci}-entry-group-line`, false)}{renderMobileNode(conv, cMeta)}{rs.length > 0 && renderMobileLinear(rs, `mobile-chain-${ci}-rest`, false)}</div>
-        : <div className="mx-auto flex min-w-full w-max items-center justify-center px-2 py-4">{renderEntryGroup(es)}{renderDesktopConn(conn, `chain-${ci}-entry-group-line`, "w-[88px] shrink-0 flex-none", false, true)}{renderNode(conv, cMeta, { wide, centered: true })}{rs.map((s, i) => <div key={`chain-${ci}-rest-${s.from}-${s.to}-${i}`} className="contents">{renderDesktopConn(s, `chain-${ci}-rest-line-${i}`, i === 0 ? "w-[88px] shrink-0 flex-none" : "min-w-[80px] flex-1", true, true)}{renderNode(s.to, s.toMeta || rs[i + 1]?.fromMeta, { wide, centered: true })}</div>)}</div>;
+      const sts = es.map(getSegState), conn: ProbeSegment = { ...es[0], from: t("入口组"), to: conv, toMeta: cMeta, success: sts.some((s) => s.ok), latencyMs: null, message: null, method: null, pending: sts.some((s) => s.testing), idle: sts.every((s) => s.idle), groupKey: null, groupLabel: null, latencyLabel: null }, wide = rs.length <= 1;
+      return mobile ? <div className="space-y-0">{renderEntryGroup(es, true)}{renderMobileConn(conn, `mc-${ci}-eg`, false)}{renderMobileNode(conv, cMeta)}{rs.length > 0 && renderMobileLinear(rs, `mc-${ci}-r`, false)}</div>
+        : <div className="mx-auto flex min-w-full w-max items-center justify-center px-2 py-4">{renderEntryGroup(es)}{renderDesktopConn(conn, `c-${ci}-eg`, "w-[88px] shrink-0 flex-none", false, true)}{renderNode(conv, cMeta, { wide, centered: true })}{rs.map((s, i) => <div key={`c-${ci}-r-${s.from}-${s.to}-${i}`} className="contents">{renderDesktopConn(s, `c-${ci}-rl-${i}`, i === 0 ? "w-[88px] shrink-0 flex-none" : "min-w-[80px] flex-1", true, true)}{renderNode(s.to, s.toMeta || rs[i + 1]?.fromMeta, { wide, centered: true })}</div>)}</div>;
     }
     const lin = [es[0], ...rs], wide = lin.length <= 2;
-    return mobile ? renderMobileLinear(lin, `mobile-chain-${ci}-linear`, true) : <div className="mx-auto flex min-w-full w-max items-center justify-center px-2 py-4">{lin.map((s, i) => <div key={`chain-${ci}-linear-${s.from}-${s.to}-${i}`} className="contents">{i === 0 ? renderNode(s.from, s.fromMeta, { wide, centered: true }) : null}{renderDesktopConn(s, `chain-${ci}-linear-line-${i}`, wide ? "min-w-[88px] flex-1" : "w-[72px] shrink-0 flex-none", true, true)}{renderNode(s.to, s.toMeta || lin[i + 1]?.fromMeta, { wide, centered: true })}</div>)}</div>;
+    return mobile ? renderMobileLinear(lin, `mc-${ci}-lin`, true) : <div className="mx-auto flex min-w-full w-max items-center justify-center px-2 py-4">{lin.map((s, i) => <div key={`c-${ci}-lin-${s.from}-${s.to}-${i}`} className="contents">{i === 0 ? renderNode(s.from, s.fromMeta, { wide, centered: true }) : null}{renderDesktopConn(s, `c-${ci}-ll-${i}`, wide ? "min-w-[88px] flex-1" : "w-[72px] shrink-0 flex-none", true, true)}{renderNode(s.to, s.toMeta || lin[i + 1]?.fromMeta, { wide, centered: true })}</div>)}</div>;
   };
   const renderChainView = (mobile = false) => {
     if (!chains?.length) return null;
     const hideDesk = mobileStacked ? "hidden sm:block" : "";
-    if (chains.length === 1) return mobile ? <div className="py-2 sm:hidden">{renderChainRow(chains[0], 0, true)}</div> : <div className={cn("min-w-0 max-w-full overflow-x-auto overscroll-x-contain pb-1", hideDesk)}><div data-topology-chain="0">{renderChainRow(chains[0], 0, false)}</div></div>;
+    if (chains.length === 1) return mobile ? <div className="py-2 sm:hidden">{renderChainRow(chains[0], 0, true)}</div> : <div className={cn(SCROLL_X_CLS, hideDesk)}><div data-topology-chain="0">{renderChainRow(chains[0], 0, false)}</div></div>;
     return <div className={cn("space-y-3", mobile ? "py-2 sm:hidden" : hideDesk)}>{chains.map((chain, i) => {
       const sum = chainSummaries[i], tk = sum?.testing ? "testing" : sum?.allIdle ? "idle" : sum?.latencyMs !== null ? "ok" : sum?.failed ? "failed" : "idle";
-      const badge = sum?.testing ? <SpinLabel text="探测中" /> : sum?.latencyMs !== null ? formatMs(sum.latencyMs) : sum?.allIdle ? translateText("等待探测") : sum?.anyTimedOut ? translateText("超时") : sum?.failed ? translateText("失败") : "--";
-      return <div key={`${mobile ? "mobile" : "desktop"}-chain-${chain.key}-${i}`} data-topology-chain={mobile ? undefined : i} className="rounded-[8px] border border-border bg-secondary/40 bg-clip-padding px-3 py-2">{sum && <div className="flex items-center justify-between gap-2 pb-1 text-xs"><span className="font-mono text-[11px] uppercase tracking-[0.06em] tabular-nums text-muted-foreground">{translateText("路径 {0}", [i + 1])}</span><span className={cn("rounded-full border bg-card bg-clip-padding px-2 py-1 font-mono text-[11px] font-normal leading-none tabular-nums", TONES[tk].badge)}>{badge}</span></div>}<div className={mobile ? "pt-1" : "min-w-0 max-w-full overflow-x-auto overscroll-x-contain pb-1"}>{renderChainRow(chain, i, mobile)}</div></div>;
+      const badge = sum?.testing ? <SpinLabel text="探测中" /> : sum?.latencyMs !== null ? formatMs(sum.latencyMs) : sum?.allIdle ? t("等待探测") : sum?.anyTimedOut ? t("超时") : sum?.failed ? t("失败") : "--";
+      return <div key={`${mobile ? "m" : "d"}-c-${chain.key}-${i}`} data-topology-chain={mobile ? undefined : i} className="rounded-[8px] border border-border bg-secondary/40 bg-clip-padding px-3 py-2">{sum && <div className="flex items-center justify-between gap-2 pb-1 text-xs"><span className="font-mono text-[11px] uppercase tracking-[0.06em] tabular-nums text-muted-foreground">{t("路径 {0}", [i + 1])}</span><span className={cn("rounded-full border bg-card bg-clip-padding px-2 py-1 font-mono text-[11px] font-normal leading-none tabular-nums", TONES[tk].badge)}>{badge}</span></div>}<div className={mobile ? "pt-1" : SCROLL_X_CLS}>{renderChainRow(chain, i, mobile)}</div></div>;
     })}</div>;
   };
-
   const deskConnW = shouldWrap ? "w-[42px] shrink-0 flex-none" : shouldStretch ? (compactPath ? "min-w-[32px] flex-1" : "min-w-[40px] flex-1") : densePath ? "w-[42px] shrink-0 flex-none" : compactPath ? "w-[56px] shrink-0 flex-none" : "min-w-[96px] flex-1";
-  const branchItems = isIndep ? segments : branchSegs, branchHeading = isIndep ? translateText("分段探测") : (branchSegs[0]?.groupLabel || translateText("同级出口"));
+  const branchItems = isIndep ? segments : branchSegs, branchHeading = isIndep ? t("分段探测") : (branchSegs[0]?.groupLabel || t("同级出口"));
   const failureReasons = useMemo(() => {
     if (effectiveTesting || !hasResult) return [];
     const seen = new Set<string>(), out: string[] = [];
-    for (const seg of segments) {
-      const raw = typeof seg.message === "string" ? seg.message.trim() : "";
-      if (!seg.pending && !seg.idle && !seg.success && raw && raw !== "未收到探测结果") { const tr = translateErrorNotificationText(raw), txt = segments.length > 1 ? `${seg.from} -> ${seg.to}: ${tr}` : tr; if (!seen.has(txt)) { seen.add(txt); out.push(txt); } }
-    }
+    for (const seg of segments) { const raw = typeof seg.message === "string" ? seg.message.trim() : ""; if (!seg.pending && !seg.idle && !seg.success && raw && raw !== "未收到探测结果") { const tr = translateErrorNotificationText(raw), txt = segments.length > 1 ? `${seg.from} -> ${seg.to}: ${tr}` : tr; if (!seen.has(txt)) { seen.add(txt); out.push(txt); } } }
     if (!out.length && !isSuccess) { const fb = extractLinkTestFailureReason(parsed); if (fb) out.push(fb); }
     return out;
   }, [effectiveTesting, hasResult, isSuccess, language, parsed, segments]);
-
   return (
     <div className={cn("min-w-0 space-y-3", className)}>
       {mobileStacked && (isChain ? renderChainView(true) : isBranch || isIndep ? <div className="space-y-3 py-2 sm:hidden"><div className="text-center text-xs font-medium text-muted-foreground">{branchHeading}</div>{branchItems.map((s, i) => renderBranchLine(s, i, true))}</div> : <div className="py-2 sm:hidden">{renderMobileLinear(segments, "mobile", true)}</div>)}
       {isChain ? renderChainView(false) : isBranch || isIndep ? (
-        <div className={cn("min-w-0 max-w-full overflow-x-auto overscroll-x-contain pb-1", mobileStacked && "hidden sm:block")}><div className="mx-auto w-full max-w-[36rem] py-3"><div className="mb-1 text-center text-xs font-medium text-muted-foreground">{branchHeading}</div><div className="space-y-0">{branchItems.map((s, i) => renderBranchLine(s, i))}</div></div></div>
+        <div className={cn(SCROLL_X_CLS, mobileStacked && "hidden sm:block")}><div className="mx-auto w-full max-w-[36rem] py-3"><div className="mb-1 text-center text-xs font-medium text-muted-foreground">{branchHeading}</div><div className="space-y-0">{branchItems.map((s, i) => renderBranchLine(s, i))}</div></div></div>
       ) : (
-        <div className={cn("min-w-0 max-w-full overflow-x-auto overscroll-x-contain pb-1", mobileStacked && "hidden sm:block")}><div className={cn(shouldWrap && "space-y-0")}>{desktopRows.map((row, ri) => (
-          <div key={`desktop-row-wrap-${ri}`}>
+        <div className={cn(SCROLL_X_CLS, mobileStacked && "hidden sm:block")}><div className={cn(shouldWrap && "space-y-0")}>{desktopRows.map((row, ri) => (
+          <div key={`dr-${ri}`}>
             <div className={cn("flex items-start px-2", shouldWrap ? "mx-auto w-max justify-center py-5" : shouldStretch || !compactPath ? "min-w-full justify-center py-8" : "w-max justify-start py-8")}>
-              {row.map((seg, i) => <div key={`${seg.from}-${seg.to}-${ri}-${i}`} className="contents">{i === 0 ? renderNode(seg.from, seg.fromMeta) : null}{renderDesktopConn(seg, `desktop-row-${ri}-line-${i}`, deskConnW, true, false, false)}{renderNode(seg.to, seg.toMeta)}</div>)}
+              {row.map((seg, i) => <div key={`${seg.from}-${seg.to}-${ri}-${i}`} className="contents">{i === 0 ? renderNode(seg.from, seg.fromMeta) : null}{renderDesktopConn(seg, `dr-${ri}-l-${i}`, deskConnW, true, false, false)}{renderNode(seg.to, seg.toMeta)}</div>)}
             </div>
             {shouldWrap && desktopRows[ri + 1] && <div className="mx-auto -my-2 flex w-full max-w-[32rem] flex-col items-center px-6" aria-hidden="true"><div className="h-4 w-px bg-border" /><div className="flex w-full items-center"><div className="h-px flex-1 bg-border" /><span className="h-2 w-2 rounded-full border border-border bg-card" /><div className="h-px flex-1 bg-border" /></div><div className="h-4 w-px bg-border" /></div>}
           </div>
         ))}</div></div>
       )}
-      {!segments.length && !hasResult && <div className="rounded-[8px] border border-dashed border-border bg-clip-padding px-3 py-4 text-center text-sm text-muted-foreground">{translateText("尚未运行探测")}</div>}
+      {!segments.length && !hasResult && <div className="rounded-[8px] border border-dashed border-border bg-clip-padding px-3 py-4 text-center text-sm text-muted-foreground">{t("尚未运行探测")}</div>}
       {failureReasons.length > 0 && <div role="alert" className="rounded-[8px] border border-destructive/30 bg-destructive/5 bg-clip-padding px-3 py-2 text-xs leading-5 text-destructive">{failureReasons.map((r, i) => <p key={i} className="break-words">{r}</p>)}</div>}
       <div className="flex items-center justify-between border-t border-border pt-3 text-sm">
-        <span className="text-muted-foreground">{partialPaths && totalLatency !== null ? translateText("可用路径最大延迟") : isBranch || isMultiChain ? translateText("最大延迟") : translateText("合计")}</span>
-        <span className={cn("font-mono text-sm font-[450] tabular-nums", totalLatency !== null ? "text-[var(--ink-terminal)]" : "text-muted-foreground")}>{effectiveTesting ? translateText("探测中") : !hasResult ? translateText("等待探测") : parsed.tunnelProbeTimedOut && totalLatency === null ? translateText("超时") : formatMs(totalLatency)}</span>
+        <span className="text-muted-foreground">{t(partialPaths && totalLatency !== null ? "可用路径最大延迟" : isBranch || isMultiChain ? "最大延迟" : "合计")}</span>
+        <span className={cn("font-mono text-sm font-[450] tabular-nums", totalLatency !== null ? "text-[var(--ink-terminal)]" : "text-muted-foreground")}>{effectiveTesting ? t("探测中") : !hasResult ? t("等待探测") : parsed.tunnelProbeTimedOut && totalLatency === null ? t("超时") : formatMs(totalLatency)}</span>
       </div>
     </div>
   );
 }
 
 export function LinkTestLatencySummary({ parsed, fallbackLatencyMs, isSuccess, isTesting }: { parsed: ParsedLinkTestMessage; fallbackLatencyMs?: number | null; isSuccess: boolean; isTesting: boolean }) {
-  if (isTesting || hasPendingLinkTestDetails(parsed)) return <span className="text-sm font-semibold tabular-nums">{translateText("正在测试中")}</span>;
+  if (isTesting || (parsed?.details || []).some((d) => d.pending === true)) return <span className="text-sm font-semibold tabular-nums">{t("正在测试中")}</span>;
   const visible = (parsed.details || []).filter((d) => d.pending || d.success || d.message || hasLat(d)), okDetails = visible.filter((d) => d.success && hasLat(d));
   if (visible.length > 0) {
-    const totalLatency = getLinkTestTotalLatency({ parsed, fallbackLatencyMs, isSuccess }), totalLabel = parsed.kind === "tunnel-load-balance-summary" ? translateText("最大延迟") : translateText("总延迟");
+    const totalLatency = getTotalLatency({ parsed, fallbackLatencyMs, isSuccess }), totalLabel = t(parsed.kind === "tunnel-load-balance-summary" ? "最大延迟" : "总延迟");
     if (visible.length === 1 && okDetails.length === 1) return <span className="text-sm font-semibold">{LatVal(visible[0].latencyMs)}</span>;
-    return <div className="flex min-w-0 flex-1 flex-col items-end gap-1 text-right text-sm font-semibold"><div className="flex max-w-full flex-col items-end gap-1">{visible.map((d, i) => <div key={`${d.hopLabel || d.routeLabel || i}`} className={cn("flex max-w-full flex-wrap items-center justify-end gap-x-2 gap-y-1 break-words", !d.success && "text-destructive")}><span className="min-w-0 break-words">{formatLinkTestRoute(d)}</span>{d.pending ? <span className="font-normal text-primary">{translateText("探测中")}</span> : d.success && hasLat(d) ? LatVal(d.latencyMs) : <><span>{translateText("失败")}</span>{d.message && <span className="font-normal">: {translateErrorNotificationText(d.message)}</span>}</>}</div>)}</div>{totalLatency !== null && <span className="inline-flex max-w-full flex-wrap items-center justify-end gap-x-2 gap-y-1"><span>{totalLabel}</span>{LatVal(totalLatency)}</span>}</div>;
+    return <div className="flex min-w-0 flex-1 flex-col items-end gap-1 text-right text-sm font-semibold"><div className="flex max-w-full flex-col items-end gap-1">{visible.map((d, i) => <div key={`${d.hopLabel || d.routeLabel || i}`} className={cn("flex max-w-full flex-wrap items-center justify-end gap-x-2 gap-y-1 break-words", !d.success && "text-destructive")}><span className="min-w-0 break-words">{formatLinkTestRoute(d)}</span>{d.pending ? <span className="font-normal text-primary">{t("探测中")}</span> : d.success && hasLat(d) ? LatVal(d.latencyMs) : <><span>{t("失败")}</span>{d.message && <span className="font-normal">: {translateErrorNotificationText(d.message)}</span>}</>}</div>)}</div>{totalLatency !== null && <span className="inline-flex max-w-full flex-wrap items-center justify-end gap-x-2 gap-y-1"><span>{totalLabel}</span>{LatVal(totalLatency)}</span>}</div>;
   }
   if (isSuccess && fallbackLatencyMs != null) return <span className="text-sm font-semibold">{LatVal(fallbackLatencyMs)}</span>;
   if (!isSuccess && parsed.message) return <span className="min-w-0 flex-1 break-words text-right text-sm font-medium text-destructive">{translateErrorNotificationText(parsed.message)}</span>;

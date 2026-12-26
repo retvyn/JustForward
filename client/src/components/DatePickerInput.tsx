@@ -1,8 +1,7 @@
 import { DatePicker } from "@cloudflare/kumo/components/date-picker";
 import { CalendarBlankIcon } from "@phosphor-icons/react";
 import { useMemo, useState } from "react";
-import { Button } from "@/components/ui/button";
-import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { Button, Popover, PopoverContent, PopoverTrigger } from "@/components/ui";
 import { getFormatLocale, t as translateText } from "@/i18n";
 import { cn } from "@/lib/utils";
 

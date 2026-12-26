@@ -1,5 +1,5 @@
 import { trpc } from "@/lib/trpc";
-import { DATABASE_UNAVAILABLE_MESSAGE } from "@shared/databaseHealth";
+import { DATABASE_UNAVAILABLE_MESSAGE } from "@shared/const";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { httpBatchLink, httpLink, splitLink, TRPCClientError } from "@trpc/client";
 import { createTRPCQueryUtils } from "@trpc/react-query";
@@ -8,13 +8,10 @@ import superjson from "superjson";
 import { initializeLanguage } from "./i18n";
 import "./index.css";
 import { installDashboardCache } from "./lib/dashboardCache";
-import { fetchManualProbe, MANUAL_PROBE_QUERY_PATHS } from "./lib/manualProbe";
-import { LOGIN_NOTICE_EVENT, LOGIN_NOTICE_STORAGE_KEY, pickLoginNotice, shouldRetryQuery } from "./lib/queryPolicy";
+import { fetchManualProbe, LOGIN_NOTICE_EVENT, LOGIN_NOTICE_STORAGE_KEY, MANUAL_PROBE_QUERY_PATHS, pickLoginNotice, shouldRetryQuery } from "./lib/queryPolicy";
 import { readSiteBranding, saveSiteBranding } from "./lib/siteBranding";
 
-const queryClient = new QueryClient({
-  defaultOptions: { queries: { refetchOnWindowFocus: false, refetchIntervalInBackground: false, retry: shouldRetryQuery, staleTime: 5_000, gcTime: 30 * 60_000 } },
-});
+const queryClient = new QueryClient({ defaultOptions: { queries: { refetchOnWindowFocus: false, refetchIntervalInBackground: false, retry: shouldRetryQuery, staleTime: 5_000, gcTime: 30 * 60_000 } } });
 const dashboardCache = installDashboardCache(queryClient, () => window.location.origin);
 
 let redirectingToLogin = false;
@@ -25,22 +22,13 @@ const redirectOnUnauth = (error: unknown) => {
   const notice = pickLoginNotice(existing, error.message);
   if (!notice) return;
   try { window.sessionStorage.setItem(LOGIN_NOTICE_STORAGE_KEY, notice); } catch {}
-  dashboardCache.clear();
-  void queryClient.cancelQueries();
-  queryClient.clear();
-  if (window.location.pathname === "/login") {
-    window.dispatchEvent(new CustomEvent(LOGIN_NOTICE_EVENT));
-    return;
-  }
-  if (!redirectingToLogin) {
-    redirectingToLogin = true;
-    window.location.href = "/login";
-  }
+  dashboardCache.clear(); void queryClient.cancelQueries(); queryClient.clear();
+  if (window.location.pathname === "/login") { window.dispatchEvent(new CustomEvent(LOGIN_NOTICE_EVENT)); return; }
+  if (!redirectingToLogin) { redirectingToLogin = true; window.location.href = "/login"; }
 };
 const handleApiError = (tag: string, error: unknown) => {
   if (error instanceof TRPCClientError && error.message === DATABASE_UNAVAILABLE_MESSAGE) { void queryClient.invalidateQueries({ queryKey: ["database-health"] }); return; }
-  redirectOnUnauth(error);
-  console.error(tag, error);
+  redirectOnUnauth(error); console.error(tag, error);
 };
 queryClient.getQueryCache().subscribe((e) => { if (e.type === "updated" && e.action.type === "error") handleApiError("[API Query Error]", e.query.state.error); });
 queryClient.getMutationCache().subscribe((e) => {
@@ -54,11 +42,7 @@ const trpcClient = trpc.createClient({
   links: [splitLink({
     condition: (op) => MANUAL_PROBE_QUERY_PATHS.has(op.path),
     true: httpLink({ url: "/api/trpc", transformer: superjson, fetch: (i, init) => fetchManualProbe(trpcFetch, i, init) }),
-    false: splitLink({
-      condition: (op) => op.type === "query" && criticalPaths.has(op.path),
-      true: httpLink({ url: "/api/trpc", transformer: superjson, fetch: trpcFetch }),
-      false: httpBatchLink({ url: "/api/trpc", transformer: superjson, fetch: trpcFetch }),
-    }),
+    false: splitLink({ condition: (op) => op.type === "query" && criticalPaths.has(op.path), true: httpLink({ url: "/api/trpc", transformer: superjson, fetch: trpcFetch }), false: httpBatchLink({ url: "/api/trpc", transformer: superjson, fetch: trpcFetch }) }),
   })],
 });
 

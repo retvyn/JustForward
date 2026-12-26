@@ -7,8 +7,9 @@ OUT_DIR="${JUSTFORWARD_EBPF_OUT_DIR:-${ROOT_DIR}/agent/ebpf_assets}"
 ARCH_ARG="${1:-all}"
 
 resolve_clang() {
-  if [ -n "${BPF_CLANG:-}" ] && command -v "${BPF_CLANG}" >/dev/null 2>&1; then
-    printf '%s' "${BPF_CLANG}"
+  local explicit_clang="${BPF_CLANG:-${CLANG:-}}"
+  if [ -n "${explicit_clang}" ] && command -v "${explicit_clang}" >/dev/null 2>&1; then
+    printf '%s' "${explicit_clang}"
     return 0
   fi
   for candidate in /opt/homebrew/opt/llvm/bin/clang /usr/local/opt/llvm/bin/clang clang-18 clang-17 clang-16 clang-15 clang; do
@@ -45,6 +46,10 @@ compile_target() {
     -Wall \
     -Wextra \
     -Werror \
+    -Wshadow \
+    -Wundef \
+    -Wstrict-prototypes \
+    -ffile-prefix-map="${ROOT_DIR}=/src" \
     -Wno-unused-value \
     -Wno-pointer-sign \
     -Wno-compare-distinct-pointer-types \

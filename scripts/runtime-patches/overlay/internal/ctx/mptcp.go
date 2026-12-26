@@ -5,7 +5,7 @@ import "context"
 type mptcpKey struct{}
 
 // ContextWithMPTCP returns a copy of ctx carrying the explicit Multipath TCP
-// opt-in flag for outbound TCP dials.
+// opt-in flag for outbound TCP dials (default off to preserve CVE-2026-98432 safety).
 func ContextWithMPTCP(ctx context.Context, enabled bool) context.Context {
 	if ctx == nil {
 		ctx = context.Background()

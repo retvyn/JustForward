@@ -77,6 +77,31 @@ export const getDatabaseTableDefs = (): readonly TableDef[] => tables;
 type SchemaKind = "mysql" | "sqlite" | "postgresql";
 const q = (k: SchemaKind, id: string) => (k === "mysql" ? `\`${id.replace(/`/g, "``")}\`` : `"${id.replace(/"/g, "\"\"")}"`);
 const idxName = (pre: string, t: string, cols: string[]) => `${pre}_${t}_${cols.join("_")}`.slice(0, 60);
+const isLegacyHostProducerCols = (cols: string[]) => cols.length === 2 && cols.includes("hostId") && cols.includes("producerId");
+
+function dropLegacyAgentTrafficProducerUniqueSqlite(sqlite: SqliteDatabase, tableDef: TableDef) {
+  const idxList = sqlite.prepare(`PRAGMA index_list(${q("sqlite", "agent_traffic_reports")})`).all() as Array<{ name?: string; unique?: number; origin?: string }>;
+  const dropNames: string[] = [];
+  let needsRebuild = false;
+  for (const idx of idxList) {
+    if (Number(idx.unique) !== 1 || !idx.name) continue;
+    const cols = (sqlite.prepare(`PRAGMA index_info(${q("sqlite", idx.name)})`).all() as Array<{ name?: string }>).map((c) => String(c.name || ""));
+    if (!isLegacyHostProducerCols(cols)) continue;
+    if (idx.origin === "c") dropNames.push(idx.name);
+    else needsRebuild = true;
+  }
+  for (const name of dropNames) sqlite.exec(`DROP INDEX IF EXISTS ${q("sqlite", name)}`);
+  if (!needsRebuild) return;
+  const tmp = "agent_traffic_reports__jf_rebuild", colList = tableDef.columns.map((c) => q("sqlite", c.name)).join(", ");
+  sqlite.transaction(() => {
+    sqlite.exec(`DROP TABLE IF EXISTS ${q("sqlite", tmp)}`);
+    sqlite.exec(`CREATE TABLE ${q("sqlite", tmp)} (${tableDef.columns.map((c) => colSql("sqlite", c)).filter(Boolean).join(", ")})`);
+    sqlite.exec(`INSERT OR IGNORE INTO ${q("sqlite", tmp)} (${colList}) SELECT ${colList} FROM ${q("sqlite", "agent_traffic_reports")}`);
+    sqlite.exec(`DROP TABLE ${q("sqlite", "agent_traffic_reports")}`);
+    sqlite.exec(`ALTER TABLE ${q("sqlite", tmp)} RENAME TO ${q("sqlite", "agent_traffic_reports")}`);
+  })();
+  console.info("[DatabaseSchema] SQLite rebuilt agent_traffic_reports to drop legacy inline UNIQUE(hostId, producerId) constraint");
+}
 
 function defSql(k: SchemaKind, v: ColumnDef["default"], t?: ColumnType) {
   if (v === undefined || v === null || (k === "mysql" && (t === "text" || t === "longtext"))) return "";
@@ -118,7 +143,22 @@ async function ensureMysqlSchema(pool: Pool) {
     const idxs = (t.indexes || []).map((cs) => { const k = mysqlKey(t.name, "idx", cs); return `KEY ${k.name} (${k.expr})`; });
     await myQ(pool, `CREATE TABLE IF NOT EXISTS ${q("mysql", t.name)} (${[...cols, ...uniq, ...idxs].join(", ")}) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`, `create ${t.name}`);
     const exCols = new Map(((await myQ(pool, `SHOW COLUMNS FROM ${q("mysql", t.name)}`, `cols ${t.name}`))![0] as Array<{ Field: string; Type: string }>).map((r) => [r.Field, r.Type]));
-    const exIdxs = new Set(((await myQ(pool, `SHOW INDEX FROM ${q("mysql", t.name)}`, `idxs ${t.name}`))![0] as Array<{ Key_name: string }>).map((r) => r.Key_name));
+    const idxRows = (await myQ(pool, `SHOW INDEX FROM ${q("mysql", t.name)}`, `idxs ${t.name}`))![0] as Array<{ Key_name: string; Column_name?: string; Non_unique?: number }>;
+    const exIdxs = new Set(idxRows.map((r) => r.Key_name));
+    if (t.name === "agent_traffic_reports") {
+      const uniqCols = new Map<string, string[]>();
+      for (const r of idxRows) {
+        if (Number(r.Non_unique) !== 0 || !r.Key_name || r.Key_name === "PRIMARY" || !r.Column_name) continue;
+        const list = uniqCols.get(r.Key_name) || [];
+        list.push(r.Column_name);
+        uniqCols.set(r.Key_name, list);
+      }
+      for (const [keyName, cols] of uniqCols) {
+        if (!isLegacyHostProducerCols(cols)) continue;
+        await pool.query(`ALTER TABLE ${q("mysql", "agent_traffic_reports")} DROP INDEX ${q("mysql", keyName)}`).catch(() => undefined);
+        exIdxs.delete(keyName);
+      }
+    }
     for (const c of t.columns) {
       if (c.type === "id") continue;
       if (!exCols.has(c.name)) { await myQ(pool, `ALTER TABLE ${q("mysql", t.name)} ADD COLUMN ${colSql("mysql", c, true)}`, `add ${t.name}.${c.name}`, "ER_DUP_FIELDNAME"); addCol++; }
@@ -133,8 +173,6 @@ async function ensureMysqlSchema(pool: Pool) {
     }
   }
   if (addCol || addIdx || wide) console.info(`[DatabaseSchema] MySQL schema updated columns=${addCol} indexes=${addIdx} widened=${wide}`);
-  const legacyProdIdx = idxName("uniq", "agent_traffic_reports", ["hostId", "producerId"]);
-  await pool.query(`ALTER TABLE ${q("mysql", "agent_traffic_reports")} DROP INDEX ${q("mysql", legacyProdIdx)}`).catch(() => undefined);
   for (const [k, v] of SEED_SETTINGS) await pool.execute("INSERT INTO system_settings (`key`, value, updatedAt) VALUES (?, ?, UNIX_TIMESTAMP()) ON DUPLICATE KEY UPDATE `key` = `key`", [k, v]);
   const [rows] = await pool.query<any[]>("SELECT `key` FROM `system_settings` WHERE `key` = ? LIMIT 1", [BACKFILL_MARKER]);
   if (!rows.length) {
@@ -153,6 +191,23 @@ async function ensurePostgresqlSchema(pool: pg.Pool) {
   for (const t of tables) {
     if (!exCols.has(t.name)) { await pool.query(`CREATE TABLE IF NOT EXISTS ${q("postgresql", t.name)} (${t.columns.map((c) => colSql("postgresql", c)).filter(Boolean).join(", ")})`); exCols.set(t.name, new Set((await readCols([t.name])).map((r) => r.column_name))); addT++; }
     for (const c of t.columns) { if (c.type === "id" || exCols.get(t.name)!.has(c.name)) continue; await pool.query(`ALTER TABLE ${q("postgresql", t.name)} ADD COLUMN IF NOT EXISTS ${colSql("postgresql", c, true)}`); exCols.get(t.name)!.add(c.name); addC++; }
+    if (t.name === "agent_traffic_reports") {
+      const pgUniq = (await pool.query<{ index_name: string; constraint_name: string | null; column_name: string }>(
+        `SELECT c.relname AS index_name, con.conname AS constraint_name, a.attname AS column_name FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid LEFT JOIN pg_catalog.pg_constraint con ON con.conindid = i.indexrelid JOIN pg_catalog.pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey) WHERE i.indrelid = pg_catalog.to_regclass('agent_traffic_reports') AND i.indisunique AND NOT i.indisprimary`
+      )).rows;
+      const byIdx = new Map<string, { constraint: string | null; cols: string[] }>();
+      for (const r of pgUniq) {
+        const e = byIdx.get(r.index_name) || { constraint: r.constraint_name, cols: [] };
+        e.cols.push(r.column_name);
+        byIdx.set(r.index_name, e);
+      }
+      for (const [iname, info] of byIdx) {
+        if (!isLegacyHostProducerCols(info.cols)) continue;
+        if (info.constraint) await pool.query(`ALTER TABLE ${q("postgresql", "agent_traffic_reports")} DROP CONSTRAINT IF EXISTS ${q("postgresql", info.constraint)}`).catch(() => undefined);
+        else await pool.query(`DROP INDEX IF EXISTS ${q("postgresql", iname)}`).catch(() => undefined);
+        exIdxs.get(t.name)?.delete(iname);
+      }
+    }
     for (const [pre, groups] of [["idx", t.indexes || []], ["uniq", t.unique || []]] as const) {
       for (const cs of groups) {
         const n = idxName(pre, t.name, cs); if (exIdxs.get(t.name)?.has(n)) continue;
@@ -161,7 +216,6 @@ async function ensurePostgresqlSchema(pool: pg.Pool) {
     }
   }
   if (addT || addC || addI) console.info(`[DatabaseSchema] PostgreSQL schema updated tables=${addT} columns=${addC} indexes=${addI}`);
-  await pool.query(`DROP INDEX IF EXISTS ${q("postgresql", idxName("uniq", "agent_traffic_reports", ["hostId", "producerId"]))}`).catch(() => undefined);
   await pool.query(`INSERT INTO system_settings ("key", value, "updatedAt") VALUES ${SEED_SETTINGS.map((_, i) => `($${i * 2 + 1}, $${i * 2 + 2}, EXTRACT(EPOCH FROM NOW())::INT)`).join(", ")} ON CONFLICT ("key") DO NOTHING`, SEED_SETTINGS.flatMap(([k, v]) => [k, v]));
   await pool.query(`WITH claimed AS (INSERT INTO "system_settings" ("key", value, "updatedAt") VALUES ($1, '1', EXTRACT(EPOCH FROM NOW())::INT) ON CONFLICT ("key") DO NOTHING RETURNING "key") UPDATE "users" SET "lastAutoTrafficReset" = "lastTrafficReset" WHERE "lastAutoTrafficReset" IS NULL AND "lastTrafficReset" IS NOT NULL AND EXISTS (SELECT 1 FROM claimed)`, [BACKFILL_MARKER]);
 }
@@ -171,11 +225,11 @@ function ensureSqliteSchema(sqlite: SqliteDatabase) {
     sqlite.exec(`CREATE TABLE IF NOT EXISTS ${q("sqlite", t.name)} (${t.columns.map((c) => colSql("sqlite", c)).filter(Boolean).join(", ")})`);
     const ex = new Set((sqlite.prepare(`PRAGMA table_info(${q("sqlite", t.name)})`).all() as Array<{ name?: string }>).map((r) => String(r?.name || "")));
     for (const c of t.columns) { if (c.type === "id" || ex.has(c.name)) continue; sqlite.exec(`ALTER TABLE ${q("sqlite", t.name)} ADD COLUMN ${colSql("sqlite", c, true)}`); ex.add(c.name); }
+    if (t.name === "agent_traffic_reports") dropLegacyAgentTrafficProducerUniqueSqlite(sqlite, t);
     for (const [pre, groups] of [["idx", t.indexes || []], ["uniq", t.unique || []]] as const) {
       for (const cs of groups) sqlite.exec(`CREATE ${pre === "uniq" ? "UNIQUE " : ""}INDEX IF NOT EXISTS ${q("sqlite", idxName(pre, t.name, cs))} ON ${q("sqlite", t.name)} (${cs.map((c) => q("sqlite", c)).join(", ")})`);
     }
   }
-  sqlite.exec(`DROP INDEX IF EXISTS ${q("sqlite", idxName("uniq", "agent_traffic_reports", ["hostId", "producerId"]))}`);
   const ins = sqlite.prepare("INSERT OR IGNORE INTO system_settings (key, value, updatedAt) VALUES (?, ?, unixepoch())");
   for (const [k, v] of SEED_SETTINGS) ins.run(k, v);
   sqlite.transaction(() => {

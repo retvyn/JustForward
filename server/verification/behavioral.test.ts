@@ -550,3 +550,44 @@ test("behavioral [Track C S-01..S-04 & CEX-7]: double-delivery idempotency resul
     assert.equal((await adminCaller.rules.delete({ id: r1a.id })).success, true); assert.equal((await adminCaller.rules.delete({ id: r1a.id })).success, true);
   });
 });
+
+test("behavioral: ensureDatabaseSchema drops legacy agent_traffic_reports(hostId, producerId) unique indexes and inline constraints", async () => {
+  const fx = await openClonedTestDb("jf-behav-legacy-traffic-uniq-");
+  try {
+    const sqlite = (await import("../dbRuntime")).getSqlite()!;
+    const now = Math.floor(Date.now() / 1000);
+
+    // Case 1: Legacy explicit unique indexes with arbitrary names (including colliding with idx_ name)
+    sqlite.exec(`DROP TABLE IF EXISTS "agent_traffic_reports"`);
+    sqlite.exec(`CREATE TABLE "agent_traffic_reports" ("id" INTEGER PRIMARY KEY AUTOINCREMENT, "hostId" INTEGER NOT NULL, "producerId" TEXT, "reportId" TEXT NOT NULL, "receivedAt" INTEGER NOT NULL DEFAULT (unixepoch()))`);
+    sqlite.exec(`CREATE UNIQUE INDEX "uniq_agent_traffic_reports_hostId_reportId" ON "agent_traffic_reports" ("hostId", "reportId")`);
+    sqlite.exec(`CREATE UNIQUE INDEX "idx_agent_traffic_reports_hostId_producerId" ON "agent_traffic_reports" ("hostId", "producerId")`);
+    sqlite.exec(`CREATE UNIQUE INDEX "legacy_host_producer_uniq" ON "agent_traffic_reports" ("hostId", "producerId")`);
+    sqlite.prepare(`INSERT INTO "agent_traffic_reports" ("hostId", "producerId", "reportId", "receivedAt") VALUES (?, ?, ?, ?)`).run(7, "prod-a", "rep-0", now);
+
+    await ensureDatabaseSchema();
+    assert.deepEqual(await db.claimAgentTrafficReportsBatch([
+      { hostId: 7, producerId: "prod-a", reportId: "rep-1" },
+      { hostId: 7, producerId: "prod-a", reportId: "rep-2" },
+      { hostId: 7, producerId: "prod-a", reportId: "rep-0" },
+    ]), [true, true, false]);
+
+    // Case 2: Legacy inline UNIQUE("hostId", "producerId") table constraint (sqlite_autoindex_*, cannot DROP INDEX)
+    sqlite.exec(`DROP TABLE IF EXISTS "agent_traffic_reports"`);
+    sqlite.exec(`CREATE TABLE "agent_traffic_reports" ("id" INTEGER PRIMARY KEY AUTOINCREMENT, "hostId" INTEGER NOT NULL, "producerId" TEXT, "reportId" TEXT NOT NULL, "receivedAt" INTEGER NOT NULL DEFAULT (unixepoch()), UNIQUE("hostId", "reportId"), UNIQUE("hostId", "producerId"))`);
+    sqlite.prepare(`INSERT INTO "agent_traffic_reports" ("hostId", "producerId", "reportId", "receivedAt") VALUES (?, ?, ?, ?)`).run(9, "prod-inline", "rep-init", now);
+
+    await ensureDatabaseSchema();
+    assert.deepEqual(await db.claimAgentTrafficReportsBatch([
+      { hostId: 9, producerId: "prod-inline", reportId: "rep-next-1" },
+      { hostId: 9, producerId: "prod-inline", reportId: "rep-next-2" },
+      { hostId: 9, producerId: "prod-inline", reportId: "rep-init" },
+    ]), [true, true, false]);
+    // Re-running schema ensure must remain idempotent and preserve rows.
+    await ensureDatabaseSchema();
+    assert.deepEqual(await db.claimAgentTrafficReportsBatch([
+      { hostId: 9, producerId: "prod-inline", reportId: "rep-next-1" },
+      { hostId: 9, producerId: "prod-inline", reportId: "rep-next-3" },
+    ]), [false, true]);
+  } finally { await fx.cleanup(); }
+});

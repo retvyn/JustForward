@@ -159,13 +159,15 @@ mod imp {
             let c_meta = JfSockMeta { peer_key: uc, rule_id, direction: JF_DIR_CLIENT_TO_BACKEND };
             let u_meta = JfSockMeta { peer_key: cc, rule_id, direction: JF_DIR_BACKEND_TO_CLIENT };
             let (cv, uv) = (client_fd as u32, upstream_fd as u32);
-            // Populate jf_sockhash_map BEFORE jf_sock_meta_map so jf_sockmap_verdict never sees a
-            // registered metadata entry whose peer socket is not yet present in jf_sockhash_map
-            // (which would trigger SK_DROP on an already-TCP-ACKed segment).
-            let res = bpf_map_update(self.sockhash_fd.0, &cc, &cv)
+            // Populate jf_sock_meta_map BEFORE attaching sockets to jf_sockhash_map so
+            // jf_sockmap_verdict never misses metadata on an arriving client burst, and attach
+            // upstream BEFORE client so client->upstream redirect succeeds immediately.
+            // Any packet that still falls back to SK_PASS (queued in psock->ingress_msg) wakes
+            // EV_IN and drains cleanly via tcp_bpf_recvmsg without calling sk_psock_drop.
+            let res = bpf_map_update(self.sock_meta_fd.0, &cc, &c_meta)
+                .and_then(|()| bpf_map_update(self.sock_meta_fd.0, &uc, &u_meta))
                 .and_then(|()| bpf_map_update(self.sockhash_fd.0, &uc, &uv))
-                .and_then(|()| bpf_map_update(self.sock_meta_fd.0, &cc, &c_meta))
-                .and_then(|()| bpf_map_update(self.sock_meta_fd.0, &uc, &u_meta));
+                .and_then(|()| bpf_map_update(self.sockhash_fd.0, &cc, &cv));
             if let Err(e) = res {
                 self.unregister_pair(cc, uc);
                 return Err(e);
@@ -173,13 +175,22 @@ mod imp {
             Ok((cc, uc))
         }
 
+        /// Stops kernel-side BPF redirection by removing metadata ONLY while keeping both
+        /// sockets attached to `jf_sockhash_map` until `teardown_conn` closes the fds.
+        /// Deleting live sockets from `SOCKHASH` triggers Linux `sk_psock_drop()`, which
+        /// discards pending `psock->ingress_msg` SK_PASS bytes without advancing `copied_seq`
+        /// and leaves `EPOLLIN` permanently firing while `tcp_recvmsg` returns `EAGAIN`.
+        pub(crate) fn disable_redirect(&self, c_cookie: u64, u_cookie: u64) {
+            bpf_map_delete(self.sock_meta_fd.0, &c_cookie);
+            bpf_map_delete(self.sock_meta_fd.0, &u_cookie);
+        }
+
         pub(crate) fn unregister_pair(&self, c_cookie: u64, u_cookie: u64) {
             // Delete metadata FIRST so any concurrent packet falls back to SK_PASS cleanly
-            // before sockets are removed from jf_sockhash_map.
-            for fd in [self.sock_meta_fd.0, self.sockhash_fd.0] {
-                bpf_map_delete(fd, &c_cookie);
-                bpf_map_delete(fd, &u_cookie);
-            }
+            // before sockets are removed from jf_sockhash_map on connection teardown.
+            self.disable_redirect(c_cookie, u_cookie);
+            bpf_map_delete(self.sockhash_fd.0, &c_cookie);
+            bpf_map_delete(self.sockhash_fd.0, &u_cookie);
         }
     }
 
@@ -246,6 +257,7 @@ mod imp {
         pub(crate) fn register_pair(&self, _: RawFd, _: RawFd, _: u32) -> io::Result<(u64, u64)> {
             Err(io::Error::new(io::ErrorKind::Unsupported, "sockmap requires Linux"))
         }
+        pub(crate) fn disable_redirect(&self, _: u64, _: u64) {}
         pub(crate) fn unregister_pair(&self, _: u64, _: u64) {}
     }
 }

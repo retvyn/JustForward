@@ -1141,6 +1141,26 @@ pub(crate) struct GuardRuntimeInner {
 pub(crate) type GuardRuntime = Arc<GuardRuntimeInner>;
 
 impl GuardRuntimeInner {
+    #[cfg(test)]
+    pub(crate) fn new_for_test(rule: GuardRuleSpec) -> GuardRuntime {
+        let targets = RwLock::new(Arc::new(FailoverTargets::from_rule(&rule)));
+        Arc::new(Self {
+            rule,
+            targets,
+            stop: AtomicBool::new(false),
+            rates: GuardRateHandle::new(Arc::new(RateLimiterRegistry::new())),
+            has_ip_limit: AtomicBool::new(false),
+            ip_limiter: OnceLock::new(),
+            conn_limiter: ConnLimiter::new(16),
+            half_close_timeout: Duration::from_secs(5),
+            udp_probe_timeout: Duration::from_secs(3),
+            traffic_in: AlignedCounter(AtomicU64::new(0)),
+            traffic_out: AlignedCounter(AtomicU64::new(0)),
+            traffic_conns: AlignedCounter(AtomicU64::new(0)),
+            emitter: Arc::new(|_| {}),
+            cooldown: Arc::new(BlockCooldown::new()),
+        })
+    }
     #[inline]
     pub(crate) fn targets_snapshot(&self) -> Arc<FailoverTargets> {
         Arc::clone(&read_unpoison(&self.targets))

@@ -31,6 +31,7 @@ const CONNECT_TIMEOUT_SINGLE: Duration = Duration::from_secs(8);
 const CONNECT_TIMEOUT_MULTI: Duration = Duration::from_secs(3);
 const PROXY_RX_TIMEOUT: Duration = Duration::from_secs(5);
 const EPOLL_DNS_COLD_WAIT: Duration = Duration::from_millis(150);
+const MAX_SPURIOUS_EPOLLIN_EAGAIN: u8 = 16;
 
 pub(crate) const LINK_NONE: u32 = u32::MAX;
 
@@ -260,7 +261,10 @@ pub(crate) fn fds_drained_for_sockmap(client_fd: RawFd, upstream_fd: RawFd) -> b
 #[inline]
 pub(crate) fn epoll_mask_for(readable: bool, writable: bool, sockmap_promoted: bool) -> u32 {
     if sockmap_promoted {
-        EV_ERR | EV_HUP | EV_RDHUP
+        // Keep EV_IN armed alongside EV_ERR|EV_HUP|EV_RDHUP: successful BPF kernel redirects never
+        // wake EPOLLIN (0 userspace wakeups), while any pre-register TOCTOU or SK_PASS fallback
+        // packet in psock->ingress_msg immediately wakes userspace for clean FIFO drain.
+        EV_IN | EV_ERR | EV_HUP | EV_RDHUP
     } else if !readable && !writable {
         0
     } else {
@@ -332,6 +336,7 @@ struct PipeDir {
     eof: bool,
     shut_wr: bool,
     eagain_drained: bool,
+    spurious_eagain: u8,
 }
 
 impl PipeDir {
@@ -496,6 +501,7 @@ pub(crate) struct EpollConn {
     u2c: PipeDir,
     half_close_deadline: Option<Instant>,
     sockmap_cookies: Option<(u64, u64)>,
+    sockmap_active: bool,
     sockmap_failed: bool,
     phase_queue: u8,
     phase_link: ListLink,
@@ -526,6 +532,7 @@ impl EpollConn {
     }
     fn can_promote_sockmap(&self, rt: &GuardRuntime) -> bool {
         !self.sockmap_failed
+            && !self.sockmap_active
             && self.sockmap_cookies.is_none()
             && self.connected_upstream().is_some()
             && self.proxy_rx.is_none()
@@ -603,7 +610,7 @@ impl EpollProxyState {
     }
 
     fn sync_conn(poller: &mut EventPoller, key: ConnKey, c: &mut EpollConn, bl: usize) -> bool {
-        let (sm, conn) = (c.sockmap_cookies.is_some(), c.connected_upstream().is_some());
+        let (sm, conn) = (c.sockmap_active, c.connected_upstream().is_some());
         let (ci, co, ui, uo) = if sm {
             (false, false, false, false)
         } else {
@@ -626,9 +633,6 @@ impl EpollProxyState {
     }
 
     fn teardown_conn(sockmap: Option<&SockmapHandle>, mut c: EpollConn, poller: &mut EventPoller) {
-        if let (Some(sm), Some((cc, uc))) = (sockmap, c.sockmap_cookies.take()) {
-            sm.unregister_pair(cc, uc);
-        }
         if c.client_mask != 0 {
             poller.del(c.client.as_raw_fd());
         }
@@ -636,6 +640,11 @@ impl EpollProxyState {
             if c.upstream_mask != 0 {
                 poller.del(u.stream.as_raw_fd());
             }
+        }
+        if let (Some(sm), Some((cc, uc))) = (sockmap, c.sockmap_cookies.take()) {
+            sm.unregister_pair(cc, uc);
+        }
+        if let Some(ref u) = c.upstream {
             let _ = u.stream.shutdown(Shutdown::Both);
         }
         let _ = c.client.shutdown(Shutdown::Both);
@@ -739,6 +748,7 @@ impl EpollProxyState {
                 u2c: PipeDir::default(),
                 half_close_deadline: None,
                 sockmap_cookies: None,
+                sockmap_active: false,
                 sockmap_failed: false,
                 phase_queue: Q_NONE,
                 phase_link: ListLink::UNLINKED,
@@ -930,9 +940,14 @@ impl EpollProxyState {
             let Some(conn) = self.conns.get_mut(key) else {
                 return false;
             };
-            if hangup {
-                if let (Some(sm), Some((cc, uc))) = (self.sockmap.as_ref(), conn.sockmap_cookies.take()) {
-                    sm.unregister_pair(cc, uc);
+            if conn.sockmap_active && (readable || hangup) {
+                // Demote to userspace relay by disabling metadata redirect ONLY; keep sockets in
+                // SOCKHASH until teardown_conn so Linux does not invoke sk_psock_drop() on live fds
+                // (which would drop psock->ingress_msg bytes and desync copied_seq -> EPOLLIN spin).
+                conn.sockmap_active = false;
+                conn.sockmap_failed = true;
+                if let (Some(sm), Some((cc, uc))) = (self.sockmap.as_ref(), conn.sockmap_cookies) {
+                    sm.disable_redirect(cc, uc);
                 }
             }
             if pace_tick {
@@ -946,13 +961,14 @@ impl EpollProxyState {
             // 2. Read from client.
             if ((!is_up && (readable || hangup)) || just_conn)
                 && !conn.c2u.eof
-                && conn.sockmap_cookies.is_none()
+                && !conn.sockmap_active
                 && conn.c2u.pace_until.is_none()
             {
                 if !is_up && readable {
                     conn.c2u.eagain_drained = false;
                 }
                 let mut budget = bl.max(64 * 1024);
+                let mut read_any = false;
                 while conn.proxy_rx.is_some() || (conn.c2u.len() < bl && budget > 0 && conn.c2u.pace_until.is_none()) {
                     let n = match read_stream_nb(&conn.client, &mut self.scratch, &mut conn.c2u) {
                         Ok(Some(0)) => {
@@ -960,12 +976,25 @@ impl EpollProxyState {
                                 return false;
                             }
                             conn.c2u.eof = true;
+                            conn.c2u.spurious_eagain = 0;
                             conn.inspection.on_client_eof();
                             arm_hc |= conn.arm_half_close(now, self.rt.half_close_timeout);
                             break;
                         }
-                        Ok(Some(n)) => n,
-                        Ok(None) => break,
+                        Ok(Some(n)) => {
+                            read_any = true;
+                            conn.c2u.spurious_eagain = 0;
+                            n
+                        }
+                        Ok(None) => {
+                            if !read_any && !is_up && (readable || hangup) {
+                                conn.c2u.spurious_eagain = conn.c2u.spurious_eagain.saturating_add(1);
+                                if conn.c2u.spurious_eagain >= MAX_SPURIOUS_EPOLLIN_EAGAIN {
+                                    return false;
+                                }
+                            }
+                            break;
+                        }
                         Err(()) => return false,
                     };
                     budget = budget.saturating_sub(n);
@@ -1020,13 +1049,14 @@ impl EpollProxyState {
                 && (readable || hangup || just_conn)
                 && conn.connected_upstream().is_some()
                 && !conn.u2c.eof
-                && conn.sockmap_cookies.is_none()
+                && !conn.sockmap_active
                 && conn.u2c.pace_until.is_none()
             {
                 if readable {
                     conn.u2c.eagain_drained = false;
                 }
                 let mut budget = bl.max(64 * 1024);
+                let mut read_any = false;
                 while conn.u2c.len() < bl && budget > 0 && conn.u2c.pace_until.is_none() {
                     let Some(u) = conn.upstream.as_ref().and_then(UpstreamConn::connected_stream) else {
                         break;
@@ -1034,11 +1064,24 @@ impl EpollProxyState {
                     let n = match read_stream_nb(u, &mut self.scratch, &mut conn.u2c) {
                         Ok(Some(0)) => {
                             conn.u2c.eof = true;
+                            conn.u2c.spurious_eagain = 0;
                             arm_hc |= conn.arm_half_close(now, self.rt.half_close_timeout);
                             break;
                         }
-                        Ok(Some(n)) => n,
-                        Ok(None) => break,
+                        Ok(Some(n)) => {
+                            read_any = true;
+                            conn.u2c.spurious_eagain = 0;
+                            n
+                        }
+                        Ok(None) => {
+                            if !read_any && !just_conn && (readable || hangup) {
+                                conn.u2c.spurious_eagain = conn.u2c.spurious_eagain.saturating_add(1);
+                                if conn.u2c.spurious_eagain >= MAX_SPURIOUS_EPOLLIN_EAGAIN {
+                                    return false;
+                                }
+                            }
+                            break;
+                        }
                         Err(()) => return false,
                     };
                     budget = budget.saturating_sub(n);
@@ -1096,8 +1139,11 @@ impl EpollProxyState {
             }
 
             // 8. Promote steady-state approved TCP pair into kernel BPF SOCKHASH.
-            // Re-verify FIONREAD == 0 AFTER register_pair to eliminate the classic sockmap TOCTOU
-            // where a packet arrives in sk_receive_queue right before BPF hooks attach and would stall.
+            // Never call unregister_pair() on a live socket after register_pair(): doing so invokes
+            // sk_psock_drop() on Linux 6.x+, discarding any pending psock->ingress_msg bytes without
+            // advancing tp->copied_seq and causing an infinite 100% CPU EPOLLIN->EAGAIN spin.
+            // Keeping EV_IN armed ensures any pre-register TOCTOU or SK_PASS packet immediately
+            // wakes userspace, disables metadata redirect cleanly, and drains via tcp_bpf_recvmsg.
             if let Some(sm) = self.sockmap.as_ref().filter(|_| conn.can_promote_sockmap(&self.rt)) {
                 let cfd = conn.client.as_raw_fd();
                 if let Some(ufd) =
@@ -1105,13 +1151,10 @@ impl EpollProxyState {
                 {
                     match sm.register_pair(cfd, ufd, u32::try_from(self.rt.rule.rule_id.max(0)).unwrap_or(0)) {
                         Ok(cookies) => {
-                            if fds_drained_for_sockmap(cfd, ufd) {
-                                conn.sockmap_cookies = Some(cookies);
-                                conn.c2u.clear_buf();
-                                conn.u2c.clear_buf();
-                            } else {
-                                sm.unregister_pair(cookies.0, cookies.1);
-                            }
+                            conn.sockmap_cookies = Some(cookies);
+                            conn.sockmap_active = true;
+                            conn.c2u.clear_buf();
+                            conn.u2c.clear_buf();
                         }
                         Err(_) => conn.sockmap_failed = true,
                     }
@@ -1246,4 +1289,121 @@ pub(crate) fn serve_tcp_epoll(ln: TcpListener, wake: Arc<WakePipe>, rt: GuardRun
             state.drive_timers(Instant::now());
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) fn verify_spurious_epollin_and_sockmap_demotion_for_test() -> Result<(), String> {
+    use crate::guard::GuardRuntimeInner;
+    use crate::protocol::GuardRuleSpec;
+
+    let ln = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+    let addr = ln.local_addr().map_err(|e| e.to_string())?;
+    let mut peer_c = TcpStream::connect(addr).map_err(|e| e.to_string())?;
+    let (client, client_peer) = ln.accept().map_err(|e| e.to_string())?;
+    let up_ln = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+    let up_addr = up_ln.local_addr().map_err(|e| e.to_string())?;
+    let upstream = TcpStream::connect(up_addr).map_err(|e| e.to_string())?;
+    let (mut peer_u, _) = up_ln.accept().map_err(|e| e.to_string())?;
+    client.set_nonblocking(true).map_err(|e| e.to_string())?;
+    upstream.set_nonblocking(true).map_err(|e| e.to_string())?;
+
+    let rule = GuardRuleSpec {
+        rule_id: 9991,
+        listen_port: addr.port(),
+        target_ip: "127.0.0.1".into(),
+        target_port: up_addr.port(),
+        protocol: "tcp".into(),
+        ..Default::default()
+    };
+    let rt = GuardRuntimeInner::new_for_test(rule);
+    let targets = rt.targets_snapshot();
+    let load_guard = targets.acquire_load_guard(0);
+    let permit = rt.conn_limiter.try_acquire().ok_or_else(|| "permit".to_string())?;
+    let poller = EventPoller::new().map_err(|e| e.to_string())?;
+    let mut state = EpollProxyState::new(poller, rt, Some(addr), 16);
+    let key = state.conns.insert(EpollConn {
+        client,
+        peer_addr: client_peer,
+        _permit: permit,
+        targets: Arc::clone(&targets),
+        upstream: Some(UpstreamConn {
+            stream: upstream,
+            target_addr: up_addr,
+            target_idx: 0,
+            targets,
+            _load_guard: load_guard,
+            probe_guard: None,
+            connect_started: Instant::now(),
+            connecting: None,
+        }),
+        client_mask: 0,
+        upstream_mask: 0,
+        attempted: AttemptedTargets::default(),
+        proxy_rx: None,
+        proxy_info: ProxyProtocolInfo::default(),
+        inspection: ProtocolInspection::new(crate::protocol::ProtocolPolicy::default()),
+        c2u: PipeDir::default(),
+        u2c: PipeDir::default(),
+        half_close_deadline: None,
+        sockmap_cookies: Some((111, 222)),
+        sockmap_active: true,
+        sockmap_failed: false,
+        phase_queue: Q_NONE,
+        phase_link: ListLink::UNLINKED,
+        half_close_link: ListLink::UNLINKED,
+    });
+
+    // 1. EV_IN on a promoted sockmap conn must permanently demote redirect (sockmap_active=false,
+    //    sockmap_failed=true) while preserving sockmap_cookies for teardown_conn (no live sk_psock_drop).
+    if !state.drive_conn(key, false, EV_IN, false) {
+        return Err("first EV_IN unexpectedly closed conn".into());
+    }
+    {
+        let c = state.conns.get(key).ok_or_else(|| "conn missing after demote".to_string())?;
+        if c.sockmap_active || !c.sockmap_failed || c.sockmap_cookies != Some((111, 222)) || c.c2u.spurious_eagain != 1
+        {
+            return Err("unexpected sockmap demotion state".into());
+        }
+    }
+
+    // 2. Spurious EV_IN -> EAGAIN up to MAX-1 tolerates transient races, and a real byte read resets it.
+    for expected in 2..MAX_SPURIOUS_EPOLLIN_EAGAIN {
+        if !state.drive_conn(key, false, EV_IN, false) {
+            return Err(format!("closed early at spurious count {expected}"));
+        }
+        let got = state.conns.get(key).map(|c| c.c2u.spurious_eagain);
+        if got != Some(expected) {
+            return Err(format!("spurious count mismatch: got={got:?} expected={expected}"));
+        }
+    }
+    peer_c.write_all(b"ok").map_err(|e| e.to_string())?;
+    let cfd = state.conns.get(key).map(|c| c.client.as_raw_fd()).ok_or_else(|| "conn missing".to_string())?;
+    for _ in 0..50 {
+        if socket_bytes_readable(cfd).unwrap_or(0) >= 2 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    if !state.drive_conn(key, false, EV_IN, false) {
+        return Err("closed during real payload read".into());
+    }
+    if state.conns.get(key).map(|c| c.c2u.spurious_eagain) != Some(0) {
+        return Err("real readable payload did not reset spurious_eagain".into());
+    }
+    let mut got = [0u8; 2];
+    peer_u.read_exact(&mut got).map_err(|e| e.to_string())?;
+    if &got != b"ok" {
+        return Err("upstream payload mismatch".into());
+    }
+
+    // 3. MAX consecutive spurious EV_IN -> EAGAIN wakeups must close the desynced connection to prevent 100% CPU spin.
+    for _ in 0..(MAX_SPURIOUS_EPOLLIN_EAGAIN - 1) {
+        if !state.drive_conn(key, false, EV_IN, false) {
+            return Err("closed before MAX_SPURIOUS_EPOLLIN_EAGAIN".into());
+        }
+    }
+    if state.drive_conn(key, false, EV_IN, false) {
+        return Err("16th consecutive spurious EV_IN->EAGAIN did not close conn".into());
+    }
+    Ok(())
 }

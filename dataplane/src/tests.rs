@@ -397,9 +397,9 @@ fn property_conn_slab_aba_generation_and_deadline_queue() {
         (
             epoll_mask_for(false, false, false),
             epoll_mask_for(true, false, false) != 0,
-            epoll_mask_for(false, false, true) != 0
+            epoll_mask_for(false, false, true)
         ),
-        (0, true, true)
+        (0, true, crate::sys::EV_IN | crate::sys::EV_ERR | crate::sys::EV_HUP | crate::sys::EV_RDHUP)
     );
     assert!(per_conn_buf_limit(1, 512) >= per_conn_buf_limit(512, 512) && per_conn_buf_limit(100_000, 512) >= 16384);
 }
@@ -2404,4 +2404,9 @@ fn tcp_bidirectional_rate_limit_completes_without_dual_direction_stall() {
     assert_eq!(received, payload);
     let _ = mgr.apply(Vec::new());
     let _ = echo_handle.join();
+}
+
+#[test]
+fn sockmap_demotion_preserves_cookies_and_spurious_epollin_breaks_spin() {
+    crate::epoll_proxy::verify_spurious_epollin_and_sockmap_demotion_for_test().unwrap();
 }

@@ -1639,6 +1639,37 @@ func TestLinuxKernelJustForwardRustDataplaneSockmapLive(t *testing.T) {
 	}
 	tAssert(t, cleaned, "expected jf_sock_meta_map cookies cleaned on teardown, remaining=%d", countMetaForRule(ruleID))
 
+	// 4b. Rapid multi-burst stress across sockmap promotion boundary (reproduces the exact 78-byte
+	//     second-burst race during register_pair; must never drop bytes or spin EPOLLIN/EAGAIN).
+	burst1 := bytes.Repeat([]byte{0xde, 0xad, 0xbe, 0xef}, 96) // 384 bytes
+	burst2 := bytes.Repeat([]byte{0x78}, 78)                   // 78 bytes
+	for i := range 32 {
+		c, derr := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(listenPort)), 2*time.Second)
+		tMust(t, derr)
+		_ = c.SetDeadline(time.Now().Add(3 * time.Second))
+		_, err = c.Write(burst1)
+		tMust(t, err)
+		if i%2 == 0 {
+			time.Sleep(time.Duration(i%4) * 200 * time.Microsecond)
+		}
+		_, err = c.Write(burst2)
+		tMust(t, err)
+		got := make([]byte, len(burst1)+len(burst2))
+		_, err = io.ReadFull(c, got)
+		tMust(t, err)
+		tAssert(t, bytes.Equal(got[:len(burst1)], burst1) && bytes.Equal(got[len(burst1):], burst2), "burst %d echo mismatch", i)
+		_ = c.Close()
+	}
+	cleanedBurst := false
+	for dl := time.Now().Add(2 * time.Second); time.Now().Before(dl); {
+		if countMetaForRule(ruleID) == 0 {
+			cleanedBurst = true
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	tAssert(t, cleanedBurst, "expected jf_sock_meta_map empty after burst stress, remaining=%d", countMetaForRule(ruleID))
+
 	// 5. Verify userspace UDP forwarding with MarkValue set on a justforward_sockmap rule (SO_MARK + live UDP echo).
 	udpEcho, err := net.ListenPacket("udp4", "127.0.0.1:0")
 	tMust(t, err)

@@ -169,9 +169,16 @@ func readLocalRuntimeReadiness() localRuntimeReadiness {
 }
 
 func readLocalRuntimeReadinessCached() localRuntimeReadiness {
+	return readLocalRuntimeReadinessCachedWithMaxAge(localRuntimeReadinessCacheTTL)
+}
+
+func readLocalRuntimeReadinessCachedWithMaxAge(maxAge time.Duration) localRuntimeReadiness {
+	if maxAge <= 0 {
+		maxAge = localRuntimeReadinessCacheTTL
+	}
 	readinessCacheRt.mu.Lock()
 	defer readinessCacheRt.mu.Unlock()
-	if readinessCacheRt.invalid || readinessCacheRt.result == nil || time.Since(readinessCacheRt.cachedAt) >= localRuntimeReadinessCacheTTL {
+	if readinessCacheRt.invalid || readinessCacheRt.result == nil || time.Since(readinessCacheRt.cachedAt) >= maxAge {
 		r := readLocalRuntimeReadiness()
 		readinessCacheRt.result, readinessCacheRt.cachedAt, readinessCacheRt.invalid = &r, time.Now(), false
 	}
@@ -187,6 +194,9 @@ func invalidateLocalRuntimeReadinessCache() {
 	readinessCacheRt.mu.Lock()
 	readinessCacheRt.invalid = true
 	readinessCacheRt.mu.Unlock()
+	invalidateOSProcessCache()
+	invalidateManagedServiceActiveCache("")
+	invalidateOccupiedPortsCache()
 	broadcastManagedRuntimeListenReady()
 }
 
@@ -657,14 +667,11 @@ func effectiveActionListenPort(a action) int {
 }
 
 func waitForManagedRuntimeActionListenReady(a action, timeout time.Duration) bool {
-	first, port, ft := true, effectiveActionListenPort(a), strings.TrimSpace(a.ForwardType)
+	port, ft := effectiveActionListenPort(a), strings.TrimSpace(a.ForwardType)
 	return waitUntilWithSignal(timeout, 200*time.Millisecond, managedRuntimeListenReadySignal, nil, func() bool {
-		var r localRuntimeReadiness
-		if first {
-			r, first = readLocalRuntimeReadinessCached(), false
-		} else {
-			r = readLocalRuntimeReadiness()
-		}
+		// Coalesce concurrent readiness checks across up to 16 action workers so a single
+		// ss/systemctl//proc snapshot serves every worker within each 200ms polling window.
+		r := readLocalRuntimeReadinessCachedWithMaxAge(200 * time.Millisecond)
 		if ft == "realm" || ft == "socat" {
 			return managedRuleServiceListenReady(a.ForwardType, port, a.Protocol, &r)
 		}

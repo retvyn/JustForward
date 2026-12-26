@@ -742,6 +742,9 @@ func (s *protocolGuardServer) waitRate(ctx context.Context, dir protocolGuardRat
 		}
 	}
 	for total > 0 {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		if s.ctx != nil && s.ctx.Err() != nil {
 			return s.ctx.Err()
 		}
@@ -753,6 +756,15 @@ func (s *protocolGuardServer) waitRate(ctx context.Context, dir protocolGuardRat
 		}
 		b := lim.bucket.Load()
 		if b == nil {
+			t := time.NewTimer(time.Millisecond)
+			select {
+			case <-t.C:
+			case <-ctx.Done():
+				stopProtocolGuardRateTimer(t)
+				return ctx.Err()
+			case <-guardCh:
+				stopProtocolGuardRateTimer(t)
+			}
 			continue
 		}
 		n := min(total, min(protocolGuardRateWaitChunk, int(max(b.burst, 1))))
@@ -765,6 +777,15 @@ func (s *protocolGuardServer) waitRate(ctx context.Context, dir protocolGuardRat
 		limCh := lim.changed
 		lim.mu.Unlock()
 		if limCh == nil {
+			t := time.NewTimer(time.Millisecond)
+			select {
+			case <-t.C:
+			case <-ctx.Done():
+				stopProtocolGuardRateTimer(t)
+				return ctx.Err()
+			case <-guardCh:
+				stopProtocolGuardRateTimer(t)
+			}
 			continue
 		}
 		sleepDur := max(delay, time.Millisecond)
@@ -791,14 +812,31 @@ func (s *protocolGuardServer) waitRate(ctx context.Context, dir protocolGuardRat
 
 func guardID(r guardRule) string { return itoa(r.RuleID) + ":" + itoa(r.ListenPort) }
 
-func enrichGuardRuleForJustForwardSockmap(r guardRule) guardRule {
+func enrichGuardRuleForJustForwardSockmapWithPaths(r guardRule, shPath, metaPath string, hasPaths bool) guardRule {
 	if strings.EqualFold(strings.TrimSpace(r.EngineMode), "justforward_sockmap") {
-		if shPath, metaPath, ok := justforwardSockmapPaths(); ok {
+		if hasPaths {
 			r.SockhashMapPath, r.SockMetaMapPath = shPath, metaPath
 		}
 		if r.MarkValue == 0 && r.RuleID > 0 {
 			r.MarkValue = justforwardRuleMark(uint32(r.RuleID))
 		}
+	}
+	return r
+}
+
+func resolveSockmapPathsForRules(rules []guardRule) (string, string, bool) {
+	for _, r := range rules {
+		if strings.EqualFold(strings.TrimSpace(r.EngineMode), "justforward_sockmap") {
+			return justforwardSockmapPaths()
+		}
+	}
+	return "", "", false
+}
+
+func enrichGuardRuleForJustForwardSockmap(r guardRule) guardRule {
+	if strings.EqualFold(strings.TrimSpace(r.EngineMode), "justforward_sockmap") {
+		shPath, metaPath, ok := justforwardSockmapPaths()
+		return enrichGuardRuleForJustForwardSockmapWithPaths(r, shPath, metaPath, ok)
 	}
 	return r
 }
@@ -821,9 +859,10 @@ func guardRulesListSignature(rules []guardRule) string {
 	if len(rules) == 0 {
 		return ""
 	}
+	shPath, metaPath, hasPaths := resolveSockmapPathsForRules(rules)
 	parts := make([]string, len(rules))
 	for i, raw := range rules {
-		r := enrichGuardRuleForJustForwardSockmap(raw)
+		r := enrichGuardRuleForJustForwardSockmapWithPaths(raw, shPath, metaPath, hasPaths)
 		parts[i] = fmt.Sprintf("%s|%d|%d|%s", guardRoutingSignature(r), max(r.LimitIn, 0), max(r.LimitOut, 0), normalizeProtocolGuardRateLimitScope(r.RateLimitScope, r.RuleID, r.ListenPort))
 	}
 	slices.Sort(parts)
@@ -899,6 +938,13 @@ type protocolGuardSyncWaiter struct {
 }
 
 var protocolGuardSyncWaiterCurrent = &protocolGuardSyncWaiter{cancel: make(chan struct{}), started: make(chan struct{}), done: make(chan struct{})}
+
+func isProtocolGuardSyncInFlight() bool {
+	protocolGuardSyncWaitMu.Lock()
+	cur := protocolGuardSyncWaiterCurrent
+	protocolGuardSyncWaitMu.Unlock()
+	return cur != nil && cur.sig != "" && !isChannelClosed(cur.done) && !isChannelClosed(cur.cancel)
+}
 
 func advanceProtocolGuardSyncWaiter(sig string, waits []<-chan struct{}) *protocolGuardSyncWaiter {
 	next := &protocolGuardSyncWaiter{cancel: make(chan struct{}), started: make(chan struct{}), done: make(chan struct{}), sig: sig, waits: waits}
@@ -1033,6 +1079,7 @@ func syncProtocolGuardsAfterActions(cfg Config, rules []guardRule, completed []<
 		protocolGuardSyncMu.Lock()
 		if protocolGuardSyncGeneration.Load() == gen {
 			syncProtocolGuardsLocked(cfg, cloned)
+			invalidateLocalRuntimeReadinessCache()
 		}
 		protocolGuardSyncMu.Unlock()
 	}
@@ -1073,9 +1120,10 @@ func syncProtocolGuardsLocked(cfg Config, rules []guardRule) {
 		for _, r := range rustDataplane.activeGuardRules() {
 			activeRust[guardID(r)] = r
 		}
+		shPath, metaPath, hasPaths := resolveSockmapPathsForRules(rules)
 		ready := make([]guardRule, 0, len(rules))
 		for _, raw := range rules {
-			r := enrichGuardRuleForJustForwardSockmap(raw)
+			r := enrichGuardRuleForJustForwardSockmapWithPaths(raw, shPath, metaPath, hasPaths)
 			ex, hasActive := activeRust[guardID(r)]
 			if isValidGuardRule(r) && !protocolGuardTargetsOwnListener(r) && ((hasActive && guardRoutingSignature(ex) == guardRoutingSignature(r)) || protocolGuardBackendReady(r, &readiness)) {
 				ready = append(ready, r)

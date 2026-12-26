@@ -33,6 +33,7 @@ var (
 		mu, logMu      sync.Mutex
 		lastSummary    string
 		lastReconcile  time.Time
+		lastFailedAt   time.Time
 		cacheValid     bool
 		hasActiveRules bool
 		lastDigest     uint64
@@ -336,6 +337,8 @@ func reconcileHostFirewallPorts(minInterval time.Duration, extra ...hostFirewall
 		}
 	} else if hostFw.cacheValid && digest == hostFw.lastDigest && len(desired) == hostFw.lastCount && !hostFw.lastReconcile.IsZero() && time.Since(hostFw.lastReconcile) < 30*time.Second {
 		return
+	} else if !hostFw.cacheValid && !hostFw.lastFailedAt.IsZero() && time.Since(hostFw.lastFailedAt) < 15*time.Second {
+		return
 	}
 	hostFw.lastReconcile = time.Now()
 	st, allOK, hasActive := detectHostFirewallState(), true, false
@@ -368,7 +371,9 @@ func reconcileHostFirewallPorts(minInterval time.Duration, extra ...hostFirewall
 	}
 	hostFw.hasActiveRules, hostFw.cacheValid = hasActive, allOK
 	if allOK {
-		hostFw.lastDigest, hostFw.lastCount = digest, len(desired)
+		hostFw.lastDigest, hostFw.lastCount, hostFw.lastFailedAt = digest, len(desired), time.Time{}
+	} else {
+		hostFw.lastFailedAt = time.Now()
 	}
 }
 

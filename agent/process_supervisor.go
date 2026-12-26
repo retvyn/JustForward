@@ -39,6 +39,33 @@ var supervisorPatterns = struct {
 	socatDial:    regexp.MustCompile(`^(TCP|TCP6|UDP|UDP6):.+:[0-9]+$`),
 }
 
+func invalidateOSProcessCache() {
+	readinessCacheRt.osMu.Lock()
+	readinessCacheRt.osEntries = nil
+	readinessCacheRt.osAt = time.Time{}
+	readinessCacheRt.osGen++
+	readinessCacheRt.osMu.Unlock()
+}
+
+func cachedOSProcesses() []osProcessEntry {
+	readinessCacheRt.osMu.Lock()
+	if readinessCacheRt.osEntries != nil && time.Since(readinessCacheRt.osAt) < 1500*time.Millisecond {
+		out := slices.Clone(readinessCacheRt.osEntries)
+		readinessCacheRt.osMu.Unlock()
+		return out
+	}
+	gen := readinessCacheRt.osGen
+	readinessCacheRt.osMu.Unlock()
+	entries := listOSProcesses()
+	readinessCacheRt.osMu.Lock()
+	if readinessCacheRt.osGen == gen {
+		readinessCacheRt.osEntries = slices.Clone(entries)
+		readinessCacheRt.osAt = time.Now()
+	}
+	readinessCacheRt.osMu.Unlock()
+	return entries
+}
+
 func isCandidateManagedProcessExe(base string) bool {
 	switch base {
 	case "justforward-runtime", "gost", "realm", "socat", "justforward-dataplane", "sh", "bash", "dash", "ash", "zsh", "busybox":
@@ -219,7 +246,7 @@ func classifyOrphanedManagedProcess(e osProcessEntry) (orphanedManagedProcess, b
 func scanOrphanedManagedProcesses() []orphanedManagedProcess {
 	self, sup := os.Getpid(), processSupervisor.activePIDs()
 	out := make([]orphanedManagedProcess, 0, 8)
-	for _, e := range listOSProcesses() {
+	for _, e := range cachedOSProcesses() {
 		if e.PPID != self {
 			if m, ok := classifyOrphanedManagedProcess(e); ok && !sup[e.PID] && (e.PPID <= 0 || !sup[e.PPID]) {
 				out = append(out, m)
@@ -291,6 +318,9 @@ func terminateOrphanPIDs(pids []int, reason string) int {
 			time.Sleep(step.poll)
 			rem = slices.DeleteFunc(rem, func(pid int) bool { return !isOSPIDAlive(pid) })
 		}
+	}
+	if total > 0 {
+		invalidateOSProcessCache()
 	}
 	return total
 }
@@ -538,7 +568,7 @@ func parseManagedPerPortServiceName(name string) (kind, proto string, port int, 
 func instanceOwnedListenerPIDs() map[int]bool {
 	owned := processSupervisor.activePIDs()
 	owned[os.Getpid()] = true
-	for _, e := range listOSProcesses() {
+	for _, e := range cachedOSProcesses() {
 		if m, ok := classifyOrphanedManagedProcess(e); (e.PPID > 0 && owned[e.PPID]) || (ok && (m.Kind != "socat" || isPortTrackedByThisInstance(m.Port))) {
 			owned[e.PID] = true
 		}

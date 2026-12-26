@@ -1,6 +1,6 @@
 ------------------------- MODULE AtomicUpgradeRollout -------------------------
 (*
- * TLA+ specification for JustForward canary-soak-gated batch agent upgrades,
+ * TLA+ specification for JustForward immediate full-batch agent upgrades,
  * crash-loop-safe binary / Docker overlay rollback, and deadlock-free terminal
  * stuttering.
  *
@@ -10,121 +10,81 @@
 EXTENDS Naturals, FiniteSets
 
 CONSTANTS
-  CanaryHost,     \* e.g., 1
-  WaveHosts,      \* e.g., {2, 3}
+  Hosts,          \* e.g., {1, 2, 3}
   OldVersion,     \* e.g., 1
-  NewVersion,     \* e.g., 2
-  SoakTicks       \* e.g., 2
-
-AllHosts == {CanaryHost} \cup WaveHosts
+  NewVersion      \* e.g., 2
 
 VARIABLES
-  hostVersion,      \* [AllHosts -> {OldVersion, NewVersion}]
-  hostOnline,       \* [AllHosts -> BOOLEAN]
-  hasBackup,        \* [AllHosts -> BOOLEAN]
-  bootAttempts,     \* [AllHosts -> 0..2]
-  canarySoakTicks,  \* 0..SoakTicks
-  canarySoaked,     \* BOOLEAN
-  waveDispatched,   \* [WaveHosts -> BOOLEAN]
-  rolloutHalted     \* BOOLEAN
+  batchDispatched,  \* BOOLEAN: single atomic full-batch push dispatches all hosts at once
+  hostVersion,      \* [Hosts -> {OldVersion, NewVersion}]
+  hostOnline,       \* [Hosts -> BOOLEAN]
+  hasBackup,        \* [Hosts -> BOOLEAN]
+  bootAttempts,     \* [Hosts -> 0..2]
+  hostDone          \* [Hosts -> BOOLEAN]
 
-vars == <<hostVersion, hostOnline, hasBackup, bootAttempts,
-          canarySoakTicks, canarySoaked, waveDispatched, rolloutHalted>>
+vars == <<batchDispatched, hostVersion, hostOnline, hasBackup, bootAttempts, hostDone>>
 
 Init ==
-  /\ hostVersion     = [h \in AllHosts |-> OldVersion]
-  /\ hostOnline      = [h \in AllHosts |-> TRUE]
-  /\ hasBackup       = [h \in AllHosts |-> FALSE]
-  /\ bootAttempts    = [h \in AllHosts |-> 0]
-  /\ canarySoakTicks = 0
-  /\ canarySoaked    = FALSE
-  /\ waveDispatched  = [h \in WaveHosts |-> FALSE]
-  /\ rolloutHalted   = FALSE
+  /\ batchDispatched = FALSE
+  /\ hostVersion     = [h \in Hosts |-> OldVersion]
+  /\ hostOnline      = [h \in Hosts |-> TRUE]
+  /\ hasBackup       = [h \in Hosts |-> FALSE]
+  /\ bootAttempts    = [h \in Hosts |-> 0]
+  /\ hostDone        = [h \in Hosts |-> FALSE]
+
+\* One-click full-batch upgrade pushes all eligible hosts simultaneously without canary hold
+DispatchFullBatch ==
+  /\ ~batchDispatched
+  /\ batchDispatched' = TRUE
+  /\ UNCHANGED <<hostVersion, hostOnline, hasBackup, bootAttempts, hostDone>>
 
 \* Stage + atomic swap keeps .bak / previousReleaseDir on disk across restart
 SwapBinary(h) ==
-  /\ ~rolloutHalted
+  /\ batchDispatched
+  /\ ~hostDone[h]
   /\ hostVersion[h] = OldVersion
-  /\ (h = CanaryHost /\ ~canarySoaked) \/ (h \in WaveHosts /\ waveDispatched[h])
+  /\ hostOnline[h]
   /\ hostVersion'  = [hostVersion  EXCEPT ![h] = NewVersion]
   /\ hasBackup'    = [hasBackup    EXCEPT ![h] = TRUE]
   /\ hostOnline'   = [hostOnline   EXCEPT ![h] = FALSE]
   /\ bootAttempts' = [bootAttempts EXCEPT ![h] = 1]
-  /\ UNCHANGED <<canarySoakTicks, canarySoaked, waveDispatched, rolloutHalted>>
+  /\ UNCHANGED <<batchDispatched, hostDone>>
 
-\* New binary boots cleanly and completes first register/heartbeat.
-\* Wave hosts clean up .bak immediately; CanaryHost retains .bak until soak passes!
+\* New binary boots cleanly and completes first register/heartbeat; backup is cleaned up
 HealthyBoot(h) ==
   /\ hostVersion[h] = NewVersion
   /\ ~hostOnline[h]
   /\ bootAttempts[h] <= 2
-  /\ hostOnline'   = [hostOnline EXCEPT ![h] = TRUE]
-  /\ hasBackup'    = [hasBackup  EXCEPT ![h] = IF h = CanaryHost THEN TRUE ELSE FALSE]
+  /\ hostOnline'   = [hostOnline   EXCEPT ![h] = TRUE]
+  /\ hasBackup'    = [hasBackup    EXCEPT ![h] = FALSE]
   /\ bootAttempts' = [bootAttempts EXCEPT ![h] = 0]
-  /\ UNCHANGED <<hostVersion, canarySoakTicks, canarySoaked, waveDispatched, rolloutHalted>>
+  /\ hostDone'     = [hostDone     EXCEPT ![h] = TRUE]
+  /\ UNCHANGED <<batchDispatched, hostVersion>>
 
-\* New binary crashes on boot; after 2 rapid attempts, rollback restores backup.
-\* Canary rollback halts wave rollout permanently.
+\* New binary crashes on boot; after 2 rapid attempts, rollback restores backup independently per host
 CrashBoot(h) ==
   /\ hostVersion[h] = NewVersion
   /\ ~hostOnline[h]
   /\ hasBackup[h]
   /\ IF bootAttempts[h] < 2
      THEN /\ bootAttempts' = [bootAttempts EXCEPT ![h] = @ + 1]
-          /\ UNCHANGED <<hostVersion, hostOnline, hasBackup, rolloutHalted>>
-     ELSE /\ hostVersion'   = [hostVersion  EXCEPT ![h] = OldVersion]
-          /\ hostOnline'    = [hostOnline   EXCEPT ![h] = TRUE]
-          /\ hasBackup'     = [hasBackup    EXCEPT ![h] = FALSE]
-          /\ bootAttempts'  = [bootAttempts EXCEPT ![h] = 0]
-          /\ rolloutHalted' = IF h = CanaryHost THEN TRUE ELSE rolloutHalted
-  /\ UNCHANGED <<canarySoakTicks, canarySoaked, waveDispatched>>
+          /\ UNCHANGED <<hostVersion, hostOnline, hasBackup, hostDone>>
+     ELSE /\ hostVersion'  = [hostVersion  EXCEPT ![h] = OldVersion]
+          /\ hostOnline'   = [hostOnline   EXCEPT ![h] = TRUE]
+          /\ hasBackup'    = [hasBackup    EXCEPT ![h] = FALSE]
+          /\ bootAttempts' = [bootAttempts EXCEPT ![h] = 0]
+          /\ hostDone'     = [hostDone     EXCEPT ![h] = TRUE]
+  /\ UNCHANGED <<batchDispatched>>
 
-\* Canary soak gate: canary must stay healthy on NewVersion for SoakTicks before waves unlock
-CanarySoakStep ==
-  /\ ~rolloutHalted
-  /\ ~canarySoaked
-  /\ hostVersion[CanaryHost] = NewVersion
-  /\ hostOnline[CanaryHost]
-  /\ canarySoakTicks < SoakTicks
-  /\ canarySoakTicks' = canarySoakTicks + 1
-  /\ canarySoaked'    = (canarySoakTicks + 1 = SoakTicks)
-  /\ hasBackup'       = [hasBackup EXCEPT ![CanaryHost] = IF canarySoakTicks + 1 = SoakTicks THEN FALSE ELSE @]
-  /\ UNCHANGED <<hostVersion, hostOnline, bootAttempts, waveDispatched, rolloutHalted>>
-
-\* Canary fails health/latency check during soak window -> roll back to OldVersion & halt wave rollout
-CanarySoakFail ==
-  /\ ~rolloutHalted
-  /\ ~canarySoaked
-  /\ hostVersion[CanaryHost] = NewVersion
-  /\ hostOnline[CanaryHost]
-  /\ hasBackup[CanaryHost]
-  /\ hostVersion'     = [hostVersion EXCEPT ![CanaryHost] = OldVersion]
-  /\ hasBackup'       = [hasBackup   EXCEPT ![CanaryHost] = FALSE]
-  /\ canarySoakTicks' = 0
-  /\ rolloutHalted'   = TRUE
-  /\ UNCHANGED <<hostOnline, bootAttempts, canarySoaked, waveDispatched>>
-
-\* Wave expansion is strictly gated by completed canary soak + canary online on NewVersion
-DispatchWave(h) ==
-  /\ h \in WaveHosts
-  /\ ~waveDispatched[h]
-  /\ ~rolloutHalted
-  /\ canarySoaked
-  /\ hostOnline[CanaryHost]
-  /\ hostVersion[CanaryHost] = NewVersion
-  /\ waveDispatched' = [waveDispatched EXCEPT ![h] = TRUE]
-  /\ UNCHANGED <<hostVersion, hostOnline, hasBackup, bootAttempts, canarySoakTicks, canarySoaked, rolloutHalted>>
-
-\* Explicit terminal stuttering step so TLC & BFS have ZERO deadlocks upon completion or halt
+\* Explicit terminal stuttering step so TLC & BFS have ZERO deadlocks upon completion
 Done ==
-  /\ (rolloutHalted \/ (\A h \in AllHosts : hostVersion[h] = NewVersion /\ hostOnline[h] /\ ~hasBackup[h]))
+  /\ batchDispatched
+  /\ \A h \in Hosts : hostDone[h]
   /\ UNCHANGED vars
 
 Next ==
-  \/ \E h \in AllHosts : SwapBinary(h) \/ HealthyBoot(h) \/ CrashBoot(h)
-  \/ CanarySoakStep
-  \/ CanarySoakFail
-  \/ \E h \in WaveHosts : DispatchWave(h)
+  \/ DispatchFullBatch
+  \/ \E h \in Hosts : SwapBinary(h) \/ HealthyBoot(h) \/ CrashBoot(h)
   \/ Done
 
 Spec == Init /\ [][Next]_vars
@@ -132,30 +92,27 @@ Spec == Init /\ [][Next]_vars
 \* --- Safety Invariants ---
 
 TypeOK ==
-  /\ hostVersion     \in [AllHosts -> {OldVersion, NewVersion}]
-  /\ hostOnline      \in [AllHosts -> BOOLEAN]
-  /\ hasBackup       \in [AllHosts -> BOOLEAN]
-  /\ bootAttempts    \in [AllHosts -> 0..2]
-  /\ canarySoakTicks \in 0..SoakTicks
-  /\ canarySoaked    \in BOOLEAN
-  /\ waveDispatched  \in [WaveHosts -> BOOLEAN]
-  /\ rolloutHalted   \in BOOLEAN
+  /\ batchDispatched \in BOOLEAN
+  /\ hostVersion     \in [Hosts -> {OldVersion, NewVersion}]
+  /\ hostOnline      \in [Hosts -> BOOLEAN]
+  /\ hasBackup       \in [Hosts -> BOOLEAN]
+  /\ bootAttempts    \in [Hosts -> 0..2]
+  /\ hostDone        \in [Hosts -> BOOLEAN]
 
 \* 1. Backup MUST remain available whenever any host is booting an unverified NewVersion
 BackupRetainedUntilHealthy ==
-  \A h \in AllHosts : (hostVersion[h] = NewVersion /\ ~hostOnline[h]) => hasBackup[h]
+  \A h \in Hosts : (hostVersion[h] = NewVersion /\ ~hostOnline[h]) => hasBackup[h]
 
-\* 2. Canary MUST retain its rollback backup throughout the entire pre-wave soak window
-CanaryBackupRetainedDuringSoak ==
-  (hostVersion[CanaryHost] = NewVersion /\ ~canarySoaked) => hasBackup[CanaryHost]
+\* 2. No host ever swaps binary before the full-batch dispatch occurs
+SwapRequiresBatchDispatch ==
+  \A h \in Hosts : (hostVersion[h] = NewVersion \/ hasBackup[h] \/ hostDone[h]) => batchDispatched
 
-\* 3. No wave host is ever dispatched until the canary finishes soaking healthy on NewVersion
-CanarySoakGatesWaves ==
-  (\E h \in WaveHosts : waveDispatched[h]) =>
-    (canarySoaked /\ hostVersion[CanaryHost] = NewVersion /\ hostOnline[CanaryHost] /\ ~rolloutHalted)
+\* 3. Every host that finishes (upgraded or rolled back) is online, clean of backup, with 0 bootAttempts
+CompletedHostClean ==
+  \A h \in Hosts : hostDone[h] => (hostOnline[h] /\ ~hasBackup[h] /\ bootAttempts[h] = 0)
 
-\* 4. A halted rollout NEVER dispatches any wave host
-HaltedBlocksWaves ==
-  rolloutHalted => (\A h \in WaveHosts : ~waveDispatched[h])
+\* 4. An online host on OldVersion never retains a stale rollback backup
+OldVersionNoStaleBackup ==
+  \A h \in Hosts : (hostVersion[h] = OldVersion) => (~hasBackup[h] /\ hostOnline[h])
 
 =============================================================================

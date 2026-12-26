@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 
 use crate::ebpf_sockmap::{configure_justforward_socket, SockmapHandle};
 use crate::guard::{
-    effective_egress_iface, next_accept_backoff_ms, normalize_target_ip, BackendLoadGuard, ConnPermit, FailoverTargets,
-    GuardRuntime, HalfOpenProbeGuard,
+    effective_egress_iface, next_accept_backoff_ms, normalize_target_ip, AttemptedTargets, BackendLoadGuard,
+    ConnPermit, FailoverTargets, GuardRuntime, HalfOpenProbeGuard,
 };
 use crate::inspect::ProtocolInspection;
 use crate::proxy_proto::{
@@ -488,7 +488,7 @@ pub(crate) struct EpollConn {
     upstream: Option<UpstreamConn>,
     client_mask: u32,
     upstream_mask: u32,
-    attempted_mask: u64,
+    attempted: AttemptedTargets,
     proxy_rx: Option<(Instant, Vec<u8>)>,
     proxy_info: ProxyProtocolInfo,
     inspection: ProtocolInspection,
@@ -728,7 +728,7 @@ impl EpollProxyState {
                 upstream: None,
                 client_mask: 0,
                 upstream_mask: 0,
-                attempted_mask: 0,
+                attempted: AttemptedTargets::default(),
                 proxy_rx: self.rt.rule.proxy_protocol_receive.then(|| (Instant::now() + PROXY_RX_TIMEOUT, Vec::new())),
                 proxy_info: ProxyProtocolInfo::from_peer(
                     peer,
@@ -784,9 +784,7 @@ impl EpollProxyState {
         let mut next_cand = retry_same.and_then(|(t, s, pg)| match targets.hostname_addr_at(t, s) {
             Some(a) => Some((a, t, s, pg)),
             None => {
-                if t < 64 {
-                    conn.attempted_mask |= 1u64 << t;
-                }
+                conn.attempted.insert(t);
                 targets.mark_failed(t);
                 drop(pg);
                 None
@@ -796,12 +794,10 @@ impl EpollProxyState {
         for _ in 0..max_attempts.saturating_add(4) {
             let (addr, target_idx, sub_idx, mut probe_guard) = match next_cand.take() {
                 Some(v) => v,
-                None => {
-                    match targets.resolve_next_addr_for_connect(client_ip, conn.attempted_mask, &rt.stop, cold_wait) {
-                        Some((a, t, pg)) => (a, t, 0, pg),
-                        None => return false,
-                    }
-                }
+                None => match targets.resolve_next_addr_for_connect(client_ip, &conn.attempted, &rt.stop, cold_wait) {
+                    Some((a, t, pg)) => (a, t, 0, pg),
+                    None => return false,
+                },
             };
             let connect_started = Instant::now();
             let Ok((stream, connected)) = connect_tcp_upstream(addr, rt.rule.mark_value, &rt.rule.interface_name)
@@ -809,9 +805,7 @@ impl EpollProxyState {
                 if let Some(alt) = targets.hostname_addr_at(target_idx, sub_idx + 1) {
                     next_cand = Some((alt, target_idx, sub_idx + 1, probe_guard));
                 } else {
-                    if target_idx < 64 {
-                        conn.attempted_mask |= 1u64 << target_idx;
-                    }
+                    conn.attempted.insert(target_idx);
                     targets.mark_failed(target_idx);
                     drop(probe_guard);
                 }
@@ -859,9 +853,7 @@ impl EpollProxyState {
             {
                 return Some((u.target_idx, sub + 1, u.probe_guard));
             }
-            if u.target_idx < 64 {
-                conn.attempted_mask |= 1u64 << u.target_idx;
-            }
+            conn.attempted.insert(u.target_idx);
             u.targets.mark_failed(u.target_idx);
             drop(u.probe_guard);
             None
@@ -907,7 +899,7 @@ impl EpollProxyState {
         let (err_or_hup, hangup) = ((ev & (EV_HUP | EV_ERR)) != 0, (ev & (EV_RDHUP | EV_HUP | EV_ERR)) != 0);
         let (bl, has_other, now) = (self.cur_buf_limit(), self.conns.len() > 1, Instant::now());
         let (mut just_conn, mut c2u_blk, mut u2c_blk, mut arm_hc) = (false, false, false, false);
-        let (mut enq_conn, mut unlink_phase, mut new_pace) = (false, false, None);
+        let (mut enq_conn, mut unlink_phase, mut new_pace) = (false, false, [None, None]);
 
         // 1. Finish pending non-blocking connect (fail fast into retry_next_upstream before main relay).
         if is_up {
@@ -1008,7 +1000,7 @@ impl EpollProxyState {
                             return false;
                         }
                         let up = conn.upstream.as_ref().and_then(UpstreamConn::connected_stream);
-                        let mut ctx = IoCtx(RateDirection::In, &self.rt, &mut ctrs.2, &mut new_pace, now);
+                        let mut ctx = IoCtx(RateDirection::In, &self.rt, &mut ctrs.2, &mut new_pace[0], now);
                         match conn.c2u.relay(up, payload, &mut c2u_blk, &mut ctx) {
                             Some(true) => break,
                             Some(false) => {}
@@ -1055,7 +1047,7 @@ impl EpollProxyState {
                         self.rt.emit_blocked(proto);
                         return false;
                     }
-                    let mut ctx = IoCtx(RateDirection::Out, &self.rt, &mut ctrs.3, &mut new_pace, now);
+                    let mut ctx = IoCtx(RateDirection::Out, &self.rt, &mut ctrs.3, &mut new_pace[1], now);
                     match conn.u2c.relay(Some(&conn.client), chunk, &mut u2c_blk, &mut ctx) {
                         Some(true) => break,
                         Some(false) => {}
@@ -1070,24 +1062,26 @@ impl EpollProxyState {
                 writable || err_or_hup || !is_up || just_conn || pace_tick,
                 c2u_blk,
                 up,
-                &mut IoCtx(RateDirection::In, &self.rt, &mut ctrs.2, &mut new_pace, now),
+                &mut IoCtx(RateDirection::In, &self.rt, &mut ctrs.2, &mut new_pace[0], now),
             ) || !conn.u2c.flush_if(
                 writable || err_or_hup || is_up || pace_tick,
                 u2c_blk,
                 Some(&conn.client),
-                &mut IoCtx(RateDirection::Out, &self.rt, &mut ctrs.3, &mut new_pace, now),
+                &mut IoCtx(RateDirection::Out, &self.rt, &mut ctrs.3, &mut new_pace[1], now),
             ) {
                 return false;
             }
 
-            // 6. Close immediately on hard socket errors.
-            if err_or_hup
-                && (if is_up {
-                    conn.upstream.as_ref().map(|u| u.stream.as_raw_fd())
-                } else {
-                    Some(conn.client.as_raw_fd())
-                })
-                .is_some_and(|f| take_socket_error(f).unwrap_or(1) != 0)
+            // 6. Close immediately on EV_ERR (prevents level-triggered EPOLLERR spin even if SO_ERROR==0)
+            //    or EV_HUP with a non-zero pending socket error.
+            if (ev & EV_ERR) != 0
+                || ((ev & EV_HUP) != 0
+                    && (if is_up {
+                        conn.upstream.as_ref().map(|u| u.stream.as_raw_fd())
+                    } else {
+                        Some(conn.client.as_raw_fd())
+                    })
+                    .is_some_and(|f| take_socket_error(f).unwrap_or(1) != 0))
             {
                 return false;
             }
@@ -1132,7 +1126,7 @@ impl EpollProxyState {
         if arm_hc {
             self.conns.list_push_tail(&mut self.half_close_queue, key.idx, EpollConn::half_close_link_mut);
         }
-        if let Some(until) = new_pace {
+        for until in new_pace.into_iter().flatten() {
             self.pace_heap.push(Reverse((until, key)));
         }
         true
@@ -1206,7 +1200,7 @@ impl EpollProxyState {
         .flatten()
         .min();
         while let Some(&Reverse((when, key))) = self.pace_heap.peek() {
-            if self.conns.get(key).is_some_and(|c| c.c2u.pace_until.is_some() || c.u2c.pace_until.is_some()) {
+            if self.conns.get(key).is_some_and(|c| c.c2u.pace_until == Some(when) || c.u2c.pace_until == Some(when)) {
                 earliest = Some(earliest.map_or(when, |cur| cur.min(when)));
                 break;
             }

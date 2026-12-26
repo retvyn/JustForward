@@ -1937,6 +1937,15 @@ func runSpeedUDP(ctx context.Context, task linkSpeedTask, dir string, emit func(
 					}
 					emitDelta(rep.Result.Bytes, speedSampleInterval*9/10)
 				}
+			} else if rerr != nil {
+				var ne net.Error
+				if !errors.As(rerr, &ne) || !ne.Timeout() {
+					select {
+					case <-ctx.Done():
+						return zero, ctx.Err()
+					case <-time.After(25 * time.Millisecond):
+					}
+				}
 			}
 			if sent != nil && !finAt.IsZero() && time.Now().After(finAt) && res.DurationMs > 0 {
 				return res, nil
@@ -1970,6 +1979,15 @@ func runSpeedUDP(ctx context.Context, task linkSpeedTask, dir string, emit func(
 					if drain.IsZero() {
 						drain = time.Now().Add(400 * time.Millisecond)
 					}
+				}
+			}
+		} else if rerr != nil {
+			var ne net.Error
+			if !errors.As(rerr, &ne) || !ne.Timeout() {
+				select {
+				case <-ctx.Done():
+					return zero, ctx.Err()
+				case <-time.After(25 * time.Millisecond):
 				}
 			}
 		}

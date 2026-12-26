@@ -105,14 +105,19 @@ func ensureJustForwardTunnelProbeListener(port int) error {
 	if udpPc != nil {
 		go func() {
 			buf := make([]byte, 2048)
-			for {
+			for backoff := 50 * time.Millisecond; ; {
 				n, raddr, rerr := udpPc.ReadFrom(buf)
 				if rerr != nil {
 					if isChannelClosed(ep.done) || !isTransientProbeAcceptErr(rerr) {
 						return
 					}
+					if waitSignalOrTimeoutBool(ep.done, backoff) {
+						return
+					}
+					backoff = min(backoff*2, 500*time.Millisecond)
 					continue
 				}
+				backoff = 50 * time.Millisecond
 				if n > 0 && raddr != nil {
 					_, _ = udpPc.WriteTo(buf[:n], raddr)
 				}

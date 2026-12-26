@@ -5,7 +5,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { agentTokenFingerprint, decryptPayload, parseAgentAuthProof, signAgentAuthProof, signAgentChallengeAuthProof } from "../agentCrypto";
 import { buildPortForwardSpec, countingRuleModeForForwardType } from "../agentHeartbeatRoute";
-import { AGENT_UPGRADE_REQUEST_TTL_MS, evaluateCanaryUpgradeGate, isAgentUpgradeRequestExpired, planAgentUpgradeWaves } from "../agentUpgradeRollout";
+import { AGENT_UPGRADE_REQUEST_TTL_MS, isAgentUpgradeRequestExpired, planAgentUpgradeWaves } from "../agentUpgradeRollout";
 import { AGENT_ASSET_NAMES, AGENT_OPTIONAL_ASSET_NAMES, AGENT_RELEASE_CHECKSUM_ASSET, agentHeartbeatBodySchema, missingRequiredChecksumEntries, parseAgentBody, parseReleaseSha256SumsAssetNames, resolveRequiredReleaseAssets } from "../agentRoutes";
 import { assertAgentReleaseAssetsReady } from "../routers/hosts";
 import { GOST_MUX_KEEPALIVE_METADATA, gostExitSelector, renderRealmTunnelExitToml } from "../forwardProtocols";
@@ -46,15 +46,15 @@ test("golden config snapshots: Realm exit TOML & GOST exit selector", () => {
   assert.deepEqual(gostExitSelector("ip_hash"), { strategy: "hash", maxFails: 3, failTimeout: "15s" });
 });
 
-test("canary upgrade wave planning & failure gate", () => {
-  const plan = planAgentUpgradeWaves([1, 2, 3, 4, 5, 6, 7].map((id) => ({ id })), 1_000_000, 5, 15_000);
-  assert.equal(plan[0].isCanary, true); assert.equal(plan[0].wave, 0); assert.equal(plan[0].delayMs, 0);
-  assert.equal(plan[1].isCanary, false); assert.equal(plan[1].wave, 1); assert.equal(plan[1].delayMs, 15_000); assert.equal(plan[6].wave, 2); assert.equal(plan[6].delayMs, 30_000);
-  for (const [hosts, expCount, ok, status] of [
-    [[{ id: 1, isOnline: false, agentVersion: "0.0.7" }], undefined, false, "failed"], [[{ id: 1, isOnline: true, agentVersion: "0.0.7", agentUpgradeRequested: true }], undefined, false, "pending"],
-    [[{ id: 1, isOnline: true, agentVersion: "0.0.7", agentUpgradeRequested: false }], undefined, false, "failed"], [[{ id: 1, isOnline: false, agentVersion: "0.0.8" }], undefined, false, "failed"],
-    [[], 1, false, "failed"], [[{ id: 1, isOnline: true, agentVersion: "0.0.8" }], undefined, true, "ready"], [[{ id: 1, isOnline: true, agentVersion: "0.0.9" }], undefined, true, "ready"],
-  ] as const) { const v = evaluateCanaryUpgradeGate(hosts as any, "0.0.8", expCount); assert.equal(v.ok, ok); assert.equal(v.status, status); }
+test("full-batch agent upgrade wave planning & TTL expiration", () => {
+  const plan = planAgentUpgradeWaves([1, 2, 3, 4, 5, 6, 7].map((id) => ({ id })), 1_000_000);
+  assert.equal(plan.length, 7);
+  for (const item of plan) {
+    assert.equal(item.isCanary, false);
+    assert.equal(item.wave, 0);
+    assert.equal(item.delayMs, 0);
+    assert.equal(item.requestedAt.getTime(), 1_000_000);
+  }
   const now = 1_750_000_000_000;
   assert.equal(isAgentUpgradeRequestExpired(new Date(now - AGENT_UPGRADE_REQUEST_TTL_MS + 1_000), now), false); assert.equal(isAgentUpgradeRequestExpired(new Date(now - AGENT_UPGRADE_REQUEST_TTL_MS), now), true);
   assert.equal(isAgentUpgradeRequestExpired(Math.floor((now - AGENT_UPGRADE_REQUEST_TTL_MS - 5_000) / 1000), now), true); assert.equal(isAgentUpgradeRequestExpired(null, now), false);

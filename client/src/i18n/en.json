@@ -155,7 +155,7 @@
   "已再次请求浏览器保存备份文件": "Requested browser to save backup file again", "已分配随机端口: {0}": "Random port assigned: {0}", "已创建 {0} 条转发规则": "{0} forwarding rule(s) created",
   "已创建网络测试任务": "Network test task created", "已到期": "Expired", "已取消": "Cancelled", "已启用": "Enabled", "已启用 ": "Enabled ", "已复制": "Copied", "已复制 {0} 条规则": "Copied {0} rules",
   "已复制入口地址: {0}": "Entry address copied: {0}", "已复制到剪贴板": "Copied to clipboard", "已失败": "Failed",
-  "已安排 {0} 台 Agent 滚动升级，首批推送 {1} 台{2}{3}{4}": "Rolling upgrade scheduled for {0} Agents; first batch {1}{2}{3}{4}", "已完成": "Completed", "已导出 {0} 条日志": "Exported {0} log entries",
+  "已全量下发 {0} 台 Agent 升级任务，立即推送 {1} 台{2}{3}": "Upgrade dispatched to all {0} Agents ({1} pushed immediately){2}{3}", "已安排 {0} 台 Agent 滚动升级，首批推送 {1} 台{2}{3}{4}": "Rolling upgrade scheduled for {0} Agents; first batch {1}{2}{3}{4}", "已完成": "Completed", "已导出 {0} 条日志": "Exported {0} log entries",
   "已导出 {0} 条规则": "Exported {0} rules", "已恢复与 Web 服务共用监听端口": "Restored shared listening port with Web service", "已接入 {0} 台主机（{1} 台在线）": "{0} hosts added ({1} online)",
   "已有 {0} / {1} 个托管监听确认运行，其余状态待确认": "{0} / {1} managed listeners confirmed running; the rest are pending", "已有批量任务正在提交或执行": "A batch task is already being submitted or executed",
   "已有数据库切换任务正在执行": "A database switch task is already running", "已检测转发工具": "Detected Forwarding Tools", "已用 {0} / 额度 {1}": "Used {0} / Limit {1}", "已用额度：{0} 字节": "Quota used: {0} bytes",

@@ -32,6 +32,7 @@ const (
 	jfTCFilterHandle           uint32 = 0x4A000001
 	jfDNSResolveTimeout               = 3 * time.Second
 	jfHostPortsRefreshInterval        = 10 * time.Second
+	jfBPFLoadFailureBackoff           = 30 * time.Second
 )
 
 type justforwardActiveRule struct {
@@ -52,6 +53,8 @@ type justforwardEBPFManager struct {
 	loaded, watcherStarted bool
 	pinRoot, statsEpoch    string
 	coll                   *ebpf.Collection
+	lastLoadErr            error
+	lastLoadFailedAt       time.Time
 	attachedIfaces         map[int]string
 	xdpAttachedIfaces      map[int]string
 	explicitIfaces         map[string]bool
@@ -89,17 +92,24 @@ func (m *justforwardEBPFManager) ensureLoadedLocked() error {
 	if m.loaded && m.coll != nil {
 		return nil
 	}
+	if m.lastLoadErr != nil && time.Since(m.lastLoadFailedAt) < jfBPFLoadFailureBackoff {
+		return m.lastLoadErr
+	}
+	fail := func(err error) error {
+		m.lastLoadErr, m.lastLoadFailedAt = err, time.Now()
+		return err
+	}
 	if capRes := probeJustForwardCapability(); !capRes.Supported {
-		return fmt.Errorf("JustForward native engine unsupported on this host: %s", capRes.Reason)
+		return fail(fmt.Errorf("JustForward native engine unsupported on this host: %s", capRes.Reason))
 	}
 	_ = rlimit.RemoveMemlock()
 	pinDir := m.pinDir()
 	if err := os.MkdirAll(pinDir, 0755); err != nil {
-		return fmt.Errorf("create BPF pin directory %s: %w", pinDir, err)
+		return fail(fmt.Errorf("create BPF pin directory %s: %w", pinDir, err))
 	}
 	spec, err := loadJustForwardCollectionSpec(runtime.GOARCH)
 	if err != nil {
-		return err
+		return fail(err)
 	}
 	const bpfFNoCommonLRU uint32 = 1 << 1
 	possibleCPUs := uint32(max(ebpf.MustPossibleCPU(), 1))
@@ -131,16 +141,17 @@ func (m *justforwardEBPFManager) ensureLoadedLocked() error {
 		firstErr := err
 		_ = removeBPFPinnedMaps(pinDir)
 		if mkErr := os.MkdirAll(pinDir, 0755); mkErr != nil {
-			return fmt.Errorf("recreate BPF pin directory %s after %v: %w", pinDir, firstErr, mkErr)
+			return fail(fmt.Errorf("recreate BPF pin directory %s after %v: %w", pinDir, firstErr, mkErr))
 		}
 		if coll, err = ebpf.NewCollectionWithOptions(spec, opts); err != nil {
-			return fmt.Errorf("load JustForward BPF collection: %w (initial: %v)", err, firstErr)
+			return fail(fmt.Errorf("load JustForward BPF collection: %w (initial: %v)", err, firstErr))
 		}
 	}
 	if err := attachSockmapPrograms(coll); err != nil {
 		coll.Close()
-		return err
+		return fail(err)
 	}
+	m.lastLoadErr, m.lastLoadFailedAt = nil, time.Time{}
 	m.coll, m.loaded, m.pinRoot, m.statsEpoch = coll, true, pinDir, loadOrCreateJustForwardBPFStatsEpoch()
 	m.stopping.Store(false)
 	if n := ebpf.MustPossibleCPU(); len(m.perCPUStats) != n {
@@ -364,13 +375,30 @@ func (m *justforwardEBPFManager) rehydratePinnedRulesLocked() {
 	}
 }
 
+func rawAttachOrReplaceSockmap(targetFD int, prog *ebpf.Program, attach ebpf.AttachType) error {
+	err := link.RawAttachProgram(link.RawAttachProgramOptions{Target: targetFD, Program: prog, Attach: attach})
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, unix.EEXIST) {
+		// On exec-upgrade, prefer replacing the previously attached verdict/parser program;
+		// ignore EINVAL/EOPNOTSUPP on older kernels where sk_skb replace is unsupported.
+		rerr := link.RawAttachProgram(link.RawAttachProgramOptions{Target: targetFD, Program: prog, Attach: attach, Flags: unix.BPF_F_REPLACE})
+		if rerr == nil || errors.Is(rerr, unix.EINVAL) || errors.Is(rerr, unix.EOPNOTSUPP) || errors.Is(rerr, unix.EEXIST) {
+			return nil
+		}
+		return rerr
+	}
+	return err
+}
+
 func attachSockmapPrograms(coll *ebpf.Collection) error {
 	sockhash, parser, verdict := coll.Maps["jf_sockhash_map"], coll.Programs["jf_sockmap_parser"], coll.Programs["jf_sockmap_verdict"]
 	if sockhash == nil || verdict == nil {
 		return errors.New("JustForward BPF collection missing sockmap programs or map")
 	}
-	verdictErr := link.RawAttachProgram(link.RawAttachProgramOptions{Target: sockhash.FD(), Program: verdict, Attach: ebpf.AttachSkSKBVerdict})
-	if verdictErr == nil || errors.Is(verdictErr, unix.EEXIST) {
+	verdictErr := rawAttachOrReplaceSockmap(sockhash.FD(), verdict, ebpf.AttachSkSKBVerdict)
+	if verdictErr == nil {
 		return nil
 	}
 	if parser == nil {
@@ -381,7 +409,7 @@ func attachSockmapPrograms(coll *ebpf.Collection) error {
 		prog *ebpf.Program
 		att  ebpf.AttachType
 	}{{"stream_parser", parser, ebpf.AttachSkSKBStreamParser}, {"stream_verdict", verdict, ebpf.AttachSkSKBStreamVerdict}} {
-		if err := link.RawAttachProgram(link.RawAttachProgramOptions{Target: sockhash.FD(), Program: step.prog, Attach: step.att}); err != nil && !errors.Is(err, unix.EEXIST) {
+		if err := rawAttachOrReplaceSockmap(sockhash.FD(), step.prog, step.att); err != nil {
 			return fmt.Errorf("attach sk_skb %s: %w (verdict: %v)", step.name, err, verdictErr)
 		}
 	}
@@ -524,6 +552,22 @@ func detachOwnedJustForwardXDPLocked(linkObj netlink.Link) {
 	}
 }
 
+func (m *justforwardEBPFManager) xdpProgAlreadyAttachedLocked(linkObj netlink.Link) bool {
+	if m.coll == nil || linkObj == nil || linkObj.Attrs() == nil || linkObj.Attrs().Xdp == nil || !linkObj.Attrs().Xdp.Attached || linkObj.Attrs().Xdp.ProgId == 0 {
+		return false
+	}
+	prog := m.coll.Programs["jf_xdp_udp_ingress"]
+	if prog == nil {
+		return false
+	}
+	info, err := prog.Info()
+	if err != nil {
+		return false
+	}
+	id, ok := info.ID()
+	return ok && uint32(id) == linkObj.Attrs().Xdp.ProgId
+}
+
 func (m *justforwardEBPFManager) attachInterfaceXDPLocked(linkObj netlink.Link) {
 	if m.coll == nil || linkObj == nil || linkObj.Attrs() == nil || m.coll.Programs["jf_xdp_udp_ingress"] == nil {
 		return
@@ -538,11 +582,15 @@ func (m *justforwardEBPFManager) attachInterfaceXDPLocked(linkObj netlink.Link) 
 		delete(m.xdpAttachedIfaces, attrs.Index)
 		return
 	}
-	if err := netlink.LinkSetXdpFdWithFlags(linkObj, m.coll.Programs["jf_xdp_udp_ingress"].FD(), int(link.XDPDriverMode)); err != nil {
-		if devMap != nil {
-			_ = devMap.Delete(&ifIdx)
+	// Never re-issue LinkSetXdpFdWithFlags when our exact XDP program ID is already attached:
+	// do_setlink() unconditionally emits RTM_NEWLINK which would create an infinite feedback storm.
+	if !m.xdpProgAlreadyAttachedLocked(linkObj) {
+		if err := netlink.LinkSetXdpFdWithFlags(linkObj, m.coll.Programs["jf_xdp_udp_ingress"].FD(), int(link.XDPDriverMode)); err != nil {
+			if devMap != nil {
+				_ = devMap.Delete(&ifIdx)
+			}
+			return
 		}
-		return
 	}
 	if m.xdpAttachedIfaces == nil {
 		m.xdpAttachedIfaces = map[int]string{}
@@ -616,9 +664,25 @@ func (m *justforwardEBPFManager) startBackgroundLoopsLocked() {
 					return
 				}
 				if upd.Link != nil && upd.Link.Attrs() != nil {
+					attrs := upd.Link.Attrs()
 					m.mu.Lock()
-					if m.loaded && isBusinessNetworkInterface(upd.Link.Attrs().Name, upd.Link.Attrs().Flags, m.explicitIfaces) {
-						_ = m.attachInterfaceLocked(upd.Link)
+					if m.loaded {
+						if upd.Header.Type == unix.RTM_DELLINK {
+							delete(m.attachedIfaces, attrs.Index)
+							delete(m.xdpAttachedIfaces, attrs.Index)
+							if m.coll != nil && m.coll.Maps["jf_tx_devmap"] != nil {
+								idx := uint32(attrs.Index)
+								_ = m.coll.Maps["jf_tx_devmap"].Delete(&idx)
+							}
+						} else if isBusinessNetworkInterface(attrs.Name, attrs.Flags, m.explicitIfaces) {
+							wantXDP := justforwardXDPEnabled() && supportsNativeXDPInterfaceType(upd.Link.Type())
+							xdpOK := (!wantXDP && (attrs.Xdp == nil || !attrs.Xdp.Attached)) || (wantXDP && m.xdpProgAlreadyAttachedLocked(upd.Link))
+							if prevName, already := m.attachedIfaces[attrs.Index]; already && prevName == attrs.Name && xdpOK {
+								m.syncInterfaceIPsLocked(upd.Link)
+							} else {
+								_ = m.attachInterfaceLocked(upd.Link)
+							}
+						}
 					}
 					m.mu.Unlock()
 				}
@@ -1042,7 +1106,7 @@ func (m *justforwardEBPFManager) writeRuleMapsLocked(active *justforwardActiveRu
 		// jf_rules_map keys, jf_backends_map slots, and TC-L4 per-rule hash entries.
 		if active.spec.InterfaceName != "" {
 			m.explicitIfaces[active.spec.InterfaceName] = true
-			if l, err := netlink.LinkByName(active.spec.InterfaceName); err == nil && l.Attrs() != nil {
+			if l, err := netlink.LinkByName(active.spec.InterfaceName); err == nil && l.Attrs() != nil && l.Attrs().Flags&net.FlagLoopback == 0 {
 				if _, already := m.attachedIfaces[l.Attrs().Index]; !already {
 					_ = m.attachInterfaceLocked(l)
 				}
@@ -1173,9 +1237,11 @@ func (m *justforwardEBPFManager) writeRuleMapsLocked(active *justforwardActiveRu
 	}
 	var egressIdx uint32
 	if active.spec.InterfaceName != "" {
-		m.explicitIfaces[active.spec.InterfaceName] = true
-		if l, err := netlink.LinkByName(active.spec.InterfaceName); err == nil && l.Attrs() != nil {
-			_ = m.attachInterfaceLocked(l)
+		if l, err := netlink.LinkByName(active.spec.InterfaceName); err == nil && l.Attrs() != nil && l.Attrs().Flags&net.FlagLoopback == 0 {
+			m.explicitIfaces[active.spec.InterfaceName] = true
+			if _, already := m.attachedIfaces[l.Attrs().Index]; !already {
+				_ = m.attachInterfaceLocked(l)
+			}
 			if len(routeIfaces) == 0 || slices.Contains(routeIfaces, l.Attrs().Index) {
 				egressIdx, flags = uint32(l.Attrs().Index), flags|jfBPFRuleFlagHasEgress
 			}
@@ -1642,6 +1708,7 @@ func stopJustForwardEBPFManager(preserveForExecUpgrade bool) {
 		jfEBPFManager.coll = nil
 	}
 	jfEBPFManager.loaded = false
+	jfEBPFManager.lastLoadErr, jfEBPFManager.lastLoadFailedAt = nil, time.Time{}
 	_ = removeBPFPinnedMaps(jfEBPFManager.pinDir())
 }
 

@@ -1534,7 +1534,7 @@ func scheduleTCPingCollection(cfg Config, ruleProbes []ruleLatencyProbe, probes 
 		return false
 	}
 	startEpoch, pending := runtimeActionEpoch.Load(), atomic.LoadInt64(&actionPendingCount) > 0
-	if (pending && len(ruleProbes)+len(probes)+len(groupProbes) > 0) || !atomic.CompareAndSwapInt32(&metricsRuntime.tcpingCollectRunning, 0, 1) {
+	if pending || !atomic.CompareAndSwapInt32(&metricsRuntime.tcpingCollectRunning, 0, 1) {
 		return false
 	}
 	metricsRuntime.tcpingProbeRunning.Store(true)
@@ -1543,7 +1543,7 @@ func scheduleTCPingCollection(cfg Config, ruleProbes []ruleLatencyProbe, probes 
 		defer func() {
 			metricsRuntime.tcpingProbeRunning.Store(false)
 			atomic.StoreInt32(&metricsRuntime.tcpingCollectRunning, 0)
-			if agentMetricsForceTCPing.Load() {
+			if agentMetricsForceTCPing.Load() && atomic.LoadInt64(&actionPendingCount) == 0 {
 				wakeAgentMetricsScheduler()
 			}
 		}()

@@ -1227,8 +1227,9 @@ func (c *rustDataplaneClient) syncGuardsLocked(cfg Config, readyRules, allDesire
 		return slices.Collect(maps.Values(prevSnap)), nil
 	}
 	enriched := make([]guardRule, len(readyRules))
+	shPath, metaPath, hasPaths := resolveSockmapPathsForRules(readyRules)
 	for i, r := range readyRules {
-		enriched[i] = enrichGuardRuleForJustForwardSockmap(r)
+		enriched[i] = enrichGuardRuleForJustForwardSockmapWithPaths(r, shPath, metaPath, hasPaths)
 	}
 	readyRules = enriched
 	stoppedGo := stopProtocolGuardsMatching(func(guardRule) bool { return true })

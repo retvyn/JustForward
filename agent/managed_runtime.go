@@ -45,6 +45,41 @@ var (
 	}
 )
 
+type svcActCacheEntry struct {
+	active bool
+	at     time.Time
+}
+
+func cacheManagedServiceActive(name string, active bool) {
+	if name == "" {
+		return
+	}
+	readinessCacheRt.svcMu.Lock()
+	if readinessCacheRt.svcActive == nil || len(readinessCacheRt.svcActive) >= 512 {
+		readinessCacheRt.svcActive = map[string]svcActCacheEntry{}
+	}
+	readinessCacheRt.svcActive[name] = svcActCacheEntry{active: active, at: time.Now()}
+	readinessCacheRt.svcMu.Unlock()
+}
+
+func invalidateManagedServiceActiveCache(name string) {
+	readinessCacheRt.svcMu.Lock()
+	if name == "" {
+		clear(readinessCacheRt.svcActive)
+	} else {
+		delete(readinessCacheRt.svcActive, sanitizeServiceName(name))
+	}
+	readinessCacheRt.svcMu.Unlock()
+}
+
+func invalidateOccupiedPortsCache() {
+	readinessCacheRt.occMu.Lock()
+	readinessCacheRt.occVal = nil
+	readinessCacheRt.occAt = time.Time{}
+	readinessCacheRt.occGen++
+	readinessCacheRt.occMu.Unlock()
+}
+
 func itoa(v int) string { return strconv.Itoa(v) }
 
 type runtimeListenSnapshot struct {
@@ -313,6 +348,9 @@ func runInitServiceAction(name string, restart bool) bool {
 		return false
 	}
 	_, err := runCmdT(timeout, bin, args...)
+	if restart {
+		invalidateManagedServiceActiveCache(name)
+	}
 	return err == nil
 }
 
@@ -321,9 +359,22 @@ func managedServiceActive(name string) bool {
 		return false
 	}
 	if k, pr, p, ok := parseManagedPerPortServiceName(name); processSupervisor.isActive(name) || (ok && k == "realm" && name == realmProcessName(p, pr) && isDynamicRealmPortActive(p, pr)) {
+		cacheManagedServiceActive(name, true)
 		return true
 	}
-	return hasHealthyAdoptedUnmanagedService(name) || runInitServiceAction(name, false)
+	readinessCacheRt.svcMu.Lock()
+	entry, hit := readinessCacheRt.svcActive[name]
+	if hit && time.Since(entry.at) >= 5*time.Second {
+		delete(readinessCacheRt.svcActive, name)
+		hit = false
+	}
+	readinessCacheRt.svcMu.Unlock()
+	if hit {
+		return entry.active
+	}
+	active := hasHealthyAdoptedUnmanagedService(name) || runInitServiceAction(name, false)
+	cacheManagedServiceActive(name, active)
+	return active
 }
 
 func cleanupManagedRuleProtocol(ft string, port int, proto string) bool {
@@ -390,6 +441,8 @@ func stopManagedServiceProcess(name string) bool {
 	if name == realmTunnelExitServiceName || name == realmRuntimeServiceName {
 		_ = os.Remove(realmSock(name))
 	}
+	invalidateManagedServiceActiveCache(name)
+	invalidateOccupiedPortsCache()
 	return true
 }
 
@@ -865,6 +918,17 @@ func activeAgentGuardRules() []guardRule {
 }
 
 func collectExternalOccupiedPorts() *occupiedPortsPayload {
+	readinessCacheRt.occMu.Lock()
+	if readinessCacheRt.occVal != nil && time.Since(readinessCacheRt.occAt) < 5*time.Second {
+		cached := &occupiedPortsPayload{
+			TCP: slices.Clone(readinessCacheRt.occVal.TCP),
+			UDP: slices.Clone(readinessCacheRt.occVal.UDP),
+		}
+		readinessCacheRt.occMu.Unlock()
+		return cached
+	}
+	cacheGen := readinessCacheRt.occGen
+	readinessCacheRt.occMu.Unlock()
 	var snap *runtimeListenSnapshot
 	if runtime.GOOS == "linux" {
 		snap = newProcNetListenSnapshot()
@@ -1032,7 +1096,17 @@ func collectExternalOccupiedPorts() *occupiedPortsPayload {
 		slices.Sort(out)
 		return out[:min(len(out), 8192)]
 	}
-	return &occupiedPortsPayload{build(snap.tcpPorts, 1), build(snap.udpPorts, 2)}
+	res := &occupiedPortsPayload{build(snap.tcpPorts, 1), build(snap.udpPorts, 2)}
+	readinessCacheRt.occMu.Lock()
+	if readinessCacheRt.occGen == cacheGen {
+		readinessCacheRt.occVal = &occupiedPortsPayload{
+			TCP: slices.Clone(res.TCP),
+			UDP: slices.Clone(res.UDP),
+		}
+		readinessCacheRt.occAt = time.Now()
+	}
+	readinessCacheRt.occMu.Unlock()
+	return res
 }
 
 func isLoopbackPortFree(port int, proto string) bool {

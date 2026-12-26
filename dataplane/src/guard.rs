@@ -567,6 +567,39 @@ impl Drop for HalfOpenProbeGuard {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct AttemptedTargets {
+    low: u64,
+    high: Vec<u64>,
+}
+
+impl AttemptedTargets {
+    #[inline]
+    pub(crate) fn insert(&mut self, idx: usize) {
+        if idx < 64 {
+            self.low |= 1u64 << idx;
+        } else {
+            let word = (idx - 64) / 64;
+            if self.high.len() <= word {
+                self.high.resize(word + 1, 0);
+            }
+            self.high[word] |= 1u64 << ((idx - 64) % 64);
+        }
+    }
+    #[inline]
+    pub(crate) fn contains(&self, idx: usize) -> bool {
+        if idx < 64 {
+            (self.low & (1u64 << idx)) != 0
+        } else {
+            self.high.get((idx - 64) / 64).is_some_and(|w| (w & (1u64 << ((idx - 64) % 64))) != 0)
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn from_mask(low: u64) -> Self {
+        Self { low, high: Vec::new() }
+    }
+}
+
 pub struct FailoverTargets {
     states: Vec<Arc<TargetState>>,
     keys: Vec<(String, u16)>,
@@ -869,12 +902,12 @@ impl FailoverTargets {
             TargetEndpoint::Hostname(e) => e.cached_addr_at(sub_idx),
         }
     }
-    fn ordered_indices(&self, client_ip: Option<IpAddr>, tried_mask: u64) -> (usize, Vec<usize>, usize) {
+    fn ordered_indices(&self, client_ip: Option<IpAddr>, tried: &AttemptedTargets) -> (usize, Vec<usize>, usize) {
         let (n, start, now_ms) = (self.states.len(), self.select_start_index(client_ip), self.now_ms());
         let (mut order, mut half_open, mut cooled) = (Vec::with_capacity(n), Vec::new(), Vec::new());
         for off in 0..n {
             let idx = (start + off) % n;
-            if idx < 64 && (tried_mask & (1u64 << idx)) != 0 {
+            if tried.contains(idx) {
                 continue;
             }
             if n > 1 && self.is_in_cooldown(idx, now_ms) {
@@ -949,7 +982,7 @@ impl FailoverTargets {
     pub(crate) fn resolve_next_addr_for_connect(
         self: &Arc<Self>,
         client_ip: Option<IpAddr>,
-        tried_mask: u64,
+        tried: &AttemptedTargets,
         stop: &AtomicBool,
         cold_wait: Duration,
     ) -> Option<(SocketAddr, usize, Option<HalfOpenProbeGuard>)> {
@@ -957,7 +990,7 @@ impl FailoverTargets {
             return None;
         }
         let now_ms = self.now_ms();
-        let (_, order, _) = self.ordered_indices(client_ip, tried_mask);
+        let (_, order, _) = self.ordered_indices(client_ip, tried);
         let mut deferred_busy: Option<usize> = None;
         for idx in order {
             let mut probe_guard = None;
@@ -1000,7 +1033,8 @@ impl FailoverTargets {
         if self.states.is_empty() || stop.load(Ordering::Acquire) {
             return None;
         }
-        for idx in self.ordered_indices(client_ip, tried_mask).1 {
+        let tried = AttemptedTargets::from_mask(tried_mask);
+        for idx in self.ordered_indices(client_ip, &tried).1 {
             let addr = match &self.states.get(idx)?.endpoint {
                 TargetEndpoint::Literal(a) => Some(*a),
                 TargetEndpoint::Hostname(e) => e.resolve(stop, cold_wait, !cold_wait.is_zero()).first().copied(),
@@ -1018,7 +1052,8 @@ impl FailoverTargets {
         mark: u32,
         iface: &str,
     ) -> io::Result<(UdpSocket, usize, Option<HalfOpenProbeGuard>, SocketAddr, u64)> {
-        let (start, order, healthy_len) = self.ordered_indices(client_ip, 0);
+        let empty = AttemptedTargets::default();
+        let (start, order, healthy_len) = self.ordered_indices(client_ip, &empty);
         let now_ms = self.now_ms();
         let mut last = io::Error::new(io::ErrorKind::AddrNotAvailable, "no target");
         let stopped_err = || io::Error::new(io::ErrorKind::Interrupted, "guard stopped");

@@ -423,7 +423,7 @@ impl SharedRateLimiter {
         } else {
             let wait_ns = (min_grant.saturating_sub(st.tokens).max(1) as u128).saturating_mul(NANOS_PER_SEC)
                 / (st.bps as u128).max(1);
-            RateConsume::Wait(Duration::from_nanos(wait_ns.clamp(500_000, 50_000_000) as u64))
+            RateConsume::Wait(Duration::from_nanos(wait_ns.clamp(2_000_000, 50_000_000) as u64))
         }
     }
 

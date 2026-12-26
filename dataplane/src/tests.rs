@@ -16,8 +16,8 @@ use crate::epoll_proxy::{
 use crate::guard::{
     dedup_cap_resolved_addrs, effective_egress_iface, fail_cooldown_ms_for, format_host_port,
     max_tcp_conns_for_mem_kib, next_accept_backoff_ms, normalize_target_ip, parse_cgroup_mem_limit_kib,
-    sweep_expired_udp_probes_at, sweep_idle_udp_sessions_at, worker_count_for_rules, BlockCooldown, CachedHostname,
-    ConnLimiter, DnsRefreshSaturationGuard, FailoverTargets, GuardManager, UdpSessionTable, UdpWorker,
+    sweep_expired_udp_probes_at, sweep_idle_udp_sessions_at, worker_count_for_rules, AttemptedTargets, BlockCooldown,
+    CachedHostname, ConnLimiter, DnsRefreshSaturationGuard, FailoverTargets, GuardManager, UdpSessionTable, UdpWorker,
     BLOCK_COOLDOWN_MAX_ENTRIES, UDP_HALF_OPEN_PROBE_TIMEOUT,
 };
 use crate::inspect::{
@@ -1294,12 +1294,14 @@ fn justforward_zero_drop_hot_reload_weighted_lb_latency_offload_and_circuit_brea
     r_cb.balance = "fallback".into();
     let ft_cb = Arc::new(FailoverTargets::from_rule(&r_cb).with_backdated_failure(0, Duration::from_secs(6), 1));
     assert_eq!(ft_cb.consec_failure_count(0), 1);
-    let (_, idx0, probe_guard) = ft_cb.resolve_next_addr_for_connect(None, 0, &stop, Duration::ZERO).unwrap();
+    let empty_tried = AttemptedTargets::default();
+    let (_, idx0, probe_guard) =
+        ft_cb.resolve_next_addr_for_connect(None, &empty_tried, &stop, Duration::ZERO).unwrap();
     assert_eq!(idx0, 0);
     assert!(probe_guard.is_some() && ft_cb.is_probe_in_flight(0));
     // While the single probe is in-flight, all concurrent flows MUST route to healthy target 1.
     for _ in 0..10 {
-        let (_, idx, pg) = ft_cb.resolve_next_addr_for_connect(None, 0, &stop, Duration::ZERO).unwrap();
+        let (_, idx, pg) = ft_cb.resolve_next_addr_for_connect(None, &empty_tried, &stop, Duration::ZERO).unwrap();
         assert_eq!(idx, 1);
         assert!(pg.is_none());
     }
@@ -1348,7 +1350,7 @@ fn justforward_zero_drop_hot_reload_weighted_lb_latency_offload_and_circuit_brea
         let mut claimed = None;
         for i in 0..32u8 {
             let ip = Some(v4(10, 0, 1, i));
-            let (_, idx, pg) = ft_rec.resolve_next_addr_for_connect(ip, 0, &stop, Duration::ZERO).unwrap();
+            let (_, idx, pg) = ft_rec.resolve_next_addr_for_connect(ip, &empty_tried, &stop, Duration::ZERO).unwrap();
             if idx == 0 {
                 assert!(pg.is_some(), "strategy={} must attach HalfOpenProbeGuard when probing target 0", strategy);
                 claimed = pg;
@@ -1360,7 +1362,7 @@ fn justforward_zero_drop_hot_reload_weighted_lb_latency_offload_and_circuit_brea
         // While probe is in-flight, all concurrent flows MUST go to healthy target 1 (zero thundering herd).
         for i in 0..16u8 {
             let ip = Some(v4(10, 0, 1, i));
-            let (_, idx, pg) = ft_rec.resolve_next_addr_for_connect(ip, 0, &stop, Duration::ZERO).unwrap();
+            let (_, idx, pg) = ft_rec.resolve_next_addr_for_connect(ip, &empty_tried, &stop, Duration::ZERO).unwrap();
             assert_eq!(idx, 1, "strategy={} leaked concurrent probe while probe_in_flight=true", strategy);
             assert!(pg.is_none());
         }
@@ -2326,4 +2328,80 @@ fn linux_udp_justforward_so_mark_and_bindtodevice() {
     assert_eq!(crate::ebpf_sockmap::get_socket_mark(up_zero.as_raw_fd()).unwrap(), 0);
     let (tcp_zero, _) = connect_tcp_upstream(tcp_lo_addr, 0, "").unwrap();
     assert_eq!(crate::ebpf_sockmap::get_socket_mark(tcp_zero.as_raw_fd()).unwrap(), 0);
+}
+
+#[test]
+fn attempted_targets_exhausts_beyond_64_without_infinite_retry_spin() {
+    let mut rule = base_rule(9101, 19101, 20000, "tcp", "127.0.0.1");
+    for i in 1..=70u16 {
+        rule.backup_targets.push(("127.0.0.1".into(), 20000 + i));
+    }
+    rule.balance = "round_robin".into();
+    let ft = Arc::new(FailoverTargets::from_rule(&rule));
+    assert_eq!(ft.len(), 71);
+    let stop = AtomicBool::new(false);
+    let mut tried = AttemptedTargets::default();
+    let mut visited = Vec::new();
+    for _ in 0..100 {
+        let Some((_, idx, pg)) = ft.resolve_next_addr_for_connect(None, &tried, &stop, Duration::ZERO) else {
+            break;
+        };
+        assert!(!tried.contains(idx), "target idx={idx} was re-selected after already being attempted!");
+        tried.insert(idx);
+        ft.mark_failed(idx);
+        drop(pg);
+        visited.push(idx);
+    }
+    assert_eq!(visited.len(), 71, "must attempt every target exactly once and then terminate cleanly");
+    assert!(ft.resolve_next_addr_for_connect(None, &tried, &stop, Duration::ZERO).is_none());
+}
+
+#[test]
+fn tcp_bidirectional_rate_limit_completes_without_dual_direction_stall() {
+    let echo_ln = TcpListener::bind("127.0.0.1:0").unwrap();
+    let echo_port = echo_ln.local_addr().unwrap().port();
+    let echo_handle = thread::spawn(move || {
+        if let Ok((mut s, _)) = echo_ln.accept() {
+            let mut buf = [0u8; 8192];
+            while let Ok(n) = s.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                if s.write_all(&buf[..n]).is_err() {
+                    break;
+                }
+            }
+        }
+    });
+
+    let probe_ln = TcpListener::bind("127.0.0.1:0").unwrap();
+    let listen_port = probe_ln.local_addr().unwrap().port();
+    drop(probe_ln);
+
+    let mut rule = base_rule(9102, listen_port, echo_port, "tcp", "127.0.0.1");
+    rule.limit_in = 512 * 1024;
+    rule.limit_out = 512 * 1024;
+
+    let mut mgr = GuardManager::new(make_stdio_emitter(Vec::new(), Arc::new(AtomicBool::new(false)), None));
+    let (active, _) = mgr.apply(vec![rule]);
+    assert!(active.iter().any(|id| id == &format!("9102:{listen_port}")));
+
+    let mut client = TcpStream::connect(("127.0.0.1", listen_port)).unwrap();
+    client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    client.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+    let payload = vec![0x5Au8; 160 * 1024];
+    let mut writer = client.try_clone().unwrap();
+    let send_len = payload.len();
+    let send_buf = payload.clone();
+    let writer_handle = thread::spawn(move || {
+        writer.write_all(&send_buf).unwrap();
+        let _ = writer.shutdown(Shutdown::Write);
+    });
+    let mut received = Vec::with_capacity(send_len);
+    client.read_to_end(&mut received).unwrap();
+    writer_handle.join().unwrap();
+    assert_eq!(received.len(), payload.len());
+    assert_eq!(received, payload);
+    let _ = mgr.apply(Vec::new());
+    let _ = echo_handle.join();
 }

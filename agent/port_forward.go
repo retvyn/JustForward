@@ -367,8 +367,12 @@ func (s *managedProcessSupervisor) startProcess(name, bin string, args []string,
 			s.mu.Unlock()
 			proc.stop()
 		}
+		invalidateOSProcessCache()
+		invalidateManagedServiceActiveCache(name)
 		return err
 	case <-t.C:
+		invalidateOSProcessCache()
+		invalidateManagedServiceActiveCache(name)
 		return nil
 	}
 }
@@ -392,6 +396,8 @@ func (s *managedProcessSupervisor) stopLocked(n string) {
 		p.stop()
 	}
 	stopLegacyManagedSystemdService(n)
+	invalidateOSProcessCache()
+	invalidateManagedServiceActiveCache(n)
 }
 
 func (s *managedProcessSupervisor) stopAll() {

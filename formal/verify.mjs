@@ -160,45 +160,36 @@ function buildTlaModels() {
     ],
   };
 
-  // 2. AtomicUpgradeRollout (CanaryHost=1, WaveHosts={2,3}, Old=1, New=2, SoakTicks=2)
-  const HOSTS = [0, 1, 2], WAVES = [1, 2], SOAK = 2;
+  // 2. AtomicUpgradeRollout (Hosts={1,2,3}, Old=1, New=2; immediate full-batch dispatch + per-host atomic rollback)
+  const HOSTS = [0, 1, 2];
   const atomicUpgradeRollout = {
     name: "AtomicUpgradeRollout",
-    expectedStates: 31,
-    init: [{ v: [1, 1, 1], on: [true, true, true], bk: [false, false, false], ba: [0, 0, 0], st: 0, sk: false, wd: [false, false], halted: false }],
+    expectedStates: 126,
+    init: [{ bd: false, v: [1, 1, 1], on: [true, true, true], bk: [false, false, false], ba: [0, 0, 0], dn: [false, false, false] }],
     step: (s) => {
       const out = [];
+      if (!s.bd) out.push({ ...s, bd: true });
       for (const h of HOSTS) {
-        if (!s.halted && s.v[h] === 1 && ((h === 0 && !s.sk) || (h !== 0 && s.wd[h - 1]))) {
+        if (s.bd && !s.dn[h] && s.v[h] === 1 && s.on[h]) {
           out.push({ ...s, v: setAt(s.v, h, 2), bk: setAt(s.bk, h, true), on: setAt(s.on, h, false), ba: setAt(s.ba, h, 1) });
         }
         if (s.v[h] === 2 && !s.on[h] && s.ba[h] <= 2) {
-          out.push({ ...s, on: setAt(s.on, h, true), bk: setAt(s.bk, h, h === 0), ba: setAt(s.ba, h, 0) });
+          out.push({ ...s, on: setAt(s.on, h, true), bk: setAt(s.bk, h, false), ba: setAt(s.ba, h, 0), dn: setAt(s.dn, h, true) });
         }
         if (s.v[h] === 2 && !s.on[h] && s.bk[h]) {
           if (s.ba[h] < 2) out.push({ ...s, ba: setAt(s.ba, h, s.ba[h] + 1) });
-          else out.push({ ...s, v: setAt(s.v, h, 1), on: setAt(s.on, h, true), bk: setAt(s.bk, h, false), ba: setAt(s.ba, h, 0), halted: h === 0 || s.halted });
+          else out.push({ ...s, v: setAt(s.v, h, 1), on: setAt(s.on, h, true), bk: setAt(s.bk, h, false), ba: setAt(s.ba, h, 0), dn: setAt(s.dn, h, true) });
         }
       }
-      if (!s.halted && !s.sk && s.v[0] === 2 && s.on[0] && s.st < SOAK) {
-        const nt = s.st + 1, sk = nt === SOAK;
-        out.push({ ...s, st: nt, sk, bk: sk ? setAt(s.bk, 0, false) : s.bk });
-      }
-      if (!s.halted && !s.sk && s.v[0] === 2 && s.on[0] && s.bk[0]) {
-        out.push({ ...s, v: setAt(s.v, 0, 1), bk: setAt(s.bk, 0, false), st: 0, halted: true });
-      }
-      for (const h of WAVES) {
-        if (!s.wd[h - 1] && !s.halted && s.sk && s.on[0] && s.v[0] === 2) out.push({ ...s, wd: setAt(s.wd, h - 1, true) });
-      }
-      if (s.halted || HOSTS.every((h) => s.v[h] === 2 && s.on[h] && !s.bk[h])) out.push(s);
+      if (s.bd && HOSTS.every((h) => s.dn[h])) out.push(s);
       return out;
     },
     invariants: [
-      ["TypeOK", (s) => HOSTS.every((h) => (s.v[h] === 1 || s.v[h] === 2) && s.ba[h] >= 0 && s.ba[h] <= 2) && s.st >= 0 && s.st <= SOAK],
+      ["TypeOK", (s) => HOSTS.every((h) => (s.v[h] === 1 || s.v[h] === 2) && s.ba[h] >= 0 && s.ba[h] <= 2)],
       ["BackupRetainedUntilHealthy", (s) => HOSTS.every((h) => !(s.v[h] === 2 && !s.on[h]) || s.bk[h])],
-      ["CanaryBackupRetainedDuringSoak", (s) => !(s.v[0] === 2 && !s.sk) || s.bk[0]],
-      ["CanarySoakGatesWaves", (s) => !s.wd.some(Boolean) || (s.sk && s.v[0] === 2 && s.on[0] && !s.halted)],
-      ["HaltedBlocksWaves", (s) => !s.halted || s.wd.every((w) => !w)],
+      ["SwapRequiresBatchDispatch", (s) => HOSTS.every((h) => !(s.v[h] === 2 || s.bk[h] || s.dn[h]) || s.bd)],
+      ["CompletedHostClean", (s) => HOSTS.every((h) => !s.dn[h] || (s.on[h] && !s.bk[h] && s.ba[h] === 0))],
+      ["OldVersionNoStaleBackup", (s) => HOSTS.every((h) => s.v[h] !== 1 || (!s.bk[h] && s.on[h]))],
     ],
   };
 

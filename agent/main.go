@@ -142,10 +142,20 @@ var (
 		compactReports, presenceSupported                               atomic.Bool
 	}
 	readinessCacheRt struct {
-		mu       sync.Mutex
-		result   *localRuntimeReadiness
-		cachedAt time.Time
-		invalid  bool
+		mu        sync.Mutex
+		result    *localRuntimeReadiness
+		cachedAt  time.Time
+		invalid   bool
+		osMu      sync.Mutex
+		osEntries []osProcessEntry
+		osAt      time.Time
+		osGen     uint64
+		svcMu     sync.Mutex
+		svcActive map[string]svcActCacheEntry
+		occMu     sync.Mutex
+		occVal    *occupiedPortsPayload
+		occAt     time.Time
+		occGen    uint64
 	}
 	listenReadyRt = struct {
 		mu sync.Mutex

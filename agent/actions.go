@@ -70,6 +70,11 @@ type persistedFailover struct {
 	Spec       failoverSpec `json:"spec"`
 }
 
+type desiredActionRepairAttempt struct {
+	sig string
+	at  time.Time
+}
+
 var (
 	desiredRevisionMu                                       sync.Mutex
 	desiredLastReceivedRevision, desiredLastAppliedRevision int64
@@ -81,6 +86,7 @@ var (
 	actionRt                                                = struct {
 		recordMu       sync.Mutex
 		records        map[string]desiredActionRecord
+		repairAttempt  map[string]desiredActionRepairAttempt
 		recordsLoaded  bool
 		recordsDirty   atomic.Bool
 		recordsRev     uint64
@@ -103,6 +109,7 @@ var (
 		completed      map[string]time.Time
 	}{
 		records:       map[string]desiredActionRecord{},
+		repairAttempt: map[string]desiredActionRepairAttempt{},
 		flushCh:       make(chan struct{}, 1),
 		serialLocks:   map[string]*actionSerialLock{},
 		ingressWakeCh: make(chan struct{}, 1),
@@ -345,6 +352,8 @@ func syncDesiredState(cfg Config, state *desiredState) []<-chan struct{} {
 	}
 	done, seen, pendingJobs := make([]<-chan struct{}, 0, len(state.Actions)), make(map[string]bool, len(state.Actions)), make([]actionJob, 0, len(state.Actions))
 	var adoptedReports []action
+	readiness := readLocalRuntimeReadinessCached()
+	guardSyncInFlight := isProtocolGuardSyncInFlight()
 	actionRt.recordMu.Lock()
 	ensureDesiredActionRecordsLoadedLocked()
 	records := maps.Clone(actionRt.records)
@@ -370,22 +379,34 @@ func syncDesiredState(cfg Config, state *desiredState) []<-chan struct{} {
 				} else if strings.TrimSpace(a.StatusType) == "runtime" {
 					consistent = (!a.ForceRuntimeSync || isDirectActionAlreadyCompleted(a, sig)) && runtimeActionReady(a)
 				} else if strings.TrimSpace(a.Op) == "apply" {
-					consistent = canAdoptDesiredAction(a)
+					consistent = canAdoptDesiredActionWithReadiness(a, &readiness)
 				}
 				if consistent {
+					delete(actionRt.repairAttempt, key)
 					if strings.TrimSpace(a.Op) == "apply" && a.ReportStatus != nil && *a.ReportStatus && strings.TrimSpace(a.StatusType) != "runtime" && shouldReportActionStatus(a) {
 						writeState(a)
 						adoptedReports = append(adoptedReports, a)
 					}
 					continue
 				}
+				// Prevent zero-delay heartbeat/reconcile/guard-sync livelock:
+				// 1) Do not tear down & re-enqueue guard/sockmap actions while an async guard sync is still running.
+				// 2) Throttle repeated consistency-repair attempts on the same (key, sig) with desiredActionFailureRetryInterval.
+				if guardSyncInFlight && actionDependsOnProtocolGuard(a) {
+					continue
+				}
+				if prev, ok := actionRt.repairAttempt[key]; ok && prev.sig == sig && time.Since(prev.at) < desiredActionFailureRetryInterval {
+					continue
+				}
+				actionRt.repairAttempt[key] = desiredActionRepairAttempt{sig: sig, at: time.Now()}
 				delete(records, key)
 			} else if time.Since(time.Unix(rec.UpdatedAt, 0)) < desiredActionFailureRetryInterval {
 				continue
 			}
 		}
-		if !hasRec && canAdoptDesiredAction(a) {
+		if !hasRec && canAdoptDesiredActionWithReadiness(a, &readiness) {
 			records[key] = desiredActionRecord{Signature: sig, Success: true, UpdatedAt: time.Now().Unix(), ApplySchema: currentDesiredActionApplySchema}
+			delete(actionRt.repairAttempt, key)
 			rememberDesiredActionApplied(a)
 			if strings.TrimSpace(a.StatusType) != "runtime" && shouldReportActionStatus(a) {
 				writeState(a)
@@ -407,6 +428,7 @@ func syncDesiredState(cfg Config, state *desiredState) []<-chan struct{} {
 		done = append(done, ch)
 	}
 	maps.DeleteFunc(records, func(k string, _ desiredActionRecord) bool { return !seen[k] })
+	maps.DeleteFunc(actionRt.repairAttempt, func(k string, _ desiredActionRepairAttempt) bool { return !seen[k] })
 	actionRt.records, actionRt.recordsLoaded = records, true
 	actionRt.recordsRev++
 	actionRt.recordsDirty.Store(true)
@@ -511,44 +533,63 @@ func desiredActionForwardTypeCompatible(local string, a action) bool {
 	return (l != "" && l == d) || (l == "guard" && isGuardedBackendAction(a))
 }
 
+func actionDependsOnProtocolGuard(a action) bool {
+	ft := strings.ToLower(strings.TrimSpace(a.ForwardType))
+	return ft == "guard" || isJustForwardSockmapAction(a)
+}
+
 func canAdoptDesiredAction(a action) bool {
+	return canAdoptDesiredActionWithReadiness(a, nil)
+}
+
+func canAdoptDesiredActionWithReadiness(a action, readiness *localRuntimeReadiness) bool {
 	if strings.TrimSpace(a.Op) != "apply" || strings.TrimSpace(a.StatusType) == "runtime" || a.SourcePort <= 0 {
 		return false
 	}
 	port := strconv.Itoa(a.SourcePort)
 	if strings.TrimSpace(a.StatusType) == "tunnel" || (a.TunnelID > 0 && a.RuleID <= 0) {
 		lt := strings.TrimSpace(readTunnelForwardTypeByPort(port))
-		return readTunnelIDByPort(port) == a.TunnelID && lt != "" && lt == strings.TrimSpace(a.ForwardType) && desiredActionLocalRuntimeReady(a)
+		return readTunnelIDByPort(port) == a.TunnelID && lt != "" && lt == strings.TrimSpace(a.ForwardType) && desiredActionLocalRuntimeReadyWithReadiness(a, readiness)
 	}
 	if strings.EqualFold(strings.TrimSpace(a.ForwardType), "justforward") && a.RuleID >= jfExitRuleIDBit {
-		return desiredActionLocalRuntimeReady(a)
+		return desiredActionLocalRuntimeReadyWithReadiness(a, readiness)
 	}
 	lt, lrid := readRuleTunnelIDByPort(port), readRuleIDByPort(port)
 	if lrid == a.RuleID {
-		return (lt <= 0 || lt == a.TunnelID) && desiredActionForwardTypeCompatible(readForwardTypeByPort(port), a) && desiredActionLocalRuntimeReady(a)
+		return (lt <= 0 || lt == a.TunnelID) && desiredActionForwardTypeCompatible(readForwardTypeByPort(port), a) && desiredActionLocalRuntimeReadyWithReadiness(a, readiness)
 	}
 	if lrid > 0 {
 		if _, _, lp, hasLocal := readTargetInfo(port); hasLocal && !runtimeProtocolsOverlap(lp, a.Protocol) {
-			return desiredActionLocalRuntimeReady(a)
+			return desiredActionLocalRuntimeReadyWithReadiness(a, readiness)
 		}
 	}
 	return false
 }
 
 func desiredActionLocalRuntimeReady(a action) bool {
+	return desiredActionLocalRuntimeReadyWithReadiness(a, nil)
+}
+
+func desiredActionLocalRuntimeReadyWithReadiness(a action, readiness *localRuntimeReadiness) bool {
 	if a.Failover != nil && a.Failover.Enabled && !isFailoverProxyReady(a.RuleID, a.SourcePort, *a.Failover) {
 		return false
+	}
+	getReadiness := func() *localRuntimeReadiness {
+		if readiness != nil {
+			return readiness
+		}
+		cached := readLocalRuntimeReadinessCached()
+		readiness = &cached
+		return readiness
 	}
 	lp, ft := effectiveActionListenPort(a), strings.TrimSpace(a.ForwardType)
 	switch ft {
 	case "realm", "socat":
-		r := readLocalRuntimeReadinessCached()
-		return managedRuleServiceListenReady(ft, lp, a.Protocol, &r)
+		return managedRuleServiceListenReady(ft, lp, a.Protocol, getReadiness())
 	case "iptables", "nftables":
 		return newKernelForwardSnapshot().actionApplyReady(a)
 	case "guard":
-		r := readLocalRuntimeReadinessCached()
-		return protocolGuardRuleStateReady(localRuleState{Port: strconv.Itoa(a.SourcePort), RuleID: a.RuleID, ForwardType: "guard", Protocol: a.Protocol}, &r)
+		return protocolGuardRuleStateReady(localRuleState{Port: strconv.Itoa(a.SourcePort), RuleID: a.RuleID, ForwardType: "guard", Protocol: a.Protocol}, getReadiness())
 	case "justforward":
 		return isJustForwardActionReady(a)
 	case "justforward-tunnel-probe":
@@ -557,8 +598,7 @@ func desiredActionLocalRuntimeReady(a action) bool {
 		if lp <= 0 {
 			return false
 		}
-		r := readLocalRuntimeReadinessCached()
-		return r.gostReadyForPortInScope(lp, gostRuntimeListenProtocol(a.ForwardType, a.Protocol), desiredGostRuntimeScope(a.ForwardType))
+		return getReadiness().gostReadyForPortInScope(lp, gostRuntimeListenProtocol(a.ForwardType, a.Protocol), desiredGostRuntimeScope(a.ForwardType))
 	default:
 		return a.KnownRunning
 	}
@@ -750,6 +790,9 @@ func finishActionJobOutcome(job actionJob, releasePending bool) {
 		}
 		releaseQueuedAction(job.action, job.done)
 		if atomic.AddInt64(&actionPendingCount, -1) == 0 {
+			if agentMetricsForceTCPing.Load() {
+				wakeAgentMetricsScheduler()
+			}
 			wakeHeartbeat()
 		}
 	}

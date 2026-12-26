@@ -531,3 +531,84 @@ func TestAgentASTHygiene(t *testing.T) {
 	t.Logf("mutableVars=%d (ratchet<=%d)", mutableVars, maxMutablePkgVars)
 	tAssert(t, mutableVars <= maxMutablePkgVars, "mutable package-level var count %d > ratchet max %d", mutableVars, maxMutablePkgVars)
 }
+
+func TestCPUSpinGuards(t *testing.T) {
+	// 1. scheduleTCPingCollection MUST NOT launch while actionPendingCount > 0 even with empty probe slices
+	//    (prevents infinite back-to-back TCPing loop discarding results and re-waking metrics scheduler).
+	prevPending := atomic.SwapInt64(&actionPendingCount, 1)
+	prevRunning := atomic.SwapInt32(&metricsRuntime.tcpingCollectRunning, 0)
+	defer func() {
+		atomic.StoreInt64(&actionPendingCount, prevPending)
+		atomic.StoreInt32(&metricsRuntime.tcpingCollectRunning, prevRunning)
+	}()
+	tAssert(t, !scheduleTCPingCollection(Config{}, nil, nil, nil, true), "scheduleTCPingCollection must skip while actionPendingCount > 0")
+
+	// 2. syncDesiredState MUST throttle repeated consistency-repair re-enqueues on an unready guard action
+	//    instead of creating a zero-delay wakeHeartbeat -> syncDesiredState -> re-enqueue 100% CPU storm.
+	tmpDir := t.TempDir()
+	origStateDir, origRecPath := agentStateDir, desiredStateRecordPath
+	agentStateDir = tmpDir
+	desiredStateRecordPath = filepath.Join(tmpDir, "desired_records.json")
+	defer func() {
+		agentStateDir, desiredStateRecordPath = origStateDir, origRecPath
+	}()
+
+	act := action{
+		Op: "apply", StatusType: "rule", RuleID: 99101, SourcePort: 39101,
+		TargetIP: "127.0.0.1", TargetPort: 39102, ForwardType: "guard", Protocol: "tcp",
+		IssuedAt: time.Now().Unix(), ConfigRevision: 1,
+	}
+	key, sig := desiredActionKey(act), desiredActionSignature(act)
+	actionRt.recordMu.Lock()
+	origRecs, origLoaded, origRep := actionRt.records, actionRt.recordsLoaded, actionRt.repairAttempt
+	actionRt.records = map[string]desiredActionRecord{
+		key: {Signature: sig, Success: true, UpdatedAt: time.Now().Unix(), ApplySchema: currentDesiredActionApplySchema},
+	}
+	actionRt.repairAttempt = map[string]desiredActionRepairAttempt{}
+	actionRt.recordsLoaded = true
+	actionRt.recordMu.Unlock()
+	desiredRevisionMu.Lock()
+	origRecvRev := desiredLastReceivedRevision
+	desiredLastReceivedRevision = 0
+	desiredRevisionMu.Unlock()
+	defer func() {
+		actionRt.recordMu.Lock()
+		actionRt.records, actionRt.recordsLoaded, actionRt.repairAttempt = origRecs, origLoaded, origRep
+		actionRt.recordMu.Unlock()
+		desiredRevisionMu.Lock()
+		desiredLastReceivedRevision = origRecvRev
+		desiredRevisionMu.Unlock()
+	}()
+
+	// First pass with unready guard triggers at most 1 repair attempt and records repairAttempt[key].
+	st := &desiredState{ConfigRevision: 1, ConfigHash: "h-guard-spin", IssuedAt: act.IssuedAt, Actions: []action{act}}
+	done1 := syncDesiredState(Config{}, st)
+	tAssert(t, len(done1) == 1, "first unready guard pass should enqueue 1 repair job, got %d", len(done1))
+	if job, ok := actionRt.ingress.pop(); ok {
+		job.resultReady, job.resultOK = true, true
+		finishActionJobOutcome(job, true)
+	}
+	select {
+	case <-done1[0]:
+	case <-time.After(3 * time.Second):
+		t.Fatal("repair job did not complete within 3s")
+	}
+	// Restore Success=true (simulating guard/sockmap immediate ok while listener stays unready).
+	actionRt.recordMu.Lock()
+	actionRt.records[key] = desiredActionRecord{Signature: sig, Success: true, UpdatedAt: time.Now().Unix(), ApplySchema: currentDesiredActionApplySchema}
+	actionRt.recordMu.Unlock()
+	done2 := syncDesiredState(Config{}, st)
+	tAssert(t, len(done2) == 0, "immediate second unready pass must be throttled by repair cooldown, got %d jobs", len(done2))
+
+	// 3. Cached service-active and OS-process lookups respect invalidation cleanly.
+	cacheManagedServiceActive("justforward-test-cache-svc", true)
+	readinessCacheRt.svcMu.Lock()
+	_, hitBefore := readinessCacheRt.svcActive["justforward-test-cache-svc"]
+	readinessCacheRt.svcMu.Unlock()
+	tAssert(t, hitBefore, "expected managed service active cache hit after store")
+	invalidateManagedServiceActiveCache("justforward-test-cache-svc")
+	readinessCacheRt.svcMu.Lock()
+	_, hitAfter := readinessCacheRt.svcActive["justforward-test-cache-svc"]
+	readinessCacheRt.svcMu.Unlock()
+	tAssert(t, !hitAfter, "expected managed service active cache cleared after invalidation")
+}

@@ -21,7 +21,7 @@ import { resolveChainedPeriodicDownstreamLatency, resolveRuleChainedPlan } from 
 import { claimAgentInstallation, generateInstallScript } from "../agentRoutes";
 import { GOST_MUX_KEEPALIVE_METADATA, isIpHashStrategy, needsInternalRealmExitProxy, planGuardAndBackendProxyProtocol } from "../forwardProtocols";
 import { installDockerPanelOverlayFromRegistry } from "../dockerSelfUpgrade";
-import { AGENT_UPGRADE_CANARY_SOAK_MS, AGENT_UPGRADE_REQUEST_TTL_MS, AgentUpgradeRolloutManager, planAgentUpgradeWaves } from "../agentUpgradeRollout";
+import { AGENT_UPGRADE_REQUEST_TTL_MS, AgentUpgradeRolloutManager, planAgentUpgradeWaves } from "../agentUpgradeRollout";
 import { effectiveGithubAcceleratorFromRecord, githubAcceleratorSettingsFromRecord } from "../_core/systemRouter";
 import { buildLinkSpeedPlan, enqueueLookingGlassAgentTask, takeLookingGlassAgentTasks } from "../agentDiagTasks";
 import { buildTunnelLinkLatencies } from "../linkLatencyState";
@@ -240,22 +240,48 @@ test("behavioral: generateInstallScript & install-agent.sh (JUSTFORWARD_INSTALLE
   });
 });
 
-test("behavioral: canary rollout enforces 15s soak hold, halts & clears failures, deduplicates timers, and heartbeat enforces upgrade TTL", async () => {
-  type FakeTimer = { id: number; at: number; cb: () => void; cleared: boolean };
-  const makeEnv = (n: number, soakMs = AGENT_UPGRADE_CANARY_SOAK_MS) => {
-    let nowMs = 1_750_000_000_000, nextId = 1; const timers: FakeTimer[] = [];
-    const setTimer = ((cb: () => void, ms: number) => { const e: FakeTimer = { id: nextId++, at: nowMs + Math.max(0, ms), cb, cleared: false }; timers.push(e); return e as any; }) as typeof setTimeout;
-    const clearTimer = ((h: any) => { if (h) h.cleared = true; }) as typeof clearTimeout;
-    const advanceBy = async (d: number) => { const t = nowMs + d; while (true) { const nx = timers.filter((x) => !x.cleared && x.at <= t).sort((a, b) => a.at - b.at || a.id - b.id)[0]; if (!nx) break; nx.cleared = true; nowMs = nx.at; nx.cb(); await new Promise<void>((r) => setImmediate(r)); } nowMs = t; };
+test("behavioral: batch agent upgrade pushes all hosts immediately without canary delay, isolates per-host failures, and heartbeat enforces upgrade TTL", async () => {
+  const nowMs = 1_750_000_000_000;
+  const makeEnv = (n: number, failHostId = 0) => {
     const hosts = new Map(Array.from({ length: n }, (_, i) => [i + 1, { id: i + 1, name: `node-${i + 1}`, isOnline: true, agentVersion: "0.0.7", agentUpgradeRequested: false, agentUpgradeTargetVersion: null as string | null }]));
-    const pushed: number[] = [], cleared: number[] = [], manager = new AgentUpgradeRolloutManager();
-    const deps = { getHostById: async (id: number) => { const h = hosts.get(id); return h ? { ...h } : null; }, requestHostAgentUpgrade: async (id: number, tv: string) => { const h = hosts.get(id); if (h) { h.agentUpgradeRequested = true; h.agentUpgradeTargetVersion = tv; } }, clearHostAgentUpgradeRequest: async (id: number) => { cleared.push(id); const h = hosts.get(id); if (h) { h.agentUpgradeRequested = false; h.agentUpgradeTargetVersion = null; } }, pushAgentUpgrade: (id: number) => (pushed.push(id), true), readGithubAccelerator: async () => ({ enabled: false, url: "" }), log: () => {}, now: () => nowMs, setTimer, clearTimer, pollIntervalMs: 5_000, canaryTimeoutMs: 60_000, canarySoakMs: soakMs, waveIntervalMs: 15_000 };
-    return { advanceBy, activeTimers: () => timers.filter((t) => !t.cleared).length, hosts, pushed, cleared, manager, start: () => manager.startRollout({ planned: planAgentUpgradeWaves([...hosts.values()], nowMs, 5, 15_000), targetVersion: "0.0.8", releaseVersion: "0.0.8", deps }) };
+    const pushed: number[] = [], requested: number[] = [], manager = new AgentUpgradeRolloutManager();
+    const deps = {
+      requestHostAgentUpgrade: async (id: number, tv: string) => {
+        if (id === failHostId) throw new Error("db-write-failed");
+        requested.push(id);
+        const h = hosts.get(id);
+        if (h) { h.agentUpgradeRequested = true; h.agentUpgradeTargetVersion = tv; }
+      },
+      pushAgentUpgrade: (id: number) => (pushed.push(id), true),
+      readGithubAccelerator: async () => ({ enabled: false, url: "" }),
+      log: () => {},
+      now: () => nowMs,
+    };
+    return { hosts, requested, pushed, manager, start: () => manager.startRollout({ planned: planAgentUpgradeWaves([...hosts.values()], nowMs), targetVersion: "0.0.8", releaseVersion: "0.0.8", deps }) };
   };
-  { const e = makeEnv(7), res = await e.start(); assert.equal(res.requested, 7); assert.equal(res.pushed, 1); assert.equal(res.scheduled, 6); assert.deepEqual(e.pushed, [1]); await e.advanceBy(35_000); assert.deepEqual(e.pushed, [1]); e.hosts.get(1)!.agentVersion = "0.0.8"; e.hosts.get(1)!.agentUpgradeRequested = false; await e.advanceBy(10_000); assert.deepEqual(e.pushed, [1]); await e.advanceBy(10_000); assert.deepEqual(e.pushed, [1, 2, 3, 4, 5, 6]); await e.advanceBy(15_000); assert.deepEqual(e.pushed, [1, 2, 3, 4, 5, 6, 7]); assert.equal(e.manager.activeCount(), 0); assert.equal(e.activeTimers(), 0); }
-  { const e = makeEnv(4); await e.start(); e.hosts.get(1)!.agentVersion = "0.0.8"; e.hosts.get(1)!.agentUpgradeRequested = false; await e.advanceBy(5_000); e.hosts.get(1)!.isOnline = false; await e.advanceBy(20_000); assert.deepEqual(e.pushed, [1]); assert.ok(e.cleared.includes(1)); assert.equal(e.manager.activeCount(), 0); }
-  { const e = makeEnv(3); await e.start(); await e.advanceBy(65_000); assert.deepEqual(e.pushed, [1]); assert.equal(e.hosts.get(1)!.agentUpgradeRequested, false); assert.equal(e.manager.activeCount(), 0); }
-  { const e = makeEnv(7, 0); await e.start(); e.hosts.get(1)!.agentVersion = "0.0.8"; e.hosts.get(1)!.agentUpgradeRequested = false; await e.advanceBy(5_000); assert.deepEqual(e.pushed, [1, 2, 3, 4, 5, 6]); e.hosts.get(1)!.isOnline = false; await e.advanceBy(20_000); assert.deepEqual(e.pushed, [1, 2, 3, 4, 5, 6]); assert.equal(e.manager.activeCount(), 0); const e2 = makeEnv(4, 0); await e2.start(); await e2.start(); assert.equal(e2.manager.activeCount(), 1); assert.equal(e2.activeTimers(), 1); e2.hosts.get(1)!.agentVersion = "0.0.8"; e2.hosts.get(1)!.agentUpgradeRequested = false; await e2.advanceBy(10_000); assert.deepEqual(e2.pushed.filter((id) => id > 1), [2, 3, 4]); }
+  {
+    const e = makeEnv(7), res = await e.start();
+    assert.equal(res.requested, 7); assert.equal(res.pushed, 7); assert.equal(res.scheduled, 0); assert.equal(res.rolloutId, null);
+    assert.deepEqual([...e.pushed].sort((a, b) => a - b), [1, 2, 3, 4, 5, 6, 7]);
+    assert.deepEqual([...e.requested].sort((a, b) => a - b), [1, 2, 3, 4, 5, 6, 7]);
+    assert.equal(e.manager.activeCount(), 0);
+  }
+  {
+    // One host DB write failure must NOT abort pushing the remaining hosts.
+    const e = makeEnv(4, 2), res = await e.start();
+    assert.equal(res.requested, 3); assert.equal(res.pushed, 3); assert.equal(res.scheduled, 0);
+    assert.deepEqual([...e.pushed].sort((a, b) => a - b), [1, 3, 4]);
+    assert.equal(e.hosts.get(2)!.agentUpgradeRequested, false);
+  }
+  {
+    // Duplicate hosts or hosts already on targetVersion are deduplicated / skipped cleanly.
+    const e = makeEnv(3);
+    e.hosts.get(3)!.agentVersion = "0.0.8";
+    const dupList = [e.hosts.get(1)!, e.hosts.get(1)!, e.hosts.get(2)!, e.hosts.get(3)!];
+    const res = await e.manager.startRollout({ planned: planAgentUpgradeWaves(dupList, nowMs), targetVersion: "0.0.8", releaseVersion: "0.0.8", deps: { requestHostAgentUpgrade: async (id) => { e.requested.push(id); }, pushAgentUpgrade: (id) => (e.pushed.push(id), true), readGithubAccelerator: async () => ({ enabled: false, url: "" }), now: () => nowMs } });
+    assert.equal(res.requested, 2); assert.equal(res.pushed, 2); assert.equal(res.scheduled, 0);
+    assert.deepEqual([...e.pushed].sort((a, b) => a - b), [1, 2]);
+  }
   const prevAllow = process.env.JUSTFORWARD_ALLOW_PANEL_AGENT_INSTALL; process.env.JUSTFORWARD_ALLOW_PANEL_AGENT_INSTALL = "true";
   try {
     await withAdminEnv("jf-behav-upgrade-ttl-", { withAgentServer: true }, async ({ adminCaller, agentPort, sendAgent }) => {

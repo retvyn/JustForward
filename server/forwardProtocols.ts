@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import { isIP } from "node:net";
-import { FORWARD_PROTOCOL_LABELS, FORWARD_TYPES, isJustForwardTunnelProtocol, isRealmTunnelProtocol, normalizeExitGroupStrategy, normalizeForwardProtocolSettings, TUNNEL_PROTOCOLS, type ForwardProtocolKey, type ForwardProtocolSettings, type RealmTunnelProtocol } from "../shared/forwardTypes";
+import { FORWARD_PROTOCOL_LABELS, FORWARD_TYPES, isJustForwardTunnelProtocol, isRealmTunnelProtocol, normalizeForwardProtocolSettings, TUNNEL_PROTOCOLS, type ForwardProtocolKey, type ForwardProtocolSettings, type RealmTunnelProtocol } from "../shared/forwardTypes";
 import { getSetting } from "./repositories/settingsRepository";
 import { getTunnelById } from "./repositories/tunnelRepository";
 
@@ -30,7 +30,7 @@ export function planGuardAndBackendProxyProtocol(input: { useGuard: boolean; has
   return { backendReceive: internalProxy, backendSend: send, guardReceive: receive, guardSend: internalProxy, version };
 }
 const SAFE_DOMAIN = /^[A-Za-z0-9]([A-Za-z0-9.-]{0,120}[A-Za-z0-9])?$/;
-export type RealmTunnelExitEndpoint = { listenPort: number; remoteAddr: string; extraRemotes?: string[]; balance?: string; listenTransport?: string; useUdp?: boolean; acceptProxy?: boolean; sendProxy?: boolean; sendProxyVersion?: 1 | 2 };
+export type RealmTunnelExitEndpoint = { listenPort: number; remoteAddr: string; extraRemotes?: string[]; balance?: string; listenTransport?: string; noTcp?: boolean; useUdp?: boolean; autoFailback?: boolean; acceptProxy?: boolean; sendProxy?: boolean; sendProxyVersion?: 1 | 2 };
 export const isRealmTunnelMode = (mode: unknown): mode is RealmTunnelProtocol => isRealmTunnelProtocol(mode);
 export const realmTunnelSupportsUdp = (mode: unknown) => String(mode ?? "").trim().toLowerCase() === "realm_tcp";
 export function sanitizeRealmTunnelDomain(domain: unknown): string {
@@ -46,6 +46,12 @@ export function planRealmTunnelTransport(tunnel: { id?: unknown; mode?: unknown;
   if (mode === "realm_tls") return { mode, sniHost, wsPath, entryRemoteTransport: `tls;sni=${sniHost};insecure`, exitListenTransport: `tls;servername=${sniHost}`, supportsUdp: false };
   return { mode: "realm_wss" as const, sniHost, wsPath, entryRemoteTransport: `${ws};tls;sni=${sniHost};insecure`, exitListenTransport: `${ws};tls;servername=${sniHost}`, supportsUdp: false };
 }
+export class UnsupportedLoadBalanceStrategyError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "UnsupportedLoadBalanceStrategyError";
+  }
+}
 export const isIpHashStrategy = (s: unknown) => ["ip_hash", "hash", "iphash"].includes(String(s || "").trim().toLowerCase());
 export function needsInternalRealmExitProxy(input: { tunnelMode: unknown; protocol: unknown; targetCount: number; strategy: unknown }): boolean {
   if (Math.floor(Number(input.targetCount) || 0) <= 1 || !isIpHashStrategy(input.strategy)) return false;
@@ -54,8 +60,11 @@ export function needsInternalRealmExitProxy(input: { tunnelMode: unknown; protoc
 }
 export function formatRealmBalance(strategy: unknown, totalRemotes: number): string {
   const count = Math.max(1, Math.floor(Number(totalRemotes) || 1)); if (count <= 1) return "";
-  const n = String(strategy || "round_robin").trim().toLowerCase(), w = Array.from({ length: count }, () => "1").join(", ");
-  return isIpHashStrategy(n) ? `iphash: ${w}` : ["fallback", "fifo", "ha", "failover"].includes(n) ? `ha: ${w}` : `roundrobin: ${w}`;
+  const raw = String(strategy ?? "").trim().toLowerCase(), n = raw || "round_robin", w = Array.from({ length: count }, () => "1").join(", ");
+  if (isIpHashStrategy(n)) return `iphash: ${w}`;
+  if (["fallback", "fifo", "ha", "failover"].includes(n)) return `ha: ${w}`;
+  if (["round_robin", "round", "rr", "roundrobin"].includes(n)) return `roundrobin: ${w}`;
+  throw new UnsupportedLoadBalanceStrategyError(`Realm does not support load-balance strategy "${String(strategy ?? "")}"`);
 }
 export function renderRealmTunnelExitToml(endpoints: readonly RealmTunnelExitEndpoint[]): string {
   const lines = ["[log]", 'level = "warn"', "", "[network]", "no_tcp = false", "use_udp = false", "ipv6_only = false", "tcp_timeout = 10", "udp_timeout = 60", "tcp_keepalive = 30", "tcp_keepalive_probe = 5", ""];
@@ -63,7 +72,7 @@ export function renderRealmTunnelExitToml(endpoints: readonly RealmTunnelExitEnd
     const remote = String(ep.remoteAddr || "").trim();
     if (!Number.isInteger(ep.listenPort) || ep.listenPort < 1 || ep.listenPort > 65535 || !remote) continue;
     const extras = (ep.extraRemotes || []).map((x) => String(x || "").trim()).filter(Boolean);
-    const netParts = [`use_udp = ${ep.useUdp ? "true" : "false"}`, ...(extras.length ? ["failover = true"] : []), ...(ep.acceptProxy ? ["accept_proxy = true", "accept_proxy_timeout = 5"] : []), ...(ep.sendProxy ? ["send_proxy = true", `send_proxy_version = ${ep.sendProxyVersion === 2 ? 2 : 1}`] : [])];
+    const netParts = [...(ep.noTcp ? ["no_tcp = true"] : []), `use_udp = ${ep.useUdp ? "true" : "false"}`, ...(extras.length ? ["failover = true", ...(ep.autoFailback === false ? ["auto_failback = false"] : [])] : []), ...(ep.acceptProxy ? ["accept_proxy = true", "accept_proxy_timeout = 5"] : []), ...(ep.sendProxy ? ["send_proxy = true", `send_proxy_version = ${ep.sendProxyVersion === 2 ? 2 : 1}`] : [])];
     lines.push("[[endpoints]]", `id = ${JSON.stringify(`jf-exit-${ep.listenPort}`)}`, `listen = "[::0]:${ep.listenPort}"`, `remote = ${JSON.stringify(remote)}`, `network = { ${netParts.join(", ")} }`);
     if (extras.length) lines.push(`extra_remotes = [${extras.map((x) => JSON.stringify(x)).join(", ")}]`, `balance = ${JSON.stringify(String(ep.balance || "").trim() || formatRealmBalance("round_robin", 1 + extras.length))}`);
     if (ep.listenTransport?.trim()) lines.push(`listen_transport = ${JSON.stringify(ep.listenTransport.trim())}`);
@@ -83,8 +92,12 @@ export function planExitGroupTunnelEndpoints(members: ExitGroupTunnelMember[], e
 }
 export const shouldUseFastTunnelFailover = (count: number, relayFailover = false) => relayFailover || Number(count) > 1;
 export function gostExitSelector(v: unknown) {
-  const s = normalizeExitGroupStrategy(v);
-  return { strategy: s === "fallback" ? "fifo" : s === "random" ? "random" : s === "ip_hash" ? "hash" : "round", maxFails: s === "fallback" ? 2 : 3, failTimeout: s === "fallback" ? "5s" : "15s" };
+  const raw = String(v ?? "").trim().toLowerCase(), s = raw || "round_robin";
+  if (s === "fallback" || s === "fifo") return { strategy: "fifo" as const, maxFails: 2, failTimeout: "5s" };
+  if (s === "round_robin" || s === "round") return { strategy: "round" as const, maxFails: 3, failTimeout: "15s" };
+  if (s === "random" || s === "rand") return { strategy: "random" as const, maxFails: 3, failTimeout: "15s" };
+  if (s === "ip_hash" || s === "hash" || s === "iphash") return { strategy: "hash" as const, maxFails: 3, failTimeout: "15s" };
+  throw new UnsupportedLoadBalanceStrategyError(`GOST does not support load-balance strategy "${String(v ?? "")}"`);
 }
 const INVALID_ADDRS = new Set(["", "unknown", "0.0.0.0", "::", "[::]", "[::0]", "::0"]);
 const normAddr = (v: unknown) => { const t = String(v ?? "").trim(); return !t || INVALID_ADDRS.has(t.toLowerCase()) ? "" : t; };
@@ -103,7 +116,14 @@ export function selectResolvedTargetIp(raw: string, resolved: string | readonly 
   return cachedOk && candidates.some((c) => c.toLowerCase() === cachedIp.toLowerCase()) ? cachedIp : candidates[0] || (cachedOk ? cachedIp : target);
 }
 export const UNSUPPORTED_FORWARD_PROTOCOL_MESSAGE = "当前不支持，请联系管理员";
-export const getForwardProtocolSettings = async (): Promise<ForwardProtocolSettings> => { const v = await getSetting("forwardProtocols"); try { return normalizeForwardProtocolSettings(v ? JSON.parse(v) : null); } catch { return normalizeForwardProtocolSettings(null); } };
+export function parseForwardProtocolSettingsValue(raw: string | null | undefined): ForwardProtocolSettings {
+  if (raw == null || String(raw).trim() === "") return normalizeForwardProtocolSettings(null);
+  let parsed: unknown;
+  try { parsed = JSON.parse(String(raw)); } catch (err) { throw new Error(`Invalid forwardProtocols JSON setting: ${err instanceof Error ? err.message : String(err)}`); }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("Invalid forwardProtocols JSON setting: expected JSON object");
+  return normalizeForwardProtocolSettings(parsed as Record<string, unknown>);
+}
+export const getForwardProtocolSettings = async (): Promise<ForwardProtocolSettings> => parseForwardProtocolSettingsValue(await getSetting("forwardProtocols"));
 export function getTunnelProtocolKey(tunnel: any): ForwardProtocolKey | null {
   const mode = String(tunnel?.mode || "").toLowerCase();
   return isJustForwardTunnelProtocol(mode) ? "jf_tc_l4" : (TUNNEL_PROTOCOLS as readonly string[]).includes(mode) ? mode as ForwardProtocolKey : null;

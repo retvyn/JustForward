@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/binary"
@@ -12,12 +13,15 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -1914,4 +1918,273 @@ func TestLinuxKernelJustForwardResolveKernelRouteEgressIface(t *testing.T) {
 		tAssert(t, outExt > 0 && outExt != loIdx && outExt == wantExtIdx && snatExt == wantExtSnat,
 			"remote IPv4 target with iface=\"lo\" must not bind to lo (idx=%d), got idx=%d snat=%+v want idx=%d snat=%+v", loIdx, outExt, snatExt, wantExtIdx, wantExtSnat)
 	}
+}
+
+func TestLinuxKernelJustForwardAuditP104P204RiskA(t *testing.T) {
+	requireLiveEBPF(t, "audit regressions P1-03/P1-04/P2-04/Risk A")
+	setupIsolatedPinDir(t, fmt.Sprintf("jf-audit-%d", time.Now().UnixNano()))
+
+	// P1-04: Migrate rule 9901 from 29901 -> 29902 and assign 9902 to 29901, then run stale cleanup (9901, 29901).
+	tMust(t, applyJustForwardForward(PortForwardSpec{RuleID: 9901, Tool: "justforward", Protocol: "tcp", ListenPort: 29901, TargetHost: "198.51.100.10", TargetPort: 443, JustForwardTCPMode: "tc_l4"}))
+	tMust(t, applyJustForwardForward(PortForwardSpec{RuleID: 9901, Tool: "justforward", Protocol: "tcp", ListenPort: 29902, TargetHost: "198.51.100.10", TargetPort: 443, JustForwardTCPMode: "tc_l4"}))
+	tMust(t, applyJustForwardForward(PortForwardSpec{RuleID: 9902, Tool: "justforward", Protocol: "tcp", ListenPort: 29901, TargetHost: "198.51.100.11", TargetPort: 443, JustForwardTCPMode: "tc_l4"}))
+	removeJustForwardForwardForPort(9901, 29901, "both")
+	jfEBPFManager.mu.Lock()
+	r9901, r9902 := jfEBPFManager.rules[9901], jfEBPFManager.rules[9902]
+	jfEBPFManager.mu.Unlock()
+	tAssert(t, r9901 != nil && r9901.spec.ListenPort == 29902, "stale old-port cleanup must NOT delete migrated rule 9901@29902: %+v", r9901)
+	tAssert(t, r9902 != nil && r9902.spec.ListenPort == 29901, "stale old-port cleanup must NOT delete reassigned rule 9902@29901: %+v", r9902)
+
+	// P2-04: Reject >24 backends explicitly instead of silently truncating.
+	extras := make([]string, jfBPFMaxBackendsPerRule)
+	for i := range extras {
+		extras[i] = fmt.Sprintf("198.51.100.%d:443", 20+i)
+	}
+	errTooMany := applyJustForwardForward(PortForwardSpec{RuleID: 9903, Tool: "justforward", Protocol: "tcp", ListenPort: 29903, TargetHost: "198.51.100.19", TargetPort: 443, ExtraRemotes: extras, JustForwardTCPMode: "tc_l4"})
+	tAssert(t, errTooMany != nil && strings.Contains(errTooMany.Error(), "exceeds kernel limit"), "expected error for 25 backends, got %v", errTooMany)
+
+	// Risk A: userspace UDP mode installs NO UDP entry in jf_rules_map while still preserving TCP tc_l4 & jf_rate_map.
+	tMust(t, applyJustForwardForward(PortForwardSpec{RuleID: 9904, Tool: "justforward", Protocol: "both", ListenPort: 29904, TargetHost: "198.51.100.10", TargetPort: 443, JustForwardTCPMode: "tc_l4", JustForwardUDPMode: "userspace", RateLimitMbps: 50}))
+	var rv jfBPFRuleVal
+	jfEBPFManager.mu.Lock()
+	udpKey := jfBPFRuleKey{Proto: jfBPFProtoUDP, Family: jfBPFAfInet, ListenPort: htonsU16(29904)}
+	tcpKey := jfBPFRuleKey{Proto: jfBPFProtoTCP, Family: jfBPFAfInet, ListenPort: htonsU16(29904)}
+	udpErr := jfEBPFManager.coll.Maps["jf_rules_map"].Lookup(&udpKey, &rv)
+	tcpErr := jfEBPFManager.coll.Maps["jf_rules_map"].Lookup(&tcpKey, &rv)
+	jfEBPFManager.mu.Unlock()
+	tAssert(t, errors.Is(udpErr, ebpf.ErrKeyNotExist) && tcpErr == nil, "userspace UDP must NOT write UDP jf_rules_map key while TCP tc_l4 key stays active: udpErr=%v tcpErr=%v", udpErr, tcpErr)
+
+	// P1-03: Simultaneous revocation of a tunnel probe AND a JustForward exit rule cleans up BOTH in a single syncDesiredState pass.
+	probeLn, err := net.Listen("tcp", "127.0.0.1:0")
+	tMust(t, err)
+	probePort := probeLn.Addr().(*net.TCPAddr).Port
+	_ = probeLn.Close()
+	tMust(t, ensureJustForwardTunnelProbeListener(probePort))
+	t.Cleanup(func() { reconcileJustForwardTunnelProbes(nil) })
+	exitRuleID := jfExitRuleIDBit | 77
+	tMust(t, applyJustForwardForward(PortForwardSpec{RuleID: exitRuleID, Tool: "justforward", Protocol: "tcp", ListenPort: 29905, TargetHost: "198.51.100.12", TargetPort: 443, JustForwardTCPMode: "tc_l4"}))
+	tmpState := t.TempDir()
+	origStateDir, origRecPath := agentStateDir, desiredStateRecordPath
+	agentStateDir, desiredStateRecordPath = tmpState, filepath.Join(tmpState, "desired_records.json")
+	actionRt.recordMu.Lock()
+	origRecs, origLoaded := actionRt.records, actionRt.recordsLoaded
+	actionRt.records, actionRt.recordsLoaded = map[string]desiredActionRecord{}, true
+	actionRt.recordMu.Unlock()
+	desiredRevisionMu.Lock()
+	origRev := desiredLastReceivedRevision
+	desiredLastReceivedRevision = 0
+	desiredRevisionMu.Unlock()
+	defer func() {
+		agentStateDir, desiredStateRecordPath = origStateDir, origRecPath
+		actionRt.recordMu.Lock()
+		actionRt.records, actionRt.recordsLoaded = origRecs, origLoaded
+		actionRt.recordMu.Unlock()
+		desiredRevisionMu.Lock()
+		desiredLastReceivedRevision = origRev
+		desiredRevisionMu.Unlock()
+	}()
+	_ = syncDesiredState(Config{}, &desiredState{Version: 1, ConfigRevision: 1, ConfigHash: "p1-03-linux", IssuedAt: time.Now().Unix(), Actions: nil})
+	jfEBPFManager.mu.Lock()
+	_, exitStillPresent := jfEBPFManager.rules[exitRuleID]
+	jfEBPFManager.mu.Unlock()
+	tAssert(t, !isJustForwardTunnelProbeListening(probePort) && !exitStillPresent, "single syncDesiredState must remove BOTH probe listener and exit rule %d", exitRuleID)
+
+	// P1-04 (reverse-order takeover): Rule 9911@29911 -> Rule 9912 takes over 29911 FIRST -> Rule 9911 migrates to 29912.
+	// Pruning 9911's old key must NOT delete 9912's live jf_rules_map entry on 29911!
+	tMust(t, applyJustForwardForward(PortForwardSpec{RuleID: 9911, Tool: "justforward", Protocol: "tcp", ListenPort: 29911, TargetHost: "198.51.100.10", TargetPort: 443, JustForwardTCPMode: "tc_l4"}))
+	tMust(t, applyJustForwardForward(PortForwardSpec{RuleID: 9912, Tool: "justforward", Protocol: "tcp", ListenPort: 29911, TargetHost: "198.51.100.11", TargetPort: 443, JustForwardTCPMode: "tc_l4"}))
+	tMust(t, applyJustForwardForward(PortForwardSpec{RuleID: 9911, Tool: "justforward", Protocol: "tcp", ListenPort: 29912, TargetHost: "198.51.100.10", TargetPort: 443, JustForwardTCPMode: "tc_l4"}))
+	var rvOld, rvNew jfBPFRuleVal
+	kOld := jfBPFRuleKey{Proto: jfBPFProtoTCP, Family: jfBPFAfInet, ListenPort: htonsU16(29911)}
+	kNew := jfBPFRuleKey{Proto: jfBPFProtoTCP, Family: jfBPFAfInet, ListenPort: htonsU16(29912)}
+	jfEBPFManager.mu.Lock()
+	errOld := jfEBPFManager.coll.Maps["jf_rules_map"].Lookup(&kOld, &rvOld)
+	errNew := jfEBPFManager.coll.Maps["jf_rules_map"].Lookup(&kNew, &rvNew)
+	jfEBPFManager.mu.Unlock()
+	tAssert(t, errOld == nil && rvOld.RuleID == 9912, "migrating 9911 away from 29911 must NOT clobber 9912@29911: err=%v val=%+v", errOld, rvOld)
+	tAssert(t, errNew == nil && rvNew.RuleID == 9911, "migrated 9911@29912 must be active: err=%v val=%+v", errNew, rvNew)
+
+	// P1-04 (delete-after-takeover): Rule 9913@29913 -> Rule 9914 overwrites 29913 -> remove 9913@29913 must preserve 9914@29913.
+	tMust(t, applyJustForwardForward(PortForwardSpec{RuleID: 9913, Tool: "justforward", Protocol: "tcp", ListenPort: 29913, TargetHost: "198.51.100.10", TargetPort: 443, JustForwardTCPMode: "tc_l4"}))
+	tMust(t, applyJustForwardForward(PortForwardSpec{RuleID: 9914, Tool: "justforward", Protocol: "tcp", ListenPort: 29913, TargetHost: "198.51.100.11", TargetPort: 443, JustForwardTCPMode: "tc_l4"}))
+	removeJustForwardForwardForPort(9913, 29913, "both")
+	kTake := jfBPFRuleKey{Proto: jfBPFProtoTCP, Family: jfBPFAfInet, ListenPort: htonsU16(29913)}
+	var rvTake jfBPFRuleVal
+	jfEBPFManager.mu.Lock()
+	errTake := jfEBPFManager.coll.Maps["jf_rules_map"].Lookup(&kTake, &rvTake)
+	jfEBPFManager.mu.Unlock()
+	tAssert(t, errTake == nil && rvTake.RuleID == 9914, "deleting 9913@29913 must NOT delete 9914@29913: err=%v val=%+v", errTake, rvTake)
+
+	// R2: Go fallback entered via REAL syncProtocolGuards with raw heartbeat guardRule (MarkValue == 0, Rust disabled)
+	// must enrich MarkValue and set SO_MARK = mark | jfBPFMarkDirIn on TCP & UDP listeners!
+	wantMark := justforwardRuleMark(9915)
+	wantInMark := wantMark | jfBPFMarkDirIn
+	pLn, err := net.Listen("tcp", "127.0.0.1:0")
+	tMust(t, err)
+	gPort := pLn.Addr().(*net.TCPAddr).Port
+	_ = pLn.Close()
+	prevRustEnabled := rustDataplane.enabled.Swap(false)
+	t.Cleanup(func() { rustDataplane.enabled.Store(prevRustEnabled) })
+	rawHeartbeatRule := guardRule{
+		RuleID: 9915, ListenPort: gPort, BindAddress: "127.0.0.1", TargetIP: "127.0.0.1", TargetPort: 9,
+		Protocol: "both", EngineMode: "justforward_sockmap",
+	}
+	syncProtocolGuards(Config{}, []guardRule{rawHeartbeatRule})
+	t.Cleanup(func() { stopProtocolGuard(guardID(rawHeartbeatRule)) })
+	protocolGuardMu.Lock()
+	gSrv := protocolGuards[guardID(rawHeartbeatRule)]
+	protocolGuardMu.Unlock()
+	tAssert(t, gSrv != nil && gSrv.tcpLn != nil && gSrv.udpConn != nil, "Go fallback must bind both TCP & UDP with enriched SO_MARK")
+	tAssert(t, gSrv.rule.MarkValue == wantMark, "Go fallback must enrich MarkValue=%#x (got %#x)", wantMark, gSrv.rule.MarkValue)
+	readSockMark := func(sc syscall.Conn) uint32 {
+		rc, err := sc.SyscallConn()
+		tMust(t, err)
+		var got int
+		var gerr error
+		tMust(t, rc.Control(func(fd uintptr) { got, gerr = unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_MARK) }))
+		tMust(t, gerr)
+		return uint32(got)
+	}
+	tcpMark := readSockMark(gSrv.tcpLn.(*net.TCPListener))
+	udpMark := readSockMark(gSrv.udpConn.(*udpReplyPacketConn).UDPConn)
+	tAssert(t, tcpMark == wantInMark && udpMark == wantInMark, "Go fallback listeners must set SO_MARK=%#x (got tcp=%#x udp=%#x)", wantInMark, tcpMark, udpMark)
+
+	// R2 hybrid accounting: Go Guard userspace traffic + kernel jf_stats_map counters MUST sum cleanly for forwardType="justforward".
+	gSrv.trafficIn.Store(1234)
+	gSrv.trafficOut.Store(5678)
+	gSrv.trafficConns.Store(7)
+	var rid9915 uint32 = 9915
+	numCPUs := ebpf.MustPossibleCPU()
+	seedStats := make([]jfBPFRuleStats, numCPUs)
+	seedStats[0] = jfBPFRuleStats{RxBytes: 4000, TxBytes: 6000}
+	jfEBPFManager.mu.Lock()
+	tMust(t, jfEBPFManager.coll.Maps["jf_stats_map"].Update(&rid9915, seedStats, ebpf.UpdateAny))
+	jfEBPFManager.mu.Unlock()
+	hybridSnap := justforwardNativeTrafficSnapshotWithDP([]localRuleState{{RuleID: 9915, Port: strconv.Itoa(gPort), ForwardType: "justforward", Protocol: "both"}}, map[string]nativeTrafficSample{})
+	hs, okHS := hybridSnap[strconv.Itoa(gPort)]
+	tAssert(t, okHS && hs.counters.In == 5234 && hs.counters.Out == 11678 && hs.counters.Connections == 7 && strings.Contains(hs.epoch, gSrv.trafficEpoch),
+		"hybrid kernel-TCP + Go-Guard-UDP snapshot must merge jf_stats_map + Go Guard counters: ok=%v got=%+v", okHS, hs)
+}
+
+func TestLinuxHelperHoldForProcExe(t *testing.T) {
+	if os.Getenv("JF_TEST_HELPER_HOLD") != "1" {
+		return
+	}
+	_, _ = fmt.Fprintln(os.Stdout, "READY")
+	_, _ = io.ReadAll(os.Stdin)
+}
+
+func TestLinuxRecheckLiveProcDeletedAndGoGuardOutboundMark(t *testing.T) {
+	// R3: Live Linux /proc/<pid>/exe (deleted) detection on a real running child process when its binary is atomically replaced on disk.
+	// Copy the running Go test ELF itself (not /usr/bin/sleep, which may be a multi-call binary dispatching on argv[0]).
+	selfSrc, err := os.Executable()
+	tMust(t, err)
+	selfBytes, err := os.ReadFile(selfSrc)
+	tMust(t, err)
+	tmp := t.TempDir()
+	binPath := filepath.Join(tmp, "realm-live-test")
+	tMust(t, os.WriteFile(binPath, selfBytes, 0755))
+
+	cmd := exec.Command(binPath, "-test.run=^TestLinuxHelperHoldForProcExe$")
+	cmd.Env = append(os.Environ(), "JF_TEST_HELPER_HOLD=1")
+	stdinPipe, err := cmd.StdinPipe()
+	tMust(t, err)
+	stdoutPipe, err := cmd.StdoutPipe()
+	tMust(t, err)
+	tMust(t, cmd.Start())
+	t.Cleanup(func() {
+		_ = stdinPipe.Close()
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+		_ = cmd.Wait()
+	})
+	readyCh := make(chan bool, 1)
+	go func() {
+		sc := bufio.NewScanner(stdoutPipe)
+		for sc.Scan() {
+			if strings.TrimSpace(sc.Text()) == "READY" {
+				readyCh <- true
+				return
+			}
+		}
+		readyCh <- false
+	}()
+	select {
+	case ok := <-readyCh:
+		tAssert(t, ok, "helper process exited before READY")
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for helper process READY")
+	}
+
+	pid := cmd.Process.Pid
+	resolvedBin, rerr := filepath.EvalSymlinks(binPath)
+	if rerr != nil || resolvedBin == "" {
+		resolvedBin = binPath
+	}
+	exeBefore, err := os.Readlink("/proc/" + strconv.Itoa(pid) + "/exe")
+	tMust(t, err)
+	tAssert(t, exeBefore == resolvedBin, "expected live /proc/%d/exe == %q before replacement, got %q", pid, resolvedBin, exeBefore)
+	tAssert(t, processMatchesBinaryOnDisk(pid, binPath), "live process must match its original binary on disk before replacement")
+
+	// Atomically replace binary on disk (same flow as install-agent.sh --upgrade mv -f)
+	staged := filepath.Join(tmp, "realm-live-test.new")
+	tMust(t, os.WriteFile(staged, []byte("replaced-binary"), 0755))
+	tMust(t, os.Rename(staged, binPath))
+	exeLink, err := os.Readlink("/proc/" + strconv.Itoa(pid) + "/exe")
+	tMust(t, err)
+	tAssert(t, strings.HasSuffix(exeLink, " (deleted)"), "expected kernel /proc/%d/exe to report (deleted), got %q", pid, exeLink)
+	tAssert(t, !processMatchesBinaryOnDisk(pid, binPath), "processMatchesBinaryOnDisk must reject live process running deleted binary")
+
+	// R2/R8: Real Linux outbound SO_MARK verification (when CAP_NET_ADMIN is present) & error propagation check.
+	probeSock, err := net.ListenPacket("udp", "127.0.0.1:0")
+	tMust(t, err)
+	defer probeSock.Close()
+	canMark := false
+	if sc, ok := probeSock.(syscall.Conn); ok {
+		if rc, rerr := sc.SyscallConn(); rerr == nil {
+			_ = rc.Control(func(fd uintptr) {
+				canMark = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_MARK, 1) == nil
+			})
+		}
+	}
+	wantMark := justforwardRuleMark(9916)
+	if !canMark {
+		// Unprivileged kernel: R8 requires SO_MARK failure to propagate (NOT be silently swallowed).
+		_, lerr := (&net.ListenConfig{Control: applySocketMarkControl(wantMark | jfBPFMarkDirIn)}).Listen(context.Background(), "tcp", "127.0.0.1:0")
+		tAssert(t, lerr != nil && strings.Contains(lerr.Error(), "SO_MARK"), "unprivileged SO_MARK must propagate error, got %v", lerr)
+		return
+	}
+
+	// Privileged kernel: verify outbound TCP & UDP dials via applySocketOutboundControl carry exact SO_MARK = wantMark!
+	tcpEcho, err := net.Listen("tcp", "127.0.0.1:0")
+	tMust(t, err)
+	defer tcpEcho.Close()
+	go func() {
+		for {
+			c, aerr := tcpEcho.Accept()
+			if aerr != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+	dialer := &net.Dialer{Timeout: 2 * time.Second, Control: applySocketOutboundControl(wantMark, "")}
+	tc, err := dialer.Dial("tcp", tcpEcho.Addr().String())
+	tMust(t, err)
+	defer tc.Close()
+	uc, err := dialer.Dial("udp", "127.0.0.1:9")
+	tMust(t, err)
+	defer uc.Close()
+	readMark := func(c net.Conn) uint32 {
+		rc, rerr := c.(syscall.Conn).SyscallConn()
+		tMust(t, rerr)
+		var v int
+		var gerr error
+		tMust(t, rc.Control(func(fd uintptr) { v, gerr = unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_MARK) }))
+		tMust(t, gerr)
+		return uint32(v)
+	}
+	tAssert(t, readMark(tc) == wantMark, "outbound Go Guard TCP socket must set SO_MARK=%#x, got %#x", wantMark, readMark(tc))
+	tAssert(t, readMark(uc) == wantMark, "outbound Go Guard UDP socket must set SO_MARK=%#x, got %#x", wantMark, readMark(uc))
 }

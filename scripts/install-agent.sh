@@ -20,7 +20,7 @@ FALLBACK_RELEASE_VERSION="${FALLBACK_RELEASE_VERSION:-}"
 GITHUB_ACCELERATOR_DEFAULT_ENABLED="${GITHUB_ACCELERATOR_DEFAULT_ENABLED:-false}"
 GITHUB_ACCELERATOR_DEFAULT_URL="${GITHUB_ACCELERATOR_DEFAULT_URL:-}"
 RUNTIME_VERSION="${JUSTFORWARD_RUNTIME_VERSION:-3.3.3-justforward.7}"
-REALM_VERSION="${JUSTFORWARD_REALM_VERSION:-2.9.6-justforward.3}"
+REALM_VERSION="${JUSTFORWARD_REALM_VERSION:-2.9.6-justforward.4}"
 # --- END JUSTFORWARD PANEL DEFAULTS ---
 
 PANEL_URL_ENV_EXPLICIT="false"; [ "${PANEL_URL+x}" = "x" ] && [ -n "${PANEL_URL:-}" ] && PANEL_URL_ENV_EXPLICIT="true"
@@ -29,7 +29,7 @@ PANEL_URL="${PANEL_URL:-${PANEL_URL_DEFAULT:-}}"; AGENT_TOKEN="${AGENT_TOKEN:-${
 DEFAULT_GITHUB_REPO="https://github.com/retvyn/JustForward"; GITHUB_REPO="${JUSTFORWARD_GITHUB_REPO:-$DEFAULT_GITHUB_REPO}"
 GITHUB_ACCELERATOR_ENABLED="${GITHUB_ACCELERATOR_ENABLED:-${GITHUB_ACCELERATOR_DEFAULT_ENABLED:-false}}"
 GITHUB_ACCELERATOR_URL="${GITHUB_ACCELERATOR_URL:-${GITHUB_ACCELERATOR_DEFAULT_URL:-}}"
-JUSTFORWARD_REALM_VERSION="${JUSTFORWARD_REALM_VERSION:-${REALM_VERSION:-2.9.6-justforward.3}}"; JUSTFORWARD_REALM_SHA256="${JUSTFORWARD_REALM_SHA256:-}"
+JUSTFORWARD_REALM_VERSION="${JUSTFORWARD_REALM_VERSION:-${REALM_VERSION:-2.9.6-justforward.4}}"; JUSTFORWARD_REALM_SHA256="${JUSTFORWARD_REALM_SHA256:-}"
 JUSTFORWARD_AGENT_PROXY="${JUSTFORWARD_AGENT_PROXY:-}"
 PRIMARY_SERVICE_NAME="${SERVICE_NAME:-justforward-agent}"; PRIMARY_GO_AGENT_BIN="${GO_AGENT_BIN:-/usr/local/bin/justforward-agent}"
 PRIMARY_RUNTIME_BIN="${RUNTIME_BIN:-/usr/local/bin/justforward-runtime}"; PRIMARY_DATAPLANE_BIN="${DATAPLANE_BIN:-/usr/local/bin/justforward-dataplane}"
@@ -335,7 +335,7 @@ download_release_binary() {
 
 bin_self_check() { [ -x "$1" ] || return 1; _bc_o="$("$1" "$2" 2>&1 || "$1" --version 2>&1 || true)"; _bc_h="$("$1" -h 2>&1 || true)"; printf '%s\n' "$_bc_h" | grep -Fi -- "$3" >/dev/null && { [ -z "${4:-}" ] || printf '%s\n' "$_bc_h" | grep -Fi -- "$4" >/dev/null; } && printf '%s\n' "$_bc_o" | grep -F "$5" >/dev/null; }
 runtime_self_check() { bin_self_check "$1" -V "-l" "-f" "justforward-runtime ${RUNTIME_VERSION:-3.3.3-justforward.7} ("; }
-realm_self_check() { bin_self_check "$1" -v "-c" "--api-unix" "justforward-realm ${REALM_VERSION:-2.9.6-justforward.3} "; }
+realm_self_check() { bin_self_check "$1" -v "-c" "--api-unix" "justforward-realm ${REALM_VERSION:-2.9.6-justforward.4} "; }
 dataplane_self_check() { bin_self_check "$1" --version "--stdio" "" "justforward-dataplane "; }
 install_verified_binary() {
   _iv_px="$1"; _iv_d="$2"; _iv_l="$3"; _iv_c="$4"; _iv_h64="$5"; _iv_ha="$6"; _iv_pr="$7"; _iv_m="$8"; _iv_arch="$(detect_arch)" || { echo "[错误] 不支持的 CPU 架构: $(uname -m 2>/dev/null || true)" >&2; return 1; }
@@ -344,12 +344,18 @@ install_verified_binary() {
   mkdir -p "$(dirname "$_iv_d")"; [ "$_iv_m" = "skip_ready" ] && _iv_cp && return 0
   ensure_release_version; _iv_eh="$_iv_ha"; [ "$_iv_arch" = "amd64" ] && _iv_eh="$_iv_h64"; _iv_st="$(mktemp "${_iv_d}.candidate.XXXXXX")" || return 1
   if download_release_binary "${_iv_px}${_iv_arch}" "$_iv_st" "$_iv_l" "$_iv_eh" && "$_iv_c" "$_iv_st" && mv -f "$_iv_st" "$_iv_d"; then chmod 0755 "$_iv_d" 2>/dev/null || true; restore_selinux_context; echo "[信息] ${_iv_l} 安装完成: ${_iv_d}"; return 0; fi
-  rm -f "$_iv_st"; [ "$_iv_m" = "copy_fallback" ] && _iv_cp && return 0; echo "[错误] ${_iv_l} 安装或自检失败" >&2; return 1
+  rm -f "$_iv_st"
+  echo "[错误] ${_iv_l} 安装或自检失败" >&2
+  if [ -x "$_iv_d" ]; then
+    echo "[保留] $_iv_d" >&2
+    case "$_iv_c" in realm_self_check) "$_iv_d" -v >&2 || true ;; runtime_self_check) "$_iv_d" -V >&2 || true ;; dataplane_self_check) "$_iv_d" --version >&2 || true ;; esac
+  fi
+  return 1
 }
 install_go_agent() { ensure_release_version; _ig_a="$(detect_arch)" || { echo "[错误] 不支持的 CPU 架构: $(uname -m)" >&2; return 1; }; echo "[信息] 目标 Agent Release 版本: v${RELEASE_VERSION}"; _ig_h="${JUSTFORWARD_AGENT_ARM64_SHA256:-}"; [ "$_ig_a" = "amd64" ] && _ig_h="${JUSTFORWARD_AGENT_AMD64_SHA256:-}"; download_release_binary "justforward-agent-linux-${_ig_a}" "$GO_AGENT_BIN" "JustForward Agent" "$_ig_h"; }
 install_runtime() { install_verified_binary "gost-" "$RUNTIME_BIN" "GOST runtime" runtime_self_check "${JUSTFORWARD_GOST_AMD64_SHA256:-}" "${JUSTFORWARD_GOST_ARM64_SHA256:-}" "${PRIMARY_RUNTIME_BIN:-}" "skip_ready"; }
 install_realm() { install_verified_binary "realm-" "${REALM_BIN:-/usr/local/bin/realm}" "Realm runtime" realm_self_check "${JUSTFORWARD_REALM_AMD64_SHA256:-${JUSTFORWARD_REALM_SHA256:-}}" "${JUSTFORWARD_REALM_ARM64_SHA256:-${JUSTFORWARD_REALM_SHA256:-}}" "" "skip_ready"; }
-install_dataplane() { install_verified_binary "justforward-dataplane-linux-" "$DATAPLANE_BIN" "Rust dataplane" dataplane_self_check "${JUSTFORWARD_DATAPLANE_AMD64_SHA256:-}" "${JUSTFORWARD_DATAPLANE_ARM64_SHA256:-}" "${PRIMARY_DATAPLANE_BIN:-}" "copy_fallback" || { echo "[警告] Rust dataplane 安装失败（将回退 Go 协议守卫）" >&2; return 1; }; }
+install_dataplane() { install_verified_binary "justforward-dataplane-linux-" "$DATAPLANE_BIN" "Rust dataplane" dataplane_self_check "${JUSTFORWARD_DATAPLANE_AMD64_SHA256:-}" "${JUSTFORWARD_DATAPLANE_ARM64_SHA256:-}" "" "replace"; }
 
 current_service_manager() {
   [ "$NO_SERVICE" = "true" ] && { printf 'none'; return 0; }
@@ -601,7 +607,7 @@ do_install() {
   activate_slot "$_di_tgt"; [ "$PROXY_EXPLICIT" = "true" ] || configure_proxy_env || exit 1; install_deps; enable_ip_forwarding_sysctl; enable_justforward_fq_qdisc; read_existing_config
   _di_pp="$(canonical_panel_url "${EXISTING_PANEL_URL:-}")"; _di_pt="${EXISTING_TOKEN:-}"; _di_chg=0
   if [ -n "$_di_pt" ] || [ -n "$_di_pp" ]; then [ "$_di_pt" != "$_di_tok" ] || [ "$_di_pp" != "$PANEL_URL" ] && _di_chg=1; elif [ -d "$RUNTIME_CONFIG_DIR" ] || [ -d "$REALM_CONFIG_DIR" ] || [ -d "$STATE_DIR" ] || [ -d "$AGENT_RUN_DIR" ]; then _di_chg=1; fi
-  install_go_agent; install_dataplane || true; install_realm || true; install_runtime; stop_all_agent_processes
+  install_go_agent || return 1; install_dataplane || return 1; install_realm || return 1; install_runtime || return 1; stop_all_agent_processes
   if [ "$_di_chg" = 1 ]; then [ -n "$_di_pt" ] || [ -n "$_di_pp" ] && echo "[信息] 检测到面板地址或 Agent Token 变更 (${SERVICE_NAME})，正在清理当前实例的转发进程、规则与本地状态..."; cleanup_previous_host_forwarding_state; fi
   mkdir -p "$CONFIG_DIR" "$RUNTIME_CONFIG_DIR" "$REALM_CONFIG_DIR" "$STATE_DIR"; [ "$_di_chg" = 1 ] && rm -rf "$CONFIG_DIR/installation.json" "$CONFIG_DIR/retired-installations"
   write_agent_config_json "$CONFIG_DIR/config.json" "$PANEL_URL" "$_di_tok" "${JUSTFORWARD_AGENT_PROXY:-}"; chmod 600 "$CONFIG_DIR/config.json" 2>/dev/null || true; restore_selinux_context; write_agent_service
@@ -619,7 +625,7 @@ do_upgrade() {
     activate_slot "$_du_s"; [ "$PROXY_EXPLICIT" = "true" ] || configure_proxy_env || exit 1; read_existing_config
     _ug_pn="$(canonical_panel_url "${EXISTING_PANEL_URL:-}")"; [ "$PANEL_URL_EXPLICIT" = "true" ] && [ -n "${PANEL_URL:-}" ] && _ug_pn="$(canonical_panel_url "$PANEL_URL")"
     _ug_tk="${EXISTING_TOKEN:-}"; [ "$TOKEN_EXPLICIT" = "true" ] && [ -n "$_du_tok" ] && _ug_tk="$_du_tok"; [ -n "$_ug_pn" ] && [ -n "$_ug_tk" ] || { echo "[错误] 未找到现有 Agent 配置 (${CONFIG_DIR}/config.json)" >&2; exit 1; }
-    install_go_agent; install_dataplane || true; install_realm || true; install_runtime; _ug_cfg="$CONFIG_DIR/config.json"
+    install_go_agent || return 1; install_dataplane || return 1; install_realm || return 1; install_runtime || return 1; _ug_cfg="$CONFIG_DIR/config.json"
     if [ ! -f "$_ug_cfg" ] && [ -f "$LEGACY_CONFIG_DIR/config.json" ]; then mkdir -p "$CONFIG_DIR"; _ug_mt="$(umask 077; mktemp "$CONFIG_DIR/.legacy-config.XXXXXX")"; cp "$LEGACY_CONFIG_DIR/config.json" "$_ug_mt" && chmod 600 "$_ug_mt" && mv -f "$_ug_mt" "$_ug_cfg" || { rm -f "$_ug_mt"; echo "[错误] 迁移旧版配置文件失败: $_ug_cfg" >&2; exit 1; }; fi
     if { [ "$PROXY_EXPLICIT" = "true" ] || [ "$PANEL_URL_EXPLICIT" = "true" ] || [ "$TOKEN_EXPLICIT" = "true" ]; } && [ -f "$_ug_cfg" ]; then
       _ug_ut="$(mktemp "$CONFIG_DIR/.upgrade-config.XXXXXX")"

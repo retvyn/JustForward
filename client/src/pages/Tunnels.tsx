@@ -7,7 +7,7 @@ import { LatencyRating } from "@/components/LatencyRating";
 import { LinkSpeedTestButton } from "@/components/LinkSpeedTest";
 import { PersistentPagination, usePersistentPageRequest, useServerPagination } from "@/components/PersistentPagination";
 import { SortableDragHandle, SortableItem, SortableReorderContext, useOptimisticSortableOrder, useSortableReorder } from "@/components/SortableDragHandle";
-import { Badge, Button, Card, CardContent, Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger, IconSwitch, Input, Label, Popover, PopoverContent, PopoverTrigger, Select, SelectContent, SelectItem, SelectTrigger, SelectValue, SlidingTabsList, OptimisticSwitch, Table, TableBody, TableCell, TableRow, Tabs } from "@/components/ui";
+import { Badge, Button, Card, CardContent, Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger, IconSwitch, Input, Label, Popover, PopoverContent, PopoverTrigger, Select, SelectContent, SelectItem, SelectTrigger, SelectValue, SlidingTabsList, OptimisticSwitch, Switch, Table, TableBody, TableCell, TableRow, Tabs } from "@/components/ui";
 import { useAutoFitTableColumns } from "@/hooks/useAutoFitTableColumns";
 import { useLocalTableLayout } from "@/hooks/useLocalTableLayout";
 import { usePageVisible } from "@/hooks/usePageVisible";
@@ -22,7 +22,7 @@ import { formatTunnelTestToastMessage, getTunnelCardRouteSummary, isTunnelTestPe
 import { cn } from "@/lib/utils";
 import { buildIdMap, formatTrafficMultiplierInput } from "@/lib/viewModelIndex";
 import { formatLinkLimits, ForwardGroupsContent, LinkCardHeader, LinkLimitBadges, LinkStatusBadges } from "@/pages/ForwardGroups";
-import { FORWARD_PROTOCOL_SHORT_LABELS, formatTunnelProtocolShort, getTunnelEngineByMode, GOST_TUNNEL_PROTOCOLS, isForwardProtocolEnabled, isJustForwardTunnelProtocol, isRealmTunnelProtocol, JUSTFORWARD_TUNNEL_PROTOCOLS, normalizeForwardProtocolSettings, REALM_TUNNEL_PROTOCOLS, TUNNEL_ENGINE_LABELS, TUNNEL_PROTOCOLS, type TunnelEngine, type TunnelProtocol } from "@shared/forwardTypes";
+import { FORWARD_PROTOCOL_SHORT_LABELS, formatTunnelProtocolShort, getTunnelEngineByMode, GOST_TUNNEL_PROTOCOLS, isForwardProtocolEnabled, isJustForwardTunnelProtocol, isLoadBalanceStrategySupported, isRealmTunnelProtocol, isTunnelLinkSpeedSupported, JUSTFORWARD_TUNNEL_PROTOCOLS, maxTunnelExitHostsForEngine, normalizeForwardProtocolSettings, REALM_TUNNEL_PROTOCOLS, TUNNEL_ENGINE_LABELS, TUNNEL_PROTOCOLS, type TunnelEngine, type TunnelProtocol } from "@shared/forwardTypes";
 import { hostTrafficExcluded } from "@shared/hostMeta";
 import type { TableColumn } from "@shared/tableLayout";
 import { trafficMultiplierFromInput } from "@shared/trafficMultiplier";
@@ -32,7 +32,7 @@ type LinkSection = (typeof LINK_SECTIONS)[number];
 type TunnelLB = "round_robin" | "fallback" | "random" | "ip_hash" | "latency";
 type TunnelNet = "public" | "private";
 type TunnelColId = "name" | "route" | "protocol" | "portRange" | "latency" | "limits" | "status" | "actions";
-type TunnelForm = { name: string; mode: TunnelProtocol; certDomain: string; entryHostIds: number[]; exitHostIds: number[]; networkType: TunnelNet; loadBalanceStrategy: TunnelLB; portRangeStart: string; portRangeEnd: string; rateLimitMbps: string; trafficMultiplier: string };
+type TunnelForm = { name: string; mode: TunnelProtocol; certDomain: string; entryHostIds: number[]; exitHostIds: number[]; networkType: TunnelNet; loadBalanceStrategy: TunnelLB; udpExpectReply: boolean; portRangeStart: string; portRangeEnd: string; rateLimitMbps: string; trafficMultiplier: string };
 type LinkLatRow = { entryHostId: number; entryHostName: string; exitHostId: number; exitHostName: string; isPrimaryExit?: boolean; disabledByTraffic?: boolean; latencyMs: number | null; isTimeout?: boolean; pending?: boolean };
 
 const LINK_SECTION_TABS = [{ value: "tunnels" as const, label: "隧道转发", icon: GraphIcon }, { value: "ports" as const, label: "端口转发", icon: ArrowsLeftRightIcon }];
@@ -48,7 +48,7 @@ const VIEW_KEY = "justforward.tunnels.viewMode", SEC_KEY = "justforward.tunnels.
 const normProto = (v: unknown, fb: TunnelProtocol = "tls"): TunnelProtocol => { const s = String(v || "").trim().toLowerCase(); return isJustForwardTunnelProtocol(s) ? "jf_tc_l4" : (TUNNEL_PROTOCOLS as readonly string[]).includes(s) ? (s as TunnelProtocol) : fb; };
 const normLb = (v: unknown): TunnelLB => { const s = String(v || "").trim().toLowerCase(); return s === "fallback" || s === "random" || s === "ip_hash" || s === "latency" ? s : "round_robin"; };
 const normAddr = (v: unknown) => { const s = String(v ?? "").trim(); return !s || BAD_ADDR.has(s.toLowerCase()) ? "" : s; };
-const defaultForm = (mode: TunnelProtocol = "tls"): TunnelForm => ({ name: "", mode, certDomain: "", entryHostIds: [], exitHostIds: [], networkType: "public", loadBalanceStrategy: "round_robin", portRangeStart: "", portRangeEnd: "", rateLimitMbps: "0", trafficMultiplier: "1" });
+const defaultForm = (mode: TunnelProtocol = "tls"): TunnelForm => ({ name: "", mode, certDomain: "", entryHostIds: [], exitHostIds: [], networkType: "public", loadBalanceStrategy: "round_robin", udpExpectReply: false, portRangeStart: "", portRangeEnd: "", rateLimitMbps: "0", trafficMultiplier: "1" });
 const exitPreviewAddr = (h: any, net: TunnelNet) => {
   const priv = normAddr(h?.tunnelEntryIp), pub = [h?.entryIp, h?.preferredIpv4, h?.ipv4, h?.preferredIpv6, h?.ipv6, h?.ip].map(normAddr).find(Boolean) || "";
   return net === "private" && priv ? { address: priv, isPrivate: true, hasPrivateIp: true } : pub ? { address: pub, isPrivate: false, hasPrivateIp: Boolean(priv) } : priv ? { address: priv, isPrivate: true, hasPrivateIp: true } : { address: "-", isPrivate: false, hasPrivateIp: false };
@@ -178,17 +178,21 @@ export default function Tunnels() {
   const openCreate = () => { setEditingId(null); setNetTouched(false); setForm(defaultForm(defaultProto)); setShowDialog(true); };
   const openEdit = (x: any) => {
     const pick = (a: any, fb: any) => (Array.isArray(a) && a.length ? a.map(Number).filter((n: number) => n > 0) : fb ? [Number(fb)] : []);
+    const mode = normProto(x.mode, defaultProto), rawLb = normLb(x.loadBalanceStrategy);
     setEditingId(Number(x.id)); setNetTouched(true);
-    setForm({ name: x.name || "", mode: normProto(x.mode, defaultProto), certDomain: x.certDomain || "", entryHostIds: pick(x.entryHostIds, x.entryHostId), exitHostIds: pick(x.exitHostIds, x.exitHostId), networkType: x.networkType === "private" ? "private" : "public", loadBalanceStrategy: normLb(x.loadBalanceStrategy), portRangeStart: x.portRangeStart != null ? String(x.portRangeStart) : "", portRangeEnd: x.portRangeEnd != null ? String(x.portRangeEnd) : "", rateLimitMbps: String(Number(x.rateLimitMbps || 0)), trafficMultiplier: formatTrafficMultiplierInput(x.trafficMultiplier) });
+    setForm({ name: x.name || "", mode, certDomain: x.certDomain || "", entryHostIds: pick(x.entryHostIds, x.entryHostId), exitHostIds: pick(x.exitHostIds, x.exitHostId), networkType: x.networkType === "private" ? "private" : "public", loadBalanceStrategy: rawLb, udpExpectReply: !!x.udpExpectReply, portRangeStart: x.portRangeStart != null ? String(x.portRangeStart) : "", portRangeEnd: x.portRangeEnd != null ? String(x.portRangeEnd) : "", rateLimitMbps: String(Number(x.rateLimitMbps || 0)), trafficMultiplier: formatTrafficMultiplierInput(x.trafficMultiplier) });
     setShowDialog(true);
   };
   const handleSubmit = () => {
     const name = form.name.trim(), entryHostIds = Array.from(new Set(form.entryHostIds.filter((n) => Number.isInteger(n) && n > 0))), exitHostIds = Array.from(new Set(form.exitHostIds.filter((n) => Number.isInteger(n) && n > 0)));
     if (!name || !entryHostIds.length || !exitHostIds.length) return void toast.error(t("请填写隧道名称，并至少选择 1 台入口主机和 1 台出口主机"));
+    const eng = getTunnelEngineByMode(form.mode), maxExits = maxTunnelExitHostsForEngine(eng);
+    if (exitHostIds.length > maxExits) return void toast.error(t("出口主机最多支持 {0} 台", [maxExits]));
+    if (!isLoadBalanceStrategySupported(eng, form.loadBalanceStrategy)) return void toast.error(t("当前隧道引擎不支持所选负载策略"));
     const eSet = new Set(entryHostIds); if (exitHostIds.some((n) => eSet.has(n))) return void toast.error(t("入口主机和出口主机不能重叠"));
     const pr = validatePortRangeInputs(form.portRangeStart, form.portRangeEnd); if (!pr.ok) return void toast.error(pr.error);
     const rm = validateRateAndMultiplier(form.rateLimitMbps, form.trafficMultiplier); if (!rm.ok) return void toast.error(rm.error);
-    const payload = { name, mode: form.mode, certDomain: isRealmTunnelProtocol(form.mode) && form.mode !== "realm_tcp" ? (form.certDomain.trim() || null) : null, entryHostId: entryHostIds[0], exitHostId: exitHostIds[0], entryHostIds, exitHostIds, networkType: form.networkType, loadBalanceStrategy: form.loadBalanceStrategy, hopHostIds: [entryHostIds[0], exitHostIds[0]], entryGroupId: null, exitGroupId: null, portRangeStart: pr.start, portRangeEnd: pr.end, rateLimitMbps: rm.rateLimitMbps, trafficMultiplier: trafficMultiplierFromInput(rm.multInput), proxyProtocolReceive: false, proxyProtocolSend: false, proxyProtocolExitReceive: false, proxyProtocolExitSend: false, proxyProtocolVersion: 2 as const, blockHttp: false, blockSocks: false, blockTls: false };
+    const payload = { name, mode: form.mode, certDomain: isRealmTunnelProtocol(form.mode) && form.mode !== "realm_tcp" ? (form.certDomain.trim() || null) : null, entryHostId: entryHostIds[0], exitHostId: exitHostIds[0], entryHostIds, exitHostIds, networkType: form.networkType, loadBalanceStrategy: form.loadBalanceStrategy, udpExpectReply: isJustForwardTunnelProtocol(form.mode) && exitHostIds.length > 1 && form.loadBalanceStrategy === "fallback" && !!form.udpExpectReply, hopHostIds: [entryHostIds[0], exitHostIds[0]], entryGroupId: null, exitGroupId: null, portRangeStart: pr.start, portRangeEnd: pr.end, rateLimitMbps: rm.rateLimitMbps, trafficMultiplier: trafficMultiplierFromInput(rm.multInput), proxyProtocolReceive: false, proxyProtocolSend: false, proxyProtocolExitReceive: false, proxyProtocolExitSend: false, proxyProtocolVersion: 2 as const, blockHttp: false, blockSocks: false, blockTls: false };
     editingId ? updateMut.mutate({ id: editingId, ...payload }) : createMut.mutate(payload);
   };
   const confirmDelete = () => {
@@ -202,12 +206,15 @@ export default function Tunnels() {
   const renderActions = (x: any, vm: { entryHosts: any[]; exitHosts: any[] }, opts: { includeSwitch?: boolean; centered?: boolean } = {}) => !isAdmin ? null : (
     <div data-hit-gap-row="sm" className={opts.centered ? "inline-flex items-center justify-center gap-1" : "flex shrink-0 items-center justify-end gap-1"}>
       <TunnelLatencyTestAction tunnelId={Number(x.id)} entryHosts={vm.entryHosts} exitHosts={vm.exitHosts} loadBalanceStrategy={x.loadBalanceStrategy} testing={testingId === Number(x.id)} disabled={testingId !== null || testMut.isPending} onRun={runTest} />
-      <LinkSpeedTestButton resourceType="tunnel" resourceId={x.id} name={x.name} entryHosts={vm.entryHosts} exitHosts={vm.exitHosts} loadBalanceStrategy={x.loadBalanceStrategy} />
+      {isTunnelLinkSpeedSupported(x) && <LinkSpeedTestButton resourceType="tunnel" resourceId={x.id} name={x.name} entryHosts={vm.entryHosts} exitHosts={vm.exitHosts} loadBalanceStrategy={x.loadBalanceStrategy} />}
       {opts.includeSwitch !== false && renderToggle(x)}
       <TipIconButton label={t("编辑隧道")} icon={<PencilSimpleIcon className="h-4 w-4 shrink-0" />} onClick={() => openEdit(x)} />
       <TipIconButton label={t("删除隧道")} icon={<TrashIcon className="h-4 w-4 shrink-0" />} className="h-8 w-8 text-muted-foreground hover:bg-destructive/10 hover:text-destructive" onClick={() => setDeletingTunnel(x)} />
     </div>
   );
+  const formEngine = getTunnelEngineByMode(form.mode), maxExitHosts = maxTunnelExitHostsForEngine(formEngine), supportedLbOpts = useMemo(() => LB_OPTS.filter((o) => isLoadBalanceStrategySupported(formEngine, o.value)), [formEngine]);
+  const lbStrategyUnsupported = !isLoadBalanceStrategySupported(formEngine, form.loadBalanceStrategy);
+  const currentUnsupportedLbOpt = useMemo(() => (lbStrategyUnsupported ? LB_OPTS.find((o) => o.value === form.loadBalanceStrategy) ?? null : null), [form.loadBalanceStrategy, lbStrategyUnsupported]);
   const entrySet = useMemo(() => new Set(form.entryHostIds), [form.entryHostIds]), exitSet = useMemo(() => new Set(form.exitHostIds), [form.exitHostIds]);
   const selectedTunnelHosts = useMemo(() => Array.from(new Set([...form.entryHostIds, ...form.exitHostIds])).map((id) => hostById.get(id)).filter(Boolean), [form.entryHostIds, form.exitHostIds, hostById]);
   const jfUnsupported = useMemo(() => findJustForwardUnsupportedHosts(selectedTunnelHosts), [selectedTunnelHosts]), jfDisabledByHost = selectedTunnelHosts.length > 0 && jfUnsupported.length > 0;
@@ -330,19 +337,30 @@ export default function Tunnels() {
               <Field label={t("隧道名称")}><Input placeholder={t("例如: 沪港 TLS 专线")} value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} /></Field>
               <div className={cn("grid gap-3", isJustForwardTunnelProtocol(form.mode) ? "sm:grid-cols-2" : "sm:grid-cols-3")}>
                 <Field label={t("隧道引擎")}>
-                  <Select value={getTunnelEngineByMode(form.mode)} onValueChange={(v) => { const eng = v as TunnelEngine, cands = eng === "realm" ? REALM_TUNNEL_PROTOCOLS : eng === "justforward" ? JUSTFORWARD_TUNNEL_PROTOCOLS : GOST_TUNNEL_PROTOCOLS; setForm({ ...form, mode: cands.find((p) => isForwardProtocolEnabled(protoSettings, p)) ?? cands[0] }); }}>
+                  <Select value={formEngine} onValueChange={(v) => { const eng = v as TunnelEngine, cands = eng === "realm" ? REALM_TUNNEL_PROTOCOLS : eng === "justforward" ? JUSTFORWARD_TUNNEL_PROTOCOLS : GOST_TUNNEL_PROTOCOLS; setForm((p) => ({ ...p, mode: cands.find((m) => isForwardProtocolEnabled(protoSettings, m)) ?? cands[0] })); }}>
                     <SelectTrigger><SelectValue /></SelectTrigger>
                     <SelectContent><SelectItem value="gost">GOST</SelectItem><SelectItem value="realm">Realm</SelectItem><SelectItem value="justforward" disabled={jfSysDisabled || jfDisabledByHost}>JustForward{jfSysDisabled ? ` (${t("系统已禁用")})` : jfDisabledByHost ? ` (${t("当前主机不支持")})` : ""}</SelectItem></SelectContent>
                   </Select>
                 </Field>
-                {!isJustForwardTunnelProtocol(form.mode) && <Field label={t("转发协议")}><Select value={form.mode} onValueChange={(v) => setForm({ ...form, mode: v as TunnelProtocol })}><SelectTrigger><SelectValue /></SelectTrigger><SelectContent>{(getTunnelEngineByMode(form.mode) === "realm" ? REALM_TUNNEL_PROTOCOLS : GOST_TUNNEL_PROTOCOLS).map((p) => { const dis = !isForwardProtocolEnabled(protoSettings, p); return <SelectItem key={p} value={p} disabled={dis}>{t(FORWARD_PROTOCOL_SHORT_LABELS[p])}{dis ? ` (${t("系统已禁用")})` : ""}</SelectItem>; })}</SelectContent></Select></Field>}
-                <Field label={t("负载策略")}><Select value={form.loadBalanceStrategy} onValueChange={(v) => setForm({ ...form, loadBalanceStrategy: normLb(v) })}><SelectTrigger><SelectValue /></SelectTrigger><SelectContent>{LB_OPTS.map((o) => <SelectItem key={o.value} value={o.value} textValue={t(LB_SHORT[o.value])}>{t(o.label)}</SelectItem>)}</SelectContent></Select></Field>
+                {!isJustForwardTunnelProtocol(form.mode) && <Field label={t("转发协议")}><Select value={form.mode} onValueChange={(v) => setForm({ ...form, mode: v as TunnelProtocol })}><SelectTrigger><SelectValue /></SelectTrigger><SelectContent>{(formEngine === "realm" ? REALM_TUNNEL_PROTOCOLS : GOST_TUNNEL_PROTOCOLS).map((p) => { const dis = !isForwardProtocolEnabled(protoSettings, p); return <SelectItem key={p} value={p} disabled={dis}>{t(FORWARD_PROTOCOL_SHORT_LABELS[p])}{dis ? ` (${t("系统已禁用")})` : ""}</SelectItem>; })}</SelectContent></Select></Field>}
+                <Field label={t("负载策略")}><Select value={form.loadBalanceStrategy} onValueChange={(v) => setForm({ ...form, loadBalanceStrategy: normLb(v) })}><SelectTrigger><SelectValue /></SelectTrigger><SelectContent>{currentUnsupportedLbOpt && <SelectItem value={currentUnsupportedLbOpt.value} disabled textValue={t(LB_SHORT[currentUnsupportedLbOpt.value])}>{t(currentUnsupportedLbOpt.label)} ({t("当前引擎不支持")})</SelectItem>}{supportedLbOpts.map((o) => <SelectItem key={o.value} value={o.value} textValue={t(LB_SHORT[o.value])}>{t(o.label)}</SelectItem>)}</SelectContent></Select></Field>
               </div>
+              {lbStrategyUnsupported && <div role="alert" data-testid="tunnel-unsupported-lb-strategy" className="flex items-start gap-2 rounded-[4px] border border-destructive/40 bg-destructive/5 bg-clip-padding p-3 text-xs leading-5 text-destructive"><WarningIcon className="mt-0.5 h-4 w-4 shrink-0" /><p className="text-pretty">{t("{0} 引擎不支持「{1}」负载策略，请切换为支持的策略后再保存", [TUNNEL_ENGINE_LABELS[formEngine], t(LB_SHORT[form.loadBalanceStrategy])])}</p></div>}
+              {isJustForwardTunnelProtocol(form.mode) && form.exitHostIds.length > 1 && form.loadBalanceStrategy === "fallback" && (
+                <div className="flex items-start justify-between gap-3 rounded-[4px] border border-border bg-secondary/40 bg-clip-padding px-3 py-2">
+                  <div className="space-y-0.5">
+                    <Label htmlFor="tunnel-udp-expect-reply" className="text-xs font-medium">{t("UDP 主备无回复自动切换")}</Label>
+                    <p className="text-[11px] leading-4 text-pretty text-muted-foreground">{t("仅适用于需要后端返回响应的 UDP 协议（如 DNS / RPC）。单向 UDP 流量请保持关闭，避免误判故障。")}</p>
+                  </div>
+                  <Switch id="tunnel-udp-expect-reply" checked={form.udpExpectReply} onCheckedChange={(checked) => setForm((p) => ({ ...p, udpExpectReply: checked }))} />
+                </div>
+              )}
+              {form.exitHostIds.length > maxExitHosts && <div role="alert" data-testid="tunnel-exit-limit-warning" className="flex items-start gap-2 rounded-[4px] border border-destructive/40 bg-destructive/5 bg-clip-padding p-3 text-xs leading-5 text-destructive"><WarningIcon className="mt-0.5 h-4 w-4 shrink-0" /><p className="text-pretty">{t("{0} 引擎出口主机最多支持 {1} 台，当前已选 {2} 台", [TUNNEL_ENGINE_LABELS[formEngine], maxExitHosts, form.exitHostIds.length])}</p></div>}
               {isJustForwardTunnelProtocol(form.mode) && jfUnsupported.length > 0 && <div role="alert" data-testid="tunnel-justforward-preflight" className="flex items-start gap-2 rounded-[4px] border border-border bg-secondary/70 bg-clip-padding p-3 text-xs leading-5 text-foreground"><WarningIcon className="mt-0.5 h-4 w-4 shrink-0 text-foreground" /><div className="space-y-1 font-[450]">{jfUnsupported.map((h) => <p key={h.name} className="text-pretty">{t("所选主机不支持 {0} 转发引擎：{1}", ["JustForward", `${h.name}（${h.reason}）`])}</p>)}</div></div>}
               {isRealmTunnelProtocol(form.mode) && form.mode !== "realm_tcp" && <Field label={t("伪装域名 (SNI / Host)")}><Input placeholder="www.bing.com" value={form.certDomain} onChange={(e) => setForm({ ...form, certDomain: e.target.value })} /></Field>}
               <Field label={t("入口主机（可多选）")}><HostMultiSelect hosts={hosts as any[]} value={form.entryHostIds} onChange={(next) => { const s = new Set(next); setForm((p) => { const ex = p.exitHostIds.filter((id) => !s.has(id)); return { ...p, entryHostIds: next, exitHostIds: ex, networkType: autoNetType(p.networkType, ex) }; }); }} disabledHostIds={exitSet} disabledReason={t("已选为出口")} placeholder={t("请选择至少 1 台入口主机")} renderHostBadge={renderHostExcluded} /></Field>
-              <Field label={t("出口主机（可多选）")}>
-                <HostMultiSelect hosts={hosts as any[]} value={form.exitHostIds} onChange={(next) => setForm((p) => ({ ...p, exitHostIds: next, networkType: autoNetType(p.networkType, next) }))} disabledHostIds={entrySet} disabledReason={t("已选为入口")} placeholder={t("请选择至少 1 台出口主机")} getSelectedTag={form.loadBalanceStrategy === "fallback" ? (_id, idx) => (idx === 0 ? t("主") : t("备 {0}", [idx])) : undefined} renderHostBadge={renderHostExcluded} />
+              <Field label={t("出口主机（可多选，最多 {0} 台）", [maxExitHosts])}>
+                <HostMultiSelect hosts={hosts as any[]} value={form.exitHostIds} onChange={(next) => { if (next.length > maxExitHosts && next.length > form.exitHostIds.length) { toast.error(t("出口主机最多支持 {0} 台", [maxExitHosts])); return; } setForm((p) => ({ ...p, exitHostIds: next, networkType: autoNetType(p.networkType, next) })); }} disabledHostIds={entrySet} disabledReason={t("已选为入口")} placeholder={t("请选择至少 1 台出口主机")} getSelectedTag={form.loadBalanceStrategy === "fallback" ? (_id, idx) => (idx === 0 ? t("主") : t("备 {0}", [idx])) : undefined} renderHostBadge={renderHostExcluded} />
                 {form.loadBalanceStrategy === "fallback" && form.exitHostIds.length > 0 && (
                   <div className="space-y-2 text-xs">
                     <span className="font-medium text-foreground">{t("主备优先级顺序")}</span>

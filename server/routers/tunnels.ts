@@ -10,7 +10,7 @@ import { invalidateAgentDesiredStateCache } from "../agentHeartbeatRoute";
 import { buildLinkAvailabilitySummaryIndex, cachedLatencyQuery, clientRequestIdSchema, missingPortForwardToolMessage, pageInputShape, portForwardToolPreflight, publicLinkAvailabilitySummary, pushTunnelEndpointRefresh, reorderInputShape, withApiIdempotency } from "./helpers";
 import { defaultTunnelHostAddress, isRealmTunnelMode, realmTunnelSupportsUdp, requireTunnelProtocolEnabled, sanitizeRealmTunnelDomain, selectTunnelDialAddress } from "../forwardProtocols";
 import { groupByNum, posInt, rowBool as dbBool, uniquePositiveIds } from "../repositories/repositoryUtils";
-import { buildTunnelLinkLatencies, clearTunnelAutoHopLatencyState, clearTunnelMultiEntryLatencyState, clearTunnelRuntimeStatus, latencyHistoryWindowInput, planManualTunnelProbes, queueManualTunnelProbeBatch, resolveLatencyHistoryWindow } from "../linkLatencyState";
+import { buildTunnelLinkLatencies, clearTunnelRuleEntryRunning, clearTunnelAutoHopLatencyState, clearTunnelMultiEntryLatencyState, clearTunnelRuntimeStatus, latencyHistoryWindowInput, planManualTunnelProbes, queueManualTunnelProbeBatch, resolveLatencyHistoryWindow } from "../linkLatencyState";
 import { displayQueries } from "../displayQueryCache";
 import { hostGeoForDisplay } from "../hostGeo";
 import { latencyChartBucketSeconds } from "../../shared/diagnostics";
@@ -20,29 +20,38 @@ import { isHostPortExternallyOccupied } from "../agentRuntimeState";
 import { withKeyedTaskLock } from "../boundedCache";
 import { clearReverseTunnelConnection, getReverseTunnelConnectionStatus } from "../agentReportRoutes";
 import { filterTunnelFieldsForUser, getLinkAccessScope, type LinkAccessScope } from "../linkAccessView";
-import { exitGroupUsesMultipleExits, isJustForwardTunnelProtocol, TUNNEL_PROTOCOLS } from "../../shared/forwardTypes";
+import { exitGroupUsesMultipleExits, getTunnelEngineByMode, isJustForwardTunnelProtocol, isLoadBalanceStrategySupported, isTunnelRuleMultiTargetIpHashUnsupported, LOAD_BALANCE_STRATEGY_LABELS, MAX_TUNNEL_EXIT_HOSTS, maxTunnelExitHostsForMode, TUNNEL_ENGINE_LABELS, TUNNEL_PROTOCOLS, type LoadBalanceStrategy } from "../../shared/forwardTypes";
 import { hostTrafficExcluded } from "../../shared/hostMeta";
 
 const tunnelModeSchema = z.enum([...TUNNEL_PROTOCOLS, "jf_sockmap"]), posIntId = z.number().int().positive(), portOpt = z.number().int().min(1).max(65535).nullable().optional();
 const tunnelRawFields = {
   entryGroupId: z.null().optional(), exitGroupId: z.null().optional(), entryHostId: posIntId.optional(), exitHostId: posIntId.optional(),
-  entryHostIds: z.array(posIntId).min(1).max(32).optional(), exitHostIds: z.array(posIntId).min(1).max(32).optional(),
+  entryHostIds: z.array(posIntId).min(1).max(32).optional(), exitHostIds: z.array(posIntId).min(1).max(MAX_TUNNEL_EXIT_HOSTS).optional(),
   portRangeStart: portOpt, portRangeEnd: portOpt, certDomain: z.string().trim().max(128).nullable().optional(), hopHostIds: z.array(posIntId).max(32).optional(),
   name: z.string().trim().min(1).max(128), loadBalanceStrategy: z.enum(["round_robin", "fallback", "random", "ip_hash", "latency"]), mode: tunnelModeSchema,
   rateLimitMbps: z.number().int().min(0).max(1_000_000), trafficMultiplier: z.number().int().min(1).max(5000), networkType: z.enum(["public", "private"]),
   proxyProtocolReceive: z.boolean(), proxyProtocolSend: z.boolean(), proxyProtocolExitReceive: z.boolean(), proxyProtocolExitSend: z.boolean(),
-  proxyProtocolVersion: z.union([z.literal(1), z.literal(2)]), tcpFastOpen: z.boolean(), blockHttp: z.boolean(), blockSocks: z.boolean(), blockTls: z.boolean(),
+  proxyProtocolVersion: z.union([z.literal(1), z.literal(2)]), tcpFastOpen: z.boolean(), blockHttp: z.boolean(), blockSocks: z.boolean(), blockTls: z.boolean(), udpExpectReply: z.boolean(),
 };
 const defBool = () => z.boolean().optional().default(false);
-const tunnelCreateSchema = z.object({ ...tunnelRawFields, loadBalanceStrategy: tunnelRawFields.loadBalanceStrategy.optional().default("round_robin"), mode: tunnelModeSchema.default("tls"), rateLimitMbps: tunnelRawFields.rateLimitMbps.optional().default(0), trafficMultiplier: tunnelRawFields.trafficMultiplier.optional().default(100), networkType: tunnelRawFields.networkType.optional().default("public"), proxyProtocolReceive: defBool(), proxyProtocolSend: defBool(), proxyProtocolExitReceive: defBool(), proxyProtocolExitSend: defBool(), proxyProtocolVersion: tunnelRawFields.proxyProtocolVersion.optional().default(1), tcpFastOpen: defBool(), blockHttp: defBool(), blockSocks: defBool(), blockTls: defBool(), clientRequestId: clientRequestIdSchema });
+const tunnelCreateSchema = z.object({ ...tunnelRawFields, loadBalanceStrategy: tunnelRawFields.loadBalanceStrategy.optional().default("round_robin"), mode: tunnelModeSchema.default("tls"), rateLimitMbps: tunnelRawFields.rateLimitMbps.optional().default(0), trafficMultiplier: tunnelRawFields.trafficMultiplier.optional().default(100), networkType: tunnelRawFields.networkType.optional().default("public"), proxyProtocolReceive: defBool(), proxyProtocolSend: defBool(), proxyProtocolExitReceive: defBool(), proxyProtocolExitSend: defBool(), proxyProtocolVersion: tunnelRawFields.proxyProtocolVersion.optional().default(1), tcpFastOpen: defBool(), blockHttp: defBool(), blockSocks: defBool(), blockTls: defBool(), udpExpectReply: defBool(), clientRequestId: clientRequestIdSchema });
 const tunnelUpdateSchema = z.object(tunnelRawFields).partial().extend({ id: posIntId, isEnabled: z.boolean().optional() });
 const DIRECT_UPDATE_KEYS = ["name", "portRangeStart", "portRangeEnd", "proxyProtocolReceive", "proxyProtocolSend", "proxyProtocolExitReceive", "proxyProtocolExitSend", "proxyProtocolVersion", "tcpFastOpen", "blockHttp", "blockSocks", "blockTls", "isEnabled"] as const;
+const normalizeTunnelUdpExpectReply = (mode: unknown, exitCount: number, strategy: unknown, raw: unknown) =>
+  isJustForwardTunnelProtocol(mode) && exitCount > 1 && String(strategy || "").trim().toLowerCase() === "fallback" && !!raw;
 const canonicalTunnelMode = (mode: unknown): (typeof TUNNEL_PROTOCOLS)[number] => { const raw = String(mode ?? "").trim().toLowerCase(); return isJustForwardTunnelProtocol(raw) ? "jf_tc_l4" : (TUNNEL_PROTOCOLS as readonly string[]).includes(raw) ? (raw as (typeof TUNNEL_PROTOCOLS)[number]) : "tls"; };
 const needsPerRuleExitPort = (mode: unknown) => isRealmTunnelMode(mode) || isJustForwardTunnelProtocol(mode);
 const assertJfConstraints = (mode: unknown, entryHostIds: number[], exitHostIds: number[], hostById: Map<number, any>) => {
   if (!isJustForwardTunnelProtocol(mode)) return;
   const msg = missingPortForwardToolMessage(portForwardToolPreflight(uniquePositiveIds([...entryHostIds, ...exitHostIds]).map((h) => hostById.get(h)).filter(Boolean), "justforward"), "justforward");
   if (msg) throw new Error(msg);
+};
+const assertTunnelStrategySupported = (mode: unknown, strategy: unknown) => {
+  const engine = getTunnelEngineByMode(mode);
+  if (!isLoadBalanceStrategySupported(engine, strategy)) {
+    const label = LOAD_BALANCE_STRATEGY_LABELS[String(strategy || "") as LoadBalanceStrategy] || String(strategy || "");
+    throw new TRPCError({ code: "BAD_REQUEST", message: `${TUNNEL_ENGINE_LABELS[engine]} 引擎不支持「${label}」负载策略` });
+  }
 };
 const assertSupportedInput = (i: { hopHostIds?: number[]; proxyProtocolExitReceive?: boolean; proxyProtocolExitSend?: boolean }) => {
   if (i.proxyProtocolExitReceive === true || i.proxyProtocolExitSend === true) throw new TRPCError({ code: "BAD_REQUEST", message: "隧道出口独立 PROXY Protocol 已不支持，请使用入口或转发端 PROXY Protocol 配置" });
@@ -61,8 +70,13 @@ async function cleanupInternalEntryGroup(entryGroupId: number | null | undefined
   const id = Number(entryGroupId || 0); if (id <= 0) return; const g = await db.getForwardGroupById(id) as any;
   if (g && String(g.groupMode || "") === "entry" && String(g.name || "").startsWith("__tunnel_entry_")) await db.deleteForwardGroup(id);
 }
-async function validateEndpoints(entryHostIds: number[], exitHostIds: number[], pStart: number | null | undefined, pEnd: number | null | undefined) {
+async function validateEndpoints(entryHostIds: number[], exitHostIds: number[], pStart: number | null | undefined, pEnd: number | null | undefined, mode?: unknown, allowLegacyExitCount = false) {
   if (!entryHostIds.length) throw new TRPCError({ code: "BAD_REQUEST", message: "请至少选择 1 台入口主机" }); if (!exitHostIds.length) throw new TRPCError({ code: "BAD_REQUEST", message: "请至少选择 1 台出口主机" });
+  const maxExits = mode !== undefined ? maxTunnelExitHostsForMode(mode) : MAX_TUNNEL_EXIT_HOSTS;
+  if (!allowLegacyExitCount && exitHostIds.length > maxExits) {
+    const engineLabel = mode !== undefined ? `${TUNNEL_ENGINE_LABELS[getTunnelEngineByMode(mode)]} 引擎` : "";
+    throw new TRPCError({ code: "BAD_REQUEST", message: `${engineLabel}出口主机最多支持 ${maxExits} 台` });
+  }
   if (exitHostIds.some((h) => entryHostIds.includes(h))) throw new TRPCError({ code: "BAD_REQUEST", message: "入口主机和出口主机不能重叠" });
   const allHostIds = uniquePositiveIds([...entryHostIds, ...exitHostIds]), hostById = new Map<number, any>((await db.getHostsByIds(allHostIds) as any[]).map((h) => [Number(h.id), h]));
   for (const h of entryHostIds) if (!hostById.has(h)) throw new TRPCError({ code: "NOT_FOUND", message: "所选入口主机不存在" });
@@ -142,10 +156,11 @@ export const tunnelsRouter = router({
       assertSupportedInput(input);
       const held: HostPortReservation[] = []; await afterDatabaseTransactionSettled(() => releaseHostPortReservations(held));
       const entryHostIds = normHostIds(input.entryHostIds, input.entryHostId), exitHostIds = normHostIds(input.exitHostIds, input.exitHostId);
-      const { portRangeStart, portRangeEnd } = normalizePortRange(input.portRangeStart, input.portRangeEnd), { allHostIds, hostById } = await validateEndpoints(entryHostIds, exitHostIds, portRangeStart, portRangeEnd);
-      const createMode = canonicalTunnelMode(input.mode); await requireTunnelProtocolEnabled({ mode: createMode }); assertJfConstraints(createMode, entryHostIds, exitHostIds, hostById);
+      const createMode = canonicalTunnelMode(input.mode);
+      const { portRangeStart, portRangeEnd } = normalizePortRange(input.portRangeStart, input.portRangeEnd), { allHostIds, hostById } = await validateEndpoints(entryHostIds, exitHostIds, portRangeStart, portRangeEnd, createMode);
+      await requireTunnelProtocolEnabled({ mode: createMode }); assertTunnelStrategySupported(createMode, input.loadBalanceStrategy); assertJfConstraints(createMode, entryHostIds, exitHostIds, hostById);
       const { listenPort, extraExitNodes } = await reserveExitPorts(exitHostIds, hostById, held);
-      const id = await db.createTunnel({ name: input.name, entryGroupId: null, exitGroupId: null, entryHostId: entryHostIds[0], exitHostId: exitHostIds[0], mode: createMode, relayMode: "chain", protocolVersion: "v1", connectionDirection: "forward", reverseConnectHost: null, reverseListenPort: 0, listenPort, mimicPort: 0, rateLimitMbps: Math.max(0, Math.floor(Number(input.rateLimitMbps) || 0)), trafficMultiplier: normalizeTrafficMultiplier(input.trafficMultiplier), portRangeStart, portRangeEnd, networkType: input.networkType, connectHost: null, certDomain: input.certDomain ? sanitizeRealmTunnelDomain(input.certDomain) : null, secret: crypto.randomBytes(24).toString("hex"), proxyProtocolReceive: !!input.proxyProtocolReceive, proxyProtocolSend: !!input.proxyProtocolSend, proxyProtocolExitReceive: !!input.proxyProtocolExitReceive, proxyProtocolExitSend: !!input.proxyProtocolExitSend, proxyProtocolVersion: input.proxyProtocolVersion === 2 ? 2 : 1, tcpFastOpen: !!input.tcpFastOpen, udpOverTcp: false, blockHttp: !!input.blockHttp, blockSocks: !!input.blockSocks, blockTls: !!input.blockTls, loadBalanceEnabled: extraExitNodes.length > 0, loadBalanceStrategy: input.loadBalanceStrategy || "round_robin", isEnabled: true, isRunning: false, userId: ctx.user.id } as any);
+      const id = await db.createTunnel({ name: input.name, entryGroupId: null, exitGroupId: null, entryHostId: entryHostIds[0], exitHostId: exitHostIds[0], mode: createMode, relayMode: "chain", protocolVersion: "v1", connectionDirection: "forward", reverseConnectHost: null, reverseListenPort: 0, listenPort, mimicPort: 0, rateLimitMbps: Math.max(0, Math.floor(Number(input.rateLimitMbps) || 0)), trafficMultiplier: normalizeTrafficMultiplier(input.trafficMultiplier), portRangeStart, portRangeEnd, networkType: input.networkType, connectHost: null, certDomain: input.certDomain ? sanitizeRealmTunnelDomain(input.certDomain) : null, secret: crypto.randomBytes(24).toString("hex"), proxyProtocolReceive: !!input.proxyProtocolReceive, proxyProtocolSend: !!input.proxyProtocolSend, proxyProtocolExitReceive: !!input.proxyProtocolExitReceive, proxyProtocolExitSend: !!input.proxyProtocolExitSend, proxyProtocolVersion: input.proxyProtocolVersion === 2 ? 2 : 1, tcpFastOpen: !!input.tcpFastOpen, udpOverTcp: false, blockHttp: !!input.blockHttp, blockSocks: !!input.blockSocks, blockTls: !!input.blockTls, loadBalanceEnabled: extraExitNodes.length > 0, loadBalanceStrategy: input.loadBalanceStrategy || "round_robin", udpExpectReply: normalizeTunnelUdpExpectReply(createMode, exitHostIds.length, input.loadBalanceStrategy || "round_robin", input.udpExpectReply), isEnabled: true, isRunning: false, userId: ctx.user.id } as any);
       const entryGroupId = await syncInternalEntryGroup(id, null, entryHostIds, ctx.user.id); if (entryGroupId) await db.updateTunnel(id, { entryGroupId } as any);
       if (extraExitNodes.length) await db.replaceTunnelExitNodes(id, extraExitNodes);
       await db.createTunnelHops(id, [{ hostId: entryHostIds[0], listenPort: 0, connectHost: null }, { hostId: exitHostIds[0], listenPort, connectHost: null }]);
@@ -159,12 +174,26 @@ export const tunnelsRouter = router({
     const current = await db.getTunnelById(input.id) as any; if (!current) throw new Error("隧道不存在");
     const [prevEntries, prevExtraExits, prevHops] = await Promise.all([db.resolveTunnelEntryHostIds(current), db.getTunnelExitNodes(input.id), db.getTunnelHops(input.id)]);
     const prevExits = normHostIds([Number(current.exitHostId || 0), ...(prevExtraExits as any[]).map((n) => Number(n.hostId || 0))], Number(current.exitHostId || 0));
+    const otherKeys = Object.keys(input).filter((k) => k !== "id" && k !== "isEnabled" && (input as any)[k] !== undefined);
+    if (input.isEnabled === false && otherKeys.length === 0) {
+      const wasEnabled = dbBool(current.isEnabled, true);
+      await db.updateTunnel(input.id, { isEnabled: false, isRunning: false } as any);
+      const rules = ((await db.getForwardRulesByTunnel(input.id)) as any[]).filter((r) => !dbBool(r.pendingDelete));
+      const affected = uniquePositiveIds([...prevEntries, ...prevExits, ...rules.map((r) => r.hostId)]);
+      await afterDatabaseCommit(async () => { clearTransient(input.id); for (const r of rules) clearTunnelRuleEntryRunning(Number(r.id)); displayQueries.invalidate(); pushTunnelHostRefreshes(affected, "tunnel-disabled"); });
+      const updated = await db.getTunnelById(input.id);
+      return { success: true, reset: wasEnabled, syncedRuleCount: wasEnabled ? rules.length : 0, tunnel: updated ? (await hydrateTunnels([updated], await getLinkAccessScope(ctx.user)))[0] || null : null };
+    }
     const nextEntries = input.entryHostIds ? normHostIds(input.entryHostIds) : input.entryHostId ? [input.entryHostId] : prevEntries;
     const nextExits = input.exitHostIds ? normHostIds(input.exitHostIds) : input.exitHostId ? [input.exitHostId] : prevExits;
+    const nextMode = canonicalTunnelMode(input.mode ?? current.mode);
+    const nextEnabled = input.isEnabled !== undefined ? input.isEnabled : dbBool(current.isEnabled, true);
+    const exitsChangedEarly = JSON.stringify(prevExits) !== JSON.stringify(nextExits);
     const { portRangeStart: nextStart, portRangeEnd: nextEnd } = normalizePortRange(input.portRangeStart !== undefined ? input.portRangeStart : current.portRangeStart, input.portRangeEnd !== undefined ? input.portRangeEnd : current.portRangeEnd);
-    const { hostById } = await validateEndpoints(nextEntries, nextExits, nextStart, nextEnd);
-    const nextEntryId = nextEntries[0], nextExitId = nextExits[0], exitHost = hostById.get(nextExitId), nextMode = canonicalTunnelMode(input.mode ?? current.mode);
-    await requireTunnelProtocolEnabled({ mode: nextMode }); assertJfConstraints(nextMode, nextEntries, nextExits, hostById);
+    const { hostById } = await validateEndpoints(nextEntries, nextExits, nextStart, nextEnd, nextMode, !nextEnabled && !exitsChangedEarly && input.mode === undefined);
+    const nextEntryId = nextEntries[0], nextExitId = nextExits[0], exitHost = hostById.get(nextExitId);
+    if (nextEnabled || input.mode !== undefined) await requireTunnelProtocolEnabled({ mode: nextMode });
+    if (nextEnabled) assertJfConstraints(nextMode, nextEntries, nextExits, hostById);
     const prevPortByHost = new Map<number, number>(), prevExtraByHost = new Map<number, any>();
     if (Number(current.exitHostId || 0) > 0 && Number(current.listenPort || 0) > 0) prevPortByHost.set(Number(current.exitHostId), Number(current.listenPort));
     for (const n of prevExtraExits as any[]) { const hid = Number(n.hostId || 0), p = Number(n.listenPort || 0); if (hid > 0 && !prevExtraByHost.has(hid)) prevExtraByHost.set(hid, n); if (hid > 0 && p > 0 && !prevPortByHost.has(hid)) prevPortByHost.set(hid, p); }
@@ -181,12 +210,20 @@ export const tunnelsRouter = router({
     const { listenPort: nextListenPort, extraExitNodes: nextExtras } = await reserveExitPorts(nextExits, hostById, held, { prevPortByHost, sameRes });
     const exitHostChanged = nextExitId !== Number(current.exitHostId), curPort = Number(current.listenPort || 0), exitPolicy = portPolicyFrom(exitHost);
     const nextCertDomain = input.certDomain !== undefined ? (input.certDomain ? sanitizeRealmTunnelDomain(input.certDomain) : null) : (current.certDomain ?? null);
-    const nextLbOn = nextExtras.length > 0, nextLbStrat = input.loadBalanceStrategy ?? (current.loadBalanceStrategy || "round_robin"), nextRate = input.rateLimitMbps !== undefined ? Math.max(0, Math.floor(Number(input.rateLimitMbps) || 0)) : Math.max(0, Math.floor(Number(current.rateLimitMbps || 0)));
-    const nextEnabled = input.isEnabled !== undefined ? input.isEnabled : dbBool(current.isEnabled, true), curNet = String(current.networkType || "public") === "private" ? "private" : "public", nextNet = input.networkType ?? curNet, netChanged = nextNet !== curNet;
-    const entriesChanged = JSON.stringify(prevEntries) !== JSON.stringify(nextEntries), exitsChanged = JSON.stringify(prevExits) !== JSON.stringify(nextExits), rangeChanged = (current.portRangeStart ?? null) !== (nextStart ?? null) || (current.portRangeEnd ?? null) !== (nextEnd ?? null);
-    const keyChanged = entriesChanged || exitsChanged || nextMode !== current.mode || nextListenPort !== curPort || (current.connectHost ?? null) !== null || netChanged || nextCertDomain !== (current.certDomain ?? null) || nextLbOn !== dbBool(current.loadBalanceEnabled) || nextLbStrat !== String(current.loadBalanceStrategy || "round_robin") || nextRate !== Math.max(0, Math.floor(Number(current.rateLimitMbps || 0))) || nextEnabled !== dbBool(current.isEnabled, true);
+    const nextLbOn = nextExtras.length > 0, nextLbStrat = input.loadBalanceStrategy ?? (current.loadBalanceStrategy || "round_robin"), nextUdpExpectReply = normalizeTunnelUdpExpectReply(nextMode, nextExits.length, nextLbStrat, input.udpExpectReply !== undefined ? input.udpExpectReply : dbBool(current.udpExpectReply)), nextRate = input.rateLimitMbps !== undefined ? Math.max(0, Math.floor(Number(input.rateLimitMbps) || 0)) : Math.max(0, Math.floor(Number(current.rateLimitMbps || 0)));
+    if (nextEnabled || input.loadBalanceStrategy !== undefined || input.mode !== undefined) assertTunnelStrategySupported(nextMode, nextLbStrat);
+    const curNet = String(current.networkType || "public") === "private" ? "private" : "public", nextNet = input.networkType ?? curNet, netChanged = nextNet !== curNet;
+    const entriesChanged = JSON.stringify(prevEntries) !== JSON.stringify(nextEntries), exitsChanged = exitsChangedEarly, rangeChanged = (current.portRangeStart ?? null) !== (nextStart ?? null) || (current.portRangeEnd ?? null) !== (nextEnd ?? null);
+    const keyChanged = entriesChanged || exitsChanged || nextMode !== current.mode || nextListenPort !== curPort || (current.connectHost ?? null) !== null || netChanged || nextCertDomain !== (current.certDomain ?? null) || nextLbOn !== dbBool(current.loadBalanceEnabled) || nextLbStrat !== String(current.loadBalanceStrategy || "round_robin") || nextUdpExpectReply !== dbBool(current.udpExpectReply) || nextRate !== Math.max(0, Math.floor(Number(current.rateLimitMbps || 0))) || nextEnabled !== dbBool(current.isEnabled, true);
     const rules = ((await db.getForwardRulesByTunnel(input.id)) as any[]).filter((r) => !dbBool(r.pendingDelete)), disallowsUdp = isRealmTunnelMode(nextMode) && !realmTunnelSupportsUdp(nextMode);
-    if (disallowsUdp) { const u = rules.find((r) => String(r.protocol || "").trim().toLowerCase() === "udp"); if (u) throw new Error(`规则「${u.name || `#${u.id}`}」为纯 UDP 协议，请先修改协议后再切换到 Realm TLS/WS/WSS 隧道`); }
+    if (disallowsUdp && (nextEnabled || input.mode !== undefined)) { const u = rules.find((r) => String(r.protocol || "").trim().toLowerCase() === "udp"); if (u) throw new Error(`规则「${u.name || `#${u.id}`}」为纯 UDP 协议，请先修改协议后再切换到 Realm TLS/WS/WSS 隧道`); }
+    const nextEngine = getTunnelEngineByMode(nextMode);
+    if (nextEnabled || input.mode !== undefined) {
+      const badStratRule = rules.find((r) => dbBool(r.failoverEnabled) && !isLoadBalanceStrategySupported(nextEngine, r.failoverStrategy || "fallback"));
+      if (badStratRule) { const lbl = LOAD_BALANCE_STRATEGY_LABELS[String(badStratRule.failoverStrategy || "") as LoadBalanceStrategy] || String(badStratRule.failoverStrategy || ""); throw new Error(`规则「${badStratRule.name || `#${badStratRule.id}`}」使用了「${lbl}」策略，${TUNNEL_ENGINE_LABELS[nextEngine]} 引擎不支持该策略，请先修改规则负载策略`); }
+      const badIpHashRule = rules.find((r) => isTunnelRuleMultiTargetIpHashUnsupported({ tunnelMode: nextMode, protocol: r.protocol, failoverEnabled: dbBool(r.failoverEnabled), failoverStrategy: r.failoverStrategy || "fallback" }));
+      if (badIpHashRule) throw new Error(`规则「${badIpHashRule.name || `#${badIpHashRule.id}`}」启用了 UDP 多远程地址「IP 哈希」策略，${TUNNEL_ENGINE_LABELS[nextEngine]} 隧道无法在出口保留 UDP 客户端 IP，请先修改规则协议或负载策略`);
+    }
     if (entriesChanged || rangeChanged) {
       const ruleIds = uniquePositiveIds(rules.map((r) => r.id)), added = new Set(nextEntries.filter((h) => !prevEntries.includes(h)));
       for (const hid of nextEntries) {
@@ -199,7 +236,7 @@ export const tunnelsRouter = router({
       }
     }
     const nextEgId = await syncInternalEntryGroup(input.id, current.entryGroupId, nextEntries, Number(current.userId || ctx.user.id));
-    const patch: Record<string, any> = { entryGroupId: nextEgId, exitGroupId: null, entryHostId: nextEntryId, exitHostId: nextExitId, mode: nextMode, listenPort: nextListenPort, connectHost: null, networkType: nextNet, loadBalanceEnabled: nextLbOn, loadBalanceStrategy: nextLbStrat, ...(input.certDomain !== undefined ? { certDomain: nextCertDomain } : {}), ...(netChanged ? { lastLatencyMs: null, lastTestStatus: null, lastTestMessage: null, lastTestAt: null } : {}), ...(input.rateLimitMbps !== undefined ? { rateLimitMbps: nextRate } : {}), ...(input.trafficMultiplier !== undefined ? { trafficMultiplier: normalizeTrafficMultiplier(input.trafficMultiplier) } : {}), ...(keyChanged ? { isRunning: false } : {}) };
+    const patch: Record<string, any> = { entryGroupId: nextEgId, exitGroupId: null, entryHostId: nextEntryId, exitHostId: nextExitId, mode: nextMode, listenPort: nextListenPort, connectHost: null, networkType: nextNet, loadBalanceEnabled: nextLbOn, loadBalanceStrategy: nextLbStrat, udpExpectReply: nextUdpExpectReply, ...(input.certDomain !== undefined ? { certDomain: nextCertDomain } : {}), ...(netChanged ? { lastLatencyMs: null, lastTestStatus: null, lastTestMessage: null, lastTestAt: null } : {}), ...(input.rateLimitMbps !== undefined ? { rateLimitMbps: nextRate } : {}), ...(input.trafficMultiplier !== undefined ? { trafficMultiplier: normalizeTrafficMultiplier(input.trafficMultiplier) } : {}), ...(keyChanged ? { isRunning: false } : {}) };
     for (const k of DIRECT_UPDATE_KEYS) if (input[k] !== undefined) patch[k] = input[k];
     await db.updateTunnel(input.id, patch as any);
     if (Number(current.entryGroupId || 0) > 0 && Number(current.entryGroupId || 0) !== Number(nextEgId || 0)) await cleanupInternalEntryGroup(current.entryGroupId);
@@ -217,13 +254,13 @@ export const tunnelsRouter = router({
           if (!rr) throw new Error(isJustForwardTunnelProtocol(nextMode) ? "出口主机已无可用 JustForward 隧道规则端口" : "出口主机已无可用 Realm 隧道规则端口");
           held.push(rr); ruleExitPort = rr.port;
         }
-        await db.updateForwardRule(Number(r.id), { hostId: nextEntryId, forwardType: "gost", ...(disallowsUdp && String(r.protocol || "").trim().toLowerCase() !== "tcp" ? { protocol: "tcp" } : {}), tunnelExitPort: ruleExitPort, isRunning: false } as any);
+        await db.updateForwardRule(Number(r.id), { hostId: nextEntryId, forwardType: "gost", ...(disallowsUdp && String(r.protocol || "").trim().toLowerCase() !== "tcp" ? { protocol: "tcp" } : {}), ...((!isJustForwardTunnelProtocol(nextMode) || disallowsUdp) && dbBool(r.udpExpectReply) ? { udpExpectReply: false } : {}), tunnelExitPort: ruleExitPort, isRunning: false } as any);
       }
       if (nextExtras.length && rules.length) { if (reenabled && perRuleExit) await db.clearForwardRuleTunnelExitsByTunnel(input.id); await db.reconcileTunnelRuleExitMappings(input.id); }
       else if (!nextExtras.length) await db.clearForwardRuleTunnelExitsByTunnel(input.id);
     }
     const affected = uniquePositiveIds([...prevEntries, ...prevExits, ...nextEntries, ...nextExits, ...rules.map((r) => r.hostId)]);
-    await afterDatabaseCommit(async () => { if (keyChanged) clearTransient(input.id); else clearTunnelRuntimeStatus(input.id); displayQueries.invalidate(); pushTunnelHostRefreshes(affected, "tunnel-updated"); });
+    await afterDatabaseCommit(async () => { if (keyChanged) clearTransient(input.id); else clearTunnelRuntimeStatus(input.id); if (entriesChanged || exitsChanged || nextListenPort !== curPort || nextMode !== current.mode || realmOut || (reenabled && perRuleExit)) for (const r of rules) clearTunnelRuleEntryRunning(Number(r.id)); displayQueries.invalidate(); pushTunnelHostRefreshes(affected, "tunnel-updated"); });
     const updated = await db.getTunnelById(input.id);
     return { success: true, reset: keyChanged, syncedRuleCount: keyChanged ? rules.length : 0, tunnel: updated ? (await hydrateTunnels([updated], await getLinkAccessScope(ctx.user)))[0] || null : null };
   }))),
@@ -242,6 +279,10 @@ export const tunnelsRouter = router({
       for (const r of rules) { const p = Number(r.sourcePort || 0); if (seenPorts.has(p)) throw new Error(`迁移规则中存在重复入口端口 ${p}`); seenPorts.add(p); for (const hid of dstEntries) if (!isPortAllowedByPolicy(p, combineHostPortPolicyWithRange(dstEntryById.get(hid), target.portRangeStart, target.portRangeEnd))) throw new Error(`规则「${r.name}」的入口端口 ${p} 不在目标隧道入口主机允许范围内`); }
       const dstNeedsExitPort = needsPerRuleExitPort(target.mode), dstNoUdp = isRealmTunnelMode(target.mode) && !realmTunnelSupportsUdp(target.mode);
       if (dstNoUdp) { const u = rules.find((r) => String(r.protocol || "").trim().toLowerCase() === "udp"); if (u) throw new Error(`规则「${u.name}」为纯 UDP 协议，无法迁移到 Realm TLS/WS/WSS 隧道`); }
+      const dstEngine = getTunnelEngineByMode(target.mode), badMigStrat = rules.find((r) => dbBool(r.failoverEnabled) && !isLoadBalanceStrategySupported(dstEngine, r.failoverStrategy || "fallback"));
+      if (badMigStrat) { const lbl = LOAD_BALANCE_STRATEGY_LABELS[String(badMigStrat.failoverStrategy || "") as LoadBalanceStrategy] || String(badMigStrat.failoverStrategy || ""); throw new Error(`规则「${badMigStrat.name}」使用了「${lbl}」策略，目标隧道 ${TUNNEL_ENGINE_LABELS[dstEngine]} 引擎不支持该策略`); }
+      const badMigIpHash = rules.find((r) => isTunnelRuleMultiTargetIpHashUnsupported({ tunnelMode: target.mode, protocol: r.protocol, failoverEnabled: dbBool(r.failoverEnabled), failoverStrategy: r.failoverStrategy || "fallback" }));
+      if (badMigIpHash) throw new Error(`规则「${badMigIpHash.name}」启用了 UDP 多远程地址「IP 哈希」策略，目标隧道 ${TUNNEL_ENGINE_LABELS[dstEngine]} 无法在出口保留 UDP 客户端 IP`);
       const dstExitHost = await db.getHostById(dstExitId);
       await db.withDatabaseTransaction(async () => {
         const held: HostPortReservation[] = []; await afterDatabaseTransactionSettled(() => releaseHostPortReservations(held)); const resKeys = new Set<string>();
@@ -253,12 +294,13 @@ export const tunnelsRouter = router({
             if (await db.isPortUsedOnHost(hid, p, migIds, proto, input.id)) throw new Error(`目标隧道入口主机的端口 ${p} 已被占用，无法迁移规则「${r.name}」`);
           }
         }
-        for (const r of rules) await db.updateForwardRule(Number(r.id), { tunnelId: target.id, hostId: dstEntryId, forwardType: "gost", ...(dstNoUdp && String(r.protocol || "").trim().toLowerCase() !== "tcp" ? { protocol: "tcp" } : {}), tunnelExitPort: dstPort, isRunning: false } as any);
+        for (const r of rules) await db.updateForwardRule(Number(r.id), { tunnelId: target.id, hostId: dstEntryId, forwardType: "gost", ...(dstNoUdp && String(r.protocol || "").trim().toLowerCase() !== "tcp" ? { protocol: "tcp" } : {}), ...((!isJustForwardTunnelProtocol(target.mode) || dstNoUdp) && dbBool(r.udpExpectReply) ? { udpExpectReply: false } : {}), tunnelExitPort: dstPort, isRunning: false } as any);
         await db.clearForwardRuleTunnelExitsByTunnel(input.id); await db.deleteTunnel(input.id);
         if (dstNeedsExitPort) for (const r of rules) { const res = await db.reserveTunnelExitPort({ hostId: dstExitId, preferredStart: (dstExitHost as any)?.portRangeStart, preferredEnd: (dstExitHost as any)?.portRangeEnd, excludeRuleIds: migIds, protocol: "both" }); if (!res) throw new Error(isJustForwardTunnelProtocol(target.mode) ? "目标隧道出口主机已无可用 JustForward 规则端口" : "目标隧道出口主机已无可用 Realm 规则端口"); held.push(res); await db.updateForwardRule(Number(r.id), { tunnelExitPort: res.port } as any); }
         if ((dstExits as any[]).length && rules.length) await db.reconcileTunnelRuleExitMappings(Number(target.id));
         await cleanupInternalEntryGroup(tunnel.entryGroupId);
       });
+      for (const r of rules) clearTunnelRuleEntryRunning(Number(r.id));
       finishDelete([...srcAffected, ...dstAffected], "tunnel-delete-migrated", target.id);
       appendPanelLog("info", `[Tunnel] deleted tunnel=${input.id} migratedRules=${rules.length} targetTunnel=${target.id}`);
       return { success: true, migratedRuleCount: rules.length };
@@ -267,6 +309,7 @@ export const tunnelsRouter = router({
     const [srcAffected, assocRules] = await Promise.all([db.resolveTunnelAffectedHostIds(tunnel), db.getForwardRulesByTunnel(input.id)]);
     let delRes: { deletedRuleCount?: number; affectedHostIds?: number[] } | undefined;
     await db.withDatabaseTransaction(async () => { delRes = await db.deleteTunnel(input.id); await cleanupInternalEntryGroup(tunnel.entryGroupId); });
+    for (const r of assocRules as any[]) clearTunnelRuleEntryRunning(Number(r.id));
     finishDelete([...srcAffected, ...(assocRules as any[]).map((r) => r.hostId), ...(delRes?.affectedHostIds || [])], "tunnel-deleted");
     appendPanelLog("info", `[Tunnel] deleted tunnel=${input.id} deletedRules=${impact.forwardRuleCount}`);
     return { success: true, migratedRuleCount: 0 };

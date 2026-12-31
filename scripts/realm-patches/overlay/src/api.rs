@@ -223,7 +223,14 @@ fn decode_endpoint_id(path: &str) -> std::result::Result<String, (u16, &'static 
 
 async fn dispatch_request(method: &str, path: &str, body: &[u8], manager: &EndpointManager) -> (u16, &'static str, Value) {
     match (method, path) {
-        ("GET", "/health") => (200, "OK", json!({"code": 0, "status": "ok", "version": VERSION, "endpoints": manager.len().await})),
+        ("GET", "/health") => {
+            let errors = manager.last_reconcile_errors().await;
+            if errors.is_empty() {
+                (200, "OK", json!({"code": 0, "status": "ok", "version": VERSION, "endpoints": manager.len().await}))
+            } else {
+                (503, "Service Unavailable", json!({"code": 1, "status": "degraded", "version": VERSION, "endpoints": manager.len().await, "errors": errors}))
+            }
+        }
         ("GET", "/endpoints") | ("GET", "/config") => (200, "OK", json!({"code": 0, "endpoints": manager.list_endpoints().await})),
         ("POST", "/endpoints") => match parse_single_endpoint(body) {
             Ok(ep) => match manager.upsert_endpoint(None, ep).await {
@@ -294,6 +301,19 @@ mod tests {
         assert_eq!(unix_req(&sock, "PUT", "/endpoints/e1", &format!("{{\"listen\":\"127.0.0.1:{p}\",\"remote\":\"127.0.0.1:9\"}}")).await.0, 200);
         assert_eq!(unix_req(&sock, "GET", "/endpoints", "").await.1["endpoints"].as_array().unwrap().len(), 1);
         assert_eq!(unix_req(&sock, "DELETE", "/endpoints/e1", "").await.0, 200);
+        let blocker = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let blocked_port = blocker.local_addr().unwrap().port();
+        let full_toml = format!("[[endpoints]]\nid = \"blocked\"\nlisten = \"127.0.0.1:{blocked_port}\"\nremote = \"127.0.0.1:9\"\n");
+        let (st_conflict, _) = unix_req(&sock, "PUT", "/endpoints", &full_toml).await;
+        assert_eq!(st_conflict, 409);
+        let (st_health_bad, body_bad) = unix_req(&sock, "GET", "/health", "").await;
+        assert_eq!(st_health_bad, 503);
+        assert_eq!(body_bad["code"], 1);
+        assert!(!body_bad["errors"].as_array().unwrap().is_empty());
+        drop(blocker);
+        assert_eq!(unix_req(&sock, "PUT", "/endpoints", &full_toml).await.0, 200);
+        assert_eq!(unix_req(&sock, "GET", "/health", "").await.0, 200);
+        assert_eq!(unix_req(&sock, "DELETE", "/endpoints/blocked", "").await.0, 200);
         let (srv, mut cli) = tokio::io::duplex(256); cli.write_all(b"PUT /endpoints HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n").await.unwrap();
         let _ = handle_http_connection_with_timeout(srv, mgr.clone(), Duration::from_secs(1)).await;
         let mut resp = String::new(); cli.read_to_string(&mut resp).await.unwrap();

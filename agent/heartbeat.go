@@ -79,6 +79,7 @@ type actionStatusPayload struct {
 	IssuedAt            int64  `json:"issuedAt,omitempty"`
 	ConsecutiveFailures int    `json:"consecutiveFailures,omitempty"`
 	RetryNotBefore      int64  `json:"retryNotBefore,omitempty"`
+	ReadyPorts          *[]int `json:"readyPorts,omitempty"`
 }
 
 type actionStatusReport struct {
@@ -843,8 +844,8 @@ func applyReconcileResponse(cfg Config, resp *heartbeatResp, fullReconcile bool)
 	}
 	actionDone := syncDesiredState(cfg, resp.DesiredState)
 	if !fullReconcile {
-		if resp.GuardRules != nil {
-			syncProtocolGuardsAfterActions(cfg, state.GuardRules, actionDone)
+		if resp.GuardRules != nil || resp.DesiredState != nil {
+			syncProtocolGuardsAfterActions(cfg, state.GuardRules, actionDone, resp.DesiredState)
 		}
 		return true
 	}
@@ -876,7 +877,7 @@ func applyReconcileResponse(cfg Config, resp *heartbeatResp, fullReconcile bool)
 			ensureCountingChainsIfNeeded(r)
 		}
 	}
-	syncProtocolGuardsAfterActions(cfg, state.GuardRules, actionDone)
+	syncProtocolGuardsAfterActions(cfg, state.GuardRules, actionDone, resp.DesiredState)
 	maybeReconcileHostFirewallPeriodic(30 * time.Second)
 	if resp.ForceTCPing {
 		agentMetricsForceTCPing.Store(true)
@@ -1197,8 +1198,20 @@ func normalizeDNSWatchHost(raw string) string {
 
 // Batched Action Status Reporter.
 func enqueueActionStatusReport(cfg Config, a action, running bool, message string) {
+	enqueueActionStatusReportWithReadyPorts(cfg, a, running, message, nil)
+}
+
+func enqueueActionStatusReportWithReadyPorts(cfg Config, a action, running bool, message string, readyPorts *[]int) {
 	st := cmp.Or(strings.TrimSpace(a.StatusType), "rule")
-	p := actionStatusPayload{a.RuleID, a.TunnelID, st, a.SourcePort, a.TargetPort, running, strings.TrimSpace(message), strings.TrimSpace(a.ForwardType), strings.TrimSpace(a.Protocol), a.IssuedAt, 0, 0}
+	var rpCopy *[]int
+	if readyPorts != nil {
+		cp := slices.Clone(*readyPorts)
+		if cp == nil {
+			cp = []int{}
+		}
+		rpCopy = &cp
+	}
+	p := actionStatusPayload{a.RuleID, a.TunnelID, st, a.SourcePort, a.TargetPort, running, strings.TrimSpace(message), strings.TrimSpace(a.ForwardType), strings.TrimSpace(a.Protocol), a.IssuedAt, 0, 0, rpCopy}
 	if !running && st == "rule" && strings.TrimSpace(a.Op) == "apply" && a.ConfigRevision > 0 {
 		actionRt.recordMu.Lock()
 		ensureDesiredActionRecordsLoadedLocked()

@@ -10,12 +10,12 @@ import { pushAgentRefresh } from "../agentEvents";
 import { invalidateAgentDesiredStateCache } from "../agentHeartbeatRoute";
 import { combinePortPolicies, describePortPolicy, isPortAllowedByPolicy, normalizePortRange, portPolicyFrom } from "../portReservations";
 import { buildForwardGroupAvailabilitySummaryIndex, cachedLatencyQuery, clientRequestIdSchema, missingPortForwardToolMessage, pageInputShape, portForwardToolPreflight, publicLinkAvailabilitySummary, reorderInputShape, withApiIdempotency, type LinkAvailabilitySummaryIndex } from "./helpers";
-import { EXIT_GROUP_STRATEGIES, FORWARD_TYPES, JUSTFORWARD_TCP_MODES, normalizeForwardRuleProtocol, normalizeJustForwardTcpMode, type ForwardType, type JustForwardTcpMode } from "../../shared/forwardTypes";
+import { EXIT_GROUP_STRATEGIES, FORWARD_TYPES, isLoadBalanceStrategySupported, JUSTFORWARD_TCP_MODES, LOAD_BALANCE_STRATEGY_LABELS, normalizeForwardRuleProtocol, normalizeJustForwardTcpMode, TUNNEL_ENGINE_LABELS, type ForwardType, type JustForwardTcpMode, type LoadBalanceStrategy } from "../../shared/forwardTypes";
 import { MAX_FORWARD_GROUP_MEMBERS } from "../../shared/forwardGroup";
 import { normalizeTrafficMultiplier } from "../../shared/trafficMultiplier";
 import { appendPanelLog } from "../_core/panelLogger";
 import { getLinkAccessScope, visibleForwardGroupMemberIds, type LinkAccessScope } from "../linkAccessView";
-import { optDate, uniquePositiveIds } from "../repositories/repositoryUtils";
+import { optDate, rowBool, uniquePositiveIds } from "../repositories/repositoryUtils";
 
 export type ForwardGroupMode = "port";
 type ForwardGroupMemberRequest = { memberType: "host" | "tunnel"; hostId?: number | null; tunnelId?: number | null; connectHost?: string | null; priority?: number; isEnabled?: boolean };
@@ -56,10 +56,18 @@ async function updateGroupFromInput(id: number, input: ForwardGroupInput) {
   const n = await normalizeGroupInput(input, Number(existing.userId)), desiredEnabled = !!n.data.isEnabled, enabledChanged = !!existing.isEnabled !== desiredEnabled;
   const existingMembers = (existing?.members || []) as ForwardGroupMemberRequest[], membersChanged = memberSig(existingMembers) !== memberSig(n.members);
   const portRangeChanged = (existing?.portRangeStart ?? null) !== (n.data.portRangeStart ?? null) || (existing?.portRangeEnd ?? null) !== (n.data.portRangeEnd ?? null);
-  if (portRangeChanged || membersChanged) {
-    for (const rule of ((await db.getForwardGroupTemplateRules(id)) as any[]).filter((r) => !r?.pendingDelete && Number(r?.pendingDelete || 0) !== 1)) {
-      const sp = Number(rule.sourcePort || 0);
-      if (sp > 0 && !isPortAllowedByPolicy(sp, n.effectivePolicy)) throw new Error(`规则「${rule.name || `#${rule.id}`}」的入口端口 ${sp} 不在更新后的允许范围（${describePortPolicy(n.effectivePolicy)}）内`);
+  const forwardTypeChanged = String(existing?.forwardType || "") !== String(n.data.forwardType || "");
+  if (portRangeChanged || membersChanged || forwardTypeChanged) {
+    const nextFt = n.data.forwardType, checkStrat = nextFt === "gost" || nextFt === "realm" || nextFt === "justforward";
+    for (const rule of ((await db.getForwardGroupTemplateRules(id)) as any[]).filter((r) => !rowBool(r?.pendingDelete))) {
+      if (portRangeChanged || membersChanged) {
+        const sp = Number(rule.sourcePort || 0);
+        if (sp > 0 && !isPortAllowedByPolicy(sp, n.effectivePolicy)) throw new Error(`规则「${rule.name || `#${rule.id}`}」的入口端口 ${sp} 不在更新后的允许范围（${describePortPolicy(n.effectivePolicy)}）内`);
+      }
+      if (checkStrat && rowBool(rule.failoverEnabled) && !isLoadBalanceStrategySupported(nextFt, rule.failoverStrategy || "fallback")) {
+        const lbl = LOAD_BALANCE_STRATEGY_LABELS[String(rule.failoverStrategy || "") as LoadBalanceStrategy] || String(rule.failoverStrategy || "");
+        throw new Error(`规则「${rule.name || `#${rule.id}`}」使用了「${lbl}」策略，${TUNNEL_ENGINE_LABELS[nextFt]} 引擎不支持该策略，请先修改规则负载策略`);
+      }
     }
   }
   const rateLimitChanged = Number(existing?.rateLimitMbps || 0) !== Number(n.data.rateLimitMbps || 0);

@@ -347,7 +347,9 @@ func syncDesiredState(cfg Config, state *desiredState) []<-chan struct{} {
 			desiredExitRuleIDs[a.RuleID] = true
 		}
 	}
-	if reconcileJustForwardTunnelProbes(desiredProbePorts) || reconcileJustForwardExitRules(desiredExitRuleIDs) {
+	probesChanged := reconcileJustForwardTunnelProbes(desiredProbePorts)
+	exitRulesChanged := reconcileJustForwardExitRules(desiredExitRuleIDs)
+	if probesChanged || exitRulesChanged {
 		reconcileHostFirewallPortsIfChanged()
 	}
 	done, seen, pendingJobs := make([]<-chan struct{}, 0, len(state.Actions)), make(map[string]bool, len(state.Actions)), make([]actionJob, 0, len(state.Actions))
@@ -535,7 +537,7 @@ func desiredActionForwardTypeCompatible(local string, a action) bool {
 
 func actionDependsOnProtocolGuard(a action) bool {
 	ft := strings.ToLower(strings.TrimSpace(a.ForwardType))
-	return ft == "guard" || isJustForwardSockmapAction(a)
+	return ft == "guard" || isJustForwardDataplaneAction(a)
 }
 
 func canAdoptDesiredAction(a action) bool {
@@ -598,10 +600,23 @@ func desiredActionLocalRuntimeReadyWithReadiness(a action, readiness *localRunti
 		if lp <= 0 {
 			return false
 		}
-		return getReadiness().gostReadyForPortInScope(lp, gostRuntimeListenProtocol(a.ForwardType, a.Protocol), desiredGostRuntimeScope(a.ForwardType))
+		return gostActionListenReady(getReadiness(), a)
 	default:
 		return a.KnownRunning
 	}
+}
+
+func gostActionListenReady(r *localRuntimeReadiness, a action) bool {
+	lp := effectiveActionListenPort(a)
+	if r == nil || lp <= 0 {
+		return false
+	}
+	scope := desiredGostRuntimeScope(a.ForwardType)
+	if isGuardedBackendAction(a) && strings.TrimSpace(a.ForwardType) == "gost" && normalizeRuntimeProtocol(a.Protocol) == "both" {
+		return r.gostReadyForPortInScope(lp, "tcp", scope) &&
+			(r.gostReadyForPortInScope(a.SourcePort, "udp", scope) || r.gostReadyForPortInScope(lp, "udp", scope))
+	}
+	return r.gostReadyForPortInScope(lp, gostRuntimeListenProtocol(a.ForwardType, a.Protocol), scope)
 }
 
 func desiredGostRuntimeScope(ft string) string {

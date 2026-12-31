@@ -13,18 +13,21 @@ import { appRouter } from "../routers";
 import { createBackendExpressApp } from "../backendListener";
 import { encryptPayload, resetAgentCryptoCaches } from "../agentCrypto";
 import { resetAgentAuthChallengesForTests } from "../agentAuthChallenge";
-import { getHeartbeatFastPathStats, getSteadyHostAuthCachePersistedAt, resetHeartbeatFastPathStats } from "../agentHeartbeatRoute";
+import { allocateGuardBackendPort, buildPortForwardSpec, compileJustForwardDataplanePlan, getHeartbeatFastPathStats, getSteadyHostAuthCachePersistedAt, resetHeartbeatFastPathStats, stableDesiredStateHash, stableStateSignature } from "../agentHeartbeatRoute";
 import { getAgentEventHeartbeatTimerCount, getAgentEventQueueStats, markHostMetricsWatching, registerAgentEventClient } from "../agentEvents";
 import { createBackgroundSummaryCache, dashboardSummaries, operationsSummaries } from "../backgroundSummaryCache";
 import { isDashboardSummaryRefreshTimerArmed, startDashboardSummaryRefresh } from "../dashboardSummaryRefresh";
 import { resolveChainedPeriodicDownstreamLatency, resolveRuleChainedPlan } from "../ruleChainedTopology";
 import { claimAgentInstallation, generateInstallScript } from "../agentRoutes";
-import { GOST_MUX_KEEPALIVE_METADATA, isIpHashStrategy, needsInternalRealmExitProxy, planGuardAndBackendProxyProtocol } from "../forwardProtocols";
+import { formatRealmBalance, getForwardProtocolSettings, GOST_MUX_KEEPALIVE_METADATA, gostExitSelector, isIpHashStrategy, needsInternalRealmExitProxy, parseForwardProtocolSettingsValue, planGuardAndBackendProxyProtocol, renderRealmTunnelExitToml } from "../forwardProtocols";
+import { updateAgentToolInventory } from "../agentRuntimeState";
+import { isLoadBalanceStrategySupported, isTunnelLinkSpeedSupported, JUSTFORWARD_MAX_BACKENDS_PER_RULE, MAX_TUNNEL_EXIT_HOSTS, maxTunnelExitHostsForEngine } from "../../shared/forwardTypes";
+import { JUSTFORWARD_REALM_VERSION } from "../../shared/runtimeBuild";
 import { installDockerPanelOverlayFromRegistry } from "../dockerSelfUpgrade";
 import { AGENT_UPGRADE_REQUEST_TTL_MS, AgentUpgradeRolloutManager, planAgentUpgradeWaves } from "../agentUpgradeRollout";
 import { effectiveGithubAcceleratorFromRecord, githubAcceleratorSettingsFromRecord } from "../_core/systemRouter";
 import { buildLinkSpeedPlan, enqueueLookingGlassAgentTask, takeLookingGlassAgentTasks } from "../agentDiagTasks";
-import { buildTunnelLinkLatencies } from "../linkLatencyState";
+import { buildTunnelLinkLatencies, clearTunnelRuntimeStatusForHost } from "../linkLatencyState";
 import { billingMonthlyBoundary } from "../../shared/billingTime";
 import { AGENT_INSTALLER_RAW_URL } from "../../shared/githubAccelerator";
 import { createPanelBackupEnvelope, decryptMigrationSnapshotBackup, exportMigrationSnapshot, importMigrationSnapshot } from "../migration";
@@ -590,4 +593,820 @@ test("behavioral: ensureDatabaseSchema drops legacy agent_traffic_reports(hostId
       { hostId: 9, producerId: "prod-inline", reportId: "rep-next-3" },
     ]), [false, true]);
   } finally { await fx.cleanup(); }
+});
+
+test("audit regressions [P1-01, P1-02, P2-01..06, P3-01, P3-02, Risk A]: protocol master switch, Realm rate-limit guard, strategy validation, UDP modes, backup ordering & error propagation", async () => {
+  // P3-01: Link speed test support aligns strictly with GOST non-reverse-TLS transports.
+  for (const m of ["tls", "wss", "tcp", "mtls", "mwss", "mtcp"]) assert.equal(isTunnelLinkSpeedSupported({ mode: m }), true);
+  for (const m of ["realm_tcp", "realm_tls", "realm_ws", "realm_wss", "jf_tc_l4", "jf_sockmap"]) assert.equal(isTunnelLinkSpeedSupported({ mode: m }), false);
+  assert.equal(isTunnelLinkSpeedSupported({ mode: "tls", connectionDirection: "reverse" }), false);
+
+  // P2-01: Compiler functions reject unsupported strategies instead of silently downgrading to round-robin.
+  assert.throws(() => formatRealmBalance("random", 2), /Realm does not support/);
+  assert.throws(() => formatRealmBalance("latency", 2), /Realm does not support/);
+  assert.throws(() => gostExitSelector("latency"), /GOST does not support/);
+  assert.equal(isLoadBalanceStrategySupported("justforward", "latency"), true);
+  assert.equal(isLoadBalanceStrategySupported("gost", "latency"), false);
+  assert.equal(isLoadBalanceStrategySupported("realm", "random"), false);
+  assert.equal(isLoadBalanceStrategySupported("realm", "latency"), false);
+
+  // P2-02 & P2-05: Realm exit TOML emits no_tcp = true for pure UDP and auto_failback = false when requested.
+  const realmUdpOnly = renderRealmTunnelExitToml([
+    { listenPort: 25001, remoteAddr: "198.51.100.10:51820", noTcp: true, useUdp: true },
+    { listenPort: 25002, remoteAddr: "198.51.100.10:443", extraRemotes: ["198.51.100.11:443"], balance: "ha: 1, 1", autoFailback: false, useUdp: false },
+  ]);
+  assert.match(realmUdpOnly, /id = "jf-exit-25001"[\s\S]*?network = \{ no_tcp = true, use_udp = true \}/);
+  assert.match(realmUdpOnly, /id = "jf-exit-25002"[\s\S]*?auto_failback = false/);
+
+  // P2-03 + Risk A & P2-04: JustForward multi-target & local/cross-family UDP routes cleanly to userspace UDP without kernel overlap; >24 backends rejected.
+  const jfSingleUdp = compileJustForwardDataplanePlan({ ruleId: 1, tunnelId: 0, sourcePort: 19001, protocol: "udp", targets: [{ resolvedIp: "198.51.100.10", port: 53, addr: "198.51.100.10:53" }], host: { ipv4: "203.0.113.1" }, localHostSelfIps: new Set(["203.0.113.1"]), blockHttp: false, blockSocks: false, blockTls: false, proxyProtocolReceive: false, proxyProtocolSend: false, proxyProtocolVersion: 1, limits: { inMbps: 0, outMbps: 0 }, interfaceName: "", balance: "fallback" });
+  assert.equal(jfSingleUdp.userspaceUdp, false); assert.equal(jfSingleUdp.portForward.justforwardUdpMode, undefined); assert.equal(jfSingleUdp.guardRule, null);
+  const jfMultiBoth = compileJustForwardDataplanePlan({ ruleId: 2, tunnelId: 0, sourcePort: 19002, protocol: "both", targets: [{ resolvedIp: "198.51.100.10", port: 443, addr: "198.51.100.10:443" }, { resolvedIp: "198.51.100.11", port: 443, addr: "198.51.100.11:443" }], host: { ipv4: "203.0.113.1" }, localHostSelfIps: new Set(["203.0.113.1"]), blockHttp: false, blockSocks: false, blockTls: false, proxyProtocolReceive: false, proxyProtocolSend: false, proxyProtocolVersion: 1, limits: { inMbps: 0, outMbps: 0 }, interfaceName: "", balance: "latency" });
+  assert.equal(jfMultiBoth.tcpMode, "tc_l4"); assert.equal(jfMultiBoth.userspaceUdp, true); assert.equal(jfMultiBoth.portForward.justforwardUdpMode, "userspace"); assert.equal(jfMultiBoth.guardRule?.protocol, "udp");
+  const jfLoopUdp = compileJustForwardDataplanePlan({ ruleId: 3, tunnelId: 0, sourcePort: 19003, protocol: "udp", targets: [{ resolvedIp: "127.0.0.1", port: 5353, addr: "127.0.0.1:5353" }], host: { ipv4: "203.0.113.1" }, localHostSelfIps: new Set(["203.0.113.1"]), blockHttp: false, blockSocks: false, blockTls: false, proxyProtocolReceive: false, proxyProtocolSend: false, proxyProtocolVersion: 1, limits: { inMbps: 0, outMbps: 0 }, interfaceName: "", balance: "fallback" });
+  assert.equal(jfLoopUdp.userspaceUdp, true); assert.equal(jfLoopUdp.portForward.justforwardUdpMode, "userspace"); assert.equal(jfLoopUdp.guardRule?.protocol, "udp");
+  const tooManyTargets = Array.from({ length: JUSTFORWARD_MAX_BACKENDS_PER_RULE + 1 }, (_, i) => ({ resolvedIp: `198.51.100.${i + 1}`, port: 443, addr: `198.51.100.${i + 1}:443` }));
+  assert.throws(() => compileJustForwardDataplanePlan({ ruleId: 4, tunnelId: 0, sourcePort: 19004, protocol: "tcp", targets: tooManyTargets, host: { ipv4: "203.0.113.1" }, localHostSelfIps: new Set(["203.0.113.1"]), blockHttp: false, blockSocks: false, blockTls: false, proxyProtocolReceive: false, proxyProtocolSend: false, proxyProtocolVersion: 1, limits: { inMbps: 0, outMbps: 0 }, interfaceName: "", balance: "round_robin" }), /exceeds maximum backend count/);
+  assert.equal(maxTunnelExitHostsForEngine("justforward"), 24);
+  assert.equal(maxTunnelExitHostsForEngine("gost"), 32);
+  assert.equal(maxTunnelExitHostsForEngine("realm"), 32);
+  assert.equal(MAX_TUNNEL_EXIT_HOSTS, 32);
+
+  // P2-06: Preserves priority order of backupTargets and extraRemotes in state signatures and desired-state hashes.
+  const sigBC = stableStateSignature([{ ruleId: 7, listenPort: 20000, backupTargets: [{ targetIp: "1.1.1.1", targetPort: 443 }, { targetIp: "2.2.2.2", targetPort: 443 }] }]);
+  const sigCB = stableStateSignature([{ ruleId: 7, listenPort: 20000, backupTargets: [{ targetIp: "2.2.2.2", targetPort: 443 }, { targetIp: "1.1.1.1", targetPort: 443 }] }]);
+  assert.notEqual(sigBC, sigCB);
+  const hashBC = stableDesiredStateHash([{ op: "apply", ruleId: 7, portForward: { extraRemotes: ["1.1.1.1:443", "2.2.2.2:443"] } }]);
+  const hashCB = stableDesiredStateHash([{ op: "apply", ruleId: 7, portForward: { extraRemotes: ["2.2.2.2:443", "1.1.1.1:443"] } }]);
+  assert.notEqual(hashBC, hashCB);
+
+  // P3-02: Unknown tools, corrupted forwardProtocols JSON, and exhausted guard port pool throw explicit errors.
+  assert.throws(() => buildPortForwardSpec({ ruleId: 1, tool: "unknown_tool", listenPort: 8080, targetHost: "1.1.1.1", targetPort: 443 }), /Unsupported forwarding tool/);
+  assert.throws(() => parseForwardProtocolSettingsValue("{broken-json"), /Invalid forwardProtocols JSON/);
+  assert.throws(() => parseForwardProtocolSettingsValue("[]"), /expected JSON object/);
+  const fullPool = new Set<number>(Array.from({ length: 20_000 }, (_, i) => 40_000 + i));
+  assert.throws(() => allocateGuardBackendPort(1, fullPool), /No available local guard backend port/);
+
+  // Full DB + heartbeat end-to-end verification for P1-01, P1-02, P2-01, P2-04, P2-05, P2-06, P3-02.
+  await withAdminEnv("jf-audit-regressions-", { withAgentServer: true }, async ({ adminCaller, agentPort, sendAgent }) => {
+    const entry = await adminCaller.hosts.create({ name: "Audit-Entry", ip: "198.51.100.1", portRangeStart: 10000, portRangeEnd: 35000 });
+    const exit = await adminCaller.hosts.create({ name: "Audit-Exit", ip: "198.51.100.2", portRangeStart: 10000, portRangeEnd: 35000 });
+    const now = Date.now(), eInst = "a".repeat(64), xInst = "b".repeat(64);
+    await registerAgent(sendAgent, entry, eInst); await registerAgent(sendAgent, exit, xInst);
+    for (const hid of [entry.id, exit.id]) updateAgentToolInventory(hid, { justforward: true, gost: true, realm: true }, now, now);
+
+    // P2-01 API validation on tunnels and rules
+    await assert.rejects(() => adminCaller.tunnels.create({ name: "Bad-GOST-Lat", mode: "tls", entryHostIds: [entry.id], exitHostIds: [exit.id], loadBalanceStrategy: "latency" }), /GOST.*延迟自适应/);
+    await assert.rejects(() => adminCaller.tunnels.create({ name: "Bad-Realm-Rand", mode: "realm_tcp", entryHostIds: [entry.id], exitHostIds: [exit.id], loadBalanceStrategy: "random" }), /Realm.*随机模式/);
+    await assert.rejects(() => adminCaller.tunnels.create({ name: "Bad-Realm-Lat", mode: "realm_tcp", entryHostIds: [entry.id], exitHostIds: [exit.id], loadBalanceStrategy: "latency" }), /Realm.*延迟自适应/);
+    await assert.rejects(() => adminCaller.rules.create({ name: "Bad-Realm-Rule-Rand", hostId: entry.id, forwardType: "realm", protocol: "tcp", sourcePort: 18101, targetIp: "1.1.1.1", targetPort: 443, failoverEnabled: true, failoverStrategy: "random", failoverTargets: [{ targetIp: "1.0.0.1", targetPort: 443 }] }), /Realm.*随机模式/);
+    await assert.rejects(() => adminCaller.rules.create({ name: "Bad-GOST-Rule-Lat", hostId: entry.id, forwardType: "gost", protocol: "tcp", sourcePort: 18102, targetIp: "1.1.1.1", targetPort: 443, failoverEnabled: true, failoverStrategy: "latency", failoverTargets: [{ targetIp: "1.0.0.1", targetPort: 443 }] }), /GOST.*延迟自适应/);
+
+    // P2-04: Reject >24 exit hosts on tunnels.create
+    const extraExits = await Promise.all(Array.from({ length: 24 }, (_, i) => adminCaller.hosts.create({ name: `Audit-X-${i}`, ip: `198.51.100.${10 + i}`, portRangeStart: 10000, portRangeEnd: 35000 })));
+    for (const h of extraExits) updateAgentToolInventory(h.id, { justforward: true, gost: true, realm: true }, now, now);
+    await assert.rejects(() => adminCaller.tunnels.create({ name: "TooManyExits", mode: "jf_tc_l4", entryHostIds: [entry.id], exitHostIds: [exit.id, ...extraExits.map((h) => h.id)], loadBalanceStrategy: "round_robin" }));
+    const tun24 = await adminCaller.tunnels.create({ name: "Exact24Exits", mode: "jf_tc_l4", entryHostIds: [entry.id], exitHostIds: extraExits.map((h) => h.id), loadBalanceStrategy: "round_robin" });
+    assert.ok(tun24.id > 0);
+    await adminCaller.tunnels.delete({ id: tun24.id, confirmRules: true });
+
+    // Seed direct + tunnel rules for P1-01, P1-02, P2-05, P2-06
+    const gostTun = await adminCaller.tunnels.create({ name: "A-GOST", mode: "tls", entryHostIds: [entry.id], exitHostIds: [exit.id] });
+    const realmTun = await adminCaller.tunnels.create({ name: "A-RealmTCP", mode: "realm_tcp", entryHostIds: [entry.id], exitHostIds: [exit.id], rateLimitMbps: 80 });
+    const jfTun = await adminCaller.tunnels.create({ name: "A-JF", mode: "jf_tc_l4", entryHostIds: [entry.id], exitHostIds: [exit.id] });
+
+    const rRealmDirectTcp = await adminCaller.rules.create({ name: "R-Direct-TCP-Lim", hostId: entry.id, forwardType: "realm", protocol: "tcp", sourcePort: 18201, targetIp: "1.1.1.1", targetPort: 443, rateLimitMbps: 100, failoverEnabled: true, failoverStrategy: "fallback", failoverTargets: [{ targetIp: "1.0.0.1", targetPort: 443 }], autoFailback: false });
+    const rRealmDirectUdp = await adminCaller.rules.create({ name: "R-Direct-UDP-Lim", hostId: entry.id, forwardType: "realm", protocol: "udp", sourcePort: 18202, targetIp: "1.1.1.1", targetPort: 53, rateLimitMbps: 50, failoverEnabled: true, failoverStrategy: "round_robin", failoverTargets: [{ targetIp: "1.0.0.1", targetPort: 53 }] });
+    const rRealmTunTcp = await adminCaller.rules.create({ name: "R-Tun-TCP", tunnelId: realmTun.id, forwardType: "gost", protocol: "tcp", sourcePort: 18203, targetIp: "8.8.8.8", targetPort: 443 });
+    const rRealmTunUdp = await adminCaller.rules.create({ name: "R-Tun-UDP", tunnelId: realmTun.id, forwardType: "gost", protocol: "udp", sourcePort: 18204, targetIp: "8.8.4.4", targetPort: 51820 });
+    const rRealmTunBoth = await adminCaller.rules.create({ name: "R-Tun-Both", tunnelId: realmTun.id, forwardType: "gost", protocol: "both", sourcePort: 18205, targetIp: "9.9.9.9", targetPort: 8443 });
+    const rGostTun = await adminCaller.rules.create({ name: "G-Tun-Rule", tunnelId: gostTun.id, forwardType: "gost", protocol: "tcp", sourcePort: 18206, targetIp: "1.1.1.1", targetPort: 443 });
+    const rJfTun = await adminCaller.rules.create({ name: "JF-Tun-Rule", tunnelId: jfTun.id, forwardType: "gost", protocol: "both", sourcePort: 18207, targetIp: "127.0.0.1", targetPort: 9001, failoverEnabled: true, failoverStrategy: "fallback", failoverTargets: [{ targetIp: "127.0.0.1", targetPort: 9002 }, { targetIp: "127.0.0.1", targetPort: 9003 }] });
+    const rGostDirect = await adminCaller.rules.create({ name: "G-Direct", hostId: entry.id, forwardType: "gost", protocol: "tcp", sourcePort: 18208, targetIp: "1.1.1.1", targetPort: 80 });
+
+    const hbEntry1 = await sendAgent(entry.agentToken, "/api/agent/heartbeat", { agentVersion: "2.2.210", agentBootId: "boot-a-1", installationId: eInst, forceReconcile: true });
+    const hbExit1 = await sendAgent(exit.agentToken, "/api/agent/heartbeat", { agentVersion: "2.2.210", agentBootId: "boot-x-1", installationId: xInst, forceReconcile: true });
+
+    // P1-02: Realm direct (TCP + pure UDP) & Realm tunnel (TCP + pure UDP + both) ALL run through Guard with rate limits even with blockHttp/Socks/Tls OFF.
+    for (const [rid, expProto, expBps] of [[rRealmDirectTcp.id, "tcp", 100 * 125_000], [rRealmDirectUdp.id, "udp", 50 * 125_000], [rRealmTunTcp.id, "tcp", 80 * 125_000], [rRealmTunUdp.id, "udp", 80 * 125_000], [rRealmTunBoth.id, "both", 80 * 125_000]] as const) {
+      const g = (hbEntry1.guardRules || []).find((x: any) => Number(x.ruleId) === rid);
+      assert.ok(g, `expected guard rule for rate-limited Realm rule ${rid}`);
+      assert.equal(g.backendForwardType, "realm");
+      assert.equal(g.protocol, expProto);
+      assert.equal(g.limitIn, expBps); assert.equal(g.limitOut, expBps);
+      assert.ok(g.backendPort >= 40_000 && g.backendPort < 60_000);
+      if (expProto === "udp") { assert.equal(g.proxyProtocolSend, false); assert.equal(g.blockHttp, false); }
+      const act = (hbEntry1.desiredState?.actions || []).find((a: any) => a.op === "apply" && a.ruleId === rid);
+      assert.equal(act?.portForward?.listenPort, g.backendPort);
+      assert.equal(act?.portForward?.bindIp, "127.0.0.1");
+    }
+    // P2-02: autoFailback: false propagated on direct Realm PortForwardSpec
+    const actDirectTcp = (hbEntry1.desiredState?.actions || []).find((a: any) => a.op === "apply" && a.ruleId === rRealmDirectTcp.id);
+    assert.equal(actDirectTcp?.portForward?.autoFailback, false);
+
+    // P2-05: Realm tunnel exit TOML sets no_tcp = true ONLY for pure UDP rule, TCP-only has use_udp = false, both has use_udp = true without no_tcp = true.
+    const exitRealmSync = (hbExit1.desiredState?.actions || []).find((a: any) => a.forwardType === "realm-tunnel-sync");
+    const exitToml = Buffer.from(exitRealmSync.managedConfigs[0].contentBase64, "base64").toString("utf8");
+    const [pTcp, pUdp, pBoth] = await Promise.all([rRealmTunTcp.id, rRealmTunUdp.id, rRealmTunBoth.id].map(async (id) => Number((await db.getForwardRuleById(id))!.tunnelExitPort)));
+    const epBlock = (toml: string, p: number) => toml.split("[[endpoints]]").find((b) => b.includes(`id = "jf-exit-${p}"`)) || "";
+    assert.match(epBlock(exitToml, pTcp), /use_udp = false/); assert.doesNotMatch(epBlock(exitToml, pTcp), /no_tcp = true/);
+    assert.match(epBlock(exitToml, pUdp), /no_tcp = true, use_udp = true/);
+    assert.match(epBlock(exitToml, pBoth), /use_udp = true/); assert.doesNotMatch(epBlock(exitToml, pBoth), /no_tcp = true/);
+
+    // P2-06: Swapping backup target order B,C -> C,B changes guardRules signature and delivers updated guardRules even when Agent passes cached stateSignatures!
+    const exitGuard1 = (hbExit1.guardRules || []).find((g: any) => Number(g.ruleId) === (0x0040_0000 | rJfTun.id));
+    assert.deepEqual(exitGuard1?.backupTargets, [{ targetIp: "127.0.0.1", targetPort: 9002 }, { targetIp: "127.0.0.1", targetPort: 9003 }]);
+    await adminCaller.rules.update({ id: rJfTun.id, failoverTargets: [{ targetIp: "127.0.0.1", targetPort: 9003 }, { targetIp: "127.0.0.1", targetPort: 9002 }] });
+    const hbExitSwapped = await sendAgent(exit.agentToken, "/api/agent/heartbeat", { agentVersion: "2.2.210", agentBootId: "boot-x-1", installationId: xInst, forceReconcile: true, stateSignatures: hbExit1.stateSignatures });
+    assert.notEqual(hbExitSwapped.stateSignatures?.guardRules, hbExit1.stateSignatures?.guardRules, "swapped backup order must change guardRules signature");
+    assert.equal(hbExitSwapped.runningRules, undefined, "unchanged section must still be omitted by stateSignatures dedup");
+    assert.ok(Array.isArray(hbExitSwapped.guardRules), "swapped backup order must resend guardRules");
+    const exitGuard2 = (hbExitSwapped.guardRules || []).find((g: any) => Number(g.ruleId) === (0x0040_0000 | rJfTun.id));
+    assert.deepEqual(exitGuard2?.backupTargets, [{ targetIp: "127.0.0.1", targetPort: 9003 }, { targetIp: "127.0.0.1", targetPort: 9002 }]);
+
+    // P1-01: Disabling protocols via forwardProtocols master switch stops existing direct + tunnel entry + tunnel exit rules while keeping enabled ones running!
+    await adminCaller.system.updateSettings({ forwardProtocols: { realm: false, realm_tcp: false, jf_tc_l4: false, tls: false } });
+    const hbEntryOff = await sendAgent(entry.agentToken, "/api/agent/heartbeat", { agentVersion: "2.2.210", agentBootId: "boot-a-1", installationId: eInst, forceReconcile: true });
+    const hbExitOff = await sendAgent(exit.agentToken, "/api/agent/heartbeat", { agentVersion: "2.2.210", agentBootId: "boot-x-1", installationId: xInst, forceReconcile: true });
+    const runningIdsOff = new Set((hbEntryOff.runningRules || []).map((r: any) => Number(r.ruleId)));
+    assert.equal(runningIdsOff.has(rGostDirect.id), true, "enabled direct gost must stay running");
+    for (const disId of [rRealmDirectTcp.id, rRealmDirectUdp.id, rRealmTunTcp.id, rRealmTunUdp.id, rRealmTunBoth.id, rGostTun.id, rJfTun.id]) {
+      assert.equal(runningIdsOff.has(disId), false, `disabled rule ${disId} must not run`);
+    }
+    const exitRealmTomlOff = Buffer.from((hbExitOff.desiredState?.actions || []).find((a: any) => a.forwardType === "realm-tunnel-sync").managedConfigs[0].contentBase64, "base64").toString("utf8");
+    assert.equal(exitRealmTomlOff.includes("[[endpoints]]"), false, "disabled realm_tcp must clear exit TOML");
+    assert.equal(parseGostCfg(hbExitOff, 1).services.length, 0, "disabled tls must clear GOST exit services");
+    assert.equal((hbExitOff.desiredState?.actions || []).some((a: any) => a.forwardType === "justforward-tunnel-probe" || (a.forwardType === "justforward" && a.ruleId >= 0x0040_0000)), false, "disabled jf_tc_l4 must clear exit probes & rules");
+
+    // Re-enabling restores them
+    await adminCaller.system.updateSettings({ forwardProtocols: { realm: true, realm_tcp: true, jf_tc_l4: true, tls: true } });
+    const hbEntryOn = await sendAgent(entry.agentToken, "/api/agent/heartbeat", { agentVersion: "2.2.210", agentBootId: "boot-a-1", installationId: eInst, forceReconcile: true });
+    assert.equal((hbEntryOn.runningRules || []).some((r: any) => Number(r.ruleId) === rRealmDirectTcp.id), true);
+    assert.equal((hbEntryOn.runningRules || []).some((r: any) => Number(r.ruleId) === rJfTun.id), true);
+
+    // P3-02: Corrupted forwardProtocols JSON causes getForwardProtocolSettings() & heartbeat to fail instead of treating all protocols enabled.
+    await db.setSetting("forwardProtocols", "{corrupt-json");
+    await assert.rejects(() => getForwardProtocolSettings(), /Invalid forwardProtocols JSON/);
+    const corruptHb = await agentSignedPost(agentPort, "/api/agent/heartbeat", entry.agentToken, { agentVersion: "2.2.210", agentBootId: "boot-a-1", installationId: eInst, forceReconcile: true });
+    assert.equal(corruptHb.status, 500);
+    await db.setSetting("forwardProtocols", JSON.stringify({ gost: true, realm: true, justforward: true, tls: true, realm_tcp: true, jf_tc_l4: true }));
+
+    // P3-02: Unknown forwardType on an active rule causes heartbeat to fail instead of substituting GOST.
+    await executeRaw(`UPDATE "forward_rules" SET "forwardType" = ? WHERE "id" = ?`, ["bogus_tool", rGostDirect.id]);
+    const badFtHb = await agentSignedPost(agentPort, "/api/agent/heartbeat", entry.agentToken, { agentVersion: "2.2.210", agentBootId: "boot-a-1", installationId: eInst, forceReconcile: true });
+    assert.equal(badFtHb.status, 500);
+    await executeRaw(`UPDATE "forward_rules" SET "forwardType" = ? WHERE "id" = ?`, ["gost", rGostDirect.id]);
+
+    // P2-01: Updating a Port Forward Group's forwardType rejects when an existing template rule uses an unsupported LB strategy.
+    const jfGrp = await adminCaller.forwardGroups.create({ name: "P201-JF-Grp", groupMode: "port", groupType: "host", forwardType: "justforward", members: [{ memberType: "host", hostId: entry.id }] });
+    const jfGrpRule = await adminCaller.rules.create({ name: "P201-Lat-Tpl", forwardGroupId: jfGrp.id, protocol: "tcp", sourcePort: 18290, targetIp: "198.51.100.10", targetPort: 443, failoverEnabled: true, failoverStrategy: "latency", failoverTargets: [{ targetIp: "198.51.100.11", targetPort: 443 }] });
+    await assert.rejects(() => adminCaller.forwardGroups.updateFields({ id: jfGrp.id, forwardType: "realm" }), /延迟自适应.*Realm/);
+    await assert.rejects(() => adminCaller.forwardGroups.updateFields({ id: jfGrp.id, forwardType: "gost" }), /延迟自适应.*GOST/);
+    await adminCaller.rules.delete({ id: jfGrpRule.id });
+    await adminCaller.forwardGroups.delete({ id: jfGrp.id, confirmRules: true });
+
+    // P2-04 / R1 / R6: Oversized (>24 targets) active JustForward rule is quarantined (never silently truncated, emits remove if running, does not brick unrelated host rules), and compileJustForwardDataplanePlan throws explicitly.
+    const rJfDirect = await adminCaller.rules.create({ name: "JF-Direct-Cap", hostId: entry.id, forwardType: "justforward", protocol: "tcp", sourcePort: 18291, targetIp: "198.51.100.1", targetPort: 443 });
+    const manyTargets = JSON.stringify(Array.from({ length: 24 }, (_, idx) => ({ targetIp: `198.51.100.${idx + 2}`, targetPort: 443 })));
+    await executeRaw(`UPDATE "forward_rules" SET "failoverEnabled" = 1, "failoverTargets" = ?, "isRunning" = 1 WHERE "id" = ?`, [manyTargets, rJfDirect.id]);
+    const bigActiveHb = await sendAgent(entry.agentToken, "/api/agent/heartbeat", { agentVersion: "2.2.210", agentBootId: "boot-a-1", installationId: eInst, forceReconcile: true });
+    assert.equal((bigActiveHb.runningRules || []).some((r: any) => Number(r.ruleId) === rJfDirect.id), false, "active >24 backend JustForward rule must be quarantined, not silently truncated");
+    assert.ok((bigActiveHb.desiredState?.actions || []).some((a: any) => a.op === "remove" && Number(a.ruleId) === rJfDirect.id), "previously running >24 backend JustForward rule must emit remove when quarantined");
+    assert.ok((bigActiveHb.runningRules || []).some((r: any) => Number(r.ruleId) === rGostDirect.id), "unrelated rule on same host must remain delivered when >24 backend JustForward rule is quarantined");
+    await executeRaw(`UPDATE "forward_rules" SET "isEnabled" = 0 WHERE "id" = ?`, [rJfDirect.id]);
+    const bigDisabledHb = await sendAgent(entry.agentToken, "/api/agent/heartbeat", { agentVersion: "2.2.210", agentBootId: "boot-a-1", installationId: eInst, forceReconcile: true });
+    assert.ok((bigDisabledHb.desiredState?.actions || []).some((a: any) => a.op === "remove" && Number(a.ruleId) === rJfDirect.id), "disabled >24 backend JustForward rule must emit remove instead of crashing heartbeat");
+    await executeRaw(`DELETE FROM "forward_rules" WHERE "id" = ?`, [rJfDirect.id]);
+
+    // P3-02: Unknown tunnel mode on an enabled tunnel causes heartbeat to fail on entry AND exit instead of falling back to TLS.
+    await executeRaw(`UPDATE "tunnels" SET "mode" = ? WHERE "id" = ?`, ["bogus_mode", gostTun.id]);
+    const badModeEntry = await agentSignedPost(agentPort, "/api/agent/heartbeat", entry.agentToken, { agentVersion: "2.2.210", agentBootId: "boot-a-1", installationId: eInst, forceReconcile: true });
+    const badModeExit = await agentSignedPost(agentPort, "/api/agent/heartbeat", exit.agentToken, { agentVersion: "2.2.210", agentBootId: "boot-x-1", installationId: xInst, forceReconcile: true });
+    assert.equal(badModeEntry.status, 500);
+    assert.equal(badModeExit.status, 500);
+    await executeRaw(`UPDATE "tunnels" SET "mode" = ? WHERE "id" = ?`, ["tls", gostTun.id]);
+
+    // P3-02: Failure in getUsersRuntimeLimitsByIds propagates HTTP 500 instead of silently dropping user rate/connection limits.
+    await executeRaw(`ALTER TABLE "users" DROP COLUMN "maxConnections"`);
+    const badLimitsHb = await agentSignedPost(agentPort, "/api/agent/heartbeat", entry.agentToken, { agentVersion: "2.2.210", agentBootId: "boot-a-1", installationId: eInst, forceReconcile: true });
+    assert.equal(badLimitsHb.status, 500, "DB failure on user runtime limits query must propagate HTTP 500");
+  });
+});
+
+test("recheck audit regressions [R1, R3, R4, R5, R6, R8]: legacy isolation & disable, Realm version upgrade check, UDP ip_hash under rate-limit, shared runtime per-port status, engine-scoped exit caps & apply validation", async () => {
+  // R3: install-agent.sh rejects old 2.9.6-justforward.3 binary and upgrades to JUSTFORWARD_REALM_VERSION (2.9.6-justforward.4).
+  await withTempDir("jf-r3-realm-upg-", async (tmpDir) => {
+    const libPath = path.join(tmpDir, "lib.sh"), realmBin = path.join(tmpDir, "realm");
+    fs.writeFileSync(libPath, `JUSTFORWARD_INSTALLER_LIB_ONLY=1\n. "${path.resolve(process.cwd(), "scripts/install-agent.sh")}"\n`, "utf8");
+    const makeFakeRealm = (ver: string) => `#!/bin/sh\ncase "$1" in\n  -v|--version) echo "justforward-realm ${ver} (test)" ;;\n  -h|--help) echo "Usage: realm -c <CONFIG> --api-unix <SOCK>" ;;\nesac\n`;
+    fs.writeFileSync(realmBin, makeFakeRealm("2.9.6-justforward.3"), { mode: 0o755 });
+    const newRealmScript = Buffer.from(makeFakeRealm(JUSTFORWARD_REALM_VERSION), "utf8");
+    const arch = execFileSync("uname", ["-m"], { encoding: "utf8" }).trim();
+    const mappedArch = arch === "aarch64" || arch === "arm64" ? "arm64" : "amd64";
+    const asset = `realm-${mappedArch}`, sums = `${crypto.createHash("sha256").update(newRealmScript).digest("hex")}  ${asset}\n`;
+    let downloadedNew = 0;
+    const srv = await listenTemp((req, res) => {
+      if ((req.url || "").endsWith("/SHA256SUMS")) { res.writeHead(200); res.end(sums); return; }
+      if ((req.url || "").endsWith(`/${asset}`)) { downloadedNew++; res.writeHead(200); res.end(newRealmScript); return; }
+      res.writeHead(404); res.end();
+    });
+    try {
+      // Old 2.9.6-justforward.3 must NOT pass realm_self_check and install_realm must replace it with 2.9.6-justforward.4
+      await assert.rejects(() => execFileAsync("sh", ["-eu", "-c", `. "${libPath}"\nrealm_self_check "${realmBin}"`]));
+      await execFileAsync("sh", ["-eu", "-c", `. "${libPath}"\nelf_binary_healthy() { return 0; }\nGITHUB_REPO="http://127.0.0.1:${srv.port}"\nRELEASE_VERSION="0.1.0"\nFALLBACK_RELEASE_VERSION=""\nREALM_BIN="${realmBin}"\ninstall_realm`]);
+      assert.equal(downloadedNew, 1, "install_realm must download new realm binary instead of skipping old 2.9.6-justforward.3");
+      const outVer = execFileSync(realmBin, ["-v"], { encoding: "utf8" });
+      assert.ok(outVer.includes(`justforward-realm ${JUSTFORWARD_REALM_VERSION} `), `expected upgraded realm version, got: ${outVer}`);
+      // Second run with upgraded binary skips download
+      await execFileAsync("sh", ["-eu", "-c", `. "${libPath}"\nelf_binary_healthy() { return 0; }\nGITHUB_REPO="http://127.0.0.1:${srv.port}"\nRELEASE_VERSION="0.1.0"\nFALLBACK_RELEASE_VERSION=""\nREALM_BIN="${realmBin}"\ninstall_realm`]);
+      assert.equal(downloadedNew, 1, "second install_realm with already-upgraded binary should skip");
+    } finally { await closeServer(srv.server); }
+  });
+
+  await withAdminEnv("jf-recheck-r1-r8-", { withAgentServer: true }, async ({ adminCaller, agentPort, sendAgent }) => {
+    const entry = await adminCaller.hosts.create({ name: "RC-Entry", ip: "198.51.100.1", portRangeStart: 10000, portRangeEnd: 50000 });
+    const exitA = await adminCaller.hosts.create({ name: "RC-Exit-A", ip: "198.51.100.2", portRangeStart: 10000, portRangeEnd: 50000 });
+    const exitB = await adminCaller.hosts.create({ name: "RC-Exit-B", ip: "198.51.100.3", portRangeStart: 10000, portRangeEnd: 50000 });
+    const now = Date.now(), eInst = "a".repeat(64), aInst = "b".repeat(64), bInst = "c".repeat(64);
+    await registerAgent(sendAgent, entry, eInst); await registerAgent(sendAgent, exitA, aInst); await registerAgent(sendAgent, exitB, bInst);
+    for (const hid of [entry.id, exitA.id, exitB.id]) updateAgentToolInventory(hid, { justforward: true, gost: true, realm: true }, now, now);
+
+    // R1: Same host holds BOTH an enabled legacy unsupported-strategy rule/tunnel AND a normal rule.
+    const normalRule = await adminCaller.rules.create({ name: "R1-Normal", hostId: entry.id, forwardType: "gost", protocol: "tcp", sourcePort: 21001, targetIp: "1.1.1.1", targetPort: 443 });
+    const legacyRealmRule = await adminCaller.rules.create({ name: "R1-Legacy-Realm", hostId: entry.id, forwardType: "realm", protocol: "tcp", sourcePort: 21002, targetIp: "1.1.1.1", targetPort: 80, failoverEnabled: true, failoverStrategy: "fallback", failoverTargets: [{ targetIp: "1.0.0.1", targetPort: 80 }] });
+    await executeRaw(`UPDATE "forward_rules" SET "failoverStrategy" = 'random', "isRunning" = 1 WHERE "id" = ?`, [legacyRealmRule.id]);
+    const legacyGostTun = await adminCaller.tunnels.create({ name: "R1-Legacy-GOST-Tun", mode: "tls", entryHostIds: [entry.id], exitHostIds: [exitA.id, exitB.id], loadBalanceStrategy: "round_robin" });
+    const legacyTunRule = await adminCaller.rules.create({ name: "R1-Legacy-Tun-Rule", tunnelId: legacyGostTun.id, forwardType: "gost", protocol: "tcp", sourcePort: 21003, targetIp: "8.8.8.8", targetPort: 443, failoverEnabled: true, failoverStrategy: "fallback", failoverTargets: [{ targetIp: "8.8.4.4", targetPort: 443 }] });
+    await executeRaw(`UPDATE "tunnels" SET "loadBalanceStrategy" = 'latency' WHERE "id" = ?`, [legacyGostTun.id]);
+    await executeRaw(`UPDATE "forward_rules" SET "failoverStrategy" = 'latency', "isRunning" = 1 WHERE "id" = ?`, [legacyTunRule.id]);
+
+    // Pre-release audit lists both incompatible records without silently rewriting them.
+    const auditList = await db.listIncompatibleLegacyForwardConfigs();
+    assert.ok(auditList.some((x) => x.kind === "rule" && x.id === legacyRealmRule.id && x.strategy === "random"), "audit must list incompatible Realm rule");
+    assert.ok(auditList.some((x) => x.kind === "tunnel" && x.id === legacyGostTun.id && x.strategy === "latency"), "audit must list incompatible GOST tunnel");
+    assert.ok(auditList.some((x) => x.kind === "rule" && x.id === legacyTunRule.id && x.strategy === "latency"), "audit must list incompatible GOST tunnel rule");
+
+    // Host heartbeat MUST succeed (HTTP 200), deliver normalRule, quarantine legacy rules (NOT downgrade to round_robin!), and emit remove for previously-running quarantined rules.
+    const hbR1 = await sendAgent(entry.agentToken, "/api/agent/heartbeat", { agentVersion: "2.2.210", agentBootId: "boot-r1", installationId: eInst, forceReconcile: true });
+    assert.ok((hbR1.runningRules || []).some((r: any) => Number(r.ruleId) === normalRule.id), "unrelated normal rule must still be delivered");
+    assert.equal((hbR1.runningRules || []).some((r: any) => Number(r.ruleId) === legacyRealmRule.id), false, "incompatible Realm rule must NOT be silently downgraded & run");
+    assert.equal((hbR1.runningRules || []).some((r: any) => Number(r.ruleId) === legacyTunRule.id), false, "incompatible GOST tunnel rule must NOT be silently downgraded & run");
+    assert.ok((hbR1.desiredState?.actions || []).some((a: any) => a.op === "remove" && Number(a.ruleId) === legacyRealmRule.id), "previously running incompatible Realm rule must emit remove");
+    assert.equal((await db.getForwardRuleById(legacyRealmRule.id))?.failoverStrategy, "random", "strategy in DB must NOT be silently replaced");
+
+    // Normal rule modification works while incompatible configs are still present, AND disabling incompatible tunnel & rule succeeds directly!
+    await adminCaller.rules.update({ id: normalRule.id, targetPort: 8443 });
+    const hbR1Mod = await sendAgent(entry.agentToken, "/api/agent/heartbeat", { agentVersion: "2.2.210", agentBootId: "boot-r1", installationId: eInst, forceReconcile: true });
+    assert.equal((hbR1Mod.runningRules || []).find((r: any) => Number(r.ruleId) === normalRule.id)?.targetPort, 8443);
+    await adminCaller.tunnels.update({ id: legacyGostTun.id, isEnabled: false });
+    assert.equal((await db.getTunnelById(legacyGostTun.id))?.isEnabled, false, "disabling incompatible tunnel must succeed even with incompatible child rule");
+    await adminCaller.rules.update({ id: legacyRealmRule.id, isEnabled: false });
+    assert.equal((await db.getForwardRuleById(legacyRealmRule.id))?.isEnabled, false, "disabling incompatible rule via rules.update must succeed");
+    await adminCaller.rules.delete({ id: legacyRealmRule.id });
+    await adminCaller.tunnels.delete({ id: legacyGostTun.id, confirmRules: true });
+    await adminCaller.rules.delete({ id: normalRule.id });
+
+    // R4: Rate-limited Realm multi-target UDP / both (direct & multi-exit realm_tcp tunnel) preserves real client IP hashing directly in Guard (no 127.0.0.1 loopback hop!).
+    const r4DirectUdp = await adminCaller.rules.create({ name: "R4-Direct-UDP-Hash", hostId: entry.id, forwardType: "realm", protocol: "udp", sourcePort: 22001, targetIp: "198.51.100.50", targetPort: 5300, rateLimitMbps: 50, failoverEnabled: true, failoverStrategy: "ip_hash", failoverTargets: [{ targetIp: "198.51.100.51", targetPort: 5300 }] });
+    const r4DirectBoth = await adminCaller.rules.create({ name: "R4-Direct-Both-Hash", hostId: entry.id, forwardType: "realm", protocol: "both", sourcePort: 22002, targetIp: "198.51.100.52", targetPort: 5301, rateLimitMbps: 60, failoverEnabled: true, failoverStrategy: "ip_hash", failoverTargets: [{ targetIp: "198.51.100.53", targetPort: 5301 }] });
+    const r4RealmTun = await adminCaller.tunnels.create({ name: "R4-RealmTCP-MultiExit-Hash", mode: "realm_tcp", entryHostIds: [entry.id], exitHostIds: [exitA.id, exitB.id], loadBalanceStrategy: "ip_hash", rateLimitMbps: 70 });
+    const r4TunUdp = await adminCaller.rules.create({ name: "R4-Tun-UDP", tunnelId: r4RealmTun.id, forwardType: "gost", protocol: "udp", sourcePort: 22003, targetIp: "8.8.8.8", targetPort: 53 });
+    const r4TunBoth = await adminCaller.rules.create({ name: "R4-Tun-Both", tunnelId: r4RealmTun.id, forwardType: "gost", protocol: "both", sourcePort: 22004, targetIp: "8.8.4.4", targetPort: 443 });
+
+    const hbR4 = await sendAgent(entry.agentToken, "/api/agent/heartbeat", { agentVersion: "2.2.210", agentBootId: "boot-r4", installationId: eInst, forceReconcile: true });
+    for (const [rid, expProto, expBps] of [[r4DirectUdp.id, "udp", 50 * 125_000], [r4DirectBoth.id, "both", 60 * 125_000], [r4TunUdp.id, "udp", 70 * 125_000], [r4TunBoth.id, "both", 70 * 125_000]] as const) {
+      const g = (hbR4.guardRules || []).find((x: any) => Number(x.ruleId) === rid);
+      assert.ok(g, `R4 expected direct Guard rule for ${rid}`);
+      assert.equal(g.backendPort, 0, `R4 rule ${rid} must NOT bounce UDP ip_hash through 127.0.0.1 loopback Realm`);
+      assert.equal(g.backendForwardType, "");
+      assert.notEqual(g.targetIp, "127.0.0.1");
+      assert.equal(g.balance, "ip_hash");
+      assert.equal(g.protocol, expProto);
+      assert.equal(g.limitIn, expBps); assert.equal(g.limitOut, expBps);
+      assert.ok(Array.isArray(g.backupTargets) && g.backupTargets.length === 1, `R4 rule ${rid} must carry backupTargets directly`);
+      const act = (hbR4.desiredState?.actions || []).find((a: any) => a.op === "apply" && Number(a.ruleId) === rid);
+      assert.equal(act?.forwardType, "guard");
+      assert.equal(act?.portForward, undefined);
+    }
+    // Turning rate limit OFF on r4DirectUdp switches cleanly back to Realm iphash without Guard
+    await adminCaller.rules.update({ id: r4DirectUdp.id, rateLimitMbps: 0 });
+    const hbR4Off = await sendAgent(entry.agentToken, "/api/agent/heartbeat", { agentVersion: "2.2.210", agentBootId: "boot-r4", installationId: eInst, forceReconcile: true });
+    assert.equal((hbR4Off.guardRules || []).some((x: any) => Number(x.ruleId) === r4DirectUdp.id), false);
+    const actR4Off = (hbR4Off.desiredState?.actions || []).find((a: any) => a.op === "apply" && Number(a.ruleId) === r4DirectUdp.id);
+    assert.equal(actR4Off?.forwardType, "realm");
+    assert.equal(actR4Off?.portForward?.balance, "iphash: 1, 1");
+    await adminCaller.rules.delete({ id: r4DirectUdp.id });
+    await adminCaller.rules.delete({ id: r4DirectBoth.id });
+    await adminCaller.tunnels.delete({ id: r4RealmTun.id, confirmRules: true });
+
+    // R5: Same-engine tunnels on one exit host: disabling one protocol must NOT mark it running; empty sync must NOT mark last tunnel running; single-port failure must NOT fail healthy sibling tunnel.
+    const r5Tls = await adminCaller.tunnels.create({ name: "R5-GOST-TLS", mode: "tls", entryHostIds: [entry.id], exitHostIds: [exitA.id] });
+    const r5Wss = await adminCaller.tunnels.create({ name: "R5-GOST-WSS", mode: "wss", entryHostIds: [entry.id], exitHostIds: [exitA.id] });
+    const r5RealmTls = await adminCaller.tunnels.create({ name: "R5-Realm-TLS", mode: "realm_tls", entryHostIds: [entry.id], exitHostIds: [exitA.id] });
+    const r5RealmTcp = await adminCaller.tunnels.create({ name: "R5-Realm-TCP", mode: "realm_tcp", entryHostIds: [entry.id], exitHostIds: [exitA.id] });
+    const hbExitR5All = await sendAgent(exitA.agentToken, "/api/agent/heartbeat", { agentVersion: "2.2.210", agentBootId: "boot-r5", installationId: aInst, forceReconcile: true });
+    const gsAll = hbExitR5All.desiredState.actions.find((a: any) => a.forwardType === "gost-runtime-sync");
+    const rsAll = hbExitR5All.desiredState.actions.find((a: any) => a.forwardType === "realm-tunnel-sync");
+    // Both ports ready initially
+    await sendAgent(exitA.agentToken, "/api/agent/rule-status", { statusType: "runtime", forwardType: "gost-runtime-sync", isRunning: true, readyPorts: [r5Tls.listenPort, r5Wss.listenPort], issuedAt: gsAll.issuedAt, installationId: aInst });
+    await sendAgent(exitA.agentToken, "/api/agent/rule-status", { statusType: "runtime", forwardType: "realm-tunnel-sync", isRunning: true, readyPorts: [r5RealmTls.listenPort, r5RealmTcp.listenPort], issuedAt: rsAll.issuedAt, installationId: aInst });
+    assert.equal((await db.getTunnelById(r5Tls.id))?.isRunning, true);
+    assert.equal((await db.getTunnelById(r5Wss.id))?.isRunning, true);
+    assert.equal((await db.getTunnelById(r5RealmTls.id))?.isRunning, true);
+    assert.equal((await db.getTunnelById(r5RealmTcp.id))?.isRunning, true);
+
+    // Partial bind failure on shared process (isRunning: false, only r5Tls / r5RealmTls bound): healthy sibling MUST stay isRunning=true while failed port becomes false!
+    await sendAgent(exitA.agentToken, "/api/agent/rule-status", { statusType: "runtime", forwardType: "gost-runtime-sync", isRunning: false, readyPorts: [r5Tls.listenPort], issuedAt: gsAll.issuedAt + 1, installationId: aInst });
+    await sendAgent(exitA.agentToken, "/api/agent/rule-status", { statusType: "runtime", forwardType: "realm-tunnel-sync", isRunning: false, readyPorts: [r5RealmTls.listenPort], issuedAt: rsAll.issuedAt + 1, installationId: aInst });
+    assert.equal((await db.getTunnelById(r5Tls.id))?.isRunning, true, "healthy GOST sibling must stay running on sibling bind failure");
+    assert.equal((await db.getTunnelById(r5Wss.id))?.isRunning, false, "unbound GOST sibling must be marked not running");
+    assert.equal((await db.getTunnelById(r5RealmTls.id))?.isRunning, true, "healthy Realm sibling must stay running on sibling bind failure");
+    assert.equal((await db.getTunnelById(r5RealmTcp.id))?.isRunning, false, "unbound Realm sibling must be marked not running");
+
+    // Disable only tls & realm_tls in forwardProtocols: even a legacy status report without readyPorts (isRunning: true) MUST keep disabled protocol tunnels isRunning=false while keeping wss & realm_tcp true!
+    await adminCaller.system.updateSettings({ forwardProtocols: { tls: false, realm_tls: false } });
+    assert.equal((await db.getTunnelById(r5Tls.id))?.isRunning, false, "system.updateSettings must clear disabled protocol tunnel status");
+    assert.equal((await db.getTunnelById(r5RealmTls.id))?.isRunning, false);
+    const hbExitR5Half = await sendAgent(exitA.agentToken, "/api/agent/heartbeat", { agentVersion: "2.2.210", agentBootId: "boot-r5", installationId: aInst, forceReconcile: true });
+    const gsHalf = hbExitR5Half.desiredState.actions.find((a: any) => a.forwardType === "gost-runtime-sync");
+    const rsHalf = hbExitR5Half.desiredState.actions.find((a: any) => a.forwardType === "realm-tunnel-sync");
+    await sendAgent(exitA.agentToken, "/api/agent/rule-status", { statusType: "runtime", forwardType: "gost-runtime-sync", isRunning: true, issuedAt: gsHalf.issuedAt, installationId: aInst });
+    await sendAgent(exitA.agentToken, "/api/agent/rule-status", { statusType: "runtime", forwardType: "realm-tunnel-sync", isRunning: true, issuedAt: rsHalf.issuedAt, installationId: aInst });
+    assert.equal((await db.getTunnelById(r5Tls.id))?.isRunning, false, "disabled tls must NOT be written running=true on gost-runtime-sync success");
+    assert.equal((await db.getTunnelById(r5Wss.id))?.isRunning, true, "enabled wss must be running=true");
+    assert.equal((await db.getTunnelById(r5RealmTls.id))?.isRunning, false, "disabled realm_tls must NOT be written running=true on realm-tunnel-sync success");
+    assert.equal((await db.getTunnelById(r5RealmTcp.id))?.isRunning, true, "enabled realm_tcp must be running=true");
+
+    // Disable the LAST protocol too (empty config stopped cleanly -> isRunning: true, readyPorts: []): ALL tunnels MUST be isRunning=false!
+    await adminCaller.system.updateSettings({ forwardProtocols: { wss: false, realm_tcp: false } });
+    const hbExitR5Empty = await sendAgent(exitA.agentToken, "/api/agent/heartbeat", { agentVersion: "2.2.210", agentBootId: "boot-r5", installationId: aInst, forceReconcile: true });
+    const gsEmpty = hbExitR5Empty.desiredState.actions.find((a: any) => a.forwardType === "gost-runtime-sync");
+    const rsEmpty = hbExitR5Empty.desiredState.actions.find((a: any) => a.forwardType === "realm-tunnel-sync");
+    await sendAgent(exitA.agentToken, "/api/agent/rule-status", { statusType: "runtime", forwardType: "gost-runtime-sync", isRunning: true, readyPorts: [], issuedAt: gsEmpty.issuedAt, installationId: aInst });
+    await sendAgent(exitA.agentToken, "/api/agent/rule-status", { statusType: "runtime", forwardType: "realm-tunnel-sync", isRunning: true, readyPorts: [], issuedAt: rsEmpty.issuedAt, installationId: aInst });
+    for (const tid of [r5Tls.id, r5Wss.id, r5RealmTls.id, r5RealmTcp.id]) assert.equal((await db.getTunnelById(tid))?.isRunning, false, `empty sync must not mark tunnel ${tid} running`);
+    await adminCaller.system.updateSettings({ forwardProtocols: { tls: true, wss: true, realm_tls: true, realm_tcp: true } });
+    for (const tid of [r5Tls.id, r5Wss.id, r5RealmTls.id, r5RealmTcp.id]) await adminCaller.tunnels.delete({ id: tid, confirmRules: true });
+
+    // R6: Engine-specific exit limits: 25 exits allowed for GOST & Realm (create, rename, disable), rejected for JustForward; legacy 25-exit JustForward tunnel can still be disabled without deleting exits first!
+    const extra24 = await Promise.all(Array.from({ length: 24 }, (_, i) => adminCaller.hosts.create({ name: `R6-Exit-${i}`, ip: `198.51.100.${100 + i}`, portRangeStart: 10000, portRangeEnd: 50000 })));
+    for (const h of extra24) updateAgentToolInventory(h.id, { justforward: true, gost: true, realm: true }, now, now);
+    const exits25 = [exitA.id, ...extra24.map((h) => h.id)];
+    const gost25 = await adminCaller.tunnels.create({ name: "R6-GOST-25", mode: "tls", entryHostIds: [entry.id], exitHostIds: exits25, loadBalanceStrategy: "round_robin" });
+    const realm25 = await adminCaller.tunnels.create({ name: "R6-Realm-25", mode: "realm_tcp", entryHostIds: [entry.id], exitHostIds: exits25, loadBalanceStrategy: "round_robin" });
+    await adminCaller.tunnels.update({ id: gost25.id, name: "R6-GOST-25-Renamed" });
+    await adminCaller.tunnels.update({ id: realm25.id, name: "R6-Realm-25-Renamed" });
+    await adminCaller.tunnels.update({ id: gost25.id, isEnabled: false });
+    await adminCaller.tunnels.update({ id: realm25.id, isEnabled: false });
+    assert.equal((await db.getTunnelById(gost25.id))?.isEnabled, false);
+    assert.equal((await db.getTunnelById(realm25.id))?.isEnabled, false);
+    await assert.rejects(() => adminCaller.tunnels.create({ name: "R6-JF-25", mode: "jf_tc_l4", entryHostIds: [entry.id], exitHostIds: exits25, loadBalanceStrategy: "round_robin" }), /JustForward.*24/);
+    // Simulate legacy JustForward tunnel with 25 exits in DB -> enabled over-limit tunnel MUST be quarantined (NOT HTTP 500!), normal rules on same host still delivered, AND disabling works without first deleting exits!
+    const jf24 = await adminCaller.tunnels.create({ name: "R6-JF-Legacy25", mode: "jf_tc_l4", entryHostIds: [entry.id], exitHostIds: extra24.map((h) => h.id), loadBalanceStrategy: "round_robin" });
+    const jf25Rule = await adminCaller.rules.create({ name: "R6-JF-Legacy25-Rule", tunnelId: jf24.id, forwardType: "gost", protocol: "tcp", sourcePort: 22901, targetIp: "1.1.1.1", targetPort: 443 });
+    const jfCoexistNormal = await adminCaller.rules.create({ name: "R6-Coexist-Normal", hostId: entry.id, forwardType: "gost", protocol: "tcp", sourcePort: 22902, targetIp: "1.0.0.1", targetPort: 443 });
+    await executeRaw(`INSERT INTO "tunnel_exit_nodes" ("tunnelId", "seq", "hostId", "listenPort", "mimicPort", "isEnabled", "createdAt", "updatedAt") VALUES (?, 25, ?, 29999, 0, 1, ?, ?)`, [jf24.id, exitA.id, Math.floor(now / 1000), Math.floor(now / 1000)]);
+    const jfExitNodes = await db.getTunnelExitNodes(jf24.id);
+    const addedExitNode = (jfExitNodes as any[]).find((n) => Number(n.hostId) === exitA.id);
+    assert.ok(addedExitNode, "expected inserted 25th exit node");
+    await executeRaw(`INSERT INTO "forward_rule_tunnel_exits" ("ruleId", "tunnelId", "exitNodeId", "exitHostId", "exitSeq", "tunnelExitPort", "createdAt", "updatedAt") VALUES (?, ?, ?, ?, 25, 29998, ?, ?)`, [jf25Rule.id, jf24.id, addedExitNode.id, exitA.id, Math.floor(now / 1000), Math.floor(now / 1000)]);
+    await executeRaw(`UPDATE "forward_rules" SET "isRunning" = 1 WHERE "id" = ?`, [jf25Rule.id]);
+    const hbJf25 = await sendAgent(entry.agentToken, "/api/agent/heartbeat", { agentVersion: "2.2.210", agentBootId: "boot-r6-jf25", installationId: eInst, forceReconcile: true });
+    assert.ok((hbJf25.runningRules || []).some((r: any) => Number(r.ruleId) === jfCoexistNormal.id), "unrelated rule must still be delivered when legacy 25-exit JustForward tunnel is enabled");
+    assert.equal((hbJf25.runningRules || []).some((r: any) => Number(r.ruleId) === jf25Rule.id), false, "over-limit 25-exit JustForward rule must be quarantined, not silently truncated");
+    assert.ok((hbJf25.desiredState?.actions || []).some((a: any) => a.op === "remove" && Number(a.ruleId) === jf25Rule.id), "previously running over-limit JustForward rule must emit remove");
+    await adminCaller.tunnels.update({ id: jf24.id, isEnabled: false });
+    assert.equal((await db.getTunnelById(jf24.id))?.isEnabled, false, "legacy >24 exit JustForward tunnel must be disableable without deleting exits first");
+    await adminCaller.rules.delete({ id: jfCoexistNormal.id });
+    await adminCaller.tunnels.delete({ id: jf24.id, confirmRules: true });
+    await adminCaller.tunnels.delete({ id: gost25.id, confirmRules: true });
+    await adminCaller.tunnels.delete({ id: realm25.id, confirmRules: true });
+
+    // R1 extra: Tunnel with loadBalanceEnabled=false / strategy='none' must NOT be falsely flagged by listIncompatibleLegacyForwardConfigs, AND disabled port-group template rule with legacy strategy can be renamed.
+    const singleExitWithDormant = await adminCaller.tunnels.create({ name: "R5-Dormant-Extra", mode: "tls", entryHostIds: [entry.id], exitHostIds: [exitA.id], loadBalanceStrategy: "round_robin" });
+    await executeRaw(`INSERT INTO "tunnel_exit_nodes" ("tunnelId", "seq", "hostId", "listenPort", "mimicPort", "isEnabled", "createdAt", "updatedAt") VALUES (?, 1, ?, 29888, 0, 1, ?, ?)`, [singleExitWithDormant.id, exitB.id, Math.floor(now / 1000), Math.floor(now / 1000)]);
+    await executeRaw(`UPDATE "tunnels" SET "loadBalanceEnabled" = 0, "loadBalanceStrategy" = 'none', "isRunning" = 1 WHERE "id" = ?`, [singleExitWithDormant.id]);
+    const auditDormant = await db.listIncompatibleLegacyForwardConfigs();
+    assert.equal(auditDormant.some((x) => x.kind === "tunnel" && x.id === singleExitWithDormant.id), false, "single-exit tunnel with loadBalanceEnabled=false must NOT be falsely flagged as incompatible");
+    // R5 extra: Dormant extra exit host (exitB) reporting readyPorts:[] must NOT clobber healthy single-exit tunnel (exitA) to isRunning=false!
+    await sendAgent(exitB.agentToken, "/api/agent/rule-status", { statusType: "runtime", forwardType: "gost-runtime-sync", isRunning: true, readyPorts: [], issuedAt: Date.now() + 1000, installationId: bInst });
+    assert.equal((await db.getTunnelById(singleExitWithDormant.id))?.isRunning, true, "inactive extra-exit host must NOT overwrite healthy single-exit tunnel to isRunning=false");
+    await adminCaller.tunnels.delete({ id: singleExitWithDormant.id, confirmRules: true });
+
+    const r1PortGrp = await adminCaller.forwardGroups.create({ name: "R1-Realm-PortGrp", groupMode: "port", groupType: "host", forwardType: "realm", protocol: "tcp", members: [{ memberType: "host", hostId: entry.id }] });
+    const r1TplRule = await adminCaller.rules.create({ name: "R1-Legacy-Tpl", forwardGroupId: r1PortGrp.id, forwardType: "realm", protocol: "tcp", sourcePort: 22950, targetIp: "1.1.1.1", targetPort: 443, failoverEnabled: true, failoverStrategy: "fallback", failoverTargets: [{ targetIp: "1.0.0.1", targetPort: 443 }] });
+    await executeRaw(`UPDATE "forward_rules" SET "failoverStrategy" = 'random', "isEnabled" = 0 WHERE "id" = ?`, [r1TplRule.id]);
+    await adminCaller.rules.update({ id: r1TplRule.id, name: "R1-Legacy-Tpl-Renamed" });
+    const renamedTpl = await db.getForwardRuleById(r1TplRule.id);
+    assert.equal(renamedTpl?.name, "R1-Legacy-Tpl-Renamed");
+    assert.equal(renamedTpl?.failoverStrategy, "random", "editing disabled legacy template rule must preserve strategy without rewriting");
+    await adminCaller.rules.delete({ id: r1TplRule.id });
+    await adminCaller.forwardGroups.delete({ id: r1PortGrp.id, confirmRules: true });
+
+    // R8: Missing target/port on an active direct rule fails explicitly instead of substituting 127.0.0.1:1.
+    const r8Rule = await adminCaller.rules.create({ name: "R8-Missing-Target", hostId: entry.id, forwardType: "realm", protocol: "tcp", sourcePort: 23001, targetIp: "1.1.1.1", targetPort: 443 });
+    await executeRaw(`UPDATE "forward_rules" SET "targetIp" = '', "targetPort" = 0 WHERE "id" = ?`, [r8Rule.id]);
+    const r8Hb = await agentSignedPost(agentPort, "/api/agent/heartbeat", entry.agentToken, { agentVersion: "2.2.210", agentBootId: "boot-r8", installationId: eInst, forceReconcile: true });
+    assert.equal(r8Hb.status, 500, "active rule with missing targetIp/targetPort must fail instead of falling back to 127.0.0.1:1");
+    await executeRaw(`DELETE FROM "forward_rules" WHERE "id" = ?`, [r8Rule.id]);
+  });
+});
+
+test("audit3 regressions [F1-F7, F9]: udpExpectReply wiring, JF 25-target tunnel quarantine, GOST split UDP ip_hash, tunnel UDP multi-target ip_hash rejection/quarantine, JF tunnel status isolation, Realm exit port readiness & malformed failoverTargets", async () => {
+  await withAdminEnv("jf-audit3-", { withAgentServer: true }, async ({ adminCaller, sendAgent }) => {
+    const entry = await adminCaller.hosts.create({ name: "A3-Entry", ip: "198.51.100.11", portRangeStart: 10000, portRangeEnd: 50000 });
+    const exitA = await adminCaller.hosts.create({ name: "A3-Exit-A", ip: "198.51.100.12", portRangeStart: 10000, portRangeEnd: 50000 });
+    const exitB = await adminCaller.hosts.create({ name: "A3-Exit-B", ip: "198.51.100.13", portRangeStart: 10000, portRangeEnd: 50000 });
+    const now = Date.now(), eInst = "d".repeat(64), aInst = "e".repeat(64), bInst = "f".repeat(64);
+    await registerAgent(sendAgent, entry, eInst);
+    await registerAgent(sendAgent, exitA, aInst);
+    await registerAgent(sendAgent, exitB, bInst);
+    for (const hid of [entry.id, exitA.id, exitB.id]) updateAgentToolInventory(hid, { justforward: true, gost: true, realm: true }, now, now);
+
+    // F1/F2 wiring: udpExpectReply defaults to false, persists when enabled on fallback UDP/both rules & JF fallback tunnels, and is stripped for TCP-only / non-fallback rules.
+    const rOptIn = await adminCaller.rules.create({
+      name: "F1-JF-UDP-OptIn", hostId: entry.id, forwardType: "justforward", protocol: "udp", sourcePort: 24001,
+      targetIp: "198.51.100.60", targetPort: 5301, failoverEnabled: true, failoverStrategy: "fallback",
+      failoverTargets: [{ targetIp: "198.51.100.61", targetPort: 5301 }], udpExpectReply: true,
+    });
+    const rDefaultOff = await adminCaller.rules.create({
+      name: "F2-JF-UDP-DefaultOff", hostId: entry.id, forwardType: "justforward", protocol: "udp", sourcePort: 24002,
+      targetIp: "198.51.100.62", targetPort: 5302, failoverEnabled: true, failoverStrategy: "fallback",
+      failoverTargets: [{ targetIp: "198.51.100.63", targetPort: 5302 }],
+    });
+    const rRrStrip = await adminCaller.rules.create({
+      name: "F2-JF-UDP-RR-Stripped", hostId: entry.id, forwardType: "justforward", protocol: "udp", sourcePort: 24003,
+      targetIp: "198.51.100.64", targetPort: 5303, failoverEnabled: true, failoverStrategy: "round_robin",
+      failoverTargets: [{ targetIp: "198.51.100.65", targetPort: 5303 }], udpExpectReply: true,
+    });
+    assert.equal((await db.getForwardRuleById(rOptIn.id))?.udpExpectReply, true);
+    assert.equal((await db.getForwardRuleById(rDefaultOff.id))?.udpExpectReply, false);
+    assert.equal((await db.getForwardRuleById(rRrStrip.id))?.udpExpectReply, false);
+    const jfTunOptIn = await adminCaller.tunnels.create({
+      name: "F1-JF-Tun-OptIn", mode: "jf_tc_l4", entryHostIds: [entry.id], exitHostIds: [exitA.id, exitB.id],
+      loadBalanceStrategy: "fallback", udpExpectReply: true,
+    });
+    assert.equal((await db.getTunnelById(jfTunOptIn.id))?.udpExpectReply, true);
+    const gostTunStripped = await adminCaller.tunnels.create({
+      name: "F1-GOST-Stripped", mode: "tls", entryHostIds: [entry.id], exitHostIds: [exitA.id, exitB.id],
+      loadBalanceStrategy: "fallback", udpExpectReply: true,
+    });
+    const jfSingleStripped = await adminCaller.tunnels.create({
+      name: "F1-JF-Single-Stripped", mode: "jf_tc_l4", entryHostIds: [entry.id], exitHostIds: [exitA.id],
+      loadBalanceStrategy: "fallback", udpExpectReply: true,
+    });
+    assert.equal((await db.getTunnelById(gostTunStripped.id))?.udpExpectReply, false, "non-JF tunnel must strip udpExpectReply to false");
+    assert.equal((await db.getTunnelById(jfSingleStripped.id))?.udpExpectReply, false, "single-exit JF tunnel must strip udpExpectReply to false");
+    await adminCaller.tunnels.delete({ id: gostTunStripped.id, confirmRules: true });
+    await adminCaller.tunnels.delete({ id: jfSingleStripped.id, confirmRules: true });
+    const rJfTunOptIn = await adminCaller.rules.create({
+      name: "F1-JF-Tun-Rule", tunnelId: jfTunOptIn.id, forwardType: "gost", protocol: "udp", sourcePort: 24004,
+      targetIp: "198.51.100.66", targetPort: 5304,
+    });
+    // Stale DB udpExpectReply=1 on a round_robin rule MUST still be omitted from guardRules by compileJustForwardDataplanePlan.
+    await executeRaw(`UPDATE "forward_rules" SET "udpExpectReply" = 1 WHERE "id" = ?`, [rRrStrip.id]);
+    const hbF1 = await sendAgent(entry.agentToken, "/api/agent/heartbeat", { agentVersion: "2.2.210", agentBootId: "boot-f1", installationId: eInst, forceReconcile: true });
+    assert.equal((hbF1.guardRules || []).find((g: any) => Number(g.ruleId) === rOptIn.id)?.udpExpectReply, true);
+    assert.equal(Boolean((hbF1.guardRules || []).find((g: any) => Number(g.ruleId) === rDefaultOff.id)?.udpExpectReply), false);
+    assert.equal(Boolean((hbF1.guardRules || []).find((g: any) => Number(g.ruleId) === rRrStrip.id)?.udpExpectReply), false);
+    assert.equal((hbF1.guardRules || []).find((g: any) => Number(g.ruleId) === rJfTunOptIn.id)?.udpExpectReply, true);
+    // Changing protocol to tcp-only (without touching failover fields) clears udpExpectReply=false; changing JF tunnel strategy away from fallback clears udpExpectReply=false.
+    await adminCaller.rules.update({ id: rOptIn.id, protocol: "tcp" });
+    assert.equal((await db.getForwardRuleById(rOptIn.id))?.udpExpectReply, false, "switching rule protocol to tcp must clear udpExpectReply");
+    // Non-JustForward direct rules strip udpExpectReply=false on create AND when switching a JustForward rule to Realm/GOST.
+    const rRealmStrip = await adminCaller.rules.create({
+      name: "F1-Realm-Stripped", hostId: entry.id, forwardType: "realm", protocol: "udp", sourcePort: 24005,
+      targetIp: "198.51.100.67", targetPort: 5305, failoverEnabled: true, failoverStrategy: "fallback",
+      failoverTargets: [{ targetIp: "198.51.100.68", targetPort: 5305 }], udpExpectReply: true,
+    });
+    assert.equal((await db.getForwardRuleById(rRealmStrip.id))?.udpExpectReply, false, "non-JF direct rule must strip udpExpectReply to false");
+    await adminCaller.rules.update({ id: rOptIn.id, protocol: "udp", udpExpectReply: true });
+    assert.equal((await db.getForwardRuleById(rOptIn.id))?.udpExpectReply, true);
+    await adminCaller.rules.update({ id: rOptIn.id, forwardType: "realm" });
+    assert.equal((await db.getForwardRuleById(rOptIn.id))?.udpExpectReply, false, "switching JF rule to realm must clear udpExpectReply");
+    await adminCaller.tunnels.update({ id: jfTunOptIn.id, loadBalanceStrategy: "round_robin" });
+    assert.equal((await db.getTunnelById(jfTunOptIn.id))?.udpExpectReply, false, "switching JF tunnel away from fallback must clear udpExpectReply");
+    for (const id of [rOptIn.id, rDefaultOff.id, rRrStrip.id, rRealmStrip.id]) await adminCaller.rules.delete({ id });
+    await adminCaller.tunnels.delete({ id: jfTunOptIn.id, confirmRules: true });
+
+    // F3: Legacy JustForward tunnel with 1 exit and a rule having 25 distinct final targets MUST be quarantined on BOTH entry AND exit while valid sibling rule stays delivered.
+    const f3JfTun = await adminCaller.tunnels.create({ name: "F3-JF-SingleExit", mode: "jf_tc_l4", entryHostIds: [entry.id], exitHostIds: [exitA.id], loadBalanceStrategy: "round_robin" });
+    const f3Bad25 = await adminCaller.rules.create({
+      name: "F3-25Targets", tunnelId: f3JfTun.id, forwardType: "gost", protocol: "tcp", sourcePort: 24101,
+      targetIp: "198.51.100.1", targetPort: 8080, failoverEnabled: true, failoverStrategy: "round_robin",
+      failoverTargets: [{ targetIp: "198.51.100.2", targetPort: 8080 }],
+    });
+    const f3Sibling = await adminCaller.rules.create({
+      name: "F3-ValidSibling", tunnelId: f3JfTun.id, forwardType: "gost", protocol: "tcp", sourcePort: 24102,
+      targetIp: "198.51.100.200", targetPort: 8080, failoverEnabled: true, failoverStrategy: "round_robin",
+      failoverTargets: [{ targetIp: "198.51.100.201", targetPort: 8080 }],
+    });
+    const targets24Extra = Array.from({ length: 24 }, (_, i) => ({ targetIp: `198.51.100.${20 + i}`, targetPort: 8080 }));
+    await executeRaw(`UPDATE "forward_rules" SET "failoverTargets" = ?, "isRunning" = 1 WHERE "id" = ?`, [JSON.stringify(targets24Extra), f3Bad25.id]);
+    const hbF3Entry = await sendAgent(entry.agentToken, "/api/agent/heartbeat", { agentVersion: "2.2.210", agentBootId: "boot-f3-e", installationId: eInst, forceReconcile: true });
+    const hbF3Exit = await sendAgent(exitA.agentToken, "/api/agent/heartbeat", { agentVersion: "2.2.210", agentBootId: "boot-f3-x", installationId: aInst, forceReconcile: true });
+    assert.equal((hbF3Entry.runningRules || []).some((r: any) => Number(r.ruleId) === f3Bad25.id), false, "F3: 25-target JF tunnel rule must be quarantined on entry");
+    assert.equal((hbF3Entry.desiredState?.actions || []).some((a: any) => a.op === "apply" && Number(a.ruleId) === f3Bad25.id), false, "F3: 25-target JF tunnel rule must NOT emit apply on entry");
+    assert.ok((hbF3Entry.desiredState?.actions || []).some((a: any) => a.op === "remove" && Number(a.ruleId) === f3Bad25.id), "F3: previously running 25-target JF tunnel rule must emit remove on entry");
+    assert.ok((hbF3Entry.runningRules || []).some((r: any) => Number(r.ruleId) === f3Sibling.id), "F3: valid sibling rule must remain delivered on entry");
+    assert.equal((hbF3Exit.desiredState?.actions || []).some((a: any) => Number(a.ruleId) === (0x0040_0000 | f3Bad25.id)), false, "F3: 25-target JF tunnel rule must be quarantined on exit");
+    assert.equal((hbF3Exit.ruleLatencyProbes || []).some((p: any) => Number(p.ruleId) === f3Bad25.id), false, "F3: quarantined 25-target JF exit rule must omit exit latency probe");
+    assert.ok((hbF3Exit.desiredState?.actions || []).some((a: any) => Number(a.ruleId) === (0x0040_0000 | f3Sibling.id)), "F3: valid sibling rule must remain delivered on exit");
+    await adminCaller.tunnels.delete({ id: f3JfTun.id, confirmRules: true });
+
+    // F4: GOST protocol=both + HTTP blocking + multi-target / multi-exit ip_hash MUST split Guard to TCP-only and bind GOST UDP directly on :sourcePort so UDP ip_hash sees real client IP.
+    await adminCaller.hosts.update({ id: entry.id, blockHttp: true });
+    const f4Direct = await adminCaller.rules.create({
+      name: "F4-GOST-Direct-Both-Hash", hostId: entry.id, forwardType: "gost", protocol: "both", sourcePort: 24201,
+      targetIp: "198.51.100.70", targetPort: 5300, failoverEnabled: true, failoverStrategy: "ip_hash",
+      failoverTargets: [{ targetIp: "198.51.100.71", targetPort: 5300 }],
+    });
+    const f4GostTun = await adminCaller.tunnels.create({
+      name: "F4-GOST-Tun-MultiExit-Hash", mode: "tls", entryHostIds: [entry.id], exitHostIds: [exitA.id, exitB.id],
+      loadBalanceStrategy: "ip_hash", blockHttp: true,
+    });
+    const f4TunRule = await adminCaller.rules.create({
+      name: "F4-GOST-Tun-Both-Hash", tunnelId: f4GostTun.id, forwardType: "gost", protocol: "both", sourcePort: 24202,
+      targetIp: "198.51.100.72", targetPort: 5301, failoverEnabled: true, failoverStrategy: "ip_hash",
+      failoverTargets: [{ targetIp: "198.51.100.73", targetPort: 5301 }],
+    });
+    const f4TunSingleTargetMultiExit = await adminCaller.rules.create({
+      name: "F4-GOST-Tun-MultiExit-SingleTarget", tunnelId: f4GostTun.id, forwardType: "gost", protocol: "both", sourcePort: 24203,
+      targetIp: "198.51.100.74", targetPort: 5302,
+    });
+    const f4GostSingleExitTun = await adminCaller.tunnels.create({
+      name: "F4-GOST-Tun-SingleExit", mode: "tls", entryHostIds: [entry.id], exitHostIds: [exitA.id],
+      loadBalanceStrategy: "round_robin", blockHttp: true,
+    });
+    const f4TunMultiTargetSingleExit = await adminCaller.rules.create({
+      name: "F4-GOST-Tun-SingleExit-MultiTargetHash", tunnelId: f4GostSingleExitTun.id, forwardType: "gost", protocol: "both", sourcePort: 24204,
+      targetIp: "198.51.100.75", targetPort: 5303, failoverEnabled: true, failoverStrategy: "ip_hash",
+      failoverTargets: [{ targetIp: "198.51.100.76", targetPort: 5303 }],
+    });
+    const hbF4 = await sendAgent(entry.agentToken, "/api/agent/heartbeat", { agentVersion: "2.2.210", agentBootId: "boot-f4", installationId: eInst, forceReconcile: true });
+    const gostCfgF4 = parseGostCfg(hbF4, 0);
+    for (const [rid, sp, expectChain, expectTargetHash] of [
+      [f4Direct.id, 24201, false, true],
+      [f4TunRule.id, 24202, true, true],
+      [f4TunSingleTargetMultiExit.id, 24203, true, false],
+      [f4TunMultiTargetSingleExit.id, 24204, false, true],
+    ] as const) {
+      const g = (hbF4.guardRules || []).find((x: any) => Number(x.ruleId) === rid);
+      assert.ok(g, `F4: expected TCP Protocol Guard for rule ${rid}`);
+      assert.equal(g.protocol, "tcp", `F4: Guard for GOST both rule ${rid} must be TCP-only`);
+      assert.equal(g.proxyProtocolSend, true, `F4: Guard TCP hop for rule ${rid} must send PROXY Protocol`);
+      const rr = (hbF4.runningRules || []).find((x: any) => Number(x.ruleId) === rid);
+      assert.equal(rr?.forwardType, "gost", `F4: split GOST both rule ${rid} must report forwardType=gost for combined stats`);
+      const tcpSvc = gostCfgF4.services.find((s: any) => s.name === `jf-${rid}-tcp`);
+      const udpSvc = gostCfgF4.services.find((s: any) => s.name === `jf-${rid}-udp`);
+      assert.ok(tcpSvc && udpSvc, `F4: expected both jf-${rid}-tcp and jf-${rid}-udp GOST services`);
+      assert.equal(tcpSvc.addr, `127.0.0.1:${g.backendPort}`, `F4: TCP service for ${rid} must sit behind Guard`);
+      assert.ok(Number(tcpSvc.metadata?.proxyProtocol) >= 1, `F4: TCP service for ${rid} must receive PROXY Protocol`);
+      assert.equal(udpSvc.addr, `:${sp}`, `F4: UDP service for ${rid} MUST bind directly on :${sp} (NOT 127.0.0.1) so ip_hash sees real client IP`);
+      assert.equal(udpSvc.metadata?.proxyProtocol, undefined, `F4: UDP service for ${rid} must not set TCP proxyProtocol`);
+      if (expectTargetHash) {
+        assert.equal(udpSvc.forwarder?.selector?.strategy, "hash", `F4: UDP service for ${rid} must use hash selector for final targets`);
+      }
+      if (expectChain) {
+        const chain = (gostCfgF4.chains || []).find((c: any) => c.name === udpSvc.handler?.chain);
+        assert.equal(chain?.hops?.[0]?.selector?.strategy, "hash", `F4: tunnel UDP service for ${rid} must hash across exits using real client IP`);
+      }
+    }
+    await adminCaller.hosts.update({ id: entry.id, blockHttp: false });
+    await adminCaller.rules.delete({ id: f4Direct.id });
+    await adminCaller.tunnels.delete({ id: f4GostTun.id, confirmRules: true });
+    await adminCaller.tunnels.delete({ id: f4GostSingleExitTun.id, confirmRules: true });
+
+    // F5: Realm TCP and JustForward tunnels (fixed 1 entry + 1 exit + multiple final targets) MUST reject UDP/both ip_hash at config time, allow TCP-only / GOST / multi-exit single-target, and quarantine legacy DB rows on both entry & exit.
+    const f5RealmTcp = await adminCaller.tunnels.create({ name: "F5-RealmTCP-1x1", mode: "realm_tcp", entryHostIds: [entry.id], exitHostIds: [exitA.id], loadBalanceStrategy: "round_robin" });
+    const f5RealmTls = await adminCaller.tunnels.create({ name: "F5-RealmTLS-1x1", mode: "realm_tls", entryHostIds: [entry.id], exitHostIds: [exitA.id], loadBalanceStrategy: "round_robin" });
+    const f5JfTun = await adminCaller.tunnels.create({ name: "F5-JF-1x1", mode: "jf_tc_l4", entryHostIds: [entry.id], exitHostIds: [exitA.id], loadBalanceStrategy: "round_robin" });
+    const f5GostTun = await adminCaller.tunnels.create({ name: "F5-GOST-1x1", mode: "tls", entryHostIds: [entry.id], exitHostIds: [exitA.id], loadBalanceStrategy: "round_robin" });
+    const f5MultiExitRealm = await adminCaller.tunnels.create({ name: "F5-RealmTCP-MultiExit", mode: "realm_tcp", entryHostIds: [entry.id], exitHostIds: [exitA.id, exitB.id], loadBalanceStrategy: "ip_hash" });
+
+    for (const [label, tun] of [["realm_tcp", f5RealmTcp], ["jf_tc_l4", f5JfTun]] as const) {
+      for (const proto of ["udp", "both"] as const) {
+        await assert.rejects(
+          () => adminCaller.rules.create({
+            name: `F5-Reject-${label}-${proto}`, tunnelId: tun.id, forwardType: "gost", protocol: proto, sourcePort: 24301,
+            targetIp: "198.51.100.80", targetPort: 5300, failoverEnabled: true, failoverStrategy: "ip_hash",
+            failoverTargets: [{ targetIp: "198.51.100.81", targetPort: 5300 }],
+          }),
+          /UDP|IP 哈希/
+        );
+      }
+    }
+    // Allowed cases: TCP-only ip_hash on realm_tcp & jf_tc_l4; UDP & both ip_hash on GOST; multi-exit single-target UDP on realm_tcp.
+    const f5RealmTcpOnlyOk = await adminCaller.rules.create({
+      name: "F5-RealmTCP-TCPOnly-OK", tunnelId: f5RealmTcp.id, forwardType: "gost", protocol: "tcp", sourcePort: 24302,
+      targetIp: "198.51.100.80", targetPort: 80, failoverEnabled: true, failoverStrategy: "ip_hash",
+      failoverTargets: [{ targetIp: "198.51.100.81", targetPort: 80 }],
+    });
+    const f5JfTcpOnlyOk = await adminCaller.rules.create({
+      name: "F5-JF-TCPOnly-OK", tunnelId: f5JfTun.id, forwardType: "gost", protocol: "tcp", sourcePort: 24303,
+      targetIp: "198.51.100.80", targetPort: 80, failoverEnabled: true, failoverStrategy: "ip_hash",
+      failoverTargets: [{ targetIp: "198.51.100.81", targetPort: 80 }],
+    });
+    const f5GostBothOk = await adminCaller.rules.create({
+      name: "F5-GOST-Both-OK", tunnelId: f5GostTun.id, forwardType: "gost", protocol: "both", sourcePort: 24304,
+      targetIp: "198.51.100.80", targetPort: 53, failoverEnabled: true, failoverStrategy: "ip_hash",
+      failoverTargets: [{ targetIp: "198.51.100.81", targetPort: 53 }],
+    });
+    const f5MultiExitSingleTargetOk = await adminCaller.rules.create({
+      name: "F5-RealmTCP-MultiExit-SingleTarget-OK", tunnelId: f5MultiExitRealm.id, forwardType: "gost", protocol: "udp", sourcePort: 24305,
+      targetIp: "198.51.100.80", targetPort: 53,
+    });
+    // rules.update rejects switching TCP-only multi-target ip_hash to both/udp (even when disabled!)
+    await assert.rejects(() => adminCaller.rules.update({ id: f5RealmTcpOnlyOk.id, protocol: "both" }), /UDP|IP 哈希/);
+    await assert.rejects(() => adminCaller.rules.update({ id: f5JfTcpOnlyOk.id, protocol: "udp" }), /UDP|IP 哈希/);
+    await adminCaller.rules.toggle({ id: f5RealmTcpOnlyOk.id, isEnabled: false });
+    await assert.rejects(() => adminCaller.rules.update({ id: f5RealmTcpOnlyOk.id, protocol: "udp" }), /UDP|IP 哈希/);
+    await adminCaller.rules.toggle({ id: f5RealmTcpOnlyOk.id, isEnabled: true });
+    // tunnels.update rejects switching realm_tls -> realm_tcp when an attached multi-target ip_hash rule has protocol=both
+    const f5RealmTlsRule = await adminCaller.rules.create({
+      name: "F5-RealmTLS-Hash", tunnelId: f5RealmTls.id, forwardType: "gost", protocol: "tcp", sourcePort: 24306,
+      targetIp: "198.51.100.82", targetPort: 443, failoverEnabled: true, failoverStrategy: "ip_hash",
+      failoverTargets: [{ targetIp: "198.51.100.83", targetPort: 443 }],
+    });
+    await executeRaw(`UPDATE "forward_rules" SET "protocol" = 'both' WHERE "id" = ?`, [f5RealmTlsRule.id]);
+    await assert.rejects(() => adminCaller.tunnels.update({ id: f5RealmTls.id, mode: "realm_tcp" }), /UDP|IP 哈希/);
+    // tunnels.delete migration rejects moving a GOST both multi-target ip_hash rule onto realm_tcp or jf_tc_l4
+    await assert.rejects(() => adminCaller.tunnels.delete({ id: f5GostTun.id, migrateToTunnelId: f5RealmTcp.id }), /UDP|IP 哈希/);
+    await assert.rejects(() => adminCaller.tunnels.delete({ id: f5GostTun.id, migrateToTunnelId: f5JfTun.id }), /UDP|IP 哈希/);
+
+    // Legacy DB rows with realm_tcp & jf_tc_l4 UDP/both multi-target ip_hash are reported by audit & quarantined on both entry and exit while valid siblings stay delivered.
+    const f5LegacyRealm = await adminCaller.rules.create({
+      name: "F5-Legacy-RealmTCP-Both-Hash", tunnelId: f5RealmTcp.id, forwardType: "gost", protocol: "both", sourcePort: 24310,
+      targetIp: "198.51.100.84", targetPort: 5300, failoverEnabled: true, failoverStrategy: "fallback",
+      failoverTargets: [{ targetIp: "198.51.100.85", targetPort: 5300 }],
+    });
+    const f5LegacyJf = await adminCaller.rules.create({
+      name: "F5-Legacy-JF-UDP-Hash", tunnelId: f5JfTun.id, forwardType: "gost", protocol: "udp", sourcePort: 24311,
+      targetIp: "198.51.100.86", targetPort: 5301, failoverEnabled: true, failoverStrategy: "fallback",
+      failoverTargets: [{ targetIp: "198.51.100.87", targetPort: 5301 }],
+    });
+    await executeRaw(`UPDATE "forward_rules" SET "failoverStrategy" = 'ip_hash', "isRunning" = 1 WHERE "id" IN (?, ?)`, [f5LegacyRealm.id, f5LegacyJf.id]);
+    const f5Audit = await db.listIncompatibleLegacyForwardConfigs();
+    assert.ok(f5Audit.some((x) => x.kind === "rule" && x.id === f5LegacyRealm.id && x.strategy === "ip_hash"), "F5: audit must flag legacy realm_tcp UDP/both ip_hash rule");
+    assert.ok(f5Audit.some((x) => x.kind === "rule" && x.id === f5LegacyJf.id && x.strategy === "ip_hash"), "F5: audit must flag legacy jf_tc_l4 UDP ip_hash rule");
+    const hbF5Entry = await sendAgent(entry.agentToken, "/api/agent/heartbeat", { agentVersion: "2.2.210", agentBootId: "boot-f5-e", installationId: eInst, forceReconcile: true });
+    const hbF5Exit = await sendAgent(exitA.agentToken, "/api/agent/heartbeat", { agentVersion: "2.2.210", agentBootId: "boot-f5-x", installationId: aInst, forceReconcile: true });
+    const f5EntryRunning = new Set((hbF5Entry.runningRules || []).map((r: any) => Number(r.ruleId)));
+    assert.equal(f5EntryRunning.has(f5LegacyRealm.id), false, "F5: legacy realm_tcp UDP/both ip_hash must be quarantined on entry");
+    assert.equal(f5EntryRunning.has(f5LegacyJf.id), false, "F5: legacy jf_tc_l4 UDP ip_hash must be quarantined on entry");
+    assert.equal(f5EntryRunning.has(f5RealmTcpOnlyOk.id), true, "F5: valid TCP-only ip_hash sibling must stay delivered on entry");
+    assert.equal(f5EntryRunning.has(f5JfTcpOnlyOk.id), true, "F5: valid JF TCP-only ip_hash sibling must stay delivered on entry");
+    assert.equal(f5EntryRunning.has(f5GostBothOk.id), true, "F5: valid GOST both multi-target ip_hash rule must stay delivered on entry");
+    assert.equal(f5EntryRunning.has(f5MultiExitSingleTargetOk.id), true, "F5: multi-exit single-target UDP ip_hash must stay delivered");
+    assert.ok((hbF5Entry.desiredState?.actions || []).some((a: any) => a.op === "remove" && Number(a.ruleId) === f5LegacyRealm.id));
+    assert.ok((hbF5Entry.desiredState?.actions || []).some((a: any) => a.op === "remove" && Number(a.ruleId) === f5LegacyJf.id));
+    const f5ExitRealmAct = (hbF5Exit.desiredState?.actions || []).find((a: any) => a.forwardType === "realm-tunnel-sync");
+    const f5ExitRealmToml = Buffer.from(f5ExitRealmAct.managedConfigs[0].contentBase64, "base64").toString("utf8");
+    const f5LegacyRealmExitPort = Number((await db.getForwardRuleById(f5LegacyRealm.id))!.tunnelExitPort);
+    const f5OkRealmExitPort = Number((await db.getForwardRuleById(f5RealmTcpOnlyOk.id))!.tunnelExitPort);
+    assert.equal(f5ExitRealmToml.includes(`jf-exit-${f5LegacyRealmExitPort}`), false, "F5: legacy realm_tcp UDP/both ip_hash must be omitted on exit");
+    assert.equal(f5ExitRealmToml.includes(`jf-exit-${f5OkRealmExitPort}`), true, "F5: valid realm_tcp TCP-only ip_hash sibling must remain on exit");
+    assert.equal((hbF5Exit.desiredState?.actions || []).some((a: any) => Number(a.ruleId) === (0x0040_0000 | f5LegacyJf.id)), false, "F5: legacy jf_tc_l4 UDP ip_hash must be omitted on exit");
+    assert.ok((hbF5Exit.desiredState?.actions || []).some((a: any) => Number(a.ruleId) === (0x0040_0000 | f5JfTcpOnlyOk.id)), "F5: valid jf_tc_l4 TCP-only ip_hash sibling must remain on exit");
+    for (const tid of [f5RealmTcp.id, f5RealmTls.id, f5JfTun.id, f5GostTun.id, f5MultiExitRealm.id]) await adminCaller.tunnels.delete({ id: tid, confirmRules: true });
+
+    // F6: Single-exit <3 hop JustForward tunnel status MUST NOT be overwritten to isRunning=true by entry rule success in EITHER arrival order.
+    const f6JfTun = await adminCaller.tunnels.create({ name: "F6-JF-SingleExit", mode: "jf_tc_l4", entryHostIds: [entry.id], exitHostIds: [exitA.id], loadBalanceStrategy: "round_robin" });
+    const f6Rule = await adminCaller.rules.create({ name: "F6-Rule", tunnelId: f6JfTun.id, forwardType: "gost", protocol: "tcp", sourcePort: 24401, targetIp: "1.1.1.1", targetPort: 443 });
+    const tsBase = Date.now() + 5000;
+    // Order A: Exit probe fails FIRST, then Entry rule succeeds.
+    await sendAgent(exitA.agentToken, "/api/agent/rule-status", { statusType: "tunnel", tunnelId: f6JfTun.id, forwardType: "justforward-tunnel-probe", sourcePort: f6JfTun.listenPort, isRunning: false, message: "bind failed", issuedAt: tsBase, installationId: aInst });
+    assert.equal((await db.getTunnelById(f6JfTun.id))?.isRunning, false);
+    await sendAgent(entry.agentToken, "/api/agent/rule-status", { statusType: "rule", ruleId: f6Rule.id, tunnelId: f6JfTun.id, sourcePort: 24401, protocol: "tcp", targetPort: 443, isRunning: true, issuedAt: tsBase + 1, installationId: eInst });
+    assert.equal((await db.getForwardRuleById(f6Rule.id))?.isRunning, true, "F6 Order A: rule status should update");
+    assert.equal((await db.getTunnelById(f6JfTun.id))?.isRunning, false, "F6 Order A: entry rule success MUST NOT overwrite failed JustForward exit probe");
+    // Order B: Fresh tunnel where Entry rule succeeds FIRST (before exit probe), then Exit probe fails.
+    const f6JfTun2 = await adminCaller.tunnels.create({ name: "F6-JF-SingleExit-2", mode: "jf_tc_l4", entryHostIds: [entry.id], exitHostIds: [exitA.id], loadBalanceStrategy: "round_robin" });
+    const f6Rule2 = await adminCaller.rules.create({ name: "F6-Rule-2", tunnelId: f6JfTun2.id, forwardType: "gost", protocol: "tcp", sourcePort: 24402, targetIp: "1.0.0.1", targetPort: 443 });
+    await sendAgent(entry.agentToken, "/api/agent/rule-status", { statusType: "rule", ruleId: f6Rule2.id, tunnelId: f6JfTun2.id, sourcePort: 24402, protocol: "tcp", targetPort: 443, isRunning: true, issuedAt: tsBase + 2, installationId: eInst });
+    assert.equal((await db.getForwardRuleById(f6Rule2.id))?.isRunning, true);
+    assert.equal((await db.getTunnelById(f6JfTun2.id))?.isRunning, false, "F6 Order B: entry rule success alone MUST NOT mark tunnel running before exit probe succeeds");
+    await sendAgent(exitA.agentToken, "/api/agent/rule-status", { statusType: "tunnel", tunnelId: f6JfTun2.id, forwardType: "justforward-tunnel-probe", sourcePort: f6JfTun2.listenPort, isRunning: false, message: "bind failed", issuedAt: tsBase + 3, installationId: aInst });
+    assert.equal((await db.getTunnelById(f6JfTun2.id))?.isRunning, false);
+    // Only exit probe success sets tunnel isRunning=true
+    await sendAgent(exitA.agentToken, "/api/agent/rule-status", { statusType: "tunnel", tunnelId: f6JfTun2.id, forwardType: "justforward-tunnel-probe", sourcePort: f6JfTun2.listenPort, isRunning: true, issuedAt: tsBase + 4, installationId: aInst });
+    assert.equal((await db.getTunnelById(f6JfTun2.id))?.isRunning, true, "F6: exit probe success sets tunnel running=true");
+    await adminCaller.tunnels.delete({ id: f6JfTun.id, confirmRules: true });
+    await adminCaller.tunnels.delete({ id: f6JfTun2.id, confirmRules: true });
+
+    // F7: Realm exit rollback preserves healthy old rule status while keeping new rule with missing tunnelExitPort not running in BOTH arrival orders, then promotes on exit recovery.
+    const f7RealmTun = await adminCaller.tunnels.create({ name: "F7-Realm-Rollback", mode: "realm_tcp", entryHostIds: [entry.id], exitHostIds: [exitA.id], loadBalanceStrategy: "round_robin" });
+    const f7OldRule = await adminCaller.rules.create({ name: "F7-OldHealthy", tunnelId: f7RealmTun.id, forwardType: "gost", protocol: "tcp", sourcePort: 24501, targetIp: "1.1.1.1", targetPort: 443 });
+    const f7OldExitPort = Number((await db.getForwardRuleById(f7OldRule.id))!.tunnelExitPort);
+    const f7Base = Date.now() + 10_000;
+    // Initial healthy state: exit has [probePort, oldExitPort], entry reports oldRule running.
+    await sendAgent(exitA.agentToken, "/api/agent/rule-status", { statusType: "runtime", forwardType: "realm-tunnel-sync", isRunning: true, readyPorts: [f7RealmTun.listenPort, f7OldExitPort], issuedAt: f7Base, installationId: aInst });
+    await sendAgent(entry.agentToken, "/api/agent/rule-status", { statusType: "rule", ruleId: f7OldRule.id, tunnelId: f7RealmTun.id, sourcePort: 24501, protocol: "tcp", targetPort: 443, isRunning: true, issuedAt: f7Base + 1, installationId: eInst });
+    assert.equal((await db.getTunnelById(f7RealmTun.id))?.isRunning, true);
+    assert.equal((await db.getForwardRuleById(f7OldRule.id))?.isRunning, true);
+
+    // Order A: Add new rule R2; exit fails bind on R2's tunnelExitPort & rolls back to [probePort, oldExitPort]; then entry reports R2 running.
+    const f7NewRuleA = await adminCaller.rules.create({ name: "F7-NewFail-OrderA", tunnelId: f7RealmTun.id, forwardType: "gost", protocol: "tcp", sourcePort: 24502, targetIp: "8.8.8.8", targetPort: 443 });
+    const f7NewExitPortA = Number((await db.getForwardRuleById(f7NewRuleA.id))!.tunnelExitPort);
+    await sendAgent(exitA.agentToken, "/api/agent/rule-status", { statusType: "runtime", forwardType: "realm-tunnel-sync", isRunning: false, message: "bind failed", readyPorts: [f7RealmTun.listenPort, f7OldExitPort], issuedAt: f7Base + 2, installationId: aInst });
+    await sendAgent(entry.agentToken, "/api/agent/rule-status", { statusType: "rule", ruleId: f7NewRuleA.id, tunnelId: f7RealmTun.id, sourcePort: 24502, protocol: "tcp", targetPort: 443, isRunning: true, issuedAt: f7Base + 3, installationId: eInst });
+    assert.equal((await db.getForwardRuleById(f7OldRule.id))?.isRunning, true, "F7 Order A: healthy old rule MUST stay running after rollback");
+    assert.equal((await db.getForwardRuleById(f7NewRuleA.id))?.isRunning, false, "F7 Order A: new rule whose tunnelExitPort is missing from readyPorts MUST NOT show running");
+
+    // Order B: Fresh Realm tunnel on exitB (no readyPorts cached yet); entry reports R1 & R2 running FIRST, THEN exitB reports rollback readyPorts=[probePort, R1Port] missing R2Port.
+    const f7RealmTunB = await adminCaller.tunnels.create({ name: "F7-Realm-OrderB", mode: "realm_tcp", entryHostIds: [entry.id], exitHostIds: [exitB.id], loadBalanceStrategy: "round_robin" });
+    const f7OldB = await adminCaller.rules.create({ name: "F7-OldB", tunnelId: f7RealmTunB.id, forwardType: "gost", protocol: "tcp", sourcePort: 24503, targetIp: "1.1.1.1", targetPort: 80 });
+    const f7NewB = await adminCaller.rules.create({ name: "F7-NewB", tunnelId: f7RealmTunB.id, forwardType: "gost", protocol: "tcp", sourcePort: 24504, targetIp: "8.8.8.8", targetPort: 80 });
+    const f7OldBPort = Number((await db.getForwardRuleById(f7OldB.id))!.tunnelExitPort);
+    await sendAgent(entry.agentToken, "/api/agent/rule-status", { statusType: "rule", ruleId: f7OldB.id, tunnelId: f7RealmTunB.id, sourcePort: 24503, protocol: "tcp", targetPort: 80, isRunning: true, issuedAt: f7Base + 4, installationId: eInst });
+    await sendAgent(entry.agentToken, "/api/agent/rule-status", { statusType: "rule", ruleId: f7NewB.id, tunnelId: f7RealmTunB.id, sourcePort: 24504, protocol: "tcp", targetPort: 80, isRunning: true, issuedAt: f7Base + 5, installationId: eInst });
+    await sendAgent(exitB.agentToken, "/api/agent/rule-status", { statusType: "runtime", forwardType: "realm-tunnel-sync", isRunning: false, message: "bind failed", readyPorts: [f7RealmTunB.listenPort, f7OldBPort], issuedAt: f7Base + 6, installationId: bInst });
+    assert.equal((await db.getForwardRuleById(f7OldB.id))?.isRunning, true, "F7 Order B: old rule present in readyPorts MUST stay running");
+    assert.equal((await db.getForwardRuleById(f7NewB.id))?.isRunning, false, "F7 Order B: new rule missing from readyPorts MUST be reconciled to not running");
+
+    // Recovery: exitA later binds f7NewExitPortA and reports readyPorts=[probePort, oldExitPort, newExitPortA] -> f7NewRuleA automatically recovers to running=true.
+    await sendAgent(exitA.agentToken, "/api/agent/rule-status", { statusType: "runtime", forwardType: "realm-tunnel-sync", isRunning: true, readyPorts: [f7RealmTun.listenPort, f7OldExitPort, f7NewExitPortA], issuedAt: f7Base + 7, installationId: aInst });
+    assert.equal((await db.getForwardRuleById(f7NewRuleA.id))?.isRunning, true, "F7 recovery: rule promotes to running once its tunnelExitPort appears in readyPorts");
+    assert.equal((await db.getForwardRuleById(f7OldRule.id))?.isRunning, true);
+    // Entry recovery / host reset clears realmRuleEntryRunning so exit sync alone cannot prematurely promote isRunning=true before entry re-applies.
+    await db.updateRuleRunningStatus(f7NewRuleA.id, false);
+    clearTunnelRuntimeStatusForHost(entry.id);
+    await sendAgent(exitA.agentToken, "/api/agent/rule-status", { statusType: "runtime", forwardType: "realm-tunnel-sync", isRunning: true, readyPorts: [f7RealmTun.listenPort, f7OldExitPort, f7NewExitPortA], issuedAt: f7Base + 8, installationId: aInst });
+    assert.equal((await db.getForwardRuleById(f7NewRuleA.id))?.isRunning, false, "F7: exit sync alone after entry recovery MUST NOT prematurely promote rule to running");
+    // Missing tunnelExitPort (0) must never be treated as ready.
+    await executeRaw(`UPDATE "forward_rules" SET "tunnelExitPort" = 0, "isRunning" = 0 WHERE "id" = ?`, [f7NewRuleA.id]);
+    await sendAgent(entry.agentToken, "/api/agent/rule-status", { statusType: "rule", ruleId: f7NewRuleA.id, tunnelId: f7RealmTun.id, sourcePort: 24502, protocol: "tcp", targetPort: 443, isRunning: true, issuedAt: f7Base + 9, installationId: eInst });
+    assert.equal((await db.getForwardRuleById(f7NewRuleA.id))?.isRunning, false, "F7: Realm rule with missing tunnelExitPort=0 must NOT show running");
+    // Legacy exit agent (without readyPorts) failing and then recovering restores rule running status when entry is healthy.
+    await sendAgent(entry.agentToken, "/api/agent/rule-status", { statusType: "rule", ruleId: f7OldB.id, tunnelId: f7RealmTunB.id, sourcePort: 24503, protocol: "tcp", targetPort: 80, isRunning: true, issuedAt: f7Base + 10, installationId: eInst });
+    await sendAgent(exitB.agentToken, "/api/agent/rule-status", { statusType: "runtime", forwardType: "realm-tunnel-sync", isRunning: false, message: "legacy failure", issuedAt: f7Base + 11, installationId: bInst });
+    assert.equal((await db.getForwardRuleById(f7OldB.id))?.isRunning, false, "F7 legacy exit failure must mark Realm rule not running");
+    await sendAgent(exitB.agentToken, "/api/agent/rule-status", { statusType: "runtime", forwardType: "realm-tunnel-sync", isRunning: true, issuedAt: f7Base + 12, installationId: bInst });
+    assert.equal((await db.getForwardRuleById(f7OldB.id))?.isRunning, true, "F7 legacy exit recovery without readyPorts must restore healthy entry rule");
+
+    // Multi-entry Realm tunnel tracks entry running per entry host (Entry 2 failure does NOT clobber healthy Entry 1 on exit recovery).
+    const entry2 = await adminCaller.hosts.create({ name: "A3-Entry-2", ip: "198.51.100.14", portRangeStart: 10000, portRangeEnd: 50000 });
+    const e2Inst = "c".repeat(64);
+    await registerAgent(sendAgent, entry2, e2Inst);
+    updateAgentToolInventory(entry2.id, { justforward: true, gost: true, realm: true }, now, now);
+    const f7MultiEntryTun = await adminCaller.tunnels.create({ name: "F7-Realm-MultiEntry", mode: "realm_tcp", entryHostIds: [entry.id, entry2.id], exitHostIds: [exitB.id], loadBalanceStrategy: "round_robin" });
+    const f7MeRule = await adminCaller.rules.create({ name: "F7-ME-Rule", tunnelId: f7MultiEntryTun.id, forwardType: "gost", protocol: "tcp", sourcePort: 24505, targetIp: "1.1.1.1", targetPort: 80 });
+    const f7MeExitPort = Number((await db.getForwardRuleById(f7MeRule.id))!.tunnelExitPort);
+    await sendAgent(exitB.agentToken, "/api/agent/rule-status", { statusType: "runtime", forwardType: "realm-tunnel-sync", isRunning: false, readyPorts: [f7MultiEntryTun.listenPort], issuedAt: f7Base + 13, installationId: bInst });
+    await sendAgent(entry.agentToken, "/api/agent/rule-status", { statusType: "rule", ruleId: f7MeRule.id, tunnelId: f7MultiEntryTun.id, sourcePort: 24505, protocol: "tcp", targetPort: 80, isRunning: true, issuedAt: f7Base + 14, installationId: eInst });
+    await sendAgent(entry2.agentToken, "/api/agent/rule-status", { statusType: "rule", ruleId: f7MeRule.id, tunnelId: f7MultiEntryTun.id, sourcePort: 24505, protocol: "tcp", targetPort: 80, isRunning: false, issuedAt: f7Base + 15, installationId: e2Inst });
+    assert.equal((await db.getForwardRuleById(f7MeRule.id))?.isRunning, false);
+    await sendAgent(exitB.agentToken, "/api/agent/rule-status", { statusType: "runtime", forwardType: "realm-tunnel-sync", isRunning: true, readyPorts: [f7MultiEntryTun.listenPort, f7MeExitPort], issuedAt: f7Base + 16, installationId: bInst });
+    assert.equal((await db.getForwardRuleById(f7MeRule.id))?.isRunning, true, "F7 multi-entry: healthy entry1 must survive entry2 failure when exit port becomes ready");
+    await adminCaller.tunnels.delete({ id: f7MultiEntryTun.id, confirmRules: true });
+    await adminCaller.tunnels.delete({ id: f7RealmTun.id, confirmRules: true });
+    await adminCaller.tunnels.delete({ id: f7RealmTunB.id, confirmRules: true });
+
+    // F9 Part 1: Malformed failoverTargets JSON MUST be explicitly reported by audit & quarantined on both entry and exit (never silently downgraded to single-target), while healthy sibling rules keep running.
+    const f9RealmTun = await adminCaller.tunnels.create({ name: "F9-Realm-Malformed", mode: "realm_tcp", entryHostIds: [entry.id], exitHostIds: [exitA.id], loadBalanceStrategy: "round_robin" });
+    const f9DirectBad = await adminCaller.rules.create({
+      name: "F9-Direct-Corrupt", hostId: entry.id, forwardType: "realm", protocol: "tcp", sourcePort: 24601,
+      targetIp: "198.51.100.90", targetPort: 80, failoverEnabled: true, failoverStrategy: "fallback",
+      failoverTargets: [{ targetIp: "198.51.100.91", targetPort: 80 }],
+    });
+    const f9DirectGood = await adminCaller.rules.create({
+      name: "F9-Direct-Healthy", hostId: entry.id, forwardType: "realm", protocol: "tcp", sourcePort: 24602,
+      targetIp: "198.51.100.92", targetPort: 80,
+    });
+    const f9TunBad = await adminCaller.rules.create({
+      name: "F9-Tun-Corrupt", tunnelId: f9RealmTun.id, forwardType: "gost", protocol: "tcp", sourcePort: 24603,
+      targetIp: "198.51.100.93", targetPort: 80, failoverEnabled: true, failoverStrategy: "fallback",
+      failoverTargets: [{ targetIp: "198.51.100.94", targetPort: 80 }],
+    });
+    const f9TunGood = await adminCaller.rules.create({
+      name: "F9-Tun-Healthy", tunnelId: f9RealmTun.id, forwardType: "gost", protocol: "tcp", sourcePort: 24604,
+      targetIp: "198.51.100.95", targetPort: 80,
+    });
+    await executeRaw(`UPDATE "forward_rules" SET "failoverTargets" = '{corrupt-json', "isRunning" = 1 WHERE "id" IN (?, ?)`, [f9DirectBad.id, f9TunBad.id]);
+    const f9Audit = await db.listIncompatibleLegacyForwardConfigs();
+    assert.ok(f9Audit.some((x) => x.kind === "rule" && x.id === f9DirectBad.id && /failoverTargets/i.test(x.reason)), "F9: audit must explicitly report direct rule with corrupt failoverTargets");
+    assert.ok(f9Audit.some((x) => x.kind === "rule" && x.id === f9TunBad.id && /failoverTargets/i.test(x.reason)), "F9: audit must explicitly report tunnel rule with corrupt failoverTargets");
+    const hbF9Entry = await sendAgent(entry.agentToken, "/api/agent/heartbeat", { agentVersion: "2.2.210", agentBootId: "boot-f9-e", installationId: eInst, forceReconcile: true });
+    const hbF9Exit = await sendAgent(exitA.agentToken, "/api/agent/heartbeat", { agentVersion: "2.2.210", agentBootId: "boot-f9-x", installationId: aInst, forceReconcile: true });
+    const f9RunningIds = new Set((hbF9Entry.runningRules || []).map((r: any) => Number(r.ruleId)));
+    assert.equal(f9RunningIds.has(f9DirectBad.id), false, "F9: direct rule with corrupt failoverTargets must NOT silently degrade to single-target");
+    assert.equal(f9RunningIds.has(f9TunBad.id), false, "F9: tunnel rule with corrupt failoverTargets must NOT silently degrade to single-target");
+    assert.equal(f9RunningIds.has(f9DirectGood.id), true, "F9: healthy direct sibling rule must stay delivered");
+    assert.equal(f9RunningIds.has(f9TunGood.id), true, "F9: healthy tunnel sibling rule must stay delivered");
+    assert.ok((hbF9Entry.desiredState?.actions || []).some((a: any) => a.op === "remove" && Number(a.ruleId) === f9DirectBad.id));
+    assert.ok((hbF9Entry.desiredState?.actions || []).some((a: any) => a.op === "remove" && Number(a.ruleId) === f9TunBad.id));
+    const f9ExitAct = (hbF9Exit.desiredState?.actions || []).find((a: any) => a.forwardType === "realm-tunnel-sync");
+    const f9ExitToml = Buffer.from(f9ExitAct.managedConfigs[0].contentBase64, "base64").toString("utf8");
+    const f9TunBadExitPort = Number((await db.getForwardRuleById(f9TunBad.id))!.tunnelExitPort);
+    const f9TunGoodExitPort = Number((await db.getForwardRuleById(f9TunGood.id))!.tunnelExitPort);
+    assert.equal(f9ExitToml.includes(`jf-exit-${f9TunBadExitPort}`), false, "F9: tunnel rule with corrupt failoverTargets must be omitted on exit");
+    assert.equal(f9ExitToml.includes(`jf-exit-${f9TunGoodExitPort}`), true, "F9: valid sibling tunnel rule must remain on exit");
+    await assert.rejects(() => adminCaller.rules.update({ id: f9DirectBad.id, failoverStrategy: "round_robin" }), /备选目标|failoverTargets/);
+    await adminCaller.rules.toggle({ id: f9DirectBad.id, isEnabled: false });
+    await assert.rejects(() => adminCaller.rules.toggle({ id: f9DirectBad.id, isEnabled: true }), /备选目标|failoverTargets/);
+    await assert.rejects(() => adminCaller.rules.update({ id: f9DirectBad.id, isEnabled: true }), /备选目标|failoverTargets/);
+    await adminCaller.rules.delete({ id: f9DirectBad.id });
+    await adminCaller.rules.delete({ id: f9DirectGood.id });
+    await adminCaller.tunnels.delete({ id: f9RealmTun.id, confirmRules: true });
+  });
 });

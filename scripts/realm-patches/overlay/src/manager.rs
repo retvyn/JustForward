@@ -72,16 +72,17 @@ pub struct ReconcileSummary {
     pub added: usize, pub updated: usize, pub rebound: usize, pub removed: usize, pub unchanged: usize, pub errors: Vec<String>,
 }
 
-struct ManagerState { global_net: NetConf, cmd_override: CmdOverride, config_path: Option<String>, entries: BTreeMap<String, ManagedEndpoint> }
+struct ManagerState { global_net: NetConf, cmd_override: CmdOverride, config_path: Option<String>, entries: BTreeMap<String, ManagedEndpoint>, last_reconcile_errors: Vec<String> }
 
 pub struct EndpointManager { state: Mutex<ManagerState>, reload_lock: Mutex<()>, active_count: AtomicUsize }
 
 impl EndpointManager {
     pub fn new(global_net: NetConf, cmd_override: CmdOverride, config_path: Option<String>) -> Self {
-        Self { state: Mutex::new(ManagerState { global_net, cmd_override, config_path, entries: BTreeMap::new() }), reload_lock: Mutex::new(()), active_count: AtomicUsize::new(0) }
+        Self { state: Mutex::new(ManagerState { global_net, cmd_override, config_path, entries: BTreeMap::new(), last_reconcile_errors: Vec::new() }), reload_lock: Mutex::new(()), active_count: AtomicUsize::new(0) }
     }
     pub async fn len(&self) -> usize { self.active_count.load(Ordering::Acquire) }
     pub async fn is_empty(&self) -> bool { self.active_count.load(Ordering::Acquire) == 0 }
+    pub async fn last_reconcile_errors(&self) -> Vec<String> { self.state.lock().await.last_reconcile_errors.clone() }
     pub async fn list_endpoints(&self) -> Vec<EndpointSnapshot> {
         self.state.lock().await.entries.values().map(ManagedEndpoint::snapshot).collect()
     }
@@ -239,6 +240,7 @@ impl EndpointManager {
                 Err(e) => summary.errors.push(format!("{id}: {e}")),
             }
         }
+        state.last_reconcile_errors = summary.errors.clone();
         self.active_count.store(state.entries.len(), Ordering::Release);
         summary
     }

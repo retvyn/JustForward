@@ -77,6 +77,85 @@ export const isForwardProtocolEnabled = (settings: Partial<Record<string, unknow
 
 export const EXIT_GROUP_STRATEGIES = ["none", "fallback", "round_robin", "random", "ip_hash", "latency"] as const;
 export type ExitGroupStrategy = (typeof EXIT_GROUP_STRATEGIES)[number];
+export type LoadBalanceStrategy = Exclude<ExitGroupStrategy, "none">;
+const STRICT_FAILOVER_HOST_RE = /^[A-Za-z0-9_:][A-Za-z0-9_.:-]*$/;
+export type StrictFailoverTargetsResult =
+  | { ok: true; targets: Array<{ targetIp: string; targetPort: number }> }
+  | { ok: false; error: string };
+export function parseRuleFailoverTargetsStrict(raw: unknown): StrictFailoverTargetsResult {
+  if (raw == null || (typeof raw === "string" && raw.trim() === "")) {
+    return { ok: false, error: "failoverTargets is empty while failoverEnabled=true" };
+  }
+  let parsed: unknown = raw;
+  if (typeof raw === "string") {
+    try {
+      parsed = JSON.parse(raw);
+    } catch (err) {
+      return { ok: false, error: `malformed failoverTargets JSON: ${err instanceof Error ? err.message : String(err)}` };
+    }
+  }
+  if (!Array.isArray(parsed)) {
+    return { ok: false, error: "failoverTargets must be a JSON array" };
+  }
+  const targets: Array<{ targetIp: string; targetPort: number }> = [];
+  for (let i = 0; i < parsed.length; i++) {
+    const item = parsed[i] as Record<string, unknown> | null | undefined;
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      return { ok: false, error: `invalid failoverTargets entry at index ${i}` };
+    }
+    const targetIp = String(item.targetIp ?? "").trim().replace(/^\[(.*)\]$/, "$1");
+    const targetPort = Number(item.targetPort);
+    if (!targetIp || targetIp.length > 253 || !STRICT_FAILOVER_HOST_RE.test(targetIp) || !Number.isInteger(targetPort) || targetPort < 1 || targetPort > 65535) {
+      return { ok: false, error: `invalid failoverTargets target at index ${i}` };
+    }
+    targets.push({ targetIp, targetPort });
+  }
+  if (!targets.length) {
+    return { ok: false, error: "failoverTargets contains no backup targets while failoverEnabled=true" };
+  }
+  return { ok: true, targets };
+}
+
+export const JUSTFORWARD_MAX_BACKENDS_PER_RULE = 24;
+export const MAX_TUNNEL_EXIT_HOSTS = 32;
+export const maxTunnelExitHostsForEngine = (engine: TunnelEngine): number =>
+  engine === "justforward" ? JUSTFORWARD_MAX_BACKENDS_PER_RULE : MAX_TUNNEL_EXIT_HOSTS;
+export const maxTunnelExitHostsForMode = (mode: unknown): number =>
+  maxTunnelExitHostsForEngine(getTunnelEngineByMode(mode));
+export const ENGINE_SUPPORTED_LB_STRATEGIES: Record<TunnelEngine, readonly LoadBalanceStrategy[]> = {
+  justforward: ["round_robin", "latency", "fallback", "random", "ip_hash"],
+  gost: ["round_robin", "fallback", "random", "ip_hash"],
+  realm: ["round_robin", "fallback", "ip_hash"],
+};
+export const LOAD_BALANCE_STRATEGY_LABELS: Record<LoadBalanceStrategy, string> = {
+  round_robin: "轮询模式", latency: "延迟自适应", fallback: "主备模式", random: "随机模式", ip_hash: "IP 哈希",
+};
+export const isLoadBalanceStrategySupported = (engine: TunnelEngine, strategy: unknown): boolean => {
+  const n = String(strategy ?? "").trim().toLowerCase();
+  return (ENGINE_SUPPORTED_LB_STRATEGIES[engine] as readonly string[]).includes(n);
+};
+export const isTunnelRuleMultiTargetIpHashUnsupported = (input: {
+  tunnelMode: unknown;
+  protocol: unknown;
+  failoverEnabled?: unknown;
+  failoverStrategy?: unknown;
+}): boolean => {
+  if (!input.failoverEnabled) return false;
+  const strat = String(input.failoverStrategy ?? "").trim().toLowerCase();
+  if (strat !== "ip_hash" && strat !== "hash" && strat !== "iphash") return false;
+  const mode = String(input.tunnelMode ?? "").trim().toLowerCase();
+  if (getTunnelEngineByMode(mode) === "gost") return false;
+  // Realm TLS/WS/WSS only transport TCP (where internal PROXY Protocol carries client IP).
+  // Realm TCP and JustForward tunnels cannot carry original client IP across UDP hops to the exit.
+  const tunnelCarriesUdp = isJustForwardTunnelProtocol(mode) || mode === "realm_tcp";
+  if (!tunnelCarriesUdp) return false;
+  const proto = normalizeForwardRuleProtocol(input.protocol, "both");
+  return proto === "udp" || proto === "both";
+};
+export const isTunnelLinkSpeedSupported = (tunnel: { mode?: unknown; connectionDirection?: unknown } | null | undefined): boolean => {
+  const mode = String(tunnel?.mode ?? "").trim().toLowerCase();
+  return (GOST_TUNNEL_PROTOCOLS as readonly string[]).includes(mode) && !(isReverseTunnel(tunnel) && mode === "tls");
+};
 export const normalizeExitGroupStrategy = (value: unknown): ExitGroupStrategy => {
   const n = String(value || "").trim().toLowerCase();
   return (EXIT_GROUP_STRATEGIES as readonly string[]).includes(n) ? (n as ExitGroupStrategy) : "round_robin";

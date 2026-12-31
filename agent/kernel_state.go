@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"cmp"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -536,6 +537,14 @@ func handleRuntimeAction(cfg Config, a action, actionMessage *actionMessage, job
 		prepareRealmTunnelBeforeSync(a.ForceRuntimeSync)
 		if err := syncRealmTunnelExitRuntime(a.ForceRuntimeSync); err != nil {
 			fail("realm tunnel exit sync failed: %v", err)
+			if tx != nil {
+				for i := range tx.backups {
+					b := &tx.backups[i]
+					if b.spec.Path == realmTunnelExitConfigPath && b.hadPrevious {
+						b.previous = unchangedRealmEndpoints(b.previous, desiredManagedConfigBytes(a.ManagedConfigs, realmTunnelExitConfigPath))
+					}
+				}
+			}
 		}
 	}
 	if tx != nil && !ok {
@@ -564,9 +573,82 @@ func handleRuntimeAction(cfg Config, a action, actionMessage *actionMessage, job
 		if isGost && !ok {
 			actionMessage.set("%s", cmp.Or(strings.TrimSpace(actionMessage.get()), strings.TrimSpace(a.FailureMessage), "runtime action failed: "+ft))
 		}
-		reportActionStatus(cfg, a, ok, actionMessage.get())
+		if ft == "gost-runtime-sync" || ft == "realm-tunnel-sync" {
+			readyPorts := collectSharedRuntimeReadyTunnelPortsForAction(a)
+			reportActionStatusWithReadyPorts(cfg, a, ok, actionMessage.get(), &readyPorts)
+		} else {
+			reportActionStatus(cfg, a, ok, actionMessage.get())
+		}
 	}
 	return ok
+}
+
+func desiredManagedConfigBytes(specs []managedConfigSpec, path string) []byte {
+	for _, raw := range specs {
+		spec := remapManagedConfigSpec(raw)
+		if filepath.Clean(spec.Path) == path {
+			data, err := base64.StdEncoding.DecodeString(spec.ContentBase64)
+			if err != nil {
+				return nil
+			}
+			return data
+		}
+	}
+	return nil
+}
+
+// A failed batch must not restore a changed or removed destination on a reused
+// port. Compare whole generated sections so backup targets and policy count too.
+func unchangedRealmEndpoints(previous, desired []byte) []byte {
+	const delimiter = "[[endpoints]]"
+	wanted := make(map[string]bool)
+	for _, sec := range strings.Split(string(desired), delimiter)[1:] {
+		wanted[strings.TrimSpace(sec)] = true
+	}
+	sections := strings.Split(string(previous), delimiter)
+	kept := sections[:1]
+	for _, sec := range sections[1:] {
+		if wanted[strings.TrimSpace(sec)] {
+			kept = append(kept, sec)
+		}
+	}
+	return []byte(strings.Join(kept, delimiter))
+}
+
+func collectSharedRuntimeReadyTunnelPortsForAction(a action) []int {
+	ft := strings.TrimSpace(a.ForwardType)
+	portsSet := map[int]bool{}
+	switch ft {
+	case "gost-runtime-sync":
+		listens, ok := parseGostRuntimeServiceListens(desiredManagedConfigBytes(a.ManagedConfigs, tunnelRuntimeConfigPath))
+		if ok && len(listens) > 0 && managedServiceActive(tunnelRuntimeServiceName) {
+			snap := newRuntimeListenSnapshot()
+			needles := managedRuleListenProcessNeedles("gost")
+			for _, l := range listens {
+				if p := addrPort(l.Addr); validActionPort(p) && runtimeListenPortReady(snap, p, l.Protocol, needles) {
+					portsSet[p] = true
+				}
+			}
+		}
+	case "realm-tunnel-sync":
+		cfgBytes := desiredManagedConfigBytes(a.ManagedConfigs, realmTunnelExitConfigPath)
+		installed := unchangedRealmEndpoints(readBytes(realmTunnelExitConfigPath), cfgBytes)
+		desired := parseRealmTunnelExitDesiredEndpoints(string(installed))
+		var resp realmEndpointsResp
+		if len(desired) > 0 && probeUnixJSON(realmTunnelExitSocketPath(), "/endpoints", 2*time.Second, false, &resp) && resp.Code == 0 {
+			for _, want := range desired {
+				if slices.ContainsFunc(resp.Endpoints, want.matches) {
+					portsSet[want.Port] = true
+				}
+			}
+		}
+	}
+	out := make([]int, 0, len(portsSet))
+	for p := range portsSet {
+		out = append(out, p)
+	}
+	slices.Sort(out)
+	return out
 }
 
 func handleActionJobWithRuntimeSnapshot(cfg Config, a action, releaseGate func(), prev *localActionRuntimeSnapshot, jobResult *actionJobResult) bool {
@@ -676,7 +758,7 @@ func waitForManagedRuntimeActionListenReady(a action, timeout time.Duration) boo
 			return managedRuleServiceListenReady(a.ForwardType, port, a.Protocol, &r)
 		}
 		if isGostForwardType(ft) {
-			return port > 0 && r.gostReadyForPortInScope(port, gostRuntimeListenProtocol(a.ForwardType, a.Protocol), desiredGostRuntimeScope(a.ForwardType))
+			return gostActionListenReady(&r, a)
 		}
 		return true
 	})
@@ -685,6 +767,12 @@ func waitForManagedRuntimeActionListenReady(a action, timeout time.Duration) boo
 func reportActionStatus(cfg Config, a action, run bool, m string) {
 	if shouldReportActionStatus(a) {
 		enqueueActionStatusReport(cfg, a, run, m)
+	}
+}
+
+func reportActionStatusWithReadyPorts(cfg Config, a action, run bool, m string, readyPorts *[]int) {
+	if shouldReportActionStatus(a) {
+		enqueueActionStatusReportWithReadyPorts(cfg, a, run, m, readyPorts)
 	}
 }
 
@@ -786,6 +874,20 @@ func hasDesiredRunningRuleOnPort(port int) bool {
 	return port > 0 && slices.ContainsFunc([]string{"both", "tcp", "udp"}, func(p string) bool { _, ok := desiredRunningRulesByPort[actionPortProtocolKey(port, p)]; return ok })
 }
 
+func hasDesiredRunningRuleIDOnOtherPort(id, port int) bool {
+	if id <= 0 {
+		return false
+	}
+	desiredRunningRuleMu.Lock()
+	defer desiredRunningRuleMu.Unlock()
+	for _, r := range desiredRunningRulesByRulePort {
+		if r.RuleID == id && r.SourcePort > 0 && r.SourcePort != port {
+			return true
+		}
+	}
+	return false
+}
+
 func shouldRemovePortStateForAction(a action) bool {
 	if a.SourcePort <= 0 {
 		return false
@@ -875,7 +977,19 @@ func runtimeActionReady(a action) bool {
 	}
 	if ft == "realm-tunnel-sync" {
 		raw, err := os.ReadFile(realmTunnelExitConfigPath)
-		return !slices.ContainsFunc(a.ManagedConfigs, func(s managedConfigSpec) bool { return !managedConfigMatchesDesired(s) }) && managedServiceActive(realmTunnelExitServiceName) == (err == nil && bytes.Contains(raw, []byte("[[endpoints]]")))
+		if slices.ContainsFunc(a.ManagedConfigs, func(s managedConfigSpec) bool { return !managedConfigMatchesDesired(s) }) {
+			return false
+		}
+		wantActive := err == nil && bytes.Contains(raw, []byte("[[endpoints]]"))
+		if !wantActive {
+			return !managedServiceActive(realmTunnelExitServiceName)
+		}
+		if processSupervisor.isActive(realmTunnelExitServiceName) {
+			if bin, berr := resolveRealmBinary(); berr == nil && !supervisedServiceMatchesBinary(realmTunnelExitServiceName, bin) {
+				return false
+			}
+		}
+		return managedServiceActive(realmTunnelExitServiceName) && realmTunnelExitRuntimeReady(string(raw))
 	}
 	switch ft {
 	case "connection-limit-sync":
@@ -944,7 +1058,8 @@ func gostRuntimeConfigHasServices(p string) bool {
 func actionCommandSignature(a action) string {
 	h := fnv64aAddField(fnv64aAddField(fnv64aAddInt(fnv64aAddField(fnv64aAddInt(fnv64aAddInt(fnv64aAddInt(fnv64aAddField(fnv64aAddField(fnv64aAddField(fnv64aAddField(fnv64aOffset, a.Op), a.StatusType), a.ForwardType), strings.TrimSpace(a.RuntimeBackendForwardType)), a.RuleID), a.TunnelID), a.SourcePort), strings.TrimSpace(a.TargetIP)), a.TargetPort), normalizeRuntimeProtocol(a.Protocol)), strings.TrimSpace(a.NetworkInterface))
 	if pf := a.PortForward; pf != nil {
-		h = fnv64aAddInt(fnv64aAddField(fnv64aAddField(fnv64aAddBool(fnv64aAddBool(fnv64aAddInt(fnv64aAddInt(fnv64aAddBool(fnv64aAddBool(fnv64aAddField(fnv64aAddField(fnv64aAddField(fnv64aAddInt(fnv64aAddField(fnv64aAddInt(fnv64aAddField(fnv64aAddField(fnv64aAddField(fnv64aAddInt(fnv64aAddByte(h, 'P'), pf.RuleID), pf.Tool), pf.JustForwardTCPMode), pf.Protocol), pf.ListenPort), pf.TargetHost), pf.TargetPort), pf.Balance), pf.BindIP), pf.InterfaceName), pf.ProxyProtocolReceive), pf.ProxyProtocolSend), pf.ProxyProtocolVersion), pf.RateLimitMbps), pf.TCPFastOpen), pf.ZeroCopy), pf.ListenTransport), pf.RemoteTransport), len(pf.ExtraRemotes))
+		autoFailback := pf.AutoFailback == nil || *pf.AutoFailback
+		h = fnv64aAddBool(fnv64aAddField(fnv64aAddInt(fnv64aAddField(fnv64aAddField(fnv64aAddBool(fnv64aAddBool(fnv64aAddInt(fnv64aAddInt(fnv64aAddBool(fnv64aAddBool(fnv64aAddField(fnv64aAddField(fnv64aAddField(fnv64aAddInt(fnv64aAddField(fnv64aAddInt(fnv64aAddField(fnv64aAddField(fnv64aAddField(fnv64aAddInt(fnv64aAddByte(h, 'P'), pf.RuleID), pf.Tool), pf.JustForwardTCPMode), pf.Protocol), pf.ListenPort), pf.TargetHost), pf.TargetPort), pf.Balance), pf.BindIP), pf.InterfaceName), pf.ProxyProtocolReceive), pf.ProxyProtocolSend), pf.ProxyProtocolVersion), pf.RateLimitMbps), pf.TCPFastOpen), pf.ZeroCopy), pf.ListenTransport), pf.RemoteTransport), len(pf.ExtraRemotes)), normalizeJustForwardUDPMode(pf.JustForwardUDPMode)), autoFailback)
 		for _, r := range pf.ExtraRemotes {
 			h = fnv64aAddField(h, r)
 		}
@@ -1088,7 +1203,7 @@ func cleanupStaleRuntimeBeforeApply(a action, msg *actionMessage, prev *localAct
 		return cleanupUnknownPort(a, sp, true, true, true)
 	}
 	if !gb && strings.TrimSpace(a.ForwardType) != "guard" {
-		if isJustForwardSockmapAction(a) {
+		if isJustForwardDataplaneAction(a) {
 			isCompeting := func(r guardRule) bool {
 				return r.ListenPort == sp && runtimeProtocolsOverlap(r.Protocol, a.Protocol) && !(r.RuleID == a.RuleID && strings.EqualFold(strings.TrimSpace(r.EngineMode), "justforward_sockmap"))
 			}
@@ -1131,6 +1246,15 @@ func cleanupStaleRuntimeBeforeApply(a action, msg *actionMessage, prev *localAct
 		tp = ep
 	} else if lrid > 0 {
 		stopFailoverProxyRuntime(lrid, sp)
+	}
+	if gb && strings.TrimSpace(a.ForwardType) == "gost" && normalizeRuntimeProtocol(a.Protocol) == "both" && !isPortOwnedByAnotherActiveRule(a.RuleID, sp) {
+		// Split GOST dual-protocol rules run TCP behind Guard and UDP directly in GOST on SourcePort;
+		// clear any non-GOST UDP listener on SourcePort before gost-runtime-sync binds :SourcePort/udp.
+		cleanupAllPortForwardBackends(lrid, sp, "udp")
+		reclaimOrphanedPortProcesses(sp, "udp", "stale-runtime-cleanup")
+		udpCheck := a
+		udpCheck.Protocol, udpCheck.PortForward = "udp", nil
+		waitForActionListenPortFree(udpCheck, 2*time.Second)
 	}
 	if !gb || !isPortOwnedByAnotherActiveRule(a.RuleID, tp) {
 		cleanupAllPortForwardBackends(lrid, tp, "both")
@@ -1192,20 +1316,14 @@ func managedRuntimeConfigUsesPort(p string, port int) bool {
 	return ok && port > 0 && slices.ContainsFunc(ls, func(l runtimeListenConfig) bool { return addrPort(l.Addr) == port })
 }
 
-func readGostRuntimeServiceListens(path string) ([]runtimeListenConfig, bool) {
-	f, err := os.Open(filepath.Clean(path))
-	if err != nil {
-		return nil, false
-	}
-	b, err := io.ReadAll(io.LimitReader(f, 32<<20))
-	_ = f.Close()
+func parseGostRuntimeServiceListens(b []byte) ([]runtimeListenConfig, bool) {
 	var cfg struct {
 		Services []struct {
 			Addr     string
 			Listener struct{ Type string }
 		}
 	}
-	if err != nil || json.Unmarshal(b, &cfg) != nil {
+	if json.Unmarshal(b, &cfg) != nil {
 		return nil, false
 	}
 	out := make([]runtimeListenConfig, len(cfg.Services))
@@ -1220,6 +1338,19 @@ func readGostRuntimeServiceListens(path string) ([]runtimeListenConfig, bool) {
 		out[i] = runtimeListenConfig{Addr: s.Addr, Protocol: proto}
 	}
 	return out, true
+}
+
+func readGostRuntimeServiceListens(path string) ([]runtimeListenConfig, bool) {
+	f, err := os.Open(filepath.Clean(path))
+	if err != nil {
+		return nil, false
+	}
+	b, err := io.ReadAll(io.LimitReader(f, 32<<20))
+	_ = f.Close()
+	if err != nil {
+		return nil, false
+	}
+	return parseGostRuntimeServiceListens(b)
 }
 
 func managedGostConfigPathsForListenPortProtocol(port int, protocol string) []string {

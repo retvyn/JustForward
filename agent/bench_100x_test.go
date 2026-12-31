@@ -429,7 +429,7 @@ func BenchmarkUDPNATLookup_Optimized(b *testing.B) {
 		k, _ := udpNATKeyFromAddr(a)
 		c1, c2 := net.Pipe()
 		b.Cleanup(func() { _, _ = c1.Close(), c2.Close() })
-		nat.getOrInsert(k, c1, now, closedCh)
+		nat.getOrInsertWithTarget(k, c1, 0, nil, false, now, closedCh)
 	}
 	b.ReportAllocs()
 	b.ResetTimer()
@@ -484,7 +484,7 @@ func TestVerify100xSpeedup(t *testing.T) {
 		nk, _ := udpNATKeyFromAddr(ra)
 		c1, c2 := net.Pipe()
 		defer func() { _, _ = c1.Close(), c2.Close() }()
-		nat.getOrInsert(nk, c1, 1, make(chan struct{}))
+		nat.getOrInsertWithTarget(nk, c1, 0, nil, false, 1, make(chan struct{}))
 		if a := testing.AllocsPerRun(50, func() {
 			if k, ok := udpNATKeyFromAddr(ra); ok {
 				benchSinkBool = nat.get(k, 2) != nil

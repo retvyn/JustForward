@@ -36,7 +36,7 @@ func justforwardNativeTrafficSnapshotWithDP(states []localRuleState, preFetchedD
 	if dpSamples == nil {
 		dpSamples = rustDataplane.trafficSnapshot(jfStates)
 	}
-	return justforwardDPOnlySamples(jfStates, dpSamples)
+	return justforwardDPOnlySamples(jfStates, mergeUserspaceDataplaneTrafficSamples(dpSamples, goProtocolGuardTrafficSnapshotForJustForward(jfStates)))
 }
 
 func justforwardSockmapPaths() (string, string, bool) {

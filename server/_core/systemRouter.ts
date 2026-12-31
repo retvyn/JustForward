@@ -22,6 +22,8 @@ import { resolveAuthCaptchaConfig, toPublicAuthCaptchaConfig } from "../authCapt
 import { pushAgentRefresh, requestHostTcping } from "../agentEvents";
 import { clearPanelUrlRollout, dismissPanelUrlRolloutAlert, getPanelUrlRolloutStatus, startPanelUrlRollout, type PanelUrlRolloutSummary } from "../agentPanelUrlRollout";
 import { invalidateAgentDesiredStateCache } from "../agentHeartbeatRoute";
+import { isTunnelProtocolEnabled, parseForwardProtocolSettingsValue } from "../forwardProtocols";
+import { clearTunnelRuntimeStatus } from "../linkLatencyState";
 import { dashboardSummaries, operationsSummaries } from "../backgroundSummaryCache";
 import { displayQueries } from "../displayQueryCache";
 import { clearLinkAccessScopeCache } from "../linkAccessView";
@@ -203,7 +205,6 @@ const startPanelUpgradeTask = (targetVersionInput?: string | null) => withKeyedT
   return { success: true, targetVersion };
 });
 const getDeploymentInfo = () => ({ docker: isDockerRuntime(), dockerSocket: fs.existsSync("/var/run/docker.sock"), manualUpgradeCommand: buildDockerComposePanelCommand() });
-const parseJsonObj = (v: string | null | undefined) => { if (!v) return null; try { return JSON.parse(v) as Record<string, unknown>; } catch { return null; } };
 const normalizePort = (v: unknown) => { const p = Math.floor(Number(v)); if (!Number.isFinite(p) || p < 1 || p > 65535) throw new Error("端口必须是 1-65535 的数字"); return p; };
 const webPortConfigPath = () => ENV.portConfigPath.trim() || path.resolve(process.cwd(), ".env");
 const isTcpPortAvailable = (port: number) => new Promise<boolean>((resolve) => { const s = net.createServer(); s.once("error", () => resolve(false)); s.listen(port, "0.0.0.0", () => s.close(() => resolve(true))); });
@@ -220,7 +221,7 @@ async function updateEnvFileValue(filePath: string, key: string, value: string |
 }
 const buildMemberSettings = (all: Record<string, string | null>) => {
   const captcha = resolveAuthCaptchaConfig(all), siteName = all.siteTitle || "JustForward";
-  return { repoUrl: REPO_URL, version: APP_VERSION, agentVersion: AGENT_VERSION, siteName, siteTitle: siteName, siteLogoDataUrl: all.siteLogoDataUrl || "", authCaptcha: toPublicAuthCaptchaConfig(captcha), authCaptchaEnabled: captcha.enabled, authCaptchaMode: captcha.mode, authCaptchaProvider: captcha.provider, authTurnstileSiteKey: captcha.turnstileSiteKey, forwardProtocols: normalizeForwardProtocolSettings(parseJsonObj(all.forwardProtocols)), agentEncryption: "aes-256-ctr+hmac-sha256" };
+  return { repoUrl: REPO_URL, version: APP_VERSION, agentVersion: AGENT_VERSION, siteName, siteTitle: siteName, siteLogoDataUrl: all.siteLogoDataUrl || "", authCaptcha: toPublicAuthCaptchaConfig(captcha), authCaptchaEnabled: captcha.enabled, authCaptchaMode: captcha.mode, authCaptchaProvider: captcha.provider, authTurnstileSiteKey: captcha.turnstileSiteKey, forwardProtocols: parseForwardProtocolSettingsValue(all.forwardProtocols), agentEncryption: "aes-256-ctr+hmac-sha256" };
 };
 const buildAdminSettings = (all: Record<string, string | null>, req?: Request) => {
   const captcha = resolveAuthCaptchaConfig(all), deploy = getDeploymentInfo(), dbType = all.databaseType || (all.postgresqlConfigured === "true" ? "postgresql" : all.mysqlConfigured === "true" ? "mysql" : "sqlite");
@@ -249,8 +250,18 @@ export const systemRouter = router({
     if (input.authCaptchaProvider !== undefined) await db.setSetting("authCaptchaProvider", input.authCaptchaProvider);
     if (input.clearAuthTurnstileSecretKey) await db.setSetting("authTurnstileSecretKey", null); else if (input.authTurnstileSecretKey?.trim()) await db.setSetting("authTurnstileSecretKey", input.authTurnstileSecretKey.trim());
     if (input.forwardProtocols !== undefined) {
-      await withKeyedTaskLock("system-settings:forwardProtocols", async () => db.setSetting("forwardProtocols", JSON.stringify(normalizeForwardProtocolSettings({ ...normalizeForwardProtocolSettings(parseJsonObj(await db.getSetting("forwardProtocols"))), ...Object.fromEntries(Object.entries(input.forwardProtocols!).filter(([, v]) => v !== undefined)) }))));
-      for (const host of await db.getHosts() as any[]) pushAgentRefresh(host.id, "forward-protocol-settings-updated");
+      const nextProtoSettings = await withKeyedTaskLock("system-settings:forwardProtocols", async () => {
+        const next = normalizeForwardProtocolSettings({ ...parseForwardProtocolSettingsValue(await db.getSetting("forwardProtocols")), ...Object.fromEntries(Object.entries(input.forwardProtocols!).filter(([, v]) => v !== undefined)) });
+        await db.setSetting("forwardProtocols", JSON.stringify(next));
+        return next;
+      });
+      for (const t of await db.getTunnels() as any[]) {
+        if (!isTunnelProtocolEnabled(nextProtoSettings, t) && t?.isRunning) {
+          await db.updateTunnelRunningStatus(Number(t.id), false);
+          clearTunnelRuntimeStatus(Number(t.id));
+        }
+      }
+      for (const host of await db.getHosts() as any[]) { invalidateAgentDesiredStateCache(host.id); pushAgentRefresh(host.id, "forward-protocol-settings-updated", { urgent: true }); }
     }
     if (input.githubAccelerator) {
       const next: Record<string, string | null> = {};

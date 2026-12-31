@@ -96,6 +96,27 @@ export function combineTunnelRuleLatencySample(input: { targetLatencyMs: unknown
 }
 export const tunnelRuleLatencySampleSucceeded = (ok: boolean, combined: { latencyMs: number | null; isTimeout: boolean } | null | undefined) => !!ok && !!combined && !combined.isTimeout && rlLat(combined.latencyMs) !== null;
 const tunnelRuntimeStatus = new Map<number, Map<number, boolean>>(), tunnelRuntimeGeneration = new Map<number, number>();
+const tunnelExitReadyPortsByHost = { realm: new Map<number, Set<number>>(), justforward: new Map<number, Set<number>>() };
+const tunnelRuleEntryRunning = new Map<number, Map<number, boolean>>();
+export function recordTunnelExitReadyPorts(engine: "realm" | "justforward", hostId: number, ports: Set<number> | null) {
+  const byHost = tunnelExitReadyPortsByHost[engine];
+  if (ports === null) byHost.delete(hostId);
+  else setBoundedMapValue(byHost, hostId, ports, 10_000);
+}
+export const getTunnelExitReadyPorts = (engine: "realm" | "justforward", hostId: number) => tunnelExitReadyPortsByHost[engine].get(hostId);
+export function recordTunnelRuleEntryRunning(ruleId: number, running: boolean, entryHostId: number) {
+  const rid = posInt(ruleId); if (!rid) return;
+  const hosts = tunnelRuleEntryRunning.get(rid) ?? new Map<number, boolean>();
+  setBoundedMapValue(tunnelRuleEntryRunning, rid, hosts, 50_000);
+  setBoundedMapValue(hosts, posInt(entryHostId), !!running, 512);
+}
+export function getTunnelRuleEntryRunning(ruleId: number): boolean | undefined {
+  const hosts = tunnelRuleEntryRunning.get(posInt(ruleId));
+  if (!hosts || !hosts.size) return undefined;
+  for (const running of hosts.values()) if (running) return true;
+  return false;
+}
+export const clearTunnelRuleEntryRunning = (ruleId: number) => { const rid = posInt(ruleId); if (rid) tunnelRuleEntryRunning.delete(rid); };
 export const getTunnelRuntimeCacheStats = () => ({ tunnels: tunnelRuntimeStatus.size, generations: tunnelRuntimeGeneration.size });
 export function bumpTunnelRuntimeGeneration(tunnelId: number) { const tid = posInt(tunnelId); if (!tid) return 0; const cur = tunnelRuntimeGeneration.get(tid) || 0, next = cur >= Number.MAX_SAFE_INTEGER ? 1 : cur + 1; setBoundedMapValue(tunnelRuntimeGeneration, tid, next, 10_000); return next; }
 export function recordTunnelRuntimeHostStatus(tunnelId: number, hostId: number, running: boolean) { const tid = posInt(tunnelId), hid = posInt(hostId); if (!tid || !hid) return; const hosts = tunnelRuntimeStatus.get(tid) ?? new Map<number, boolean>(); setBoundedMapValue(tunnelRuntimeStatus, tid, hosts, 10_000); setBoundedMapValue(hosts, hid, !!running, 512); }
@@ -109,6 +130,8 @@ export function getTunnelRuntimeTopologyStatus(tunnelId: number, topo: TunnelRun
 }
 export function clearTunnelRuntimeStatusForHost(hostId: number) {
   const hid = posInt(hostId), affected: number[] = []; if (!hid) return affected;
+  for (const ports of Object.values(tunnelExitReadyPortsByHost)) ports.delete(hid);
+  for (const [rid, hosts] of tunnelRuleEntryRunning) { hosts.delete(hid); if (!hosts.size) tunnelRuleEntryRunning.delete(rid); }
   for (const [tid, hosts] of tunnelRuntimeStatus) { if (hosts.delete(hid)) { affected.push(tid); bumpTunnelRuntimeGeneration(tid); } if (!hosts.size) tunnelRuntimeStatus.delete(tid); }
   return affected;
 }
@@ -140,7 +163,7 @@ export const clearForwardGroupAutoHopLatencyState = (gid: number) => { if (posIn
 export const getTunnelAutoLatencyStats = () => ({ paths: autoByTunnel.size, sweepTimerActive: autoSweep.active() });
 export const getTunnelMultiEntryLatencyStats = () => ({ states: multiEntryStates.size, sweepTimerActive: autoSweep.active() });
 export const getForwardGroupAutoLatencyStats = () => ({ groups: autoByGroup.size, sweepTimerActive: autoSweep.active() });
-registerDatabaseCloseHook(() => { tunnelRuntimeStatus.clear(); tunnelRuntimeGeneration.clear(); autoByTunnel.clear(); multiEntryStates.clear(); autoByGroup.clear(); autoLastPruned = -Infinity; autoSweep.sync(); });
+registerDatabaseCloseHook(() => { tunnelRuntimeStatus.clear(); tunnelRuntimeGeneration.clear(); for (const ports of Object.values(tunnelExitReadyPortsByHost)) ports.clear(); tunnelRuleEntryRunning.clear(); autoByTunnel.clear(); multiEntryStates.clear(); autoByGroup.clear(); autoLastPruned = -Infinity; autoSweep.sync(); });
 const okHopRec = (r: { probeSuccesses?: number; isTimeout: boolean; latencyMs: number | null } | undefined) => !!r && (r.probeSuccesses ?? (r.isTimeout ? 0 : 1)) > 0 && Number(r.latencyMs || 0) > 0;
 function cleanupHops<K>(store: Map<K, Map<number, AutoHopRec>>, key: K, hc: number, gen: string, nowMono: number) {
   const hops = store.get(key); if (!hops) return null;

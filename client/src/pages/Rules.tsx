@@ -35,7 +35,7 @@ import { trpc } from "@/lib/trpc";
 import { getTunnelExitNames, getTunnelHopIds, getTunnelRouteText, tunnelHopHostName } from "@/lib/tunnelDisplay";
 import { cn } from "@/lib/utils";
 import { EMPTY_RULE_CATEGORY_COUNTS, RULE_CATEGORIES, RULE_CATEGORY_STORAGE_KEY, RULE_FILTER_RESOURCE_STORAGE_KEY, applyBatchSelection, buildIdMap, buildLinkAvailabilityIndex, clearRuleTrafficStatCaches, formatRuleRemoteAddressesText, getDesktopRuleTypeLabels, getStoredRuleGroupCollapsed, getStoredRulePageSize, getStoredRuleViewMode, getStoredString, isForwardRuleVisibleByFilters, isTunnelRuleProtocolSupported, isValidPort, localizePortPolicyRangeText, normalizePositiveRuleNumber, normalizeRuleCategoryCounts, normalizeRuleForwardType, normalizeRuleProtocol, normalizeRuleResourceFilter, parseRemoteAddressesInput, parseRuleFailoverTargets, parseRuleResourceFilter, readCachedRuleCategoryCounts, resolveAllowedForwardTypes, resolveEditRuleRouteState, resolveResetTrafficAffectedRuleIds, ruleFilterStorageKey, sanitizeRuleTransferFilePart, storeRuleGroupCollapsed, storeRulePageSize, storeRuleViewMode, storeString, tunnelRuleForwardType, writeCachedRuleCategoryCounts, type BatchSelectionAction, type RuleCategory, type RuleCategoryCounts, type RuleFilterState, type RuleGroupCollapsedState, type RuleGroupType, type RulePageSize, type RuleProtocol, type RuleResourceFilter, type RuleTransferScopeType, type RuleViewMode } from "@/lib/viewModelIndex";
-import { FORWARD_PROTOCOL_LABELS, FORWARD_TYPE_LABELS, TUNNEL_PROTOCOLS, formatForwardRuleProtocol, isAdminManagedRule, isJustForwardTunnelProtocol, isRealmTunnelProtocol, normalizeForwardProtocolSettings, normalizeJustForwardTcpMode, ruleTrafficUsed, type ForwardProtocolKey, type ForwardType, type JustForwardTcpMode, type RuleTrafficMode } from "@shared/forwardTypes";
+import { parseRuleFailoverTargetsStrict, FORWARD_PROTOCOL_LABELS, FORWARD_TYPE_LABELS, TUNNEL_PROTOCOLS, formatForwardRuleProtocol, getTunnelEngineByMode, isAdminManagedRule, isJustForwardTunnelProtocol, isLoadBalanceStrategySupported, isRealmTunnelProtocol, isTunnelRuleMultiTargetIpHashUnsupported, normalizeForwardProtocolSettings, normalizeJustForwardTcpMode, ruleTrafficUsed, type ForwardProtocolKey, type ForwardType, type JustForwardTcpMode, type RuleTrafficMode, type TunnelEngine } from "@shared/forwardTypes";
 import { forwardGroupRouteMembers } from "@shared/forwardGroup";
 import { isUdpOnlyProtocol } from "@shared/diagnostics";
 import type { RuleTableColumnId } from "@shared/tableLayout";
@@ -49,7 +49,7 @@ type BatchMode = "operate" | "copy" | "edit";
 type EntryAddressFamily = "ipv4" | "ipv6" | "hostname" | "unknown";
 type EntryAddress = { label: string; value: string };
 type LiteralFamily = "ipv4" | "ipv6";
-type RuleFormData = { limits: RuleLimitsFormValue; hostId: number | null; name: string; routeMode: RuleRouteMode; forwardType: ForwardType; justforwardTcpMode: JustForwardTcpMode; protocol: RuleProtocol; tunnelId: number | null; forwardGroupId: number | null; sourcePort: number; targetIp: string; targetPort: number; remoteAddressesText: string; failoverEnabled: boolean; failoverStrategy: FailoverStrategy; failoverSeconds: number; recoverSeconds: number; autoFailback: boolean };
+type RuleFormData = { limits: RuleLimitsFormValue; hostId: number | null; name: string; routeMode: RuleRouteMode; forwardType: ForwardType; justforwardTcpMode: JustForwardTcpMode; protocol: RuleProtocol; tunnelId: number | null; forwardGroupId: number | null; sourcePort: number; targetIp: string; targetPort: number; remoteAddressesText: string; failoverEnabled: boolean; failoverStrategy: FailoverStrategy; failoverSeconds: number; recoverSeconds: number; autoFailback: boolean; udpExpectReply: boolean };
 type BatchEditFormData = Pick<RuleFormData, "routeMode" | "forwardType" | "tunnelId" | "forwardGroupId" | "targetIp" | "targetPort">;
 type FluxImportLineResult = { lineNumber: number; line: string; success: boolean; message: string };
 type RuleSortableState = { itemProps: any; handleProps: any; isDragging: boolean; isDropTarget: boolean };
@@ -103,7 +103,7 @@ function RuleLimitsForm({ value, onChange }: { value: RuleLimitsFormValue; onCha
     </div>
   </details>;
 }
-const defaultForm: RuleFormData = { limits: newRuleLimitsForm(), hostId: null, name: "", routeMode: "local", forwardType: "iptables", justforwardTcpMode: "sockmap", protocol: "both", tunnelId: null, forwardGroupId: null, sourcePort: 0, targetIp: "", targetPort: 0, remoteAddressesText: "", failoverEnabled: false, failoverStrategy: "fallback", failoverSeconds: 60, recoverSeconds: 120, autoFailback: true };
+const defaultForm: RuleFormData = { limits: newRuleLimitsForm(), hostId: null, name: "", routeMode: "local", forwardType: "iptables", justforwardTcpMode: "sockmap", protocol: "both", tunnelId: null, forwardGroupId: null, sourcePort: 0, targetIp: "", targetPort: 0, remoteAddressesText: "", failoverEnabled: false, failoverStrategy: "fallback", failoverSeconds: 60, recoverSeconds: 120, autoFailback: true, udpExpectReply: false };
 
 const batchErr = (r: unknown) => (r instanceof Error ? r.message : String(r || t("未知错误")));
 const isGroupBackedMode = (m: RuleRouteMode, fgId?: number | null) => m === "chain" || m === "group" || (m === "local" && Number(fgId || 0) > 0);
@@ -238,7 +238,7 @@ export default function RulesPage() {
   const [, setLocation] = useLocation(), search = useSearch(), isMobile = useIsMobile(), utils = trpc.useUtils();
   const { copiedKey, copy: copyWithFeedback } = useCopyState(), [probeRev, setProbeRev] = useState(0), invProbeIdsRef = useRef(new Set<number>());
   useEffect(() => { invProbeIdsRef.current.clear(); }, [user?.id]);
-  const failoverOpts: Array<{ value: FailoverStrategy; label: string }> = [{ value: "fallback", label: t("主备模式 - 自上而下") }, { value: "round_robin", label: t("轮询模式 - 依次轮换") }, { value: "latency", label: t("智能分载 - 延迟自适应") }, { value: "random", label: t("随机模式 - 随机选择") }, { value: "ip_hash", label: t("哈希模式 - IP哈希") }];
+  const failoverOpts = useMemo<Array<{ value: FailoverStrategy; label: string }>>(() => [{ value: "fallback", label: t("主备模式 - 自上而下") }, { value: "round_robin", label: t("轮询模式 - 依次轮换") }, { value: "latency", label: t("智能分载 - 延迟自适应") }, { value: "random", label: t("随机模式 - 随机选择") }, { value: "ip_hash", label: t("哈希模式 - IP哈希") }], [language]);
   const failoverLabels: Record<FailoverStrategy, string> = { fallback: t("主备"), round_robin: t("轮询"), latency: t("智能分载"), random: t("随机"), ip_hash: t("IP哈希") };
   const unsupportedTitle = t("当前转发方式已停用，请编辑并切换到可用资源"), revokedTitle = t("资源授权已失效，请编辑规则并选择当前有权限的端口转发或隧道");
   const scopeLabels: Record<RuleTransferScopeType, string> = { local: t("端口转发"), tunnel: t("隧道转发"), chain: t("端口转发"), group: t("端口转发") };
@@ -435,6 +435,25 @@ export default function RulesPage() {
   const mbIsTun = (form.routeMode === "tunnel" && isGostMbTun(selectedTunnel)) || isFgMbTunSupported(selectedFg, tunnelById);
   const canAutoGost = !isChainFg && !mbUsesTun && effRouteFt !== "gost" && effRouteFt !== "realm" && effRouteFt !== "justforward" && usableFts.includes("gost") && form.routeMode === "local" && normFgMode(selectedFg) !== "port";
   const canUseMb = !isChainFg && ((mbUsesTun && (effRouteFt === "gost" || effRouteFt === "realm") && mbIsTun) || (!mbUsesTun && (effRouteFt === "gost" || effRouteFt === "realm" || effRouteFt === "justforward")) || canAutoGost);
+  const mbEngines = useMemo<TunnelEngine[]>(() => {
+    if (form.routeMode === "tunnel" && selectedTunnel) return [getTunnelEngineByMode(selectedTunnel.mode)];
+    if (mbUsesTun && selectedFg) {
+      const engs = (selectedFg.members || []).filter((m: any) => m?.isEnabled !== false && Number(m?.tunnelId || 0) > 0).map((m: any) => getTunnelEngineByMode(tunnelById.get(Number(m.tunnelId))?.mode));
+      return engs.length ? Array.from(new Set(engs)) : ["gost"];
+    }
+    return [canAutoGost ? "gost" : (effRouteFt === "realm" || effRouteFt === "justforward" ? effRouteFt : "gost")];
+  }, [canAutoGost, effRouteFt, form.routeMode, mbUsesTun, selectedFg, selectedTunnel, tunnelById]);
+  const mbTunnelModes = useMemo<string[]>(() => {
+    if (form.routeMode === "tunnel" && selectedTunnel) return [String(selectedTunnel.mode || "")];
+    if (mbUsesTun && selectedFg) {
+      return (selectedFg.members || []).filter((m: any) => m?.isEnabled !== false && Number(m?.tunnelId || 0) > 0).map((m: any) => String(tunnelById.get(Number(m.tunnelId))?.mode || "")).filter(Boolean);
+    }
+    return [];
+  }, [form.routeMode, mbUsesTun, selectedFg, selectedTunnel, tunnelById]);
+  const supportedFailoverOpts = useMemo(() => failoverOpts.filter((o) => mbEngines.every((eng) => isLoadBalanceStrategySupported(eng, o.value)) && !mbTunnelModes.some((mode) => isTunnelRuleMultiTargetIpHashUnsupported({ tunnelMode: mode, protocol: form.protocol, failoverEnabled: true, failoverStrategy: o.value }))), [failoverOpts, form.protocol, mbEngines, mbTunnelModes]);
+  const tunnelUdpIpHashUnsupported = canUseMb && mbTunnelModes.some((mode) => isTunnelRuleMultiTargetIpHashUnsupported({ tunnelMode: mode, protocol: form.protocol, failoverEnabled: true, failoverStrategy: form.failoverStrategy }));
+  const failoverStrategyUnsupported = canUseMb && !supportedFailoverOpts.some((o) => o.value === form.failoverStrategy);
+  const currentUnsupportedFailoverOpt = useMemo(() => (failoverStrategyUnsupported ? failoverOpts.find((o) => o.value === form.failoverStrategy) ?? null : null), [failoverOpts, failoverStrategyUnsupported, form.failoverStrategy]);
   const mbDisabledText = isChainFg ? t("转发链不支持多远程地址负载。") : mbUsesTun && !mbIsTun ? t("当前隧道或转发工具不支持多远程地址负载。") : effRouteFt !== "gost" && effRouteFt !== "realm" && effRouteFt !== "justforward" && !canAutoGost ? t("iptables / nftables / socat 仅支持单个远程地址，多地址负载请使用隧道转发或 JustForward / GOST / Realm 端口转发。") : "";
   const parsedRemote = useMemo(() => parseRemoteAddressesInput(form.remoteAddressesText), [form.remoteAddressesText, language]), remoteCount = parsedRemote.targets.length;
   const kernelWarn = useMemo(() => buildKernelWarning(form, selectedHost, selectedFg, hostById, forwardGroupById), [form, selectedHost, selectedFg, hostById, forwardGroupById, language]);
@@ -523,9 +542,11 @@ export default function RulesPage() {
     const s: RuleTransferScopeType = ruleCategory === "local" && canUseLocal ? "local" : canUseGost ? "tunnel" : "local";
     setImportScope(s); setImportResId(getImportRes(s)[0] ? String(getImportRes(s)[0].id) : ""); setImportText(""); setImportResults([]); setImportFileKey((k) => k + 1); setShowImport(true);
   };
+  const invalidBackupList = (rule: any) => rule.failoverEnabled && !parseRuleFailoverTargetsStrict(rule.failoverTargets).ok;
   const openEdit = (rule: any) => {
+    if (invalidBackupList(rule)) return void toast.error(t("备用目标配置无效，已阻止覆盖或复制该规则"));
     const hasFg = Number(rule.forwardGroupId || 0) > 0, resolved = resolveEditRuleRouteState(rule, hasFg ? forwardGroupById.get(Number(rule.forwardGroupId)) : null, fgFetched);
-    setForm({ hostId: hasFg && resolved.forwardGroupId === null ? null : rule.hostId, limits: newRuleLimitsForm(rule), name: rule.name, routeMode: resolved.routeMode, forwardType: rule.forwardType, justforwardTcpMode: normalizeJustForwardTcpMode(rule.justforwardTcpMode), protocol: rule.protocol, tunnelId: rule.tunnelId || null, forwardGroupId: resolved.forwardGroupId, sourcePort: rule.sourcePort, targetIp: rule.targetIp, targetPort: rule.targetPort, remoteAddressesText: formatRuleRemoteAddressesText(rule.targetIp, rule.targetPort, rule.failoverTargets), failoverEnabled: !!rule.failoverEnabled, failoverStrategy: normFailover(rule.failoverStrategy), failoverSeconds: Number(rule.failoverSeconds || 60), recoverSeconds: Number(rule.recoverSeconds || 120), autoFailback: rule.autoFailback !== false });
+    setForm({ hostId: hasFg && resolved.forwardGroupId === null ? null : rule.hostId, limits: newRuleLimitsForm(rule), name: rule.name, routeMode: resolved.routeMode, forwardType: rule.forwardType, justforwardTcpMode: normalizeJustForwardTcpMode(rule.justforwardTcpMode), protocol: rule.protocol, tunnelId: rule.tunnelId || null, forwardGroupId: resolved.forwardGroupId, sourcePort: rule.sourcePort, targetIp: rule.targetIp, targetPort: rule.targetPort, remoteAddressesText: formatRuleRemoteAddressesText(rule.targetIp, rule.targetPort, rule.failoverEnabled ? rule.failoverTargets : []), failoverEnabled: !!rule.failoverEnabled, failoverStrategy: normFailover(rule.failoverStrategy), failoverSeconds: Number(rule.failoverSeconds || 60), recoverSeconds: Number(rule.recoverSeconds || 120), autoFailback: rule.autoFailback !== false, udpExpectReply: !!rule.udpExpectReply });
     setEditingId(rule.id); setEditOrigProto(normalizeRuleProtocol(rule.protocol)); setLegacyEditId(!hasFg && !isTunRule(rule) ? Number(rule.id) : null); setEditFgRuleId(hasFg ? Number(rule.id) : null); setPortStatus("idle"); setShowDialog(true);
   };
   const handleDeleteOne = async (rule: any) => {
@@ -534,6 +555,7 @@ export default function RulesPage() {
   };
   const handleCopyRules = async () => {
     if (!canAdd) return void toast.error(t("当前账号没有添加转发规则的权限"));
+    if (copySelectedRules.some(invalidBackupList)) return void toast.error(t("备用目标配置无效，已阻止覆盖或复制该规则"));
     if (!copySelectedRules.length) return void toast.error(t("请选择要复制的规则"));
     const sel = copyTargetSelRef.current, targetType = sel.scopeType, tidSet = new Set(sel.resourceIds.map(Number)), targets = getImportRes(targetType).filter((r: any) => tidSet.has(Number(r.id)));
     if (!targets.length) return void toast.error(t("请选择目标") + scopeLabels[targetType]);
@@ -542,7 +564,7 @@ export default function RulesPage() {
       const defName = t("复制规则"), isTun = targetType === "tunnel";
       const res = await runQueuedRules(targets.flatMap((resource: any) => copySelectedRules.map((rule: any) => ({ resource, rule }))), "批量复制", ({ resource, rule }) => ({
         operation: "create", conflictStrategy: copyConflict,
-        input: { ...BASE_GOST, hostId: isTun ? Number(resource.entryHostId) : undefined, userId: createOwnerUserId, name: String(rule.name || defName).trim().slice(0, 128) || defName, forwardType: isTun ? tunnelRuleForwardType(resource) : fgForwardType(resource, rule.forwardType), justforwardTcpMode: !isTun && fgForwardType(resource, rule.forwardType) === "justforward" ? normalizeJustForwardTcpMode(resource?.justforwardTcpMode ?? rule.justforwardTcpMode) : "sockmap", protocol: normalizeRuleProtocol(rule.protocol), tunnelId: isTun ? Number(resource.id) : null, forwardGroupId: !isTun ? Number(resource.id) : null, sourcePort: Number(rule.sourcePort || 0), targetIp: String(rule.targetIp || ""), targetPort: Number(rule.targetPort || 0), telegramErrorNotifyEnabled: false, proxyProtocolReceive: !!rule.proxyProtocolReceive, proxyProtocolSend: !!rule.proxyProtocolSend, proxyProtocolExitReceive: false, proxyProtocolExitSend: false, proxyProtocolVersion: Number(rule.proxyProtocolVersion) === 2 ? 2 : 1, tcpFastOpen: !!rule.tcpFastOpen, zeroCopy: !!rule.zeroCopy, udpOverTcp: !!rule.udpOverTcp, udpOverTcpPort: Number(rule.udpOverTcpPort || 0), failoverEnabled: !!rule.failoverEnabled, failoverStrategy: normFailover(rule.failoverStrategy), failoverTargets: rule.failoverEnabled ? parseRuleFailoverTargets(rule.failoverTargets) : [], failoverSeconds: normalizePositiveRuleNumber(rule.failoverSeconds, 60), recoverSeconds: normalizePositiveRuleNumber(rule.recoverSeconds, 120), autoFailback: rule.autoFailback !== false },
+        input: { ...BASE_GOST, hostId: isTun ? Number(resource.entryHostId) : undefined, userId: createOwnerUserId, name: String(rule.name || defName).trim().slice(0, 128) || defName, forwardType: isTun ? tunnelRuleForwardType(resource) : fgForwardType(resource, rule.forwardType), justforwardTcpMode: !isTun && fgForwardType(resource, rule.forwardType) === "justforward" ? normalizeJustForwardTcpMode(resource?.justforwardTcpMode ?? rule.justforwardTcpMode) : "sockmap", protocol: normalizeRuleProtocol(rule.protocol), tunnelId: isTun ? Number(resource.id) : null, forwardGroupId: !isTun ? Number(resource.id) : null, sourcePort: Number(rule.sourcePort || 0), targetIp: String(rule.targetIp || ""), targetPort: Number(rule.targetPort || 0), telegramErrorNotifyEnabled: false, proxyProtocolReceive: !!rule.proxyProtocolReceive, proxyProtocolSend: !!rule.proxyProtocolSend, proxyProtocolExitReceive: false, proxyProtocolExitSend: false, proxyProtocolVersion: Number(rule.proxyProtocolVersion) === 2 ? 2 : 1, tcpFastOpen: !!rule.tcpFastOpen, zeroCopy: !!rule.zeroCopy, udpOverTcp: !!rule.udpOverTcp, udpOverTcpPort: Number(rule.udpOverTcpPort || 0), failoverEnabled: !!rule.failoverEnabled, failoverStrategy: normFailover(rule.failoverStrategy), failoverTargets: rule.failoverEnabled ? parseRuleFailoverTargets(rule.failoverTargets) : [], failoverSeconds: normalizePositiveRuleNumber(rule.failoverSeconds, 60), recoverSeconds: normalizePositiveRuleNumber(rule.recoverSeconds, 120), autoFailback: rule.autoFailback !== false, udpExpectReply: !!rule.udpExpectReply },
       }), (r) => ({ copied: r.status === "succeeded", skipped: r.status === "skipped" }));
       await invalidateRuleQueries({ traffic: true, refetchFull: showCopyDialog });
       if (!res.some((r) => r.status === "rejected") && res.some((r) => r.status === "fulfilled" && r.value.copied)) setShowCopyDialog(false);
@@ -602,11 +624,11 @@ export default function RulesPage() {
     const parsed = parseRemoteAddressesInput(form.remoteAddressesText); if (parsed.error) return void toast.error(parsed.error);
     if (!form.name || !parsed.targets.length || (!isFgMode && !form.hostId)) return void toast.error(t("请填写规则名称与至少一个有效的远程地址（格式：地址:端口）"));
     const [primary, ...extra] = parsed.targets, multi = extra.length > 0, submitFt = multi && canAutoGost ? "gost" : effRouteFt;
-    const err = isFgMode && !form.forwardGroupId ? routePrompt(form.routeMode) : form.routeMode === "local" && !canUseLocal ? t("暂无可用端口转发资源") : form.routeMode === "chain" ? t("暂无可用转发链") : form.routeMode === "group" ? t("暂无可用转发组") : form.routeMode === "tunnel" && !canUseGost ? t("当前账号没有隧道转发权限") : form.routeMode === "tunnel" && !form.tunnelId ? t("请选择要使用的隧道") : (form.routeMode === "local" && !isProtoEnabled(submitFt)) || (form.routeMode === "tunnel" && !isProtoEnabled(getTunProtoKey(selectedTunnel))) || (isFgMode && !isProtoEnabled(submitFt)) ? unsupportedTitle : !isValidPort(form.sourcePort, !editingId) ? t(editingId ? "源端口必须在 1-65535 之间" : "源端口必须为 0 或 1-65535，0 表示随机分配") : !isValidPort(primary.targetPort) ? t("目标端口必须在 1-65535 之间") : multi && !canUseMb ? (mbDisabledText || t("当前转发方式仅支持单个远程地址")) : !isFgMode && portStatus === "used" ? t("源端口已被占用，请更换端口或使用随机分配") : !editingId && !isFgMode && form.sourcePort > 0 && portStatus !== "available" ? t("请等待端口可用后再保存") : null;
+    const err = isFgMode && !form.forwardGroupId ? routePrompt(form.routeMode) : form.routeMode === "local" && !canUseLocal ? t("暂无可用端口转发资源") : form.routeMode === "chain" ? t("暂无可用转发链") : form.routeMode === "group" ? t("暂无可用转发组") : form.routeMode === "tunnel" && !canUseGost ? t("当前账号没有隧道转发权限") : form.routeMode === "tunnel" && !form.tunnelId ? t("请选择要使用的隧道") : (form.routeMode === "local" && !isProtoEnabled(submitFt)) || (form.routeMode === "tunnel" && !isProtoEnabled(getTunProtoKey(selectedTunnel))) || (isFgMode && !isProtoEnabled(submitFt)) ? unsupportedTitle : !isValidPort(form.sourcePort, !editingId) ? t(editingId ? "源端口必须在 1-65535 之间" : "源端口必须为 0 或 1-65535，0 表示随机分配") : !isValidPort(primary.targetPort) ? t("目标端口必须在 1-65535 之间") : multi && !canUseMb ? (mbDisabledText || t("当前转发方式仅支持单个远程地址")) : multi && failoverStrategyUnsupported ? (tunnelUdpIpHashUnsupported ? t("Realm TCP / JustForward 隧道的 UDP 多目标转发无法在出口保留客户端源 IP，不支持 IP 哈希策略，请切换其他负载策略或改用 GOST 隧道") : t("当前转发引擎不支持所选负载策略，请切换为支持的策略")) : !isFgMode && portStatus === "used" ? t("源端口已被占用，请更换端口或使用随机分配") : !editingId && !isFgMode && form.sourcePort > 0 && portStatus !== "available" ? t("请等待端口可用后再保存") : null;
     if (err) return void toast.error(err);
     if (kernelWarn) toast.warning(kernelWarn, { duration: 7000 });
     if (editingId && editOrigProto === "both" && form.protocol !== "both" && !(await confirmDialog({ title: t("确认缩小协议范围"), description: t("当前规则同时转发 TCP 和 UDP。保存后将只保留 {0}，另一协议的监听会被停止。", [form.protocol.toUpperCase()]), confirmText: t("继续保存") }))) return;
-    const payload = { ...BASE_GOST, hostId: isFgMode ? undefined : form.hostId!, name: form.name, forwardType: submitFt, justforwardTcpMode: submitFt === "justforward" ? normalizeJustForwardTcpMode(isFgMode ? selectedFg?.justforwardTcpMode : form.justforwardTcpMode) : ("sockmap" as const), protocol: form.protocol, tunnelId: form.routeMode === "tunnel" ? form.tunnelId : null, forwardGroupId: isFgMode ? form.forwardGroupId : null, sourcePort: form.sourcePort, targetIp: primary.targetIp, targetPort: primary.targetPort, telegramErrorNotifyEnabled: false, failoverEnabled: multi, failoverStrategy: form.failoverStrategy || "fallback", failoverTargets: multi ? extra : [], failoverSeconds: form.failoverSeconds || 60, recoverSeconds: form.recoverSeconds || 120, autoFailback: form.autoFailback, ...limitPayload };
+    const payload = { ...BASE_GOST, hostId: isFgMode ? undefined : form.hostId!, name: form.name, forwardType: submitFt, justforwardTcpMode: submitFt === "justforward" ? normalizeJustForwardTcpMode(isFgMode ? selectedFg?.justforwardTcpMode : form.justforwardTcpMode) : ("sockmap" as const), protocol: form.protocol, tunnelId: form.routeMode === "tunnel" ? form.tunnelId : null, forwardGroupId: isFgMode ? form.forwardGroupId : null, sourcePort: form.sourcePort, targetIp: primary.targetIp, targetPort: primary.targetPort, telegramErrorNotifyEnabled: false, failoverEnabled: multi, failoverStrategy: form.failoverStrategy || "fallback", failoverTargets: multi ? extra : [], failoverSeconds: form.failoverSeconds || 60, recoverSeconds: form.recoverSeconds || 120, autoFailback: form.autoFailback, udpExpectReply: multi && mbEngines.includes("justforward") && (form.failoverStrategy || "fallback") === "fallback" && form.protocol !== "tcp" && !!form.udpExpectReply, ...limitPayload };
     editingId ? updateMut.mutate({ id: editingId, ...payload }) : createMut.mutate({ userId: createOwnerUserId, ...payload });
   };
   const isPending = createMut.isPending || updateMut.isPending;
@@ -1164,7 +1186,25 @@ export default function RulesPage() {
             </Field>
             {kernelWarn && <WarningBanner text={kernelWarn} className="text-sm" />}
             {remoteCount > 1 && !canUseMb && <WarningBanner text={mbDisabledText} />}
-            {canUseMb && <Field label={t("负载策略")}><Select value={form.failoverStrategy || "fallback"} onValueChange={(r) => setForm((p) => ({ ...p, failoverEnabled: parseRemoteAddressesInput(p.remoteAddressesText).targets.length > 1, failoverStrategy: normFailover(r) }))}><SelectTrigger className="h-9 w-full"><SelectValue /></SelectTrigger><SelectContent>{failoverOpts.map((o) => <SelectItem key={o.value} value={o.value}>{o.label}</SelectItem>)}</SelectContent></Select></Field>}
+            {canUseMb && <Field label={t("负载策略")}>
+              <Select value={form.failoverStrategy} onValueChange={(r) => setForm((p) => ({ ...p, failoverEnabled: parseRemoteAddressesInput(p.remoteAddressesText).targets.length > 1, failoverStrategy: normFailover(r) }))}>
+                <SelectTrigger className="h-9 w-full"><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  {currentUnsupportedFailoverOpt && <SelectItem value={currentUnsupportedFailoverOpt.value} disabled>{currentUnsupportedFailoverOpt.label} ({t("当前引擎不支持")})</SelectItem>}
+                  {supportedFailoverOpts.map((o) => <SelectItem key={o.value} value={o.value}>{o.label}</SelectItem>)}
+                </SelectContent>
+              </Select>
+              {failoverStrategyUnsupported && <div role="alert" data-testid="rule-unsupported-lb-strategy" className="rounded-[4px] border border-destructive/40 bg-destructive/5 bg-clip-padding px-3 py-2 text-xs leading-5 text-pretty text-destructive">{tunnelUdpIpHashUnsupported ? t("Realm TCP / JustForward 隧道的 UDP 多目标转发无法在出口保留客户端源 IP，不支持 IP 哈希策略，请切换其他负载策略或改用 GOST 隧道") : t("当前转发引擎不支持所选负载策略，请切换为支持的策略")}</div>}
+            </Field>}
+            {canUseMb && mbEngines.includes("justforward") && remoteCount > 1 && form.failoverStrategy === "fallback" && form.protocol !== "tcp" && (
+              <div className="flex items-start justify-between gap-3 rounded-[4px] border border-border bg-secondary/40 bg-clip-padding px-3 py-2">
+                <div className="space-y-0.5">
+                  <Label htmlFor="rule-udp-expect-reply" className="text-xs font-medium">{t("UDP 主备无回复自动切换")}</Label>
+                  <p className="text-[11px] leading-4 text-pretty text-muted-foreground">{t("仅适用于需要后端返回响应的 UDP 协议（如 DNS / RPC）。单向 UDP 流量请保持关闭，避免误判故障。")}</p>
+                </div>
+                <Switch id="rule-udp-expect-reply" checked={form.udpExpectReply} onCheckedChange={(checked) => setForm((p) => ({ ...p, udpExpectReply: checked }))} />
+              </div>
+            )}
             {isAdmin && <RuleLimitsForm key={`${showDialog}-${editingId}`} value={form.limits} onChange={(limits) => setForm((p) => ({ ...p, limits }))} />}
           </div>
           <DialogActions onCancel={() => { setShowDialog(false); resetForm(); }} onSubmit={() => void handleSubmit()} pending={isPending} submitIcon={<CheckIcon className="h-4 w-4 shrink-0" />} submitLabel={t(isPending ? "处理中..." : editingId ? "保存" : "创建")} submitDisabled={isPending || !form.name || (!isFgMode && !form.hostId) || !remoteCount || !!parsedRemote.error || (remoteCount > 1 && !canUseMb) || portStatus === "used" || (form.routeMode === "local" && !canUseLocal) || (form.routeMode === "tunnel" && !form.tunnelId) || (isFgMode && !form.forwardGroupId)} />

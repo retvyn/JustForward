@@ -28,12 +28,14 @@ type PortForwardSpec struct {
 	RuleID               int      `json:"ruleId"`
 	Tool                 string   `json:"tool"`
 	JustForwardTCPMode   string   `json:"justforwardTcpMode,omitempty"`
+	JustForwardUDPMode   string   `json:"justforwardUdpMode,omitempty"`
 	Protocol             string   `json:"protocol"`
 	ListenPort           int      `json:"listenPort"`
 	TargetHost           string   `json:"targetHost"`
 	TargetPort           int      `json:"targetPort"`
 	ExtraRemotes         []string `json:"extraRemotes,omitempty"`
 	Balance              string   `json:"balance,omitempty"`
+	AutoFailback         *bool    `json:"autoFailback,omitempty"`
 	BindIP               string   `json:"bindIp,omitempty"`
 	InterfaceName        string   `json:"interfaceName,omitempty"`
 	ProxyProtocolReceive bool     `json:"proxyProtocolReceive,omitempty"`
@@ -211,6 +213,7 @@ func resolvePortForwardSpec(a action, reqTarget bool) (PortForwardSpec, bool, er
 	s.InterfaceName, s.ListenTransport, s.RemoteTransport, s.Balance = strings.TrimSpace(s.InterfaceName), strings.TrimSpace(s.ListenTransport), strings.TrimSpace(s.RemoteTransport), strings.TrimSpace(s.Balance)
 	if s.Tool == "justforward" {
 		s.JustForwardTCPMode = normalizeJustForwardTCPMode(s.JustForwardTCPMode)
+		s.JustForwardUDPMode = normalizeJustForwardUDPMode(s.JustForwardUDPMode)
 	}
 	switch {
 	case !slices.Contains(portForwardTools, s.Tool):
@@ -422,6 +425,21 @@ func (s *managedProcessSupervisor) isActive(n string) bool {
 	p := s.processes[n]
 	s.mu.Unlock()
 	return p != nil && p.isRunning()
+}
+
+func (s *managedProcessSupervisor) pidOf(n string) int {
+	s.mu.Lock()
+	p := s.processes[n]
+	s.mu.Unlock()
+	if p == nil {
+		return 0
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.running {
+		return 0
+	}
+	return p.pid
 }
 
 func (s *managedProcessSupervisor) activeNames() []string {
@@ -692,19 +710,23 @@ func applyPortForwardAction(a action, msg *actionMessage) bool {
 	return true
 }
 
-func isPortOwnedByAnotherActiveRule(id, port int) bool {
+func isPortProtoOwnedByAnotherActiveRule(id, port int, proto string) bool {
 	if !validActionPort(port) {
 		return false
 	}
+	checkProto := strings.TrimSpace(proto) != ""
+	protoMatches := func(other string) bool {
+		return !checkProto || runtimeProtocolsOverlap(other, proto)
+	}
 	for _, r := range activeAgentGuardRules() {
-		if r.RuleID > 0 && r.RuleID != id && (r.ListenPort == port || r.BackendPort == port) {
+		if r.RuleID > 0 && r.RuleID != id && (r.ListenPort == port || r.BackendPort == port) && protoMatches(r.Protocol) {
 			return true
 		}
 	}
 	desiredRunningRuleMu.Lock()
 	for _, m := range [2]map[string]runningRule{desiredRunningRulesByRulePort, desiredRunningRulesByPort} {
 		for _, r := range m {
-			if r.RuleID > 0 && r.RuleID != id && r.SourcePort == port {
+			if r.RuleID > 0 && r.RuleID != id && r.SourcePort == port && protoMatches(r.Protocol) {
 				desiredRunningRuleMu.Unlock()
 				return true
 			}
@@ -714,11 +736,36 @@ func isPortOwnedByAnotherActiveRule(id, port int) bool {
 	loopbackRemaps.mu.Lock()
 	defer loopbackRemaps.mu.Unlock()
 	for k, e := range loopbackRemaps.guard {
-		if k > 0 && k != id && e.removedAt.IsZero() && e.actualPort == port {
+		if k > 0 && k != id && e.removedAt.IsZero() && e.actualPort == port && protoMatches(e.protocol) {
 			return true
 		}
 	}
 	return false
+}
+
+func isPortOwnedByAnotherActiveRule(id, port int) bool {
+	return isPortProtoOwnedByAnotherActiveRule(id, port, "")
+}
+
+func splitUnownedRemoveProtocols(ruleID, port int, proto string) (freeProto, ownedProto string) {
+	var free, owned []string
+	for _, p := range expandForwardProtocols(proto) {
+		if isPortProtoOwnedByAnotherActiveRule(ruleID, port, p) {
+			owned = append(owned, p)
+		} else {
+			free = append(free, p)
+		}
+	}
+	joinProto := func(ps []string) string {
+		if len(ps) == 0 {
+			return ""
+		}
+		if len(ps) == 2 {
+			return "both"
+		}
+		return ps[0]
+	}
+	return joinProto(free), joinProto(owned)
 }
 
 func removePortForwardAction(a action, _ *actionMessage) bool {
@@ -729,14 +776,26 @@ func removePortForwardAction(a action, _ *actionMessage) bool {
 		}
 		return true
 	}
-	isLoop, owned := a.SourcePort > 0 && spec.ListenPort > 0 && spec.ListenPort != a.SourcePort, isPortOwnedByAnotherActiveRule(spec.RuleID, spec.ListenPort)
-	if !isLoop || !owned {
+	isLoop := a.SourcePort > 0 && spec.ListenPort > 0 && spec.ListenPort != a.SourcePort
+	ownedAny := isPortOwnedByAnotherActiveRule(spec.RuleID, spec.ListenPort)
+	if !ownedAny {
 		cleanupNonGostBackendsForPort(spec.RuleID, spec.ListenPort, spec.Protocol)
-		cntProto := "both"
-		if owned {
-			cntProto = spec.Protocol
+		removeCountingRulesForProtocol(spec.ListenPort, "both")
+	} else {
+		freeProto, ownedProto := splitUnownedRemoveProtocols(spec.RuleID, spec.ListenPort, spec.Protocol)
+		if freeProto != "" {
+			// Another active rule owns only the non-overlapping protocol on spec.ListenPort (e.g. UDP vs TCP):
+			// clean up this rule's protocol-scoped forwarders and counting rules without touching the sibling protocol.
+			cleanupNonGostBackendsForPort(spec.RuleID, spec.ListenPort, freeProto)
+			removeCountingRulesForProtocol(spec.ListenPort, freeProto)
 		}
-		removeCountingRulesForProtocol(spec.ListenPort, cntProto)
+		if ownedProto != "" && !isLoop && spec.RuleID > 0 {
+			// Another active rule now owns this protocol on spec.ListenPort: only remove backends matching BOTH ruleID and port,
+			// never tear down port-keyed processes (realm/socat) or counting rules owned by the new rule.
+			removeIptablesForwardForPort(spec.RuleID, spec.ListenPort, ownedProto)
+			removeNftablesForwardForPort(spec.RuleID, spec.ListenPort, ownedProto)
+			removeJustForwardForwardForPort(spec.RuleID, spec.ListenPort, ownedProto)
+		}
 	}
 	if isLoop && !isPortOwnedByAnotherActiveRule(spec.RuleID, a.SourcePort) {
 		removeCountingRulesNative(a.SourcePort)
@@ -1137,7 +1196,8 @@ func applyIptablesForward(s PortForwardSpec) error {
 
 func removeIptablesRulesOnBinaryOpt(bin string, ruleID, port int, proto string, includeFilter bool) map[int]bool {
 	disc := map[int]bool{}
-	if ruleID > 0 {
+	migrated := ruleID > 0 && validActionPort(port) && hasDesiredRunningRuleIDOnOtherPort(ruleID, port)
+	if ruleID > 0 && !validActionPort(port) {
 		disc[ruleID] = true
 	}
 	if validActionPort(port) {
@@ -1147,13 +1207,36 @@ func removeIptablesRulesOnBinaryOpt(bin string, ruleID, port int, proto string, 
 				if !strings.Contains(l, " -p "+p+" ") || (!strings.Contains(l, " --dport "+pStr+" ") && !strings.HasSuffix(l, " --dport "+pStr)) || !strings.Contains(l, " -j DNAT ") || !lineBelongsToCurrentInstanceIptables(l) {
 					return false
 				}
-				if rid := extractJustForwardRuleIDFromLine(l); rid > 0 {
+				rid := extractJustForwardRuleIDFromLine(l)
+				if ruleID > 0 && rid > 0 && rid != ruleID {
+					return false
+				}
+				if rid > 0 && !(migrated && rid == ruleID) {
 					disc[rid] = true
 				}
 				return true
 			})
 		}
-		deleteIptMangleStat(bin, port, proto)
+		for _, p := range expandForwardProtocols(proto) {
+			if ruleID <= 0 || !isPortProtoOwnedByAnotherActiveRule(ruleID, port, p) {
+				deleteIptMangleStat(bin, port, p)
+			}
+		}
+		if ruleID > 0 && !migrated && !disc[ruleID] {
+			// Only clean orphaned POSTROUTING/FORWARD entries for ruleID if no PREROUTING DNAT for ruleID exists on another port.
+			hasOtherPort := false
+			if out, err := iptablesExec(bin, "-t", "nat", "-S", "PREROUTING"); err == nil {
+				for l := range strings.SplitSeq(string(out), "\n") {
+					if strings.HasPrefix(strings.TrimSpace(l), "-A ") && extractJustForwardRuleIDFromLine(l) == ruleID {
+						hasOtherPort = true
+						break
+					}
+				}
+			}
+			if !hasOtherPort {
+				disc[ruleID] = true
+			}
+		}
 	}
 	if len(disc) > 0 {
 		m := matchAnyJustForwardRuleID(disc)
@@ -1538,7 +1621,8 @@ func removeNftablesForwardForPort(ruleID, port int, proto string) {
 
 func removeNftablesForwardForPortWithOptions(ruleID, port int, proto string, preserveCompanion bool) {
 	nft, disc := resolveNftBinary(), map[int]bool{}
-	if ruleID > 0 {
+	migrated := ruleID > 0 && validActionPort(port) && hasDesiredRunningRuleIDOnOtherPort(ruleID, port)
+	if ruleID > 0 && !validActionPort(port) {
 		disc[ruleID] = true
 	}
 	if validActionPort(port) {
@@ -1547,11 +1631,29 @@ func removeNftablesForwardForPortWithOptions(ruleID, port int, proto string, pre
 				if norm := kernelNormalizeLine(l); !kernelLineHasProtoDport(norm, p, port) || !strings.Contains(norm, " dnat ") {
 					return false
 				}
-				if rid := extractJustForwardRuleIDFromLine(l); rid > 0 {
+				rid := extractJustForwardRuleIDFromLine(l)
+				if ruleID > 0 && rid > 0 && rid != ruleID {
+					return false
+				}
+				if rid > 0 && !(migrated && rid == ruleID) {
 					disc[rid] = true
 				}
 				return true
 			})
+		}
+		if ruleID > 0 && !migrated && !disc[ruleID] {
+			hasOtherPort := false
+			if out, err := runCmd(10, nft, "-n", "-a", "list", "chain", "inet", nftForwardTableName, "prerouting"); err == nil {
+				for l := range strings.SplitSeq(string(out), "\n") {
+					if extractJustForwardRuleIDFromLine(l) == ruleID {
+						hasOtherPort = true
+						break
+					}
+				}
+			}
+			if !hasOtherPort {
+				disc[ruleID] = true
+			}
 		}
 	}
 	if len(disc) > 0 {
@@ -1603,7 +1705,19 @@ func syncRealmTunnelExitRuntime(force bool) error {
 	} else if realmBinarySupportsUnixAPI(bin) {
 		return syncRealmTunnelExitRuntimeDynamic(bin, cfgPath, force)
 	} else {
-		return processSupervisor.startProcess(realmTunnelExitServiceName, bin, []string{"-c", cfgPath}, sha256Hex(data), force)
+		if err := processSupervisor.startProcess(realmTunnelExitServiceName, bin, []string{"-c", cfgPath}, sha256Hex(data), force); err != nil {
+			return err
+		}
+		desired := parseRealmTunnelExitDesiredEndpoints(string(data))
+		if len(desired) == 0 {
+			return errors.New("realm tunnel exit config contains no valid endpoints")
+		}
+		if !waitUntilWithSignal(5*time.Second, 200*time.Millisecond, nil, nil, func() bool {
+			return managedServiceActive(realmTunnelExitServiceName) && realmTunnelExitListenersReady(desired)
+		}) {
+			return errors.New("realm tunnel exit endpoints failed to bind")
+		}
+		return nil
 	}
 }
 
@@ -1625,6 +1739,9 @@ func applyRealmForward(s PortForwardSpec) error {
 	fmt.Fprintf(&b, "[log]\nlevel = \"warn\"\n\n[network]\nuse_udp = %t\nno_tcp = %t\ntcp_timeout = 10\nudp_timeout = 60\ntcp_keepalive = 30\ntcp_keepalive_probe = 5\nipv6_only = false\nsend_proxy = %t\nsend_proxy_version = %d\naccept_proxy = %t\naccept_proxy_timeout = 5\n", (s.Protocol == "udp" || s.Protocol == "both") && noTrans, s.Protocol == "udp" && noTrans, s.ProxyProtocolSend, s.ProxyProtocolVersion, s.ProxyProtocolReceive)
 	if len(s.ExtraRemotes) > 0 {
 		b.WriteString("failover = true\n")
+		if s.AutoFailback != nil && !*s.AutoFailback {
+			b.WriteString("auto_failback = false\n")
+		}
 	}
 	fmt.Fprintf(&b, "\n[[endpoints]]\nlisten = %q\nremote = %q\n", net.JoinHostPort(listenHost, itoa(s.ListenPort)), net.JoinHostPort(s.TargetHost, itoa(s.TargetPort)))
 	if len(s.ExtraRemotes) > 0 {

@@ -157,7 +157,7 @@ export const formatTrafficMultiplierInput = (v: unknown) => trafficMultiplierToI
 export const tunnelRuleForwardType = (_tunnel?: unknown): ForwardType => "gost";
 export function parseRuleFailoverTargets(raw: unknown) {
   if (!raw) return [];
-  try { const p = typeof raw === "string" ? JSON.parse(raw) : raw; return Array.isArray(p) ? p.map((x: any) => ({ targetIp: String(x?.targetIp || "").trim(), targetPort: Number(x?.targetPort || 0) })).filter((x) => x.targetIp && isValidPort(x.targetPort)).slice(0, 20) : []; } catch { return []; }
+  try { const p = typeof raw === "string" ? JSON.parse(raw) : raw; return Array.isArray(p) ? p.map((x: any) => ({ targetIp: String(x?.targetIp || "").trim(), targetPort: Number(x?.targetPort || 0) })).filter((x) => x.targetIp && isValidPort(x.targetPort)) : []; } catch { return []; }
 }
 const fmtHostPort = (ip: string, port: number) => `${ip.includes(":") ? `[${ip}]` : ip}:${port}`;
 export function parseRemoteAddressesInput(text: string): { targets: Array<{ targetIp: string; targetPort: number }>; error?: string } {

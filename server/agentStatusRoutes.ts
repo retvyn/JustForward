@@ -2,12 +2,13 @@ import { Router, type Request, type Response } from "express";
 import * as db from "./db";
 import { appendPanelLog } from "./_core/panelLogger";
 import { pushAgentRefresh, requestHostTcping } from "./agentEvents";
-import { getTunnelRuntimeHostStatus, getTunnelRuntimeTopologyStatus, recordTunnelRuntimeHostStatus } from "./linkLatencyState";
+import { getTunnelExitReadyPorts, getTunnelRuleEntryRunning, getTunnelRuntimeHostStatus, getTunnelRuntimeTopologyStatus, recordTunnelExitReadyPorts, recordTunnelRuleEntryRunning, recordTunnelRuntimeHostStatus } from "./linkLatencyState";
 import { agentPanelUrlStatusBodySchema, agentRuleStatusBodySchema, getAgentHostFromRequest, parseAgentBody } from "./agentRoutes";
 import { createLogThrottle, mapWithConcurrency, withKeyedTaskLock } from "./boundedCache";
 import { agentStatusOrderGuard, agentStatusOrderingKey } from "./agentStatusOrdering";
-import { isJustForwardTunnelProtocol, isRealmTunnelProtocol } from "../shared/forwardTypes";
-import { realmTunnelSupportsUdp } from "./forwardProtocols";
+import { exitGroupUsesMultipleExits, getTunnelEngineByMode, isJustForwardTunnelProtocol, isLoadBalanceStrategySupported, isRealmTunnelProtocol, isReverseTunnel } from "../shared/forwardTypes";
+import { hostTrafficExcluded } from "../shared/hostMeta";
+import { getForwardProtocolSettings, isTunnelProtocolEnabled, realmTunnelSupportsUdp } from "./forwardProtocols";
 import { recordPanelUrlStatus, recordPanelUrlVerification } from "./agentPanelUrlRollout";
 import { groupByNum, posInt, uniquePositiveIds } from "./repositories/repositoryUtils";
 import { respondIfDatabaseUnavailable } from "./databaseHealthRoutes";
@@ -28,6 +29,28 @@ function listenerPortsForHost(t: any, hops: any[], extraExits: any[], hid: numbe
   for (const x of [...(hops || []), ...(extraExits || []).filter((n) => n?.isEnabled !== false)]) if (Number(x?.hostId) === hid && Number(x?.listenPort || 0) > 0) ports.add(Number(x.listenPort));
   if (Number(t?.exitHostId) === hid && Number(t?.listenPort || 0) > 0) ports.add(Number(t.listenPort));
   return [...ports].sort((a, b) => a - b);
+}
+function isRuleExitPortReady(t: any, rule: any, ruleExits: any[], extraExits: any[]): boolean | null {
+  const endpoints: Array<{ hostId: number; port: number }> = [];
+  const pHid = Number(t?.exitHostId || 0), pPort = Number(rule?.tunnelExitPort || 0), pProbe = Number(t?.listenPort || 0);
+  if (pHid > 0 && pPort > 0 && pPort !== pProbe) endpoints.push({ hostId: pHid, port: pPort });
+  const multi = !!t?.loadBalanceEnabled && exitGroupUsesMultipleExits(t?.loadBalanceStrategy);
+  if (multi) {
+    const exitPortByHost = new Map<number, number>((ruleExits || []).map((m: any) => [Number(m?.exitHostId || 0), Number(m?.tunnelExitPort || 0)]));
+    for (const n of (extraExits || []).filter((x: any) => x?.isEnabled !== false)) {
+      const hid = Number(n?.hostId || 0), port = Number(exitPortByHost.get(hid) || 0), probe = Number(n?.listenPort || 0);
+      if (hid > 0 && port > 0 && port !== probe) endpoints.push({ hostId: hid, port });
+    }
+  }
+  if (!endpoints.length) return false;
+  let known = 0, ready = 0;
+  for (const ep of endpoints) {
+    const set = getTunnelExitReadyPorts(isJustForwardTunnelProtocol(t.mode) ? "justforward" : "realm", ep.hostId);
+    if (set === undefined) continue;
+    known++;
+    if (set.has(ep.port)) ready++;
+  }
+  return ready > 0 ? true : known > 0 ? false : null;
 }
 async function syncAggTunnel(t: any, hid: number, running: boolean, entryIds: number[], hopIds: number[], extraIds: number[]) {
   const tid = Number(t.id);
@@ -50,17 +73,74 @@ async function applyStatus(host: any, payload: any, prefetch?: BatchPrefetch): P
     if (shouldLogStatus(`runtime:${rt}:${hostId}`, `running=${!!isRunning}`, !isRunning || !!message)) appendPanelLog(!!isRunning ? "info" : "warn", `[Runtime] status type=${safeLog(rt, 64)} ${hLog} running=${!!isRunning}${msgSuf}`);
     if (rt === "gost-runtime-sync" || rt === "realm-tunnel-sync" || rt === "justforward-tunnel-sync") try {
       const isRealm = rt === "realm-tunnel-sync", isJf = rt === "justforward-tunnel-sync";
+      const protoSettings = await getForwardProtocolSettings();
+      const localExcluded = hostTrafficExcluded(host);
+      const hasReadyPorts = Array.isArray(payload?.readyPorts);
+      const readyPortSet = hasReadyPorts ? new Set<number>((payload.readyPorts as unknown[]).map((p) => Math.floor(Number(p))).filter((p) => Number.isInteger(p) && p >= 1 && p <= 65535)) : null;
+      const perRuleExit = isRealm || isJf;
+      if (perRuleExit) recordTunnelExitReadyPorts(isJf ? "justforward" : "realm", hostId, hasReadyPorts || isRunning ? readyPortSet : new Set<number>());
       const matching = ((await db.getTunnelsByHost(hostId)) as any[]).filter((t) => t?.isEnabled && (isJf ? isJustForwardTunnelProtocol(t?.mode) : isRealm ? isRealmTunnelProtocol(t?.mode) : (!isRealmTunnelProtocol(t?.mode) && !isJustForwardTunnelProtocol(t?.mode))));
       if (matching.length) {
         const exitsByTid = seedGroup(await db.getTunnelExitNodesByTunnelIds(uniquePositiveIds(matching.map((t) => t.id))) as any[], "tunnelId");
-        const localExits = matching.flatMap((t) => { const tid = Number(t.id), exIds = extraExitIds(exitsByTid.get(tid) || []); return Number(t?.exitHostId || 0) !== hostId && !exIds.includes(hostId) ? [] : [{ t, tid, exIds, multi: !!t.loadBalanceEnabled && String(t.loadBalanceStrategy || "").toLowerCase() !== "none" && exIds.length > 0 }]; });
+        const localExits = matching.flatMap((t) => {
+          const tid = Number(t.id), exIds = extraExitIds(exitsByTid.get(tid) || []);
+          const multi = !!t.loadBalanceEnabled && exitGroupUsesMultipleExits(t.loadBalanceStrategy) && exIds.length > 0;
+          const isLocalExit = Number(t?.exitHostId || 0) === hostId || (multi && exIds.includes(hostId));
+          return isLocalExit ? [{ t, tid, exIds, multi }] : [];
+        });
         if (localExits.length) {
-          const egIds = uniquePositiveIds(localExits.map(({ t }) => t?.entryGroupId)), multiTids = localExits.filter((x) => x.multi).map((x) => x.tid);
-          const [entryGroups, allHops] = await Promise.all([egIds.length ? db.getForwardGroups(undefined, { includeRuntime: false, full: false, ids: egIds }) as Promise<any[]> : Promise.resolve([] as any[]), multiTids.length ? db.getTunnelHopsByTunnelIds(multiTids) as Promise<any[]> : Promise.resolve([] as any[])]);
+          const egIds = uniquePositiveIds(localExits.map(({ t }) => t?.entryGroupId)), allLocalTids = localExits.map((x) => x.tid);
+          const [entryGroups, allHops, allExitRules] = await Promise.all([
+            !isJf && egIds.length ? db.getForwardGroups(undefined, { includeRuntime: false, full: false, ids: egIds }) as Promise<any[]> : Promise.resolve([] as any[]),
+            !isJf && allLocalTids.length ? db.getTunnelHopsByTunnelIds(allLocalTids) as Promise<any[]> : Promise.resolve([] as any[]),
+            perRuleExit && allLocalTids.length ? db.getForwardRulesByTunnelIds(allLocalTids) as Promise<any[]> : Promise.resolve([] as any[]),
+          ]);
+          const activeExitRules = allExitRules.filter((r: any) => r && !r.isForwardGroupTemplate && r.isEnabled && !r.pendingDelete);
+          const rulesByTid = seedGroup(activeExitRules, "tunnelId", allLocalTids);
+          const ruleExitsByRid = perRuleExit && activeExitRules.length ? seedGroup(await db.getForwardRuleTunnelExitsByRuleIds(uniquePositiveIds(activeExitRules.map((r: any) => r.id))) as any[], "ruleId") : new Map<number, any[]>();
           const egMap = new Map<number, any>(entryGroups.map((g) => [Number(g.id), g])), hopsByTid = seedGroup(allHops, "tunnelId");
           for (const { t, tid, exIds, multi } of localExits) {
-            const eIds = await resolveTunnelEntries(t, egMap), next = multi ? (await syncAggTunnel(t, hostId, !!isRunning, eIds, uniquePositiveIds((hopsByTid.get(tid) || []).map((h: any) => h.hostId)), exIds)).nextRunning : await updateDirectTunnel(t, !!isRunning);
-            if (next || isRunning) reqTcpingRefresh(eIds, next ? "tunnel-tcping-refresh" : "tunnel-runtime-probe-refresh");
+            const hops = hopsByTid.get(tid) || [], exitNodes = exitsByTid.get(tid) || [];
+            const engine = getTunnelEngineByMode(t.mode);
+            const activeExitCount = multi ? uniquePositiveIds([Number(t.exitHostId || 0), ...exIds]).length : 1;
+            const strategyActive = activeExitCount <= 1 || isLoadBalanceStrategySupported(engine, t.loadBalanceStrategy || "round_robin");
+            const eligible = !isReverseTunnel(t) && isTunnelProtocolEnabled(protoSettings, t) && !localExcluded && strategyActive;
+            // JustForward reports its tunnel probe independently of the business ports.
+            if (!isJf) {
+              let hostRunning = false;
+              if (eligible) {
+                if (readyPortSet) {
+                  const ports = listenerPortsForHost(t, hops, exitNodes, hostId);
+                  hostRunning = ports.length > 0 && ports.every((p) => readyPortSet.has(p));
+                } else {
+                  hostRunning = !!isRunning;
+                }
+              }
+              const eIds = await resolveTunnelEntries(t, egMap), next = multi ? (await syncAggTunnel(t, hostId, hostRunning, eIds, uniquePositiveIds(hops.map((h: any) => h.hostId)), exIds)).nextRunning : await updateDirectTunnel(t, hostRunning);
+              if (next || hostRunning) reqTcpingRefresh(eIds, next ? "tunnel-tcping-refresh" : "tunnel-runtime-probe-refresh");
+            }
+            if (perRuleExit) {
+              const tRules = rulesByTid.get(tid) || [];
+              if (tRules.length) {
+                await withKeyedTaskLock(`tunnel-rule-status:${tid}`, async () => {
+                  const freshRules = await db.getForwardRulesByIds(uniquePositiveIds(tRules.map((r: any) => r.id))) as any[];
+                  for (const r of freshRules) {
+                    if (!r || r.isForwardGroupTemplate || !r.isEnabled || r.pendingDelete || Number(r.tunnelId || 0) !== tid) continue;
+                    const portReady = eligible ? isRuleExitPortReady(t, r, ruleExitsByRid.get(Number(r.id)) || [], exitNodes) : false;
+                    const exitReady = portReady !== null ? portReady : (!readyPortSet && !!isRunning ? true : null);
+                    if (exitReady === false && r.isRunning) {
+                      if (getTunnelRuleEntryRunning(Number(r.id)) === undefined) recordTunnelRuleEntryRunning(Number(r.id), true, Number(r.hostId || 0));
+                      await db.updateRuleRunningStatus(Number(r.id), false);
+                      if (shouldLogStatus(`exit-port-missing:${r.id}:${hostId}`, `${r.tunnelExitPort || 0}`, true)) {
+                        appendPanelLog("warn", `[Rule] marked not running because tunnel exit port is not ready rule=${r.id} tunnel=${tid} ${hLog} exitPort=${Number(r.tunnelExitPort || 0) || "-"}`);
+                      }
+                    } else if (exitReady === true && !r.isRunning && getTunnelRuleEntryRunning(Number(r.id)) === true) {
+                      await db.updateRuleRunningStatus(Number(r.id), true);
+                    }
+                  }
+                });
+              }
+            }
           }
         }
       }
@@ -76,27 +156,29 @@ async function applyStatus(host: any, payload: any, prefetch?: BatchPrefetch): P
     if (!t || (!eIds.includes(hostId) && Number(t.exitHostId) !== hostId && !hopIds.includes(hostId) && !isEx)) return { status: 404, body: { error: "tunnel not found" } };
     const repPort = Number(payload?.sourcePort || 0), expPorts = listenerPortsForHost(t, hops || [], exNodes || [], hostId);
     if (repPort > 0 && expPorts.length && !expPorts.includes(repPort)) { if (shouldLogStatus(`tunnel:${tunnelId}:stale-port:${hostId}`, `r=${repPort}:e=${expPorts.join(",")}`)) appendPanelLog("info", `[Tunnel] status ignored stale listener tunnel=${tunnelId} name=${safeLog((t as any).name)} ${hLog} reportedPort=${repPort} expectedPorts=${expPorts.join(",")}`); return { status: 200, body: { success: true, ignored: true, stale: true } }; }
+    const protoSettings = await getForwardProtocolSettings();
+    const effectiveTunnelRunning = !!isRunning && !isReverseTunnel(t) && isTunnelProtocolEnabled(protoSettings, t) && !hostTrafficExcluded(host);
     const multiEx = !!(t as any).loadBalanceEnabled && String((t as any).loadBalanceStrategy || "").toLowerCase() !== "none";
     if (hopIds.length >= 3 || isEx || (multiEx && Number(t.exitHostId) === hostId)) {
-      const { topology, nextRunning } = await syncAggTunnel(t, hostId, !!isRunning, eIds, hopIds, exIds);
-      if (isRunning) reqTcpingRefresh(eIds, nextRunning ? "tunnel-tcping-refresh" : "tunnel-runtime-probe-refresh");
-      if (!nextRunning && isRunning) for (const hid of topology.missingHostIds) if (Number(hid) !== hostId && getTunnelRuntimeHostStatus(tunnelId, hid) !== true) pushAgentRefresh(hid, "tunnel-runtime-sync");
-      if (shouldLogStatus(`tunnel:${tunnelId}:host:${hostId}`, `${!!isRunning}:${nextRunning}:${topology.readyCount}/${topology.hostCount}`, !nextRunning || !!message)) appendPanelLog(nextRunning ? "info" : "warn", `[Tunnel] status tunnel=${tunnelId} name=${safeLog((t as any).name)} ${isEx ? "extraExit=" : ""}${hLog} running=${!!isRunning} effective=${nextRunning} ready=${topology.readyCount}/${topology.hostCount}${msgSuf}`);
+      const { topology, nextRunning } = await syncAggTunnel(t, hostId, effectiveTunnelRunning, eIds, hopIds, exIds);
+      if (effectiveTunnelRunning) reqTcpingRefresh(eIds, nextRunning ? "tunnel-tcping-refresh" : "tunnel-runtime-probe-refresh");
+      if (!nextRunning && effectiveTunnelRunning) for (const hid of topology.missingHostIds) if (Number(hid) !== hostId && getTunnelRuntimeHostStatus(tunnelId, hid) !== true) pushAgentRefresh(hid, "tunnel-runtime-sync");
+      if (shouldLogStatus(`tunnel:${tunnelId}:host:${hostId}`, `${effectiveTunnelRunning}:${nextRunning}:${topology.readyCount}/${topology.hostCount}`, !nextRunning || !!message)) appendPanelLog(nextRunning ? "info" : "warn", `[Tunnel] status tunnel=${tunnelId} name=${safeLog((t as any).name)} ${isEx ? "extraExit=" : ""}${hLog} running=${effectiveTunnelRunning} effective=${nextRunning} ready=${topology.readyCount}/${topology.hostCount}${msgSuf}`);
       return { status: 200, body: { success: true } };
     }
-    if (isJustForwardTunnelProtocol(t?.mode) && Number(t.exitHostId) !== hostId && !isEx) { if (shouldLogStatus(`tunnel:${tunnelId}:ignored:${hostId}`, `running=${!!isRunning}`, !!message)) appendPanelLog("info", `[Tunnel] status ignored non-exit JustForward tunnel=${tunnelId} name=${safeLog((t as any).name)} ${hLog} running=${!!isRunning}${msgSuf}`); return { status: 200, body: { success: true, ignored: true } }; }
-    const next = await updateDirectTunnel(t, !!isRunning);
+    if (isJustForwardTunnelProtocol(t?.mode) && Number(t.exitHostId) !== hostId && !isEx) { if (shouldLogStatus(`tunnel:${tunnelId}:ignored:${hostId}`, `running=${effectiveTunnelRunning}`, !!message)) appendPanelLog("info", `[Tunnel] status ignored non-exit JustForward tunnel=${tunnelId} name=${safeLog((t as any).name)} ${hLog} running=${effectiveTunnelRunning}${msgSuf}`); return { status: 200, body: { success: true, ignored: true } }; }
+    const next = await updateDirectTunnel(t, effectiveTunnelRunning);
     if (next) reqTcpingRefresh(eIds, "tunnel-tcping-refresh");
-    if (shouldLogStatus(`tunnel:${tunnelId}:direct:${hostId}`, `${!!isRunning}:${next}`, !next || !!message)) appendPanelLog(next ? "info" : "warn", `[Tunnel] status tunnel=${tunnelId} name=${safeLog((t as any).name)} ${hLog} running=${!!isRunning} effective=${next}${msgSuf}`);
+    if (shouldLogStatus(`tunnel:${tunnelId}:direct:${hostId}`, `${effectiveTunnelRunning}:${next}`, !next || !!message)) appendPanelLog(next ? "info" : "warn", `[Tunnel] status tunnel=${tunnelId} name=${safeLog((t as any).name)} ${hLog} running=${effectiveTunnelRunning} effective=${next}${msgSuf}`);
     return { status: 200, body: { success: true } };
   }
   if (typeof ruleId !== "number") return { status: 400, body: { error: "ruleId is required" } };
   const rule = (prefetch?.rulesById.has(ruleId) ? prefetch.rulesById.get(ruleId) : await db.getForwardRuleById(ruleId)) as any;
   if (!rule) return { status: 404, body: { error: "rule not found" } };
-  let rTun: any = null, rTunEntries: number[] = [], allowed = Number(rule.hostId) === hostId;
+  let rTun: any = null, rTunEntries: number[] = [], rTunExits: any[] = [], allowed = Number(rule.hostId) === hostId;
   if (rule.tunnelId) {
     const rTid = Number(rule.tunnelId); rTun = prefetch?.tunnelsById.has(rTid) ? prefetch.tunnelsById.get(rTid) : await db.getTunnelById(rTid);
-    if (rTun) { rTunEntries = await resolveTunnelEntries(rTun, prefetch?.entryGroupById); const exNodes = prefetch?.exitsByTid.has(rTid) ? prefetch.exitsByTid.get(rTid)! : await db.getTunnelExitNodes(rTid); allowed = allowed || rTunEntries.includes(hostId) || Number(rTun.exitHostId) === hostId || extraExitIds(exNodes).includes(hostId); }
+    if (rTun) { rTunEntries = await resolveTunnelEntries(rTun, prefetch?.entryGroupById); rTunExits = prefetch?.exitsByTid.has(rTid) ? prefetch.exitsByTid.get(rTid)! : await db.getTunnelExitNodes(rTid); allowed = allowed || rTunEntries.includes(hostId) || Number(rTun.exitHostId) === hostId || extraExitIds(rTunExits).includes(hostId); }
   }
   if (!allowed) return { status: 403, body: { error: "forbidden" } };
   const rName = safeLog(rule.name), curTid = Number(rule.tunnelId || 0), repTid = Number(tunnelId || 0);
@@ -108,17 +190,36 @@ async function applyStatus(host: any, payload: any, prefetch?: BatchPrefetch): P
   const expProto = isRealm && !realmTunnelSupportsUdp(rTun.mode) && curProto === "both" ? "tcp" : curProto;
   if (repProto && curProto && repProto !== curProto && repProto !== expProto) return stale("stale-protocol", `${repProto}:${curProto}`, `[Rule] status ignored stale protocol rule=${ruleId} name=${rName} ${hLog} reportedProtocol=${repProto} currentProtocol=${curProto}`);
   const repTport = Number(payload?.targetPort || 0), curTport = Number(rule.targetPort || 0);
+  const rRuleExits = (isRealm || isJfTun) ? (prefetch?.ruleExitsByRid.has(ruleId) ? prefetch.ruleExitsByRid.get(ruleId)! : await db.getForwardRuleTunnelExitsByRuleIds([ruleId]) as any[]) : [];
   let tPortOk = !repTport || !curTport || repTport === curTport;
-  if (!tPortOk && (isRealm || isJfTun)) { const rExits = prefetch?.ruleExitsByRid.has(ruleId) ? prefetch.ruleExitsByRid.get(ruleId)! : await db.getForwardRuleTunnelExitsByRuleIds([ruleId]) as any[]; tPortOk = (Number(rule.tunnelExitPort || 0) === repTport && repTport > 0) || rExits.some((m) => Number(m?.tunnelExitPort || 0) === repTport); }
+  if (!tPortOk && (isRealm || isJfTun)) { tPortOk = (Number(rule.tunnelExitPort || 0) === repTport && repTport > 0) || rRuleExits.some((m) => Number(m?.tunnelExitPort || 0) === repTport); }
   if (!tPortOk) return stale("stale-target-port", `${repTport}:${curTport}`, `[Rule] status ignored stale target rule=${ruleId} name=${rName} ${hLog} reportedTargetPort=${repTport} currentTargetPort=${curTport}`);
   const wasRun = !!rule.isRunning, now = Date.now(), f = Number(payload?.consecutiveFailures), rAt = Number(payload?.retryNotBefore), consFail = Number.isSafeInteger(f) && f > 0 ? Math.min(f, 1_000_000) : null, retryAt = Number.isSafeInteger(rAt) && rAt > now - 86_400_000 && rAt <= now + 300_000 ? rAt : null;
   const diag = Number(rule.forwardGroupRuleId) > 0 && !curTid ? (isRunning ? null : JSON.stringify({ message: message || "Agent did not report an error reason", reportedAt: now, consecutiveFailures: consFail, retryNotBefore: retryAt })) : undefined;
-  if (prefetch) prefetch.pendingRuleUpdates.push({ ruleId, isRunning: !!isRunning, diagnostic: diag }); else await db.updateRuleRunningStatus(ruleId, !!isRunning, diag);
+  let effectiveRuleRunning = !!isRunning;
+  if ((isRealm || isJfTun) && rTun) {
+    await withKeyedTaskLock(`tunnel-rule-status:${Number(rTun.id)}`, async () => {
+      if (rTunEntries.includes(hostId)) {
+        recordTunnelRuleEntryRunning(ruleId, !!isRunning, hostId);
+        effectiveRuleRunning = getTunnelRuleEntryRunning(ruleId) === true;
+      }
+      if (effectiveRuleRunning && isRuleExitPortReady(rTun, rule, rRuleExits, rTunExits) === false) {
+        effectiveRuleRunning = false;
+        if (shouldLogStatus(`exit-port-pending:${ruleId}:${hostId}`, `${rule.tunnelExitPort || 0}`, true)) {
+          appendPanelLog("warn", `[Rule] kept not running because tunnel exit port is not ready rule=${ruleId} tunnel=${Number(rTun.id)} ${hLog} exitPort=${Number(rule.tunnelExitPort || 0) || "-"}`);
+        }
+      }
+      await db.updateRuleRunningStatus(ruleId, effectiveRuleRunning, diag);
+    });
+  } else if (prefetch) {
+    prefetch.pendingRuleUpdates.push({ ruleId, isRunning: effectiveRuleRunning, diagnostic: diag });
+  } else {
+    await db.updateRuleRunningStatus(ruleId, effectiveRuleRunning, diag);
+  }
   if (rTun && rTunEntries.includes(hostId)) recordTunnelRuntimeHostStatus(Number(rTun.id), hostId, !!isRunning);
-  if (!!isRunning && rTun && isJustForwardTunnelProtocol(rTun?.mode) && Number(rule.tunnelId) > 0) { const hops = prefetch?.hopsByTid.has(Number(rTun.id)) ? prefetch.hopsByTid.get(Number(rTun.id))! : await db.getTunnelHops(Number(rTun.id)); if (!Array.isArray(hops) || hops.length < 3) await db.updateTunnelRunningStatus(Number(rTun.id), true); }
-  if (shouldLogStatus(`rule:${ruleId}:host:${hostId}`, `running=${!!isRunning}`, !isRunning || !!message)) {
-    const rLog = !isRunning ? `${consFail ? ` consecutiveFailures=${consFail}` : ""}${retryAt ? ` retryNotBefore=${new Date(retryAt).toISOString()}` : ""}` : (wasRun ? "" : " transition=recovered-or-started");
-    appendPanelLog(!!isRunning ? "info" : "warn", `[Rule] status rule=${ruleId} name=${rName} tunnel=${Number(rule.tunnelId || tunnelId || 0) || "-"} ${hLog} port=${curPort || "-"} type=${safeLog(rule.forwardType, 32)} proto=${safeLog(rule.protocol, 32)} target=${safeLog(rule.targetIp)}:${curTport || "-"} running=${!!isRunning}${rLog}${msgSuf}`);
+  if (shouldLogStatus(`rule:${ruleId}:host:${hostId}`, `running=${effectiveRuleRunning}`, !effectiveRuleRunning || !!message)) {
+    const rLog = !effectiveRuleRunning ? `${consFail ? ` consecutiveFailures=${consFail}` : ""}${retryAt ? ` retryNotBefore=${new Date(retryAt).toISOString()}` : ""}` : (wasRun ? "" : " transition=recovered-or-started");
+    appendPanelLog(effectiveRuleRunning ? "info" : "warn", `[Rule] status rule=${ruleId} name=${rName} tunnel=${Number(rule.tunnelId || tunnelId || 0) || "-"} ${hLog} port=${curPort || "-"} type=${safeLog(rule.forwardType, 32)} proto=${safeLog(rule.protocol, 32)} target=${safeLog(rule.targetIp)}:${curTport || "-"} running=${effectiveRuleRunning}${rLog}${msgSuf}`);
   }
   return { status: 200, body: { success: true } };
 }

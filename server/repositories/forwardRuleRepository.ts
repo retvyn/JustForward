@@ -1,7 +1,7 @@
 ﻿import { AsyncResource } from "node:async_hooks";
 import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
-import { forwardGroupMembers, forwardGroups, forwardRuleTrafficCounters, forwardRuleTunnelExits, forwardRules, forwardTests, type InsertForwardRule, type InsertForwardTest, tcpingStats, tunnelLatencyStats, tunnels } from "../../drizzle/schema";
-import { isAdminManagedRule, ruleLimitReason } from "../../shared/forwardTypes";
+import { forwardGroupMembers, forwardGroups, forwardRuleTrafficCounters, forwardRuleTunnelExits, forwardRules, forwardTests, type InsertForwardRule, type InsertForwardTest, tcpingStats, tunnelExitNodes, tunnelLatencyStats, tunnels } from "../../drizzle/schema";
+import { parseRuleFailoverTargetsStrict, exitGroupUsesMultipleExits, getTunnelEngineByMode, isAdminManagedRule, isLoadBalanceStrategySupported, isReverseTunnel, isTunnelRuleMultiTargetIpHashUnsupported, JUSTFORWARD_MAX_BACKENDS_PER_RULE, ruleLimitReason, type ForwardType, type TunnelEngine } from "../../shared/forwardTypes";
 import { afterDatabaseCommit, boolLiteral, boolValue, executeRaw, getDatabaseKind, getDb, inList, insertAndGetId, nowDate, queryRaw, quoteIdentifier as q, rawAffectedRows, withDatabaseTransaction } from "../dbRuntime";
 import { describePortPolicy, isPortAllowedByPolicy, portPolicyFrom, portPolicyHasRestriction, type PortPolicySource } from "../portReservations";
 import { chunkedQuery, deleteExpiredHistoryRows, groupByNum, inChunks, likePattern, nowSec, parseOrderedIds, posInt, recordConfigAuditEvent, requireDb, rowBool, rowEpochSec, searchTokens, shouldAuditConfigPatch, sqlBool, sqlPlaceholders, touchTopology, uniquePositiveIds, validInt32Token, writeSortOrder } from "./repositoryUtils";
@@ -174,6 +174,83 @@ export async function repairConflictingProtocolPortRules() {
   }
   if (repaired.length) touchTopology();
   return repaired;
+}
+export type IncompatibleLegacyForwardConfig = {
+  kind: "tunnel" | "rule";
+  id: number;
+  name: string;
+  hostId?: number;
+  tunnelId?: number | null;
+  engine: TunnelEngine | ForwardType;
+  modeOrType: string;
+  isEnabled: boolean;
+  strategy?: string;
+  candidateCount: number;
+  reason: string;
+};
+export async function listIncompatibleLegacyForwardConfigs(): Promise<IncompatibleLegacyForwardConfig[]> {
+  const db = await getDb(); if (!db) return [];
+  const [allTunnels, allExtraExits, allRules] = await Promise.all([
+    db.select().from(tunnels),
+    db.select().from(tunnelExitNodes),
+    db.select().from(forwardRules).where(notPendingSql()),
+  ]);
+  const extraByTid = groupByNum((allExtraExits as any[]).filter((n) => rowBool(n?.isEnabled, true) && posInt(n?.hostId) > 0), (n) => posInt(n?.tunnelId));
+  const tunnelById = new Map<number, any>((allTunnels as any[]).map((t) => [posInt(t.id), t]));
+  const out: IncompatibleLegacyForwardConfig[] = [];
+  for (const t of allTunnels as any[]) {
+    if (isReverseTunnel(t)) continue;
+    const tid = posInt(t.id), engine = getTunnelEngineByMode(t.mode), strat = String(t.loadBalanceStrategy || "round_robin");
+    const exitIds = uniquePositiveIds([posInt(t.exitHostId), ...(extraByTid.get(tid) || []).map((n: any) => posInt(n.hostId))]);
+    const multiExitActive = rowBool(t.loadBalanceEnabled) && exitGroupUsesMultipleExits(strat) && exitIds.length > 1;
+    if (multiExitActive && !isLoadBalanceStrategySupported(engine, strat)) {
+      out.push({ kind: "tunnel", id: tid, name: String(t.name || `隧道 #${tid}`), engine, modeOrType: String(t.mode || ""), isEnabled: rowBool(t.isEnabled, true), strategy: strat, candidateCount: exitIds.length, reason: `${engine} engine does not support load-balance strategy "${strat}"` });
+    }
+    if (engine === "justforward" && multiExitActive && exitIds.length > JUSTFORWARD_MAX_BACKENDS_PER_RULE) {
+      out.push({ kind: "tunnel", id: tid, name: String(t.name || `隧道 #${tid}`), engine, modeOrType: String(t.mode || ""), isEnabled: rowBool(t.isEnabled, true), strategy: strat, candidateCount: exitIds.length, reason: `JustForward tunnel exceeds ${JUSTFORWARD_MAX_BACKENDS_PER_RULE} exit hosts (${exitIds.length})` });
+    }
+  }
+  const inspectRuleTargets = (r: any): { count: number; error?: string } => {
+    const seen = new Set<string>();
+    const add = (ip: unknown, port: unknown) => { const h = String(ip || "").trim().replace(/^\[(.*)\]$/, "$1"), p = Math.floor(Number(port || 0)); if (h && p >= 1 && p <= 65535) seen.add(`${h}:${p}`); };
+    add(r.targetIp, r.targetPort);
+    if (rowBool(r.failoverEnabled)) {
+      const parsed = parseRuleFailoverTargetsStrict(r.failoverTargets);
+      if (!parsed.ok) return { count: seen.size, error: parsed.error };
+      for (const x of parsed.targets) add(x.targetIp, x.targetPort);
+    }
+    return { count: seen.size };
+  };
+  for (const r of allRules as any[]) {
+    if (posInt(r.forwardGroupRuleId) > 0) continue;
+    const rid = posInt(r.id), tid = posInt(r.tunnelId), tun = tid > 0 ? tunnelById.get(tid) : null;
+    const engine: TunnelEngine | null = tun ? getTunnelEngineByMode(tun.mode) : (r.forwardType === "gost" || r.forwardType === "realm" || r.forwardType === "justforward" ? r.forwardType : null);
+    const { count, error: targetErr } = inspectRuleTargets(r), strat = String(r.failoverStrategy || "fallback");
+    const modeOrType = tun ? String(tun.mode || "") : String(r.forwardType || "");
+    if (targetErr) {
+      out.push({ kind: "rule", id: rid, name: String(r.name || `规则 #${rid}`), hostId: posInt(r.hostId), tunnelId: tid || null, engine: engine ?? (String(r.forwardType || "iptables") as ForwardType), modeOrType, isEnabled: rowBool(r.isEnabled, true), strategy: strat, candidateCount: count, reason: targetErr });
+      continue;
+    }
+    if (!engine) continue;
+    if (rowBool(r.failoverEnabled) && count > 1 && !isLoadBalanceStrategySupported(engine, strat)) {
+      out.push({ kind: "rule", id: rid, name: String(r.name || `规则 #${rid}`), hostId: posInt(r.hostId), tunnelId: tid || null, engine, modeOrType, isEnabled: rowBool(r.isEnabled, true), strategy: strat, candidateCount: count, reason: `${engine} engine does not support load-balance strategy "${strat}"` });
+    }
+    if (tun && rowBool(r.failoverEnabled) && count > 1 && isTunnelRuleMultiTargetIpHashUnsupported({ tunnelMode: tun.mode, protocol: r.protocol, failoverEnabled: true, failoverStrategy: strat })) {
+      out.push({ kind: "rule", id: rid, name: String(r.name || `规则 #${rid}`), hostId: posInt(r.hostId), tunnelId: tid || null, engine, modeOrType, isEnabled: rowBool(r.isEnabled, true), strategy: strat, candidateCount: count, reason: `${engine} tunnel UDP cannot preserve original client IP at exit for multi-target ip_hash` });
+    }
+    if (engine === "justforward" && count > JUSTFORWARD_MAX_BACKENDS_PER_RULE) {
+      out.push({ kind: "rule", id: rid, name: String(r.name || `规则 #${rid}`), hostId: posInt(r.hostId), tunnelId: tid || null, engine, modeOrType, isEnabled: rowBool(r.isEnabled, true), strategy: strat, candidateCount: count, reason: `JustForward rule exceeds ${JUSTFORWARD_MAX_BACKENDS_PER_RULE} targets (${count})` });
+    }
+  }
+  return out;
+}
+export async function reportIncompatibleLegacyForwardConfigs(): Promise<IncompatibleLegacyForwardConfig[]> {
+  const items = await listIncompatibleLegacyForwardConfigs();
+  if (items.length) {
+    console.warn(`[CompatAudit] Found ${items.length} incompatible legacy forwarding config(s) requiring explicit admin update, disable, or delete:`);
+    for (const it of items) console.warn(`[CompatAudit]   ${it.kind}#${it.id} (${it.name}) enabled=${it.isEnabled} engine=${it.engine} mode=${it.modeOrType} candidates=${it.candidateCount}: ${it.reason}`);
+  }
+  return items;
 }
 const selectRulesWhere = async (where: any) => { const db = await getDb(); return db ? db.select().from(forwardRules).where(where).orderBy(...ruleOrder) : []; };
 export const getForwardRuleById = async (id: number) => { const db = await getDb(); return db ? (await db.select().from(forwardRules).where(eq(forwardRules.id, id)).limit(1))[0] : undefined; };

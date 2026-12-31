@@ -1510,6 +1510,7 @@ fn udp_failover_hot_reload_cooldown_and_bounded_half_open_probe_timeout() {
     let mut r_ho = base_rule(713, lp_ho, silent_port, "udp", "127.0.0.1");
     r_ho.backup_targets.push(("127.0.0.1".into(), u2.0));
     r_ho.balance = "fallback".into();
+    r_ho.udp_expect_reply = true;
     let gid_ho = r_ho.guard_id();
     assert!(mgr_ho.apply(vec![r_ho.clone()]).1.is_none());
 
@@ -1588,7 +1589,7 @@ fn udp_failover_hot_reload_cooldown_and_bounded_half_open_probe_timeout() {
         t0,
         |_| {},
     );
-    tbl_cap.evict_oldest_at(t0 + UDP_HALF_OPEN_PROBE_TIMEOUT, |_| {});
+    tbl_cap.evict_oldest_at(t0 + UDP_HALF_OPEN_PROBE_TIMEOUT, true, |_| {});
     assert!(!ft_exp.is_probe_in_flight(0) && ft_exp.is_target_cooled(0) && ft_exp.consec_failure_count(0) == 2);
 
     let ft_unexp = Arc::new(FailoverTargets::from_rule(&r_tbl).with_backdated_failure(0, Duration::from_secs(6), 1));
@@ -1604,7 +1605,7 @@ fn udp_failover_hot_reload_cooldown_and_bounded_half_open_probe_timeout() {
         t0,
         |_| {},
     );
-    tbl_cap.evict_oldest_at(t0 + Duration::from_secs(1), |_| {});
+    tbl_cap.evict_oldest_at(t0 + Duration::from_secs(1), false, |_| {});
     assert!(!ft_unexp.is_probe_in_flight(0) && !ft_unexp.is_target_cooled(0) && ft_unexp.consec_failure_count(0) == 1);
 
     // Case E (live half-open probe fail-fast on ICMP Port Unreachable / ECONNREFUSED):
@@ -1638,6 +1639,7 @@ fn udp_failover_hot_reload_cooldown_and_bounded_half_open_probe_timeout() {
     let mut r_fb = base_rule(716, lp_fb, silent2_port, "udp", "127.0.0.1");
     r_fb.backup_targets.push(("127.0.0.1".into(), u2.0));
     r_fb.balance = "fallback".into();
+    r_fb.udp_expect_reply = true;
     let gid_fb = r_fb.guard_id();
     assert!(mgr_fb.apply(vec![r_fb.clone()]).1.is_none());
     let ft_fb = Arc::new(FailoverTargets::from_rule(&r_fb).with_backdated_failure(0, Duration::from_secs(6), 1));
@@ -1946,6 +1948,7 @@ fn udp_intra_batch_same_client_slot_replacement_rewrites_routed_entries() {
     let mut rule = base_rule(722, listen_port, silent_port, "udp", "127.0.0.1");
     rule.backup_targets.push(("127.0.0.1".into(), u2_port));
     rule.balance = "fallback".into();
+    rule.udp_expect_reply = true;
     rule.limit_in = 32 * 1024; // 32 KiB/s -> 4 KiB packet waits ~125ms > 40ms udp_probe_timeout
     let ft = Arc::new(FailoverTargets::from_rule(&rule).with_backdated_failure(0, Duration::from_secs(6), 1));
     let mut worker = UdpWorker::new_for_test(listener, rule, Arc::clone(&ft), Duration::from_millis(40)).unwrap();
@@ -1990,6 +1993,7 @@ fn udp_intra_batch_same_client_slot_replacement_rewrites_routed_entries() {
         let mut r_live = base_rule(723, lp_live, silent_port, "udp", "127.0.0.1");
         r_live.backup_targets.push(("127.0.0.1".into(), u2_port));
         r_live.balance = "fallback".into();
+        r_live.udp_expect_reply = true;
         r_live.limit_in = 32 * 1024;
         let ft_live =
             Arc::new(FailoverTargets::from_rule(&r_live).with_backdated_failure(0, Duration::from_secs(6), 1));
@@ -2409,4 +2413,548 @@ fn tcp_bidirectional_rate_limit_completes_without_dual_direction_stall() {
 #[test]
 fn sockmap_demotion_preserves_cookies_and_spurious_epollin_breaks_spin() {
     crate::epoll_proxy::verify_spurious_epollin_and_sockmap_demotion_for_test().unwrap();
+}
+
+#[test]
+fn p2_03_dual_protocol_independent_udp_health_and_udp_latency_rtt() {
+    let _g = test_shared();
+    let stop = Arc::new(AtomicBool::new(false));
+
+    // Target A: TCP is UP, UDP port is CLOSED (stopped -> ICMP Port Unreachable / ECONNREFUSED).
+    // Target B: BOTH TCP and UDP are UP on the same port number.
+    // Find a port pair where A has TCP listener ONLY (UDP unbound) and B has BOTH TCP + UDP bound on the same port.
+    let a_tcp_ln = TcpListener::bind("127.0.0.1:0").unwrap();
+    let a_port = a_tcp_ln.local_addr().unwrap().port();
+    let (b_tcp_ln, b_udp_sock, b_port) = loop {
+        let tl = TcpListener::bind("127.0.0.1:0").unwrap();
+        let p = tl.local_addr().unwrap().port();
+        if let Ok(us) = UdpSocket::bind(("127.0.0.1", p)) {
+            break (tl, us, p);
+        }
+    };
+    let spawn_tagged_tcp = |ln: TcpListener, tag: &'static str, stop: Arc<AtomicBool>| {
+        ln.set_nonblocking(true).unwrap();
+        thread::spawn(move || {
+            while !stop.load(Ordering::Acquire) {
+                match ln.accept() {
+                    Ok((mut s, _)) => {
+                        let _ = s.set_nonblocking(false);
+                        let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
+                        let mut b = [0u8; 64];
+                        if let Ok(n) = s.read(&mut b) {
+                            let _ = s.write_all(format!("{tag}:").as_bytes());
+                            let _ = s.write_all(&b[..n]);
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(5)),
+                    Err(_) => break,
+                }
+            }
+        })
+    };
+    b_udp_sock.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+    let stop_u = Arc::clone(&stop);
+    let h_bu = thread::spawn(move || {
+        let mut buf = [0u8; 256];
+        while !stop_u.load(Ordering::Acquire) {
+            if let Ok((n, peer)) = b_udp_sock.recv_from(&mut buf) {
+                let mut out = b"ub:".to_vec();
+                out.extend_from_slice(&buf[..n]);
+                let _ = b_udp_sock.send_to(&out, peer);
+            }
+        }
+    });
+    let h_at = spawn_tagged_tcp(a_tcp_ln, "ta", Arc::clone(&stop));
+    let h_bt = spawn_tagged_tcp(b_tcp_ln, "tb", Arc::clone(&stop));
+
+    let listen_port = free_port(true, true);
+    let mut mgr = new_mgr(16);
+    let mut rule = base_rule(9203, listen_port, a_port, "both", "127.0.0.1");
+    rule.backup_targets.push(("127.0.0.1".into(), b_port));
+    rule.balance = "fallback".into();
+    let gid = rule.guard_id();
+    let (active, err) = mgr.apply(vec![rule]);
+    assert!(err.is_none() && active.contains(&gid));
+
+    // Verify TCP goes to primary A.
+    let tcp_req = |msg: &[u8]| -> Vec<u8> {
+        let mut c = TcpStream::connect(("127.0.0.1", listen_port)).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        c.write_all(msg).unwrap();
+        let mut r = Vec::new();
+        let _ = c.read_to_end(&mut r);
+        r
+    };
+    assert_eq!(tcp_req(b"ping"), b"ta:ping");
+
+    // Send UDP packets: A's UDP port is closed -> UDP fails over to B while TCP stays healthy on A!
+    let cli = UdpSocket::bind("127.0.0.1:0").unwrap();
+    cli.set_read_timeout(Some(Duration::from_millis(80))).unwrap();
+    let mut rbuf = [0u8; 256];
+    let mut got_b = false;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        let _ = cli.send_to(b"hello", ("127.0.0.1", listen_port));
+        if let Ok((n, _)) = cli.recv_from(&mut rbuf) {
+            if &rbuf[..n] == b"ub:hello" {
+                got_b = true;
+                break;
+            }
+        }
+    }
+    assert!(got_b, "UDP must fail over to healthy target B when target A's UDP port is closed");
+    assert_eq!(tcp_req(b"still-a"), b"ta:still-a", "TCP must stay on healthy primary A");
+    let tcp_ts = mgr.targets_snapshot_for(&gid).unwrap();
+    let udp_ts = mgr.udp_targets_snapshot_for(&gid).unwrap();
+    assert!(!tcp_ts.is_target_cooled(0), "TCP target A must remain healthy");
+    assert!(udp_ts.is_target_cooled(0), "UDP target A must be independently marked failed/cooled");
+
+    // Pure UDP latency strategy records real UDP RTT EWMA on replies.
+    let fast_udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let fast_port = fast_udp.local_addr().unwrap().port();
+    fast_udp.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+    let stop_f = Arc::clone(&stop);
+    let h_fast = thread::spawn(move || {
+        let mut b = [0u8; 128];
+        while !stop_f.load(Ordering::Acquire) {
+            if let Ok((n, peer)) = fast_udp.recv_from(&mut b) {
+                let _ = fast_udp.send_to(&b[..n], peer);
+            }
+        }
+    });
+    let lp_lat = free_port(false, true);
+    let mut r_lat = base_rule(9204, lp_lat, fast_port, "udp", "127.0.0.1");
+    r_lat.backup_targets.push(("127.0.0.1".into(), b_port));
+    r_lat.balance = "latency".into();
+    r_lat.limit_out = 16 * 1024; // 16 KiB/s outbound cap: must NOT inflate backend RTT measurement
+    r_lat.rate_limit_scope = "rule:9204".into();
+    let gid_lat = r_lat.guard_id();
+    assert!(mgr.apply(vec![r_lat]).1.is_none());
+    let cli_lat = UdpSocket::bind("127.0.0.1:0").unwrap();
+    cli_lat.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    // Drain initial burst with a first large reply, then verify subsequent paced reply keeps low RTT.
+    let big_payload = vec![b'x'; 128];
+    for _ in 0..4 {
+        cli_lat.send_to(&big_payload, ("127.0.0.1", lp_lat)).unwrap();
+        let (n_lat, _) = cli_lat.recv_from(&mut rbuf).unwrap();
+        assert_eq!(&rbuf[..n_lat], &big_payload[..]);
+    }
+    let lat_ts = mgr.udp_targets_snapshot_for(&gid_lat).unwrap();
+    let rtt_us = lat_ts.ewma_rtt_us(0);
+    assert!(
+        rtt_us > 0 && rtt_us < 100_000,
+        "UDP latency strategy must record accurate low loopback RTT without outbound rate-wait inflation (got {}us)",
+        rtt_us
+    );
+
+    let _ = mgr.apply(Vec::new());
+    stop.store(true, Ordering::Release);
+    let _ = (h_at.join(), h_bt.join(), h_bu.join(), h_fast.join());
+}
+
+#[test]
+fn unsupported_balance_strategy_rejected_without_disrupting_healthy_guards() {
+    let mut mgr = new_mgr(16);
+    let ok_port = free_port(true, false);
+    let bad_port = free_port(true, false);
+    let ok_rule = base_rule(9301, ok_port, 9, "tcp", "127.0.0.1");
+    let mut bad_rule = base_rule(9302, bad_port, 9, "tcp", "127.0.0.1");
+    bad_rule.backup_targets.push(("127.0.0.1".into(), 10));
+    bad_rule.balance = "bogus_strategy".into();
+    for alias in [
+        "fallback",
+        "fifo",
+        "ha",
+        "failover",
+        "round_robin",
+        "roundrobin",
+        "round",
+        "rr",
+        "random",
+        "rand",
+        "ip_hash",
+        "iphash",
+        "hash",
+        "latency",
+        "least_latency",
+        "rtt",
+        "ewma",
+        "least_conn",
+        "leastconn",
+        "lc",
+        "p2c",
+        "LEASTCONN: 2, 1",
+        "",
+    ] {
+        let mut r = bad_rule.clone();
+        r.balance = alias.into();
+        assert!(r.validate_balance_strategy().is_ok(), "alias {:?} must validate", alias);
+    }
+    let mut r_lc_alias = bad_rule.clone();
+    r_lc_alias.balance = "leastconn: 2, 1".into();
+    assert_eq!(r_lc_alias.normalized_balance_strategy(), BalanceStrategy::LeastConn);
+    let ok_id = ok_rule.guard_id();
+    let bad_id = bad_rule.guard_id();
+    let (active, err) = mgr.apply(vec![ok_rule, bad_rule]);
+    assert!(active.contains(&ok_id), "healthy guard must stay active");
+    assert!(!active.contains(&bad_id), "unsupported balance strategy guard must be rejected");
+    assert!(
+        err.as_deref().is_some_and(|m| m.contains("bogus_strategy")),
+        "expected unsupported strategy error, got {:?}",
+        err
+    );
+    let _ = mgr.apply(Vec::new());
+}
+
+#[test]
+fn audit3_f1_f2_udp_silent_failover_and_no_replay() {
+    let udp_exchange = |cli: &UdpSocket, port: u16, msg: &[u8], buf: &mut [u8]| -> Vec<u8> {
+        cli.send_to(msg, ("127.0.0.1", port)).unwrap();
+        let (n, _) = cli.recv_from(buf).unwrap();
+        buf[..n].to_vec()
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut handles = Vec::new();
+    let spawn_udp_sink = |prefix: &'static str,
+                          silent: Arc<AtomicBool>,
+                          delay: Duration,
+                          stop: Arc<AtomicBool>|
+     -> (u16, Arc<Mutex<Vec<String>>>, thread::JoinHandle<()>) {
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = sock.local_addr().unwrap().port();
+        sock.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_bg = Arc::clone(&seen);
+        let h = thread::spawn(move || {
+            let mut buf = [0u8; 2048];
+            while !stop.load(Ordering::Acquire) {
+                if let Ok((n, peer)) = sock.recv_from(&mut buf) {
+                    let msg = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    seen_bg.lock().unwrap().push(msg);
+                    if !silent.load(Ordering::Acquire) {
+                        if !delay.is_zero() {
+                            thread::sleep(delay);
+                        }
+                        let mut reply = Vec::with_capacity(prefix.len() + 1 + n);
+                        reply.extend_from_slice(prefix.as_bytes());
+                        reply.push(b':');
+                        reply.extend_from_slice(&buf[..n]);
+                        let _ = sock.send_to(&reply, peer);
+                    }
+                }
+            }
+        });
+        (port, seen, h)
+    };
+
+    // F1-A: Normal session (NO backdated failure), primary silent from packet 1, udp_expect_reply=true.
+    let (p1_port, p1_seen, h1) =
+        spawn_udp_sink("p1", Arc::new(AtomicBool::new(true)), Duration::ZERO, Arc::clone(&stop));
+    let (b1_port, b1_seen, h2) =
+        spawn_udp_sink("b1", Arc::new(AtomicBool::new(false)), Duration::ZERO, Arc::clone(&stop));
+    handles.extend([h1, h2]);
+
+    let lp1 = free_port(false, true);
+    let mut mgr1 = new_mgr(16);
+    mgr1.set_udp_probe_timeout(Duration::from_millis(120));
+    let mut r1 = base_rule(9401, lp1, p1_port, "udp", "127.0.0.1");
+    r1.backup_targets.push(("127.0.0.1".into(), b1_port));
+    r1.balance = "fallback".into();
+    r1.udp_expect_reply = true;
+    let gid1 = r1.guard_id();
+    assert!(mgr1.apply(vec![r1]).1.is_none());
+
+    let cli1 = UdpSocket::bind("127.0.0.1:0").unwrap();
+    cli1.set_read_timeout(Some(Duration::from_millis(35))).unwrap();
+    let mut rbuf = [0u8; 256];
+    let started = Instant::now();
+    let mut failover_reply = None;
+    for seq in 0..40 {
+        let payload = format!("start-{seq}");
+        cli1.send_to(payload.as_bytes(), ("127.0.0.1", lp1)).unwrap();
+        if let Ok((n, _)) = cli1.recv_from(&mut rbuf) {
+            let reply = String::from_utf8_lossy(&rbuf[..n]).into_owned();
+            if reply.starts_with("b1:start-") {
+                failover_reply = Some(reply);
+                break;
+            }
+        }
+    }
+    assert!(
+        failover_reply.is_some(),
+        "F1-A: normal session with udp_expect_reply=true must fail over from silent primary without backdated failure"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "F1-A: first_unanswered_at must be preserved across continuous client retries (elapsed={:?})",
+        started.elapsed()
+    );
+    let ts1 = mgr1.targets_snapshot_for(&gid1).unwrap();
+    assert!(ts1.is_target_cooled(0) && ts1.consec_failure_count(0) >= 1);
+    {
+        let p_msgs = p1_seen.lock().unwrap();
+        let b_msgs = b1_seen.lock().unwrap();
+        assert!(!p_msgs.is_empty(), "primary must have received initial unanswered requests");
+        assert!(!b_msgs.is_empty(), "backup must receive post-failover request");
+        for m in b_msgs.iter() {
+            assert!(
+                !p_msgs.contains(m),
+                "F1/F2: already-delivered datagram {:?} must NEVER be replayed to backup (primary={:?}, backup={:?})",
+                m,
+                *p_msgs,
+                *b_msgs
+            );
+        }
+    }
+    let _ = mgr1.apply(Vec::new());
+
+    // F1-B: Normal session where primary replies first, then goes blackhole mid-session, udp_expect_reply=true.
+    let p2_silent = Arc::new(AtomicBool::new(false));
+    let (p2_port, p2_seen, h3) = spawn_udp_sink("p2", Arc::clone(&p2_silent), Duration::ZERO, Arc::clone(&stop));
+    let (b2_port, b2_seen, h4) =
+        spawn_udp_sink("b2", Arc::new(AtomicBool::new(false)), Duration::ZERO, Arc::clone(&stop));
+    handles.extend([h3, h4]);
+
+    let lp2 = free_port(false, true);
+    let mut mgr2 = new_mgr(16);
+    mgr2.set_udp_probe_timeout(Duration::from_millis(120));
+    let mut r2 = base_rule(9402, lp2, p2_port, "udp", "127.0.0.1");
+    r2.backup_targets.push(("127.0.0.1".into(), b2_port));
+    r2.balance = "fallback".into();
+    r2.udp_expect_reply = true;
+    let gid2 = r2.guard_id();
+    assert!(mgr2.apply(vec![r2]).1.is_none());
+
+    let cli2 = UdpSocket::bind("127.0.0.1:0").unwrap();
+    cli2.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    assert_eq!(udp_exchange(&cli2, lp2, b"warm-1", &mut rbuf), b"p2:warm-1");
+    assert_eq!(udp_exchange(&cli2, lp2, b"warm-2", &mut rbuf), b"p2:warm-2");
+    let ts2 = mgr2.targets_snapshot_for(&gid2).unwrap();
+    assert_eq!(ts2.consec_failure_count(0), 0);
+
+    // Primary now silently drops replies mid-session.
+    p2_silent.store(true, Ordering::Release);
+    cli2.set_read_timeout(Some(Duration::from_millis(35))).unwrap();
+    let mut mid_reply = None;
+    for seq in 0..40 {
+        let payload = format!("mid-{seq}");
+        cli2.send_to(payload.as_bytes(), ("127.0.0.1", lp2)).unwrap();
+        if let Ok((n, _)) = cli2.recv_from(&mut rbuf) {
+            let reply = String::from_utf8_lossy(&rbuf[..n]).into_owned();
+            if reply.starts_with("b2:mid-") {
+                mid_reply = Some(reply);
+                break;
+            }
+        }
+    }
+    assert!(mid_reply.is_some(), "F1-B: mid-session silent primary must fail over to backup on subsequent requests");
+    assert!(ts2.is_target_cooled(0) && ts2.consec_failure_count(0) >= 1);
+    {
+        let p_msgs = p2_seen.lock().unwrap();
+        let b_msgs = b2_seen.lock().unwrap();
+        for m in b_msgs.iter() {
+            assert!(
+                !p_msgs.contains(m),
+                "F1-B: mid-session already-delivered datagram {:?} must NOT be replayed to backup",
+                m
+            );
+        }
+    }
+    let _ = mgr2.apply(Vec::new());
+
+    // F2-A: Default udp_expect_reply=false MUST NOT mark targets failed or duplicate one-way datagrams
+    // across fallback, round_robin, and ip_hash.
+    for (idx, strat) in ["fallback", "round_robin", "ip_hash"].iter().enumerate() {
+        let (a_port, a_seen, ha) =
+            spawn_udp_sink("ow-a", Arc::new(AtomicBool::new(true)), Duration::ZERO, Arc::clone(&stop));
+        let (b_port, b_seen, hb) =
+            spawn_udp_sink("ow-b", Arc::new(AtomicBool::new(true)), Duration::ZERO, Arc::clone(&stop));
+        handles.extend([ha, hb]);
+        let lp = free_port(false, true);
+        let mut mgr = new_mgr(16);
+        mgr.set_udp_probe_timeout(Duration::from_millis(80));
+        let mut r = base_rule(9410 + idx as i64, lp, a_port, "udp", "127.0.0.1");
+        r.backup_targets.push(("127.0.0.1".into(), b_port));
+        r.balance = (*strat).into();
+        // Default udp_expect_reply is false.
+        assert!(!r.udp_expect_reply);
+        let gid = r.guard_id();
+        assert!(mgr.apply(vec![r]).1.is_none());
+
+        let cli = UdpSocket::bind("127.0.0.1:0").unwrap();
+        for seq in 0..4 {
+            cli.send_to(format!("oneway-{seq}").as_bytes(), ("127.0.0.1", lp)).unwrap();
+            thread::sleep(Duration::from_millis(60));
+        }
+        thread::sleep(Duration::from_millis(160));
+        let ts = mgr.targets_snapshot_for(&gid).unwrap();
+        assert_eq!(ts.consec_failure_count(0), 0, "F2 ({strat}): silent one-way traffic must not fail target 0");
+        assert_eq!(ts.consec_failure_count(1), 0, "F2 ({strat}): silent one-way traffic must not fail target 1");
+        let a_cnt = a_seen.lock().unwrap().len();
+        let b_cnt = b_seen.lock().unwrap().len();
+        assert_eq!(a_cnt + b_cnt, 4, "F2 ({strat}): each one-way datagram must be delivered exactly once");
+        assert!(
+            (a_cnt == 4 && b_cnt == 0) || (a_cnt == 0 && b_cnt == 4),
+            "F2 ({strat}): single UDP flow must stay on its chosen target without failover/replay (a={a_cnt}, b={b_cnt})"
+        );
+        let _ = mgr.apply(Vec::new());
+    }
+
+    // F2-B: Slow backend replying after udp_probe_timeout succeeds when udp_expect_reply=false.
+    let (slow_port, slow_seen, hs) =
+        spawn_udp_sink("slow", Arc::new(AtomicBool::new(false)), Duration::from_millis(200), Arc::clone(&stop));
+    let (idle_b_port, idle_b_seen, hib) =
+        spawn_udp_sink("idle-b", Arc::new(AtomicBool::new(false)), Duration::ZERO, Arc::clone(&stop));
+    handles.extend([hs, hib]);
+    let lp_slow = free_port(false, true);
+    let mut mgr_slow = new_mgr(16);
+    mgr_slow.set_udp_probe_timeout(Duration::from_millis(80));
+    let mut r_slow = base_rule(9420, lp_slow, slow_port, "udp", "127.0.0.1");
+    r_slow.backup_targets.push(("127.0.0.1".into(), idle_b_port));
+    r_slow.balance = "fallback".into();
+    let gid_slow = r_slow.guard_id();
+    assert!(mgr_slow.apply(vec![r_slow]).1.is_none());
+
+    let cli_slow = UdpSocket::bind("127.0.0.1:0").unwrap();
+    cli_slow.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    assert_eq!(udp_exchange(&cli_slow, lp_slow, b"heavy-job", &mut rbuf), b"slow:heavy-job");
+    assert_eq!(slow_seen.lock().unwrap().len(), 1);
+    assert_eq!(idle_b_seen.lock().unwrap().len(), 0, "F2-B: slow backend must not cause duplicate delivery to backup");
+    assert_eq!(mgr_slow.targets_snapshot_for(&gid_slow).unwrap().consec_failure_count(0), 0);
+    let _ = mgr_slow.apply(Vec::new());
+
+    // F1+F2-C: Explicit ECONNREFUSED fails over subsequent requests without replaying already-written datagram.
+    let closed_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let closed_port = closed_sock.local_addr().unwrap().port();
+    drop(closed_sock);
+    let (b3_port, b3_seen, h5) =
+        spawn_udp_sink("b3", Arc::new(AtomicBool::new(false)), Duration::ZERO, Arc::clone(&stop));
+    handles.push(h5);
+    let lp_ref = free_port(false, true);
+    let mut mgr_ref = new_mgr(16);
+    let mut r_ref = base_rule(9421, lp_ref, closed_port, "udp", "127.0.0.1");
+    r_ref.backup_targets.push(("127.0.0.1".into(), b3_port));
+    r_ref.balance = "fallback".into();
+    let gid_ref = r_ref.guard_id();
+    assert!(mgr_ref.apply(vec![r_ref]).1.is_none());
+
+    let cli_ref = UdpSocket::bind("127.0.0.1:0").unwrap();
+    cli_ref.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    cli_ref.send_to(b"first-refused", ("127.0.0.1", lp_ref)).unwrap();
+    let ts_ref = mgr_ref.targets_snapshot_for(&gid_ref).unwrap();
+    assert!(
+        wait_until(Duration::from_secs(2), || ts_ref.consec_failure_count(0) > 0),
+        "closed UDP primary must record failure via ECONNREFUSED"
+    );
+    assert!(
+        b3_seen.lock().unwrap().is_empty(),
+        "F2: already-written datagram must NOT be replayed to backup on ECONNREFUSED"
+    );
+    assert_eq!(udp_exchange(&cli_ref, lp_ref, b"second-ok", &mut rbuf), b"b3:second-ok");
+    let _ = mgr_ref.apply(Vec::new());
+
+    // F1+F2-D: Live hot-reload toggling udp_expect_reply false -> true -> false on an active session
+    // MUST NOT immediately fail a healthy primary from pre-toggle unanswered one-way timestamps,
+    // and toggling true -> false cancels pending reply deadlines cleanly.
+    let hr_silent = Arc::new(AtomicBool::new(true));
+    let (hr_p_port, hr_p_seen, h6) = spawn_udp_sink("hrp", Arc::clone(&hr_silent), Duration::ZERO, Arc::clone(&stop));
+    let (hr_b_port, hr_b_seen, h7) =
+        spawn_udp_sink("hrb", Arc::new(AtomicBool::new(false)), Duration::ZERO, Arc::clone(&stop));
+    handles.extend([h6, h7]);
+    let lp_hr = free_port(false, true);
+    let mut mgr_hr = new_mgr(16);
+    mgr_hr.set_udp_probe_timeout(Duration::from_millis(120));
+    let mut r_hr = base_rule(9422, lp_hr, hr_p_port, "udp", "127.0.0.1");
+    r_hr.backup_targets.push(("127.0.0.1".into(), hr_b_port));
+    r_hr.balance = "fallback".into();
+    r_hr.udp_expect_reply = false;
+    let gid_hr = r_hr.guard_id();
+    assert!(mgr_hr.apply(vec![r_hr.clone()]).1.is_none());
+
+    // Send one-way packet while udp_expect_reply=false and wait past udp_probe_timeout.
+    let cli_hr = UdpSocket::bind("127.0.0.1:0").unwrap();
+    cli_hr.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    cli_hr.send_to(b"pre-toggle-oneway", ("127.0.0.1", lp_hr)).unwrap();
+    thread::sleep(Duration::from_millis(180));
+    assert_eq!(mgr_hr.targets_snapshot_for(&gid_hr).unwrap().consec_failure_count(0), 0);
+
+    // Hot-reload udp_expect_reply: false -> true, while primary now replies normally.
+    // Primary MUST stay healthy and serve the next request instead of instantly failing from old one-way timestamp.
+    hr_silent.store(false, Ordering::Release);
+    r_hr.udp_expect_reply = true;
+    assert!(mgr_hr.apply(vec![r_hr.clone()]).1.is_none());
+    assert_eq!(udp_exchange(&cli_hr, lp_hr, b"post-toggle-ok", &mut rbuf), b"hrp:post-toggle-ok");
+    assert_eq!(
+        mgr_hr.targets_snapshot_for(&gid_hr).unwrap().consec_failure_count(0),
+        0,
+        "hot-reload false->true must not falsely fail healthy primary from prior one-way timestamp"
+    );
+    assert!(hr_b_seen.lock().unwrap().is_empty());
+
+    // Now make primary silent, send a packet under udp_expect_reply=true, then toggle true -> false
+    // BEFORE timeout expires -> deadline must cancel and primary must NOT be marked failed.
+    hr_silent.store(true, Ordering::Release);
+    cli_hr.send_to(b"cancel-deadline", ("127.0.0.1", lp_hr)).unwrap();
+    thread::sleep(Duration::from_millis(30));
+    r_hr.udp_expect_reply = false;
+    assert!(mgr_hr.apply(vec![r_hr.clone()]).1.is_none());
+    thread::sleep(Duration::from_millis(180));
+    assert_eq!(
+        mgr_hr.targets_snapshot_for(&gid_hr).unwrap().consec_failure_count(0),
+        0,
+        "hot-reload true->false must cancel normal reply deadline without failing primary"
+    );
+    assert!(hr_p_seen.lock().unwrap().iter().any(|m| m == "cancel-deadline"));
+    assert!(hr_b_seen.lock().unwrap().is_empty());
+    let _ = mgr_hr.apply(Vec::new());
+
+    // F1-E: Fallback mark_failed MUST advance active to healthy backup so a retry arriving AFTER
+    // primary's initial cooldown expires still routes to healthy backup instead of looping back to dead primary.
+    let mut r_cd = base_rule(9423, free_port(false, true), p1_port, "udp", "127.0.0.1");
+    r_cd.backup_targets.push(("127.0.0.1".into(), b1_port));
+    r_cd.balance = "fallback".into();
+    r_cd.udp_expect_reply = true;
+    let ft_cd = FailoverTargets::from_rule(&r_cd);
+    assert_eq!(ft_cd.active_index(), 0);
+    ft_cd.mark_failed(0);
+    assert_eq!(
+        ft_cd.active_index(),
+        1,
+        "F1-E: fallback mark_failed(0) must advance active to healthy backup 1 immediately"
+    );
+    // Simulate primary's cooldown already expired (half-open) before the client's next periodic retry:
+    // active=1 must keep selecting healthy backup 1 instead of dead primary 0.
+    let ft_after_cd = FailoverTargets::from_rule(&r_cd).with_backdated_failure(0, Duration::from_secs(6), 1);
+    ft_after_cd.mark_healthy(1); // matches active=1 promoted by mark_failed(0)
+    let picked = ft_after_cd.resolve_next_addr(None, 0, &stop, Duration::ZERO).unwrap();
+    assert_eq!(picked.1, 1, "F1-E: retry arriving after primary cooldown expires must stay on healthy backup 1");
+
+    // F2-E: Capacity eviction (evict_oldest_at) after hot-reload udp_expect_reply true -> false
+    // MUST NOT mark target failed from a stale normal reply deadline.
+    let mut tbl_hr = UdpSessionTable::<()>::new();
+    let ft_hr_ev = Arc::new(FailoverTargets::from_rule(&r_cd));
+    let t0_hr = Instant::now();
+    let k_hr = tbl_hr.insert_with_targets(
+        SocketAddr::new(v4(127, 0, 0, 1), 42001),
+        (),
+        401,
+        Some(Arc::clone(&ft_hr_ev)),
+        0,
+        None,
+        Duration::from_millis(80),
+        t0_hr,
+        |_| {},
+    );
+    tbl_hr.mark_unanswered_tx(k_hr, t0_hr, true, Duration::from_millis(80));
+    tbl_hr.evict_oldest_at(t0_hr + Duration::from_millis(200), false, |_| {});
+    assert_eq!(
+        ft_hr_ev.consec_failure_count(0),
+        0,
+        "F2-E: capacity eviction with expect_silent_failover=false must NOT fail target from stale normal deadline"
+    );
+
+    stop.store(true, Ordering::Release);
+    for h in handles {
+        let _ = h.join();
+    }
 }

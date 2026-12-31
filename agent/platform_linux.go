@@ -10,7 +10,10 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"os"
 	"os/exec"
+	"strconv"
+	"strings"
 	"sync/atomic"
 	"syscall"
 
@@ -21,13 +24,132 @@ func configureSpeedProcess(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pdeathsig: syscall.SIGKILL}
 }
 
+func applySocketMarkControl(mark uint32) func(network, address string, c syscall.RawConn) error {
+	if mark == 0 {
+		return nil
+	}
+	return func(_, _ string, raw syscall.RawConn) error {
+		var optErr error
+		if err := raw.Control(func(fd uintptr) {
+			optErr = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_MARK, int(mark))
+		}); err != nil {
+			return err
+		}
+		if optErr != nil {
+			return fmt.Errorf("set SO_MARK=%#x: %w", mark, optErr)
+		}
+		return nil
+	}
+}
+
+func effectiveGuardEgressIface(address, iface string) string {
+	trimmed := strings.TrimSpace(iface)
+	if trimmed == "" {
+		return ""
+	}
+	host := address
+	if h, _, err := net.SplitHostPort(address); err == nil {
+		host = h
+	}
+	addr, err := netip.ParseAddr(strings.Trim(strings.TrimSpace(host), "[]"))
+	if err != nil {
+		if strings.EqualFold(trimmed, "lo") {
+			return ""
+		}
+		return trimmed
+	}
+	u := addr.Unmap()
+	isLoTarget := u.IsLoopback() || u.IsUnspecified()
+	isLoIface := strings.EqualFold(trimmed, "lo")
+	if isLoTarget {
+		if isLoIface {
+			return "lo"
+		}
+		return ""
+	}
+	if isLoIface {
+		return ""
+	}
+	return trimmed
+}
+
+func applySocketOutboundControl(mark uint32, iface string) func(network, address string, c syscall.RawConn) error {
+	trimmedIface := strings.TrimSpace(iface)
+	if mark == 0 && trimmedIface == "" {
+		return nil
+	}
+	return func(_, address string, raw syscall.RawConn) error {
+		var markErr error
+		effIface := effectiveGuardEgressIface(address, trimmedIface)
+		if err := raw.Control(func(fd uintptr) {
+			if mark != 0 {
+				markErr = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_MARK, int(mark))
+			}
+			if markErr == nil && effIface != "" {
+				_ = unix.SetsockoptString(int(fd), unix.SOL_SOCKET, unix.SO_BINDTODEVICE, effIface)
+			}
+		}); err != nil {
+			return err
+		}
+		if markErr != nil {
+			return fmt.Errorf("set SO_MARK=%#x: %w", mark, markErr)
+		}
+		return nil
+	}
+}
+
+func processExeMatchesBinaryOnDisk(exeTarget, expectedBin string) bool {
+	trimmed := strings.TrimSpace(exeTarget)
+	if trimmed == "" {
+		return true
+	}
+	if strings.HasSuffix(trimmed, " (deleted)") {
+		return false
+	}
+	expected := strings.TrimSpace(expectedBin)
+	if expected == "" {
+		return true
+	}
+	fiExe, err1 := os.Stat(trimmed)
+	fiBin, err2 := os.Stat(expected)
+	if err1 == nil && err2 == nil {
+		return os.SameFile(fiExe, fiBin)
+	}
+	return true
+}
+
+func processMatchesBinaryOnDisk(pid int, expectedBin string) bool {
+	if pid <= 1 {
+		return false
+	}
+	exeTarget, err := os.Readlink("/proc/" + strconv.Itoa(pid) + "/exe")
+	if err != nil {
+		return true
+	}
+	return processExeMatchesBinaryOnDisk(exeTarget, expectedBin)
+}
+
 type udpReplyPacketConn struct {
 	*net.UDPConn
 	oob []byte
 }
 
 func listenUDPReplyConn(network, address string) (net.PacketConn, error) {
-	conn, err := (&net.ListenConfig{Control: configureUDPReplySocket}).ListenPacket(context.Background(), network, address)
+	return listenUDPReplyConnWithMark(network, address, 0)
+}
+
+func listenUDPReplyConnWithMark(network, address string, mark uint32) (net.PacketConn, error) {
+	ctrl := configureUDPReplySocket
+	if mark != 0 {
+		markCtrl := applySocketMarkControl(mark)
+		ctrl = func(netName, addr string, raw syscall.RawConn) error {
+			if err := configureUDPReplySocket(netName, addr, raw); err != nil {
+				return err
+			}
+			return markCtrl(netName, addr, raw)
+		}
+	}
+	conn, err := (&net.ListenConfig{Control: ctrl}).ListenPacket(context.Background(), network, address)
 	if err != nil {
 		return nil, err
 	}

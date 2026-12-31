@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { act } from "react";
-import { QueryClient } from "@tanstack/react-query";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { observable } from "@trpc/server/observable";
+import { trpc } from "@/lib/trpc";
 import { assessPanelBackendUrl, sanitizeExternalHttpUrl, sanitizeInternalRedirectPath } from "@/lib/panelBackendUrlWarning";
 import { getPanelChangelogUrl } from "@/lib/panelUpgrade";
 import { normalizeSiteBranding, readSiteBranding } from "@/lib/siteBranding";
@@ -20,7 +22,7 @@ import { buildStableRuleProbeMap, clearRuleProbeCache, clearRuleStatusSnapshots,
 import { readSidebarPresentation } from "@/lib/sidebarPresentation";
 import { getTunnelCardRouteSummary, tunnelEndpointName, tunnelHopHostName } from "@/lib/tunnelDisplay";
 import { configureRuleTasks, registerRuleTask, ruleTaskTracker } from "@/lib/ruleTaskTracker";
-import { initializeLanguage } from "@/i18n";
+import { initializeLanguage, setLanguagePreference } from "@/i18n";
 import { usePageVisible } from "@/hooks/usePageVisible";
 import { AUTH_SESSION_CHECK_INTERVAL_MS, pickLoginNotice, retryAuthCheck, SESSION_EXPIRED_NOTICE } from "@/lib/queryPolicy";
 import { ACCOUNT_DISABLED_ERR_MSG, SESSION_REPLACED_ERR_MSG, UNAUTHED_ERR_MSG } from "@shared/const";
@@ -292,3 +294,261 @@ test("safety: Rules getHostEntryAddresses never coerces null ipv6/ipv4 into lite
     }
   }
 });
+
+test("Tunnels page DOM: gates LinkSpeedTestButton to GOST only (P3-01) and preserves legacy unsupported LB strategy with explicit warning instead of silently rewriting (R8)", () => withDom(async (win) => {
+  setLanguagePreference("zh-CN"); await initializeLanguage();
+  win.localStorage.setItem("justforward.tunnels.viewMode", "table");
+  const [{ default: Tunnels }, { TooltipProvider }] = await Promise.all([import("@/pages/Tunnels"), import("@/components/ui/tooltip")]);
+  const hosts = [
+    { id: 1, name: "Entry-1", ip: "198.51.100.1", isOnline: true, forwardTools: JSON.stringify({ gost: true, realm: true, justforward: true }) },
+    { id: 2, name: "Exit-1", ip: "198.51.100.2", isOnline: true, forwardTools: JSON.stringify({ gost: true, realm: true, justforward: true }) },
+  ];
+  const tunnels = [
+    { id: 101, name: "GOST-TLS", mode: "tls", entryHostId: 1, exitHostId: 2, entryHostIds: [1], exitHostIds: [2], entryHosts: [hosts[0]], exitHosts: [hosts[1]], loadBalanceStrategy: "round_robin", isEnabled: true, isRunning: true, trafficMultiplier: 100, rateLimitMbps: 0 },
+    { id: 102, name: "Realm-Legacy-Rand", mode: "realm_tcp", entryHostId: 1, exitHostId: 2, entryHostIds: [1], exitHostIds: [2], entryHosts: [hosts[0]], exitHosts: [hosts[1]], loadBalanceStrategy: "random", isEnabled: true, isRunning: true, trafficMultiplier: 100, rateLimitMbps: 0 },
+    { id: 103, name: "JF-Kernel", mode: "jf_tc_l4", entryHostId: 1, exitHostId: 2, entryHostIds: [1], exitHostIds: [2], entryHosts: [hosts[0]], exitHosts: [hosts[1]], loadBalanceStrategy: "latency", isEnabled: true, isRunning: true, trafficMultiplier: 100, rateLimitMbps: 0 },
+  ];
+  let savedUpdate: Record<string, any> | null = null;
+  const mockData = (path: string, input: any): any => {
+    if (path === "auth.me") return { id: 1, username: "admin", role: "admin" };
+    if (path === "system.getSettings") return { forwardProtocols: { gost: true, realm: true, justforward: true, tls: true, realm_tcp: true, jf_tc_l4: true } };
+    if (path === "hosts.options") return hosts;
+    if (path === "tunnels.sectionCounts") return { tunnels: 3, ports: 0 };
+    if (path === "tunnels.listPage") return { items: tunnels, totalItems: 3, page: 1, pageSize: 20 };
+    if (path === "tunnels.update") { savedUpdate = input; return { success: true }; }
+    return null;
+  };
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity }, mutations: { retry: false } } });
+  const trpcClient = trpc.createClient({
+    links: [() => ({ op }) => observable((obs) => { obs.next({ result: { data: mockData(op.path, op.input) } }); obs.complete(); })],
+  });
+  const overlay = win.document.getElementById("justforward-overlay-root")! as unknown as HTMLElement;
+  const view = await renderDom(win, <KumoPortalProvider container={overlay}><trpc.Provider client={trpcClient} queryClient={qc}><QueryClientProvider client={qc}><TooltipProvider><Tunnels /></TooltipProvider></QueryClientProvider></trpc.Provider></KumoPortalProvider>);
+  await act(async () => { await new Promise((r) => setTimeout(r, 40)); });
+  const desktopRows = Array.from(view.container.querySelectorAll("tbody tr"));
+  assert.equal(desktopRows.length, 3, "expected 3 tunnel rows in desktop table");
+  const countIn = (el: { querySelectorAll: (s: string) => { length: number } }, ariaLabel: string) => el.querySelectorAll(`button[aria-label="${ariaLabel}"]`).length;
+  assert.equal(countIn(desktopRows[0], "链路延迟"), 1, "GOST tunnel must show latency test");
+  assert.equal(countIn(desktopRows[0], "链路测速"), 1, "GOST tunnel must show speed test");
+  assert.equal(countIn(desktopRows[1], "链路延迟"), 1, "Realm tunnel must keep latency test");
+  assert.equal(countIn(desktopRows[1], "链路测速"), 0, "Realm tunnel must NOT show speed test");
+  assert.equal(countIn(desktopRows[2], "链路延迟"), 1, "JustForward tunnel must keep latency test");
+  assert.equal(countIn(desktopRows[2], "链路测速"), 0, "JustForward tunnel must NOT show speed test");
+
+  const editRealmBtn = desktopRows[1].querySelector('button[aria-label="编辑隧道"]') as unknown as HTMLButtonElement | null;
+  assert.ok(editRealmBtn, "expected edit button on Realm row");
+  await act(async () => { editRealmBtn!.click(); });
+  await act(async () => { await new Promise((r) => setTimeout(r, 40)); });
+  const unsupAlert = overlay.querySelector('[data-testid="tunnel-unsupported-lb-strategy"]');
+  assert.ok(unsupAlert, "edit dialog must explicitly warn about unsupported Realm + random strategy");
+  assert.ok((unsupAlert!.textContent || "").includes("Realm"), "warning must identify Realm engine");
+  const saveBtn = Array.from(overlay.querySelectorAll("button")).find((b) => (b.textContent || "").trim() === "保存") as unknown as HTMLButtonElement | undefined;
+  assert.ok(saveBtn, "expected Save button in edit dialog");
+  await act(async () => { saveBtn!.click(); });
+  await act(async () => { await new Promise((r) => setTimeout(r, 40)); });
+  assert.equal(savedUpdate, null, "saving edited legacy Realm tunnel must NOT silently rewrite strategy to round_robin");
+  await view.unmount();
+}, true));
+
+test("Tunnels & Rules DOM [R6, R8]: 25-exit GOST saves cleanly, 26-exit legacy JustForward allows reducing exits, and Rules edit preserves legacy unsupported strategy without rewrite", () => withDom(async (win) => {
+  setLanguagePreference("zh-CN"); await initializeLanguage();
+  win.localStorage.setItem("justforward.tunnels.viewMode", "table");
+  const [{ default: Tunnels }, { default: Rules }, { TooltipProvider }, { ConfirmDialogProvider }] = await Promise.all([
+    import("@/pages/Tunnels"),
+    import("@/pages/Rules"),
+    import("@/components/ui/tooltip"),
+    import("@/components/ui/confirm-dialog"),
+  ]);
+  const hosts = Array.from({ length: 27 }, (_, i) => ({
+    id: i + 1, name: i === 0 ? "Entry-0" : `Exit-${i}`, ip: `198.51.100.${i + 1}`, isOnline: true,
+    forwardTools: JSON.stringify({ gost: true, realm: true, justforward: true }),
+  }));
+  const exits25 = hosts.slice(1, 26).map((h) => h.id);
+  const exits26 = hosts.slice(1, 27).map((h) => h.id);
+  const tunnels = [
+    { id: 201, name: "GOST-25", mode: "tls", entryHostId: 1, exitHostId: 2, entryHostIds: [1], exitHostIds: exits25, entryHosts: [hosts[0]], exitHosts: hosts.slice(1, 26), loadBalanceStrategy: "round_robin", isEnabled: true, isRunning: true, trafficMultiplier: 100, rateLimitMbps: 0 },
+    { id: 202, name: "JF-Legacy-26", mode: "jf_tc_l4", entryHostId: 1, exitHostId: 2, entryHostIds: [1], exitHostIds: exits26, entryHosts: [hosts[0]], exitHosts: hosts.slice(1, 27), loadBalanceStrategy: "round_robin", isEnabled: true, isRunning: false, trafficMultiplier: 100, rateLimitMbps: 0 },
+  ];
+  let savedTunnelUpdate: any = null;
+  let savedRuleUpdate: any = null;
+  const legacyRealmRule = {
+    id: 301, name: "Legacy-Realm-Random", hostId: 1, forwardType: "realm", protocol: "tcp",
+    sourcePort: 18080, targetIp: "1.1.1.1", targetPort: 443, isEnabled: true, isRunning: false,
+    failoverEnabled: true, failoverStrategy: "random",
+    failoverTargets: JSON.stringify([{ targetIp: "1.0.0.1", targetPort: 443 }]),
+    userId: 1, tunnelId: null, forwardGroupId: null,
+  };
+  const mockData = (path: string, input: any): any => {
+    if (path === "auth.me") return { id: 1, username: "admin", role: "admin" };
+    if (path === "system.getSettings") return { forwardProtocols: { gost: true, realm: true, justforward: true, iptables: true, nftables: true, socat: true, tls: true, realm_tcp: true, jf_tc_l4: true } };
+    if (path === "hosts.options" || path === "hosts.list") return hosts;
+    if (path === "tunnels.sectionCounts") return { tunnels: 2, ports: 0 };
+    if (path === "tunnels.listPage") return { items: tunnels, totalItems: 2, page: 1, pageSize: 20 };
+    if (path === "tunnels.options") return tunnels;
+    if (path === "tunnels.update") { savedTunnelUpdate = input; return { success: true }; }
+    if (path === "forwardGroups.options" || path === "forwardGroups.list") return [];
+    if (path === "users.list") return [{ id: 1, username: "admin", role: "admin" }];
+    if (path === "rules.listPage") return { items: [legacyRealmRule], totalItems: 1, scopeTotalItems: 1, activeItems: 1, page: 1, pageSize: 20, categoryCounts: { all: 1, local: 1, tunnel: 0, chain: 0, group: 0 } };
+    if (path === "rules.checkPort") return { used: false };
+    if (path === "rules.update") { savedRuleUpdate = input; return { success: true }; }
+    return null;
+  };
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity }, mutations: { retry: false } } });
+  const trpcClient = trpc.createClient({
+    links: [() => ({ op }) => observable((obs) => { obs.next({ result: { data: mockData(op.path, op.input) } }); obs.complete(); })],
+  });
+  const overlay = win.document.getElementById("justforward-overlay-root")! as unknown as HTMLElement;
+
+  // 1) Tunnels R6: 25-exit GOST saves cleanly, and 26-exit JustForward warns + allows removing exits (26 -> 25).
+  const tView = await renderDom(win, <KumoPortalProvider container={overlay}><trpc.Provider client={trpcClient} queryClient={qc}><QueryClientProvider client={qc}><TooltipProvider><Tunnels /></TooltipProvider></QueryClientProvider></trpc.Provider></KumoPortalProvider>);
+  await act(async () => { await new Promise((r) => setTimeout(r, 40)); });
+  const tRows = Array.from(tView.container.querySelectorAll("tbody tr"));
+  assert.equal(tRows.length, 2);
+  await act(async () => { (tRows[0].querySelector('button[aria-label="编辑隧道"]') as unknown as HTMLButtonElement).click(); });
+  await act(async () => { await new Promise((r) => setTimeout(r, 40)); });
+  assert.equal(overlay.querySelector('[data-testid="tunnel-exit-limit-warning"]'), null, "25-exit GOST tunnel must NOT trigger exit-limit warning");
+  const saveGostBtn = Array.from(overlay.querySelectorAll("button")).find((b) => (b.textContent || "").trim() === "保存") as unknown as HTMLButtonElement;
+  await act(async () => { saveGostBtn.click(); });
+  await act(async () => { await new Promise((r) => setTimeout(r, 40)); });
+  assert.ok(savedTunnelUpdate && savedTunnelUpdate.exitHostIds.length === 25, "25-exit GOST tunnel must save all 25 exits cleanly");
+
+  // Open 26-exit legacy JustForward tunnel
+  await act(async () => { (tRows[1].querySelector('button[aria-label="编辑隧道"]') as unknown as HTMLButtonElement).click(); });
+  await act(async () => { await new Promise((r) => setTimeout(r, 40)); });
+  const jfWarn = overlay.querySelector('[data-testid="tunnel-exit-limit-warning"]');
+  assert.ok(jfWarn && (jfWarn.textContent || "").includes("24") && (jfWarn.textContent || "").includes("26"), "26-exit JustForward tunnel must show exit-limit warning");
+  // Click checked Exit-1 row in exit HostMultiSelect to unselect it (26 -> 25 must NOT be blocked!)
+  const exitCheckboxes = Array.from(overlay.querySelectorAll('div[role="checkbox"][aria-checked="true"]'));
+  const exit1Row = exitCheckboxes.find((el) => (el.textContent || "").includes("Exit-1")) as unknown as HTMLElement | undefined;
+  assert.ok(exit1Row, "expected checked Exit-1 row in exit HostMultiSelect");
+  await act(async () => { exit1Row!.click(); });
+  await act(async () => { await new Promise((r) => setTimeout(r, 40)); });
+  assert.ok((overlay.querySelector('[data-testid="tunnel-exit-limit-warning"]')?.textContent || "").includes("25"), "removing exit from 26-exit JustForward tunnel must reduce count to 25");
+  await tView.unmount();
+
+  // 2) Rules R8: editing legacy Realm multi-target rule with unsupported 'random' strategy renders alert & blocks silent rewrite.
+  win.localStorage.setItem("justforward.rules.viewMode", "table");
+  const rView = await renderDom(win, <KumoPortalProvider container={overlay}><trpc.Provider client={trpcClient} queryClient={qc}><QueryClientProvider client={qc}><ConfirmDialogProvider><TooltipProvider><Rules /></TooltipProvider></ConfirmDialogProvider></QueryClientProvider></trpc.Provider></KumoPortalProvider>);
+  await act(async () => { await new Promise((r) => setTimeout(r, 60)); });
+  const editRuleBtn = rView.container.querySelector('button[aria-label="编辑规则"]') as unknown as HTMLButtonElement | null
+    || Array.from(rView.container.querySelectorAll("button")).find((b) => (b.getAttribute("aria-label") || "").includes("编辑"));
+  assert.ok(editRuleBtn, "expected edit button on legacy Realm rule row");
+  await act(async () => { editRuleBtn!.click(); });
+  await act(async () => { await new Promise((r) => setTimeout(r, 60)); });
+  const ruleAlert = overlay.querySelector('[data-testid="rule-unsupported-lb-strategy"]');
+  assert.ok(ruleAlert, "Rules edit dialog must display rule-unsupported-lb-strategy alert for legacy Realm + random");
+  const saveRuleBtn = Array.from(overlay.querySelectorAll("button")).find((b) => (b.textContent || "").trim() === "保存") as unknown as HTMLButtonElement | undefined;
+  assert.ok(saveRuleBtn, "expected Save button in Rules edit dialog");
+  await act(async () => { saveRuleBtn!.click(); });
+  await act(async () => { await new Promise((r) => setTimeout(r, 40)); });
+  assert.equal(savedRuleUpdate, null, "Rules edit dialog must NOT silently rewrite strategy and save legacy Realm + random rule");
+  await rView.unmount();
+}, true));
+
+test("Rules DOM [F5, F1/F2]: blocks Realm TCP UDP multi-target ip_hash with explicit warning and renders udpExpectReply toggle for fallback UDP rules", () => withDom(async (win) => {
+  const { trpc } = await import("@/lib/trpc");
+  const { QueryClient, QueryClientProvider } = await import("@tanstack/react-query");
+  const { observable } = await import("@trpc/server/observable");
+  const { KumoPortalProvider } = await import("@cloudflare/kumo");
+  const [{ default: Rules }, { TooltipProvider }, { ConfirmDialogProvider }] = await Promise.all([
+    import("@/pages/Rules"),
+    import("@/components/ui/tooltip"),
+    import("@/components/ui/confirm-dialog"),
+  ]);
+  const hosts = [
+    { id: 1, name: "Entry-1", ip: "198.51.100.1", isOnline: true, forwardTools: { justforward: true, gost: true, realm: true } },
+    { id: 2, name: "Exit-1", ip: "198.51.100.2", isOnline: true, forwardTools: { justforward: true, gost: true, realm: true } },
+  ];
+  const realmTcpTunnel = {
+    id: 301, name: "RealmTCP-1x1", mode: "realm_tcp", entryHostId: 1, exitHostId: 2, entryHostIds: [1], exitHostIds: [2],
+    networkType: "public", loadBalanceStrategy: "round_robin", isEnabled: true, isRunning: true,
+    entryHosts: [hosts[0]], exitHosts: [hosts[1]],
+  };
+  const jfTunnel = {
+    id: 302, name: "JF-1x1", mode: "jf_tc_l4", entryHostId: 1, exitHostId: 2, entryHostIds: [1], exitHostIds: [2],
+    networkType: "public", loadBalanceStrategy: "round_robin", isEnabled: true, isRunning: true,
+    entryHosts: [hosts[0]], exitHosts: [hosts[1]],
+  };
+  const legacyF5Rule = {
+    id: 601, userId: 1, hostId: 1, tunnelId: 301, name: "Legacy-RealmTCP-Both-IPHash", forwardType: "gost", protocol: "both",
+    sourcePort: 25001, targetIp: "198.51.100.50", targetPort: 5300, isEnabled: true, isRunning: false,
+    failoverEnabled: true, failoverStrategy: "ip_hash",
+    failoverTargets: JSON.stringify([{ targetIp: "198.51.100.51", targetPort: 5300 }]),
+    udpExpectReply: false,
+  };
+  const realmFallbackRule = {
+    id: 603, userId: 1, hostId: 1, tunnelId: 301, name: "Realm-Fallback-NoToggle", forwardType: "gost", protocol: "both",
+    sourcePort: 25003, targetIp: "198.51.100.54", targetPort: 5302, isEnabled: true, isRunning: true,
+    failoverEnabled: true, failoverStrategy: "fallback",
+    failoverTargets: JSON.stringify([{ targetIp: "198.51.100.55", targetPort: 5302 }]),
+    udpExpectReply: false,
+  };
+  const fallbackUdpRule = {
+    id: 602, userId: 1, hostId: 1, tunnelId: 302, name: "Fallback-UDP-OptIn", forwardType: "gost", protocol: "both",
+    sourcePort: 25002, targetIp: "198.51.100.52", targetPort: 5301, isEnabled: true, isRunning: true,
+    failoverEnabled: true, failoverStrategy: "fallback",
+    failoverTargets: JSON.stringify([{ targetIp: "198.51.100.53", targetPort: 5301 }]),
+    udpExpectReply: true,
+  };
+  let savedUpdate: Record<string, any> | null = null;
+  const mockData = (path: string, input: any): any => {
+    if (path === "auth.me") return { id: 1, username: "admin", role: "admin" };
+    if (path === "system.getSettings") return { forwardProtocols: { gost: true, realm: true, justforward: true, iptables: true, nftables: true, socat: true, tls: true, realm_tcp: true, jf_tc_l4: true } };
+    if (path === "hosts.options" || path === "hosts.list") return hosts;
+    if (path === "tunnels.options") return [realmTcpTunnel, jfTunnel];
+    if (path === "forwardGroups.options" || path === "forwardGroups.list") return [];
+    if (path === "users.list") return [{ id: 1, username: "admin", role: "admin" }];
+    if (path === "rules.listPage") return { items: [legacyF5Rule, realmFallbackRule, fallbackUdpRule], totalItems: 3, scopeTotalItems: 3, activeItems: 3, page: 1, pageSize: 20, categoryCounts: { all: 3, local: 0, tunnel: 3, chain: 0, group: 0 } };
+    if (path === "rules.checkPort") return { used: false };
+    if (path === "rules.update") { savedUpdate = input; return { success: true }; }
+    return null;
+  };
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity }, mutations: { retry: false } } });
+  const trpcClient = trpc.createClient({
+    links: [() => ({ op }) => observable((obs) => { obs.next({ result: { data: mockData(op.path, op.input) } }); obs.complete(); })],
+  });
+  const overlay = win.document.getElementById("justforward-overlay-root")! as unknown as HTMLElement;
+  win.localStorage.setItem("justforward.rules.viewMode", "table");
+  const view = await renderDom(win, <KumoPortalProvider container={overlay}><trpc.Provider client={trpcClient} queryClient={qc}><QueryClientProvider client={qc}><ConfirmDialogProvider><TooltipProvider><Rules /></TooltipProvider></ConfirmDialogProvider></QueryClientProvider></trpc.Provider></KumoPortalProvider>);
+  await act(async () => { await new Promise((r) => setTimeout(r, 60)); });
+
+  const rows = Array.from(view.container.querySelectorAll("tbody tr"));
+  const findEditBtn = (ruleName: string) =>
+    rows.find((tr) => (tr.textContent || "").includes(ruleName))?.querySelector('button[aria-label="编辑规则"]') as unknown as HTMLButtonElement | null;
+  const legacyEditBtn = findEditBtn("Legacy-RealmTCP-Both-IPHash");
+  const realmFallbackEditBtn = findEditBtn("Realm-Fallback-NoToggle");
+  const fallbackEditBtn = findEditBtn("Fallback-UDP-OptIn");
+  assert.ok(legacyEditBtn && realmFallbackEditBtn && fallbackEditBtn, "expected edit buttons for all test rules");
+  // 1) Legacy F5 rule shows explicit UDP multi-target ip_hash alert and blocks save.
+  await act(async () => { legacyEditBtn!.click(); });
+  await act(async () => { await new Promise((r) => setTimeout(r, 60)); });
+  const alertEl = overlay.querySelector('[data-testid="rule-unsupported-lb-strategy"]');
+  assert.ok(alertEl && (alertEl.textContent || "").includes("UDP") && (alertEl.textContent || "").includes("IP 哈希"), "F5: Rules edit dialog must display explicit UDP ip_hash warning");
+  const saveBtn1 = Array.from(overlay.querySelectorAll("button")).find((b) => (b.textContent || "").trim() === "保存") as unknown as HTMLButtonElement;
+  await act(async () => { saveBtn1.click(); });
+  await act(async () => { await new Promise((r) => setTimeout(r, 40)); });
+  assert.equal(savedUpdate, null, "F5: saving blocked Realm TCP UDP multi-target ip_hash rule must not call rules.update");
+  const cancelBtn1 = Array.from(overlay.querySelectorAll("button")).find((b) => (b.textContent || "").trim() === "取消") as unknown as HTMLButtonElement;
+  await act(async () => { cancelBtn1.click(); });
+  await act(async () => { await new Promise((r) => setTimeout(r, 40)); });
+
+  // 2) Non-JustForward (Realm) fallback UDP rule MUST NOT display misleading udpExpectReply switch.
+  await act(async () => { realmFallbackEditBtn!.click(); });
+  await act(async () => { await new Promise((r) => setTimeout(r, 60)); });
+  assert.equal(overlay.querySelector('#rule-udp-expect-reply'), null, "F1/F2: Realm fallback rule must NOT render JustForward-only udpExpectReply switch");
+  const cancelBtn2 = Array.from(overlay.querySelectorAll("button")).find((b) => (b.textContent || "").trim() === "取消") as unknown as HTMLButtonElement;
+  await act(async () => { cancelBtn2.click(); });
+  await act(async () => { await new Promise((r) => setTimeout(r, 40)); });
+
+  // 3) JustForward fallback UDP multi-target rule renders udpExpectReply switch checked and submits udpExpectReply=true.
+  await act(async () => { fallbackEditBtn!.click(); });
+  await act(async () => { await new Promise((r) => setTimeout(r, 60)); });
+  const replySwitch = overlay.querySelector('#rule-udp-expect-reply') as unknown as HTMLElement | null;
+  assert.ok(replySwitch, "F1/F2: JustForward fallback multi-target UDP/both rule must render udpExpectReply switch");
+  const saveBtn2 = Array.from(overlay.querySelectorAll("button")).find((b) => (b.textContent || "").trim() === "保存") as unknown as HTMLButtonElement;
+  await act(async () => { saveBtn2.click(); });
+  await act(async () => { await new Promise((r) => setTimeout(r, 40)); });
+  const submittedUpdate = savedUpdate as Record<string, any> | null;
+  assert.ok(submittedUpdate && submittedUpdate.udpExpectReply === true, "F1/F2: saving JustForward fallback rule must send udpExpectReply=true");
+  await view.unmount();
+}, true));

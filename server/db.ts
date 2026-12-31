@@ -7,7 +7,7 @@ import { builtinAvatarForSeed, randomBuiltinAvatarValue } from "../shared/avatar
 import { AGENT_VERSION } from "../shared/versions";
 import { ensureTrafficStatBucketsBackfilled, ensureUserTrafficCountersBackfilled } from "./repositories/metricsRepository";
 import { getSetting, setSetting, setSettings } from "./repositories/settingsRepository";
-import { purgeSettledPendingForwardRuleDeletes, repairConflictingProtocolPortRules } from "./repositories/forwardRuleRepository";
+import { purgeSettledPendingForwardRuleDeletes, repairConflictingProtocolPortRules, reportIncompatibleLegacyForwardConfigs } from "./repositories/forwardRuleRepository";
 import { DEV_ADMIN_PASSWORD, DEV_ADMIN_USERNAME, isDevPanelMode } from "./env";
 import { repairPortForwardRuleHostReferences } from "./repositories/hostRepository";
 import { backfillTunnelExitGroupReferences } from "./repositories/tunnelRepository";
@@ -76,7 +76,7 @@ export const initDatabase = () => withDatabaseMaintenanceBudget(async () => {
       ["refresh-pool-settings", refreshDatabasePoolSettings],
       ["clear-legacy-latency", () => runOnce("tunnel-rule-exit-latency-v1", 0, async () => rawAffectedRows(await executeRaw(`DELETE FROM ${q("tcping_stats")} WHERE ${q("ruleId")} IN (SELECT ${q("id")} FROM ${q("forward_rules")} WHERE ${q("tunnelId")} IS NOT NULL AND ${q("tunnelId")} <> 0)`)))],
       ["repair-rule-hosts", () => runOnce("port-forward-rule-host-reference-repair-v1", [] as any[], repairPortForwardRuleHostReferences)],
-      ["repair-port-conflicts", repairConflictingProtocolPortRules], ["repair-forward-groups", repairForwardGroupRuleIntegrity], ["purge-pending-rules", purgeSettledPendingForwardRuleDeletes],
+      ["repair-port-conflicts", repairConflictingProtocolPortRules], ["audit-legacy-forward-configs", reportIncompatibleLegacyForwardConfigs], ["repair-forward-groups", repairForwardGroupRuleIntegrity], ["purge-pending-rules", purgeSettledPendingForwardRuleDeletes],
       ["backfill-proxy-protocol", () => runOnce("proxy-protocol-split-v1", undefined, async () => { await executeRaw(`UPDATE ${q("forward_rules")} SET ${q("proxyProtocolExitReceive")} = ${boolLiteral(true)}, ${q("proxyProtocolExitSend")} = ${boolLiteral(true)} WHERE ${q("tunnelId")} IS NOT NULL AND ${q("proxyProtocolSend")} = ${boolLiteral(true)}`); })],
       ["backfill-rate-limits", () => runOnce("rate-limit-mbps-v1", undefined, async () => { await executeRaw(`UPDATE ${q("users")} SET ${q("gostRateLimitIn")} = ${legacyRateExpr("gostRateLimitIn")}, ${q("gostRateLimitOut")} = ${legacyRateExpr("gostRateLimitOut")} WHERE ${q("gostRateLimitIn")} >= 10240 OR ${q("gostRateLimitOut")} >= 10240`); })],
       ["backfill-link-order", () => runOnce("link-management-sort-order-v1", undefined, async () => { await backfillOrder("tunnels"); await backfillOrder("forward_groups", ` WHERE ${q("groupMode")} = ?`, ["port"]); })],

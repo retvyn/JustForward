@@ -2,11 +2,13 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
+	"math/bits"
 	mathrand "math/rand"
 	"net"
 	"net/netip"
@@ -70,9 +72,43 @@ func (k udpNATKey) shard() uint32 {
 const udpNATShardCount = 16
 
 type protocolGuardUDPSession struct {
-	key    udpNATKey
-	target net.Conn
-	lastNs atomic.Int64
+	key               udpNATKey
+	target            net.Conn
+	targetIdx         int
+	lastNs            atomic.Int64
+	pendingTxNs       atomic.Int64
+	unansweredSinceNs atomic.Int64
+	probeClaimed      atomic.Bool
+	failedOnce        atomic.Bool
+	probeStartedNs    int64
+	probePool         *guardTargetPool
+}
+
+func (u *protocolGuardUDPSession) markFailedOnce() {
+	if u != nil && u.probePool != nil && u.failedOnce.CompareAndSwap(false, true) {
+		u.probePool.markTargetFailed(u.targetIdx)
+	}
+}
+
+func (u *protocolGuardUDPSession) refreshPendingTx(txNs int64) {
+	if u == nil {
+		return
+	}
+	for {
+		prev := u.pendingTxNs.Load()
+		if prev != 0 && txNs-prev < int64(5*time.Second) {
+			return
+		}
+		if u.pendingTxNs.CompareAndSwap(prev, txNs) {
+			return
+		}
+	}
+}
+
+func (u *protocolGuardUDPSession) releaseProbe() {
+	if u != nil && u.probePool != nil && u.probeClaimed.CompareAndSwap(true, false) {
+		u.probePool.releaseHalfOpenProbe(u.targetIdx)
+	}
 }
 
 type udpNATShard struct {
@@ -105,7 +141,7 @@ func (t *udpNATTable) get(key udpNATKey, nowNs int64) *protocolGuardUDPSession {
 	return sess
 }
 
-func (t *udpNATTable) getOrInsert(key udpNATKey, dialed net.Conn, nowNs int64, closed <-chan struct{}) (sess *protocolGuardUDPSession, inserted bool, evicted net.Conn) {
+func (t *udpNATTable) getOrInsertWithTarget(key udpNATKey, dialed net.Conn, targetIdx int, probePool *guardTargetPool, claimedProbe bool, nowNs int64, closed <-chan struct{}) (sess *protocolGuardUDPSession, inserted bool, evicted net.Conn) {
 	sh := &t.shards[key.shard()]
 	sh.mu.Lock()
 	if isChannelClosed(closed) {
@@ -132,7 +168,11 @@ func (t *udpNATTable) getOrInsert(key udpNATKey, dialed net.Conn, nowNs int64, c
 			evicted = oldSess.target
 		}
 	}
-	sess = &protocolGuardUDPSession{key: key, target: dialed}
+	sess = &protocolGuardUDPSession{key: key, target: dialed, targetIdx: targetIdx, probePool: probePool}
+	if claimedProbe {
+		sess.probeClaimed.Store(true)
+		sess.probeStartedNs = nowNs
+	}
 	sess.lastNs.Store(nowNs)
 	sh.sessions[key] = sess
 	t.count.Add(1)
@@ -662,7 +702,401 @@ const (
 	protocolGuardInitialWriteTimeout    = 5 * time.Second
 	protocolGuardMaxProxyV2PayloadBytes = 4096
 	proxyProtocolV1MaxLen               = 107
+	protocolGuardFailCooldownBaseNs     = int64(2 * time.Second)
+	protocolGuardFailCooldownMaxNs      = int64(30 * time.Second)
+	protocolGuardUDPProbeTimeout        = 1500 * time.Millisecond
+	protocolGuardEwmaRttMinUs           = uint64(500)
+	protocolGuardEwmaRttMaxUs           = uint64(30_000_000)
 )
+
+type guardTargetEntry struct {
+	addr           string
+	weight         uint32
+	ewmaRttUs      atomic.Uint64
+	inFlight       atomic.Int64
+	failedAtNs     atomic.Int64
+	consecFailures atomic.Uint32
+	probeInFlight  atomic.Bool
+}
+
+func validateGuardRuleBalance(rule guardRule) error {
+	if len(rule.BackupTargets) == 0 {
+		return nil
+	}
+	raw := strings.TrimSpace(rule.Balance)
+	if raw == "" {
+		return nil
+	}
+	strat, _, _ := strings.Cut(strings.ToLower(raw), ":")
+	switch strings.TrimSpace(strat) {
+	case "fallback", "fifo", "ha", "failover",
+		"round_robin", "roundrobin", "round", "rr",
+		"random", "rand",
+		"ip_hash", "iphash", "hash",
+		"latency", "least_latency", "rtt", "ewma", "least_conn", "leastconn", "lc", "p2c":
+		return nil
+	default:
+		return fmt.Errorf("protocol guard does not support load-balance strategy %q for rule %d", rule.Balance, rule.RuleID)
+	}
+}
+
+func guardFailCooldownNs(consec uint32) int64 {
+	if consec == 0 {
+		return protocolGuardFailCooldownBaseNs
+	}
+	shift := min(consec-1, 4)
+	return min(protocolGuardFailCooldownBaseNs<<shift, protocolGuardFailCooldownMaxNs)
+}
+
+func guardClientIPFromAddr(addr net.Addr) string {
+	if addr == nil {
+		return ""
+	}
+	if r, ok := addr.(*udpReplyAddr); ok && r.Addr != nil {
+		addr = r.Addr
+	}
+	host, _, err := net.SplitHostPort(addr.String())
+	if err != nil {
+		host = addr.String()
+	}
+	return iptablesAgentAddress(host)
+}
+
+const (
+	guardLBFallback uint8 = iota
+	guardLBRoundRobin
+	guardLBRandom
+	guardLBIPHash
+	guardLBLatency
+	guardLBLeastConn
+)
+
+func parseGuardBalanceStrategy(raw string) uint8 {
+	s, _, _ := strings.Cut(strings.ToLower(strings.TrimSpace(raw)), ":")
+	switch strings.TrimSpace(s) {
+	case "round_robin", "roundrobin", "round", "rr":
+		return guardLBRoundRobin
+	case "random", "rand":
+		return guardLBRandom
+	case "ip_hash", "iphash", "hash":
+		return guardLBIPHash
+	case "latency", "least_latency", "rtt", "ewma":
+		return guardLBLatency
+	case "least_conn", "leastconn", "lc", "p2c":
+		return guardLBLeastConn
+	default:
+		return guardLBFallback
+	}
+}
+
+type guardTargetPool struct {
+	targets     []*guardTargetEntry
+	strategy    uint8
+	totalWeight uint64
+	rrCursor    atomic.Uint64
+	activeIdx   atomic.Int64
+}
+
+func newGuardTargetPool(addrs []string, balance string) *guardTargetPool {
+	strat := parseGuardBalanceStrategy(balance)
+	_, weights := parseJustForwardBalanceSpec(balance, len(addrs))
+	targets := make([]*guardTargetEntry, len(addrs))
+	var totalWeight uint64
+	for i, a := range addrs {
+		w := uint32(1)
+		if i < len(weights) && weights[i] > 0 {
+			w = weights[i]
+		}
+		targets[i] = &guardTargetEntry{addr: a, weight: w}
+		totalWeight += uint64(w)
+	}
+	return &guardTargetPool{
+		targets:     targets,
+		strategy:    strat,
+		totalWeight: totalWeight,
+	}
+}
+
+func (p *guardTargetPool) pickWeightedIndex(slot uint64) int {
+	if p == nil || p.totalWeight == 0 || len(p.targets) == 0 {
+		return 0
+	}
+	rem := slot % p.totalWeight
+	for i, t := range p.targets {
+		wu := uint64(max(t.weight, 1))
+		if rem < wu {
+			return i
+		}
+		rem -= wu
+	}
+	return 0
+}
+
+func (p *guardTargetPool) selectStartIndex(clientIP string) int {
+	n := len(p.targets)
+	if n <= 1 {
+		return 0
+	}
+	switch p.strategy {
+	case guardLBFallback:
+		if a := int(p.activeIdx.Load()); a >= 0 && a < n {
+			return a
+		}
+		return 0
+	case guardLBRoundRobin:
+		c := p.rrCursor.Add(1) - 1
+		if p.totalWeight > uint64(n) {
+			// Weyl / Fibonacci hashing interleaving: matches Rust & eBPF exact weighted RR formula.
+			hi, lo := bits.Mul64(uint64(uint32(c)*2_654_435_761), p.totalWeight)
+			return p.pickWeightedIndex((hi << 32) | (lo >> 32))
+		}
+		return int(c % uint64(n))
+	case guardLBRandom:
+		r := fnv64aAddInt(fnv64aAddInt(fnv64aOffset, int(p.rrCursor.Add(1))), int(time.Now().UnixNano()))
+		return p.pickWeightedIndex(r)
+	case guardLBIPHash:
+		if ip := iptablesAgentAddress(clientIP); ip != "" {
+			if addr, err := netip.ParseAddr(ip); err == nil {
+				h := uint64(fnv64aOffset)
+				for _, b := range addr.Unmap().AsSlice() {
+					h = fnv64aAddByte(h, b)
+				}
+				return p.pickWeightedIndex(h)
+			}
+			return p.pickWeightedIndex(fnv64aAddString(fnv64aOffset, ip))
+		}
+		return p.pickWeightedIndex(p.rrCursor.Add(1) - 1)
+	case guardLBLatency, guardLBLeastConn:
+		return int((p.rrCursor.Add(1) - 1) % uint64(n))
+	default:
+		return 0
+	}
+}
+
+func (p *guardTargetPool) markTargetFailed(idx int) {
+	if p == nil || idx < 0 || idx >= len(p.targets) {
+		return
+	}
+	t := p.targets[idx]
+	for {
+		cur := t.consecFailures.Load()
+		next := min(cur+1, 10)
+		if t.consecFailures.CompareAndSwap(cur, next) {
+			break
+		}
+	}
+	t.failedAtNs.Store(time.Now().UnixNano())
+	if p.strategy == guardLBFallback && len(p.targets) > 1 {
+		if curActive := int(p.activeIdx.Load()); curActive == idx {
+			n := len(p.targets)
+			for off := 1; off < n; off++ {
+				cand := (idx + off) % n
+				if p.targets[cand].failedAtNs.Load() == 0 {
+					p.activeIdx.CompareAndSwap(int64(curActive), int64(cand))
+					break
+				}
+			}
+		}
+	}
+}
+
+func (p *guardTargetPool) recordTargetSuccess(idx int, rttUs uint64) {
+	if p == nil || idx < 0 || idx >= len(p.targets) {
+		return
+	}
+	t := p.targets[idx]
+	if t.failedAtNs.Load() != 0 {
+		t.failedAtNs.Store(0)
+	}
+	if t.consecFailures.Load() != 0 {
+		t.consecFailures.Store(0)
+	}
+	if rttUs > 0 {
+		sample := min(max(rttUs, protocolGuardEwmaRttMinUs), protocolGuardEwmaRttMaxUs)
+		for {
+			prev := t.ewmaRttUs.Load()
+			next := sample
+			if prev != 0 {
+				next = (prev*7 + sample) / 8
+			}
+			if t.ewmaRttUs.CompareAndSwap(prev, next) {
+				break
+			}
+		}
+	}
+	if p.strategy == guardLBFallback {
+		p.activeIdx.Store(int64(idx))
+	}
+}
+
+func (p *guardTargetPool) isTargetInCooldown(idx int, nowNs int64) bool {
+	if p == nil || idx < 0 || idx >= len(p.targets) {
+		return false
+	}
+	ts := p.targets[idx].failedAtNs.Load()
+	if ts == 0 {
+		return false
+	}
+	return nowNs-ts < guardFailCooldownNs(p.targets[idx].consecFailures.Load())
+}
+
+func (p *guardTargetPool) isTargetHalfOpen(idx int, nowNs int64) bool {
+	if p == nil || idx < 0 || idx >= len(p.targets) {
+		return false
+	}
+	ts := p.targets[idx].failedAtNs.Load()
+	return ts != 0 && nowNs-ts >= guardFailCooldownNs(p.targets[idx].consecFailures.Load())
+}
+
+func (p *guardTargetPool) tryClaimHalfOpenProbe(idx int) bool {
+	if p == nil || idx < 0 || idx >= len(p.targets) {
+		return false
+	}
+	return p.targets[idx].probeInFlight.CompareAndSwap(false, true)
+}
+
+func (p *guardTargetPool) releaseHalfOpenProbe(idx int) {
+	if p != nil && idx >= 0 && idx < len(p.targets) {
+		p.targets[idx].probeInFlight.Store(false)
+	}
+}
+
+func (p *guardTargetPool) shouldFailoverPinned(idx int) bool {
+	if p == nil {
+		return false
+	}
+	n := len(p.targets)
+	if n <= 1 || idx < 0 || idx >= n {
+		return false
+	}
+	if p.targets[idx].failedAtNs.Load() == 0 {
+		return false
+	}
+	nowNs := time.Now().UnixNano()
+	for j := range n {
+		if j == idx {
+			if p.isTargetHalfOpen(j, nowNs) && !p.targets[j].probeInFlight.Load() {
+				return true
+			}
+		} else if !p.isTargetInCooldown(j, nowNs) && !(p.isTargetHalfOpen(j, nowNs) && p.targets[j].probeInFlight.Load()) {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *guardTargetPool) orderedTargetIndices(clientIP string, exclude map[int]bool) []int {
+	if p == nil {
+		return nil
+	}
+	n := len(p.targets)
+	if n == 0 {
+		return nil
+	}
+	if n == 1 {
+		if exclude[0] {
+			return nil
+		}
+		return []int{0}
+	}
+	start := p.selectStartIndex(clientIP)
+	nowNs := time.Now().UnixNano()
+	type cand struct {
+		idx      int
+		off      int
+		failedAt int64
+	}
+	healthy := make([]cand, 0, n)
+	halfOpen := make([]cand, 0, n)
+	cooled := make([]cand, 0, n)
+	for off := range n {
+		idx := (start + off) % n
+		if exclude[idx] {
+			continue
+		}
+		ts := p.targets[idx].failedAtNs.Load()
+		if ts == 0 {
+			healthy = append(healthy, cand{idx: idx, off: off})
+		} else if nowNs-ts < guardFailCooldownNs(p.targets[idx].consecFailures.Load()) || p.targets[idx].probeInFlight.Load() {
+			cooled = append(cooled, cand{idx: idx, off: off, failedAt: ts})
+		} else {
+			halfOpen = append(halfOpen, cand{idx: idx, off: off, failedAt: ts})
+		}
+	}
+	if (p.strategy == guardLBLatency || p.strategy == guardLBLeastConn) && len(healthy) > 1 {
+		minRtt := uint64(0)
+		for _, c := range healthy {
+			if r := p.targets[c.idx].ewmaRttUs.Load(); r > 0 && (minRtt == 0 || r < minRtt) {
+				minRtt = r
+			}
+		}
+		if minRtt == 0 {
+			minRtt = protocolGuardEwmaRttMinUs
+		}
+		isLat := p.strategy == guardLBLatency
+		scoreOf := func(c cand) (unsampledRank uint8, primary uint64, secondary uint64, off int) {
+			t := p.targets[c.idx]
+			rtt := t.ewmaRttUs.Load()
+			inF := max(t.inFlight.Load(), 0)
+			load := uint64(inF + 1)
+			w := uint64(max(t.weight, 1))
+			effRtt := rtt
+			if effRtt == 0 {
+				effRtt = minRtt
+			}
+			if isLat {
+				if rtt == 0 && inF == 0 {
+					return 0, 0, 0, c.off
+				}
+				return 1, (effRtt * load) / w, load, c.off
+			}
+			return 1, (load * 1000) / w, effRtt, c.off
+		}
+		slices.SortFunc(healthy, func(a, b cand) int {
+			ua, pa, sa, oa := scoreOf(a)
+			ub, pb, sb, ob := scoreOf(b)
+			if ua != ub {
+				return cmp.Compare(ua, ub)
+			}
+			if pa != pb {
+				return cmp.Compare(pa, pb)
+			}
+			if sa != sb {
+				return cmp.Compare(sa, sb)
+			}
+			return cmp.Compare(oa, ob)
+		})
+	}
+	out := make([]int, 0, len(healthy)+len(halfOpen)+len(cooled))
+	if p.strategy == guardLBLatency || p.strategy == guardLBLeastConn {
+		for _, c := range halfOpen {
+			out = append(out, c.idx)
+		}
+		for _, c := range healthy {
+			out = append(out, c.idx)
+		}
+	} else {
+		merged := make([]cand, 0, len(healthy)+len(halfOpen))
+		merged = append(merged, healthy...)
+		merged = append(merged, halfOpen...)
+		slices.SortFunc(merged, func(a, b cand) int { return cmp.Compare(a.off, b.off) })
+		for _, c := range merged {
+			out = append(out, c.idx)
+		}
+	}
+	if len(cooled) > 1 {
+		slices.SortFunc(cooled, func(a, b cand) int {
+			if a.failedAt != b.failedAt {
+				return cmp.Compare(a.failedAt, b.failedAt)
+			}
+			return cmp.Compare(a.off, b.off)
+		})
+	}
+	for _, c := range cooled {
+		out = append(out, c.idx)
+	}
+	return out
+}
 
 // Protocol Guard Server & Lifecycle.
 type protocolGuardServer struct {
@@ -673,9 +1107,6 @@ type protocolGuardServer struct {
 	doneOnce                            sync.Once
 	ctx                                 context.Context
 	cancel                              context.CancelFunc
-	tcpDialContext                      func(context.Context, string, string) (net.Conn, error)
-	udpDialContext                      func(context.Context, string, string) (net.Conn, error)
-	initialWriteTimeout                 time.Duration
 	rateMu                              sync.RWMutex
 	rateScope                           string
 	rates                               [2]*protocolGuardSharedRateLimiter
@@ -683,12 +1114,33 @@ type protocolGuardServer struct {
 	rateChanged                         chan struct{}
 	closed                              bool
 	trafficIn, trafficOut, trafficConns atomic.Uint64
+	tcpTargets                          *guardTargetPool
+	udpTargets                          *guardTargetPool
 	trafficEpoch                        string
 }
 
 func newProtocolGuardServer(rule guardRule) *protocolGuardServer {
 	ctx, cancel := context.WithCancel(context.Background())
-	s := &protocolGuardServer{rule: rule, done: make(chan struct{}), ctx: ctx, cancel: cancel, trafficEpoch: sha256Hex([]byte(newTrafficReportID()))}
+	addrs := make([]string, 0, 1+len(rule.BackupTargets))
+	if ip := iptablesAgentAddress(rule.TargetIP); ip != "" && rule.TargetPort > 0 {
+		addrs = append(addrs, net.JoinHostPort(ip, itoa(rule.TargetPort)))
+	}
+	for _, b := range rule.BackupTargets {
+		if ip := iptablesAgentAddress(b.TargetIP); ip != "" && b.TargetPort > 0 {
+			addrs = append(addrs, net.JoinHostPort(ip, itoa(b.TargetPort)))
+		}
+	}
+	tcpPool := newGuardTargetPool(addrs, rule.Balance)
+	udpPool := newGuardTargetPool(addrs, rule.Balance)
+	s := &protocolGuardServer{
+		rule:         rule,
+		done:         make(chan struct{}),
+		ctx:          ctx,
+		cancel:       cancel,
+		tcpTargets:   tcpPool,
+		udpTargets:   udpPool,
+		trafficEpoch: sha256Hex([]byte(newTrafficReportID())),
+	}
 	s.updateRateLimits(rule)
 	return s
 }
@@ -846,13 +1298,13 @@ func guardRoutingSignature(r guardRule) string {
 	for _, b := range r.BackupTargets {
 		fmt.Fprintf(&backups, "|%s:%d", iptablesAgentAddress(b.TargetIP), b.TargetPort)
 	}
-	return fmt.Sprintf("%d|%d|%d|%s|%s|%d|%d|%s|%s|%v|%v|%v|%v|%v|%d|%s|%s|%s|%d|%s|%s%s",
+	return fmt.Sprintf("%d|%d|%d|%s|%s|%d|%d|%s|%s|%v|%v|%v|%v|%v|%d|%s|%s|%s|%d|%s|%s|%v%s",
 		r.RuleID, r.TunnelID, r.ListenPort, iptablesAgentAddress(r.BindAddress),
 		r.TargetIP, r.TargetPort, r.BackendPort, strings.TrimSpace(r.BackendForwardType),
 		normalizeRuntimeProtocol(r.Protocol), r.Policy.BlockHTTP, r.Policy.BlockSocks, r.Policy.BlockTLS,
 		r.ProxyProtocolReceive, r.ProxyProtocolSend, normalizeProxyProtocolVersion(r.ProxyProtocolVersion),
 		strings.TrimSpace(r.EngineMode), strings.TrimSpace(r.SockhashMapPath), strings.TrimSpace(r.SockMetaMapPath),
-		r.MarkValue, strings.TrimSpace(r.InterfaceName), strings.TrimSpace(r.Balance), backups.String())
+		r.MarkValue, strings.TrimSpace(r.InterfaceName), strings.TrimSpace(r.Balance), r.UDPExpectReply, backups.String())
 }
 
 func guardRulesListSignature(rules []guardRule) string {
@@ -1012,7 +1464,7 @@ func activeGuardBackends(rules []guardRule) map[string]bool {
 }
 
 func stopObsoleteProtocolGuardsBeforeActions(rules []guardRule, actions []action) {
-	wanted, wantedJF, activeBackends, nonGuarded := map[string]bool{}, map[int]string{}, activeGuardBackends(rules), map[int]string{}
+	wanted, wantedJF, wantedProtoByPort, activeBackends, nonGuarded := map[string]bool{}, map[int]string{}, map[int]string{}, activeGuardBackends(rules), map[int]string{}
 	mergeProto := func(m map[int]string, port int, p string) {
 		if prev := m[port]; prev != "" && prev != p {
 			m[port] = "both"
@@ -1023,17 +1475,28 @@ func stopObsoleteProtocolGuardsBeforeActions(rules []guardRule, actions []action
 	for _, r := range rules {
 		if isValidGuardRule(r) && !protocolGuardTargetsOwnListener(r) {
 			wanted[guardID(r)] = true
+			if r.ListenPort > 0 {
+				mergeProto(wantedProtoByPort, r.ListenPort, normalizeRuntimeProtocol(r.Protocol))
+			}
 			if strings.EqualFold(strings.TrimSpace(r.EngineMode), "justforward_sockmap") && r.ListenPort > 0 {
 				mergeProto(wantedJF, r.ListenPort, normalizeRuntimeProtocol(r.Protocol))
 			}
 		}
 	}
 	for _, a := range actions {
-		if strings.TrimSpace(a.Op) != "apply" || a.SourcePort <= 0 || strings.TrimSpace(a.ForwardType) == "guard" || isGuardedBackendAction(a) {
+		if strings.TrimSpace(a.Op) != "apply" || a.SourcePort <= 0 || strings.TrimSpace(a.ForwardType) == "guard" {
+			continue
+		}
+		if isGuardedBackendAction(a) {
+			// Split GOST dual-protocol rules run TCP through Guard and UDP directly in GOST on SourcePort;
+			// release any legacy "both" Guard UDP socket before GOST binds SourcePort/udp.
+			if strings.TrimSpace(a.ForwardType) == "gost" && normalizeRuntimeProtocol(a.Protocol) == "both" && wantedProtoByPort[a.SourcePort] == "tcp" {
+				mergeProto(nonGuarded, a.SourcePort, "udp")
+			}
 			continue
 		}
 		ap := normalizeRuntimeProtocol(a.Protocol)
-		if jp, ok := wantedJF[a.SourcePort]; ok && isJustForwardSockmapAction(a) {
+		if jp, ok := wantedJF[a.SourcePort]; ok && isJustForwardDataplaneAction(a) {
 			if ap == jp || jp == "both" {
 				continue
 			}
@@ -1057,10 +1520,37 @@ func stopObsoleteProtocolGuardsBeforeActions(rules []guardRule, actions []action
 	}
 }
 
-func syncProtocolGuardsAfterActions(cfg Config, rules []guardRule, completed []<-chan struct{}) *protocolGuardSyncWaiter {
+// Exit rules have internal IDs. Report their actual business ports only after
+// both the kernel actions and the userspace listeners have finished applying.
+func reportJustForwardExitPorts(cfg Config, state *desiredState) {
+	ready := []int{}
+	hasExit, allReady := false, true
+	for _, a := range state.Actions {
+		if a.Op != "apply" {
+			continue
+		}
+		if a.ForwardType == "justforward-tunnel-probe" {
+			hasExit = true
+		}
+		if a.ForwardType != "justforward" || a.RuleID < jfExitRuleIDBit {
+			continue
+		}
+		hasExit = true
+		if isJustForwardActionReady(a) {
+			ready = append(ready, a.SourcePort)
+		} else {
+			allReady = false
+		}
+	}
+	if hasExit {
+		reportActionStatusWithReadyPorts(cfg, action{StatusType: "runtime", ForwardType: "justforward-tunnel-sync", IssuedAt: state.IssuedAt}, allReady, "", &ready)
+	}
+}
+
+func syncProtocolGuardsAfterActions(cfg Config, rules []guardRule, completed []<-chan struct{}, state *desiredState) *protocolGuardSyncWaiter {
 	sig, waits := guardRulesListSignature(rules), slices.Clone(completed)
 	protocolGuardSyncWaitMu.Lock()
-	if cur := protocolGuardSyncWaiterCurrent; cur != nil && cur.sig == sig && !isChannelClosed(cur.done) && !isChannelClosed(cur.cancel) && !slices.ContainsFunc(waits, func(ch <-chan struct{}) bool {
+	if cur := protocolGuardSyncWaiterCurrent; state == nil && cur != nil && cur.sig == sig && !isChannelClosed(cur.done) && !isChannelClosed(cur.cancel) && !slices.ContainsFunc(waits, func(ch <-chan struct{}) bool {
 		return ch != nil && !isChannelClosed(ch) && !slices.Contains(cur.waits, ch)
 	}) {
 		protocolGuardSyncWaitMu.Unlock()
@@ -1080,6 +1570,9 @@ func syncProtocolGuardsAfterActions(cfg Config, rules []guardRule, completed []<
 		if protocolGuardSyncGeneration.Load() == gen {
 			syncProtocolGuardsLocked(cfg, cloned)
 			invalidateLocalRuntimeReadinessCache()
+			if state != nil {
+				reportJustForwardExitPorts(cfg, state)
+			}
 		}
 		protocolGuardSyncMu.Unlock()
 	}
@@ -1115,6 +1608,7 @@ func syncProtocolGuardsLocked(cfg Config, rules []guardRule) {
 			cleanupStoppedGuardBackendRule(s, activeBackends)
 		}
 	}
+	var reportedInvalid map[string]bool
 	if rustDataplane.isEnabled() {
 		activeRust := map[string]guardRule{}
 		for _, r := range rustDataplane.activeGuardRules() {
@@ -1124,8 +1618,20 @@ func syncProtocolGuardsLocked(cfg Config, rules []guardRule) {
 		ready := make([]guardRule, 0, len(rules))
 		for _, raw := range rules {
 			r := enrichGuardRuleForJustForwardSockmapWithPaths(raw, shPath, metaPath, hasPaths)
+			if !isValidGuardRule(r) || protocolGuardTargetsOwnListener(r) {
+				continue
+			}
+			if err := validateGuardRuleBalance(r); err != nil {
+				logf("protocol guard rejected rule=%d port=%d: %v", r.RuleID, r.ListenPort, err)
+				reportProtocolGuardFailure(cfg, r, err.Error())
+				if reportedInvalid == nil {
+					reportedInvalid = map[string]bool{}
+				}
+				reportedInvalid[guardID(r)] = true
+				continue
+			}
 			ex, hasActive := activeRust[guardID(r)]
-			if isValidGuardRule(r) && !protocolGuardTargetsOwnListener(r) && ((hasActive && guardRoutingSignature(ex) == guardRoutingSignature(r)) || protocolGuardBackendReady(r, &readiness)) {
+			if (hasActive && guardRoutingSignature(ex) == guardRoutingSignature(r)) || protocolGuardBackendReady(r, &readiness) {
 				ready = append(ready, r)
 			}
 		}
@@ -1143,12 +1649,22 @@ func syncProtocolGuardsLocked(cfg Config, rules []guardRule) {
 			rustDataplane.disableAndFallback()
 		}
 	}
+	shPath, metaPath, hasPaths := resolveSockmapPathsForRules(rules)
 	wanted, valid := map[string]string{}, make([]guardRule, 0, len(rules))
-	for _, r := range rules {
-		if isValidGuardRule(r) && !protocolGuardTargetsOwnListener(r) {
-			wanted[guardID(r)] = guardRoutingSignature(r)
-			valid = append(valid, r)
+	for _, raw := range rules {
+		r := enrichGuardRuleForJustForwardSockmapWithPaths(raw, shPath, metaPath, hasPaths)
+		if !isValidGuardRule(r) || protocolGuardTargetsOwnListener(r) {
+			continue
 		}
+		if err := validateGuardRuleBalance(r); err != nil {
+			if !reportedInvalid[guardID(r)] {
+				logf("protocol guard rejected rule=%d port=%d: %v", r.RuleID, r.ListenPort, err)
+				reportProtocolGuardFailure(cfg, r, err.Error())
+			}
+			continue
+		}
+		wanted[guardID(r)] = guardRoutingSignature(r)
+		valid = append(valid, r)
 	}
 	for _, s := range stopProtocolGuardsMatching(func(r guardRule) bool { _, ok := wanted[guardID(r)]; return !ok }) {
 		cleanupStoppedGuardBackendRule(s, activeBackends)
@@ -1214,6 +1730,25 @@ func prepareProtocolGuardPort(rule guardRule) {
 	cleanupNonGostBackendsForPort(rule.RuleID, rule.ListenPort, rule.Protocol)
 }
 
+func reportProtocolGuardFailure(cfg Config, rule guardRule, message string) {
+	if rule.RuleID <= 0 || rule.RuleID >= jfExitRuleIDBit || strings.TrimSpace(cfg.PanelURL) == "" {
+		return
+	}
+	key := fmt.Sprintf("rule:%d:%d:%d", rule.RuleID, rule.TunnelID, rule.ListenPort)
+	hbRt.statusMu.Lock()
+	latest := hbRt.statusLatest[key]
+	hbRt.statusMu.Unlock()
+	issuedAt := max(time.Now().UnixMilli(), latest)
+	enqueueActionStatusReport(cfg, action{
+		Op:          "apply",
+		RuleID:      rule.RuleID,
+		TunnelID:    rule.TunnelID,
+		SourcePort:  rule.ListenPort,
+		ForwardType: cmp.Or(strings.TrimSpace(rule.BackendForwardType), "guard"),
+		IssuedAt:    issuedAt,
+	}, false, message)
+}
+
 func startProtocolGuard(cfg Config, rule guardRule) {
 	protocolGuardMu.Lock()
 	closed := protocolGuardsClosed || agentShuttingDown.Load()
@@ -1221,22 +1756,41 @@ func startProtocolGuard(cfg Config, rule guardRule) {
 	if closed {
 		return
 	}
+	if err := validateGuardRuleBalance(rule); err != nil {
+		logf("protocol guard rejected rule=%d port=%d: %v", rule.RuleID, rule.ListenPort, err)
+		reportProtocolGuardFailure(cfg, rule, err.Error())
+		return
+	}
 	prepareProtocolGuardPort(rule)
 	s, addr := newProtocolGuardServer(rule), net.JoinHostPort(iptablesAgentAddress(rule.BindAddress), itoa(rule.ListenPort))
+	inMark := uint32(0)
+	if rule.MarkValue != 0 {
+		inMark = rule.MarkValue | jfBPFMarkDirIn
+	}
 	if guardTCPEnabled(rule) {
-		ln, err := net.Listen("tcp", addr)
+		var ln net.Listener
+		var err error
+		if ctrl := applySocketMarkControl(inMark); ctrl != nil {
+			ln, err = (&net.ListenConfig{Control: ctrl}).Listen(context.Background(), "tcp", addr)
+		} else {
+			ln, err = net.Listen("tcp", addr)
+		}
 		if err != nil {
 			s.close()
-			logf("protocol guard tcp listen failed rule=%d port=%d: %v", rule.RuleID, rule.ListenPort, err)
+			msg := fmt.Sprintf("protocol guard tcp listen failed rule=%d port=%d: %v", rule.RuleID, rule.ListenPort, err)
+			logf("%s", msg)
+			reportProtocolGuardFailure(cfg, rule, msg)
 			return
 		}
 		s.tcpLn = ln
 	}
 	if guardUDPEnabled(rule) {
-		c, err := listenUDPReplyConn("udp", addr)
+		c, err := listenUDPReplyConnWithMark("udp", addr, inMark)
 		if err != nil {
 			s.close()
-			logf("protocol guard udp listen failed rule=%d port=%d: %v", rule.RuleID, rule.ListenPort, err)
+			msg := fmt.Sprintf("protocol guard udp listen failed rule=%d port=%d: %v", rule.RuleID, rule.ListenPort, err)
+			logf("%s", msg)
+			reportProtocolGuardFailure(cfg, rule, msg)
 			return
 		}
 		s.udpConn = c
@@ -1437,43 +1991,68 @@ func (s *protocolGuardServer) handleConn(cfg Config, client net.Conn) {
 		_ = tc.SetKeepAlive(true)
 		_ = tc.SetKeepAlivePeriod(30 * time.Second)
 	}
-	dialCtx := s.tcpDialContext
-	if dialCtx == nil {
-		dialCtx = (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext
+	dialCtx := (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second, Control: applySocketOutboundControl(s.rule.MarkValue, s.rule.InterfaceName)}).DialContext
+	clientIP := proxyInfo.SourceIP
+	if clientIP == "" {
+		clientIP = guardClientIPFromAddr(client.RemoteAddr())
 	}
-	target, err := dialCtx(connCtx, "tcp", net.JoinHostPort(s.rule.TargetIP, itoa(s.rule.TargetPort)))
-	if err != nil {
-		return
+	pool := s.tcpTargets
+	var target net.Conn
+	var err error
+	chosenIdx := -1
+	nowNs := time.Now().UnixNano()
+	var deferredBusy []int
+	tryDialIdx := func(idx int, claimedProbe bool) bool {
+		if claimedProbe {
+			defer pool.releaseHalfOpenProbe(idx)
+		}
+		dialStart := time.Now()
+		target, err = dialCtx(connCtx, "tcp", pool.targets[idx].addr)
+		if err == nil {
+			chosenIdx = idx
+			pool.recordTargetSuccess(idx, max(uint64(time.Since(dialStart).Microseconds()), 1))
+			return true
+		}
+		pool.markTargetFailed(idx)
+		return false
 	}
-	defer target.Close()
-	defer context.AfterFunc(connCtx, func() { _ = target.Close() })()
-	writeTimeout := s.initialWriteTimeout
-	if writeTimeout <= 0 {
-		writeTimeout = protocolGuardInitialWriteTimeout
+	for _, idx := range pool.orderedTargetIndices(clientIP, nil) {
+		claimed := false
+		if len(pool.targets) > 1 && pool.isTargetHalfOpen(idx, nowNs) {
+			if !pool.tryClaimHalfOpenProbe(idx) {
+				deferredBusy = append(deferredBusy, idx)
+				continue
+			}
+			claimed = true
+		}
+		if tryDialIdx(idx, claimed) {
+			break
+		}
 	}
-	if s.rule.ProxyProtocolSend {
-		if hdr := buildProxyProtocol(s.rule.ProxyProtocolVersion, proxyInfo, client.RemoteAddr(), target.LocalAddr(), target.RemoteAddr()); len(hdr) > 0 {
-			_ = target.SetWriteDeadline(time.Now().Add(writeTimeout))
-			_, err := target.Write(hdr)
-			_ = target.SetWriteDeadline(time.Time{})
-			if err != nil {
-				return
+	if chosenIdx < 0 {
+		for _, idx := range deferredBusy {
+			if tryDialIdx(idx, false) {
+				break
 			}
 		}
 	}
-	if len(first) > 0 {
-		if s.waitRate(connCtx, protocolGuardRateIn, len(first)) != nil {
-			return
-		}
-		_ = target.SetWriteDeadline(time.Now().Add(writeTimeout))
-		n, err := target.Write(first)
-		_ = target.SetWriteDeadline(time.Time{})
-		if n > 0 {
-			s.trafficIn.Add(uint64(n))
-		}
-		if err != nil {
-			return
-		}
+	if err != nil || target == nil {
+		return
+	}
+	if chosenIdx >= 0 && chosenIdx < len(pool.targets) {
+		pool.targets[chosenIdx].inFlight.Add(1)
+		defer pool.targets[chosenIdx].inFlight.Add(-1)
+	}
+	defer target.Close()
+	defer context.AfterFunc(connCtx, func() { _ = target.Close() })()
+	var proxyHdr []byte
+	if s.rule.ProxyProtocolSend {
+		proxyHdr = buildProxyProtocol(s.rule.ProxyProtocolVersion, proxyInfo, client.RemoteAddr(), target.LocalAddr(), target.RemoteAddr())
+	}
+	if writeProtocolGuardInitial(target, protocolGuardInitialWriteTimeout, proxyHdr, first, func(n int) error {
+		return s.waitRate(connCtx, protocolGuardRateIn, n)
+	}, &s.trafficIn) != nil {
+		return
 	}
 	var canFastC, canFastS func() bool
 	var inspC, inspS func([]byte) (string, bool)
@@ -1488,6 +2067,34 @@ func (s *protocolGuardServer) handleConn(cfg Config, client net.Conn) {
 			return s.copyTCPWithGuard(connCtx, cfg, target, client, &s.trafficOut, protocolGuardRateOut, canFastS, inspS, la)
 		},
 	)
+}
+
+func writeProtocolGuardInitial(target net.Conn, writeTimeout time.Duration, proxyHdr, first []byte, waitRate func(int) error, trafficIn *atomic.Uint64) error {
+	if len(proxyHdr) > 0 {
+		_ = target.SetWriteDeadline(time.Now().Add(writeTimeout))
+		_, err := target.Write(proxyHdr)
+		_ = target.SetWriteDeadline(time.Time{})
+		if err != nil {
+			return err
+		}
+	}
+	if len(first) > 0 {
+		if waitRate != nil {
+			if err := waitRate(len(first)); err != nil {
+				return err
+			}
+		}
+		_ = target.SetWriteDeadline(time.Now().Add(writeTimeout))
+		n, err := target.Write(first)
+		_ = target.SetWriteDeadline(time.Time{})
+		if n > 0 && trafficIn != nil {
+			trafficIn.Add(uint64(n))
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 const agentLastActiveStepNs = int64(250 * time.Millisecond)
@@ -1595,14 +2202,157 @@ func (s *protocolGuardServer) serveUDP() {
 	}()
 	buf := getAgentByteBuffer(65535)
 	defer putAgentByteBuffer(buf)
-	targetAddr := net.JoinHostPort(s.rule.TargetIP, itoa(s.rule.TargetPort))
-	dialFn := s.udpDialContext
-	if dialFn == nil {
-		dialFn = (&net.Dialer{Timeout: 5 * time.Second}).DialContext
-	}
+	dialFn := (&net.Dialer{Timeout: 5 * time.Second, Control: applySocketOutboundControl(s.rule.MarkValue, s.rule.InterfaceName)}).DialContext
 	dialCtx := context.Background()
 	if s.ctx != nil {
 		dialCtx = s.ctx
+	}
+	udpPool := s.udpTargets
+	probeTimeout := protocolGuardUDPProbeTimeout
+	expectSilentFailover := len(udpPool.targets) > 1 && udpPool.strategy == guardLBFallback && s.rule.UDPExpectReply
+	dialUDP := func(clientAddr net.Addr, exclude map[int]bool) (net.Conn, int, bool, error) {
+		var lastErr error
+		clientIP := guardClientIPFromAddr(clientAddr)
+		nowNs := time.Now().UnixNano()
+		var deferredBusy []int
+		tryIdx := func(idx int, claimed, wasHalfOpen, wasCooled bool) (net.Conn, bool) {
+			c, derr := dialFn(dialCtx, "udp", udpPool.targets[idx].addr)
+			if derr == nil {
+				if udpPool.strategy == guardLBFallback && !wasHalfOpen && !wasCooled && int(udpPool.activeIdx.Load()) != idx {
+					udpPool.activeIdx.Store(int64(idx))
+				}
+				return c, true
+			}
+			udpPool.markTargetFailed(idx)
+			if claimed {
+				udpPool.releaseHalfOpenProbe(idx)
+			}
+			lastErr = derr
+			return nil, false
+		}
+		for _, idx := range udpPool.orderedTargetIndices(clientIP, exclude) {
+			claimed := false
+			wasHalfOpen := len(udpPool.targets) > 1 && udpPool.isTargetHalfOpen(idx, nowNs)
+			wasCooled := len(udpPool.targets) > 1 && udpPool.isTargetInCooldown(idx, nowNs)
+			if wasHalfOpen {
+				if !udpPool.tryClaimHalfOpenProbe(idx) {
+					deferredBusy = append(deferredBusy, idx)
+					continue
+				}
+				claimed = true
+			}
+			if c, ok := tryIdx(idx, claimed, wasHalfOpen, wasCooled); ok {
+				return c, idx, claimed, nil
+			}
+		}
+		for _, idx := range deferredBusy {
+			if c, ok := tryIdx(idx, false, true, false); ok {
+				return c, idx, false, nil
+			}
+		}
+		return nil, -1, false, lastErr
+	}
+	startUDPReader := func(k udpNATKey, ca net.Addr, activeSess *protocolGuardUDPSession) {
+		go func() {
+			cur, rb, transient := activeSess, getAgentByteBuffer(65535), 0
+			defer func() {
+				putAgentByteBuffer(rb)
+				if cur != nil {
+					if expectSilentFailover && cur.probeClaimed.Load() && !isChannelClosed(s.done) && time.Now().UnixNano()-cur.probeStartedNs >= int64(probeTimeout) {
+						cur.markFailedOnce()
+					}
+					cur.releaseProbe()
+					table.deleteIfMatch(k, cur)
+					_ = cur.target.Close()
+				}
+			}()
+			for cur != nil {
+				now := time.Now()
+				deadline := now.Add(protocolGuardUDPIdleTimeout)
+				if cur.probeClaimed.Load() {
+					pdl := time.Unix(0, cur.probeStartedNs+int64(probeTimeout))
+					if pdl.Before(deadline) {
+						deadline = pdl
+					}
+				} else if expectSilentFailover {
+					if since := cur.unansweredSinceNs.Load(); since > 0 {
+						sdl := time.Unix(0, since+int64(probeTimeout))
+						if sdl.Before(deadline) {
+							deadline = sdl
+						}
+					} else if poll := now.Add(min(probeTimeout, 250*time.Millisecond)); poll.Before(deadline) {
+						deadline = poll
+					}
+				}
+				_ = cur.target.SetReadDeadline(deadline)
+				rn, rerr := cur.target.Read(rb)
+				if rerr != nil {
+					if isChannelClosed(s.done) || errors.Is(rerr, net.ErrClosed) {
+						return
+					}
+					var ne net.Error
+					if errors.As(rerr, &ne) && ne.Timeout() {
+						nowNs := time.Now().UnixNano()
+						if cur.probeClaimed.Load() {
+							if nowNs-cur.probeStartedNs >= int64(probeTimeout) {
+								if expectSilentFailover {
+									cur.markFailedOnce()
+									return
+								}
+								// A one-way probe completed without a socket error. Keep the session.
+								udpPool.recordTargetSuccess(cur.targetIdx, 0)
+								cur.releaseProbe()
+							}
+							continue
+						}
+						if expectSilentFailover {
+							if since := cur.unansweredSinceNs.Load(); since > 0 && nowNs-since >= int64(probeTimeout) {
+								cur.markFailedOnce()
+								return
+							}
+						}
+						if nowNs-cur.lastNs.Load() <= int64(protocolGuardUDPIdleTimeout) {
+							continue
+						}
+						return
+					}
+					if len(udpPool.targets) > 1 || cur.probeClaimed.Load() {
+						// Explicit socket/ICMP failure (e.g., ECONNREFUSED): mark backend failed
+						// and close the session without replaying already-delivered datagrams.
+						cur.markFailedOnce()
+						cur.releaseProbe()
+						return
+					}
+					if isTransientUDPError(rerr) && transient < 5 {
+						transient++
+						continue
+					}
+					return
+				}
+				transient = 0
+				if rn > 0 {
+					nowNs := time.Now().UnixNano()
+					cur.unansweredSinceNs.Store(0)
+					var rttUs uint64
+					if sentNs := cur.pendingTxNs.Swap(0); sentNs > 0 && nowNs > sentNs {
+						rttUs = max(uint64((nowNs-sentNs)/1000), 1)
+					}
+					udpPool.recordTargetSuccess(cur.targetIdx, rttUs)
+					cur.releaseProbe()
+					if s.waitRate(s.ctx, protocolGuardRateOut, rn) != nil {
+						return
+					}
+					w, werr := s.udpConn.WriteTo(rb[:rn], ca)
+					if w > 0 {
+						s.trafficOut.Add(uint64(w))
+					}
+					if werr != nil && !isTransientUDPError(werr) {
+						return
+					}
+				}
+				cur.lastNs.Store(time.Now().UnixNano())
+			}
+		}()
 	}
 	var readErrBackoff time.Duration
 	for {
@@ -1636,59 +2386,60 @@ func (s *protocolGuardServer) serveUDP() {
 		if !ok {
 			continue
 		}
-		sess := table.get(key, time.Now().UnixNano())
+		nowNs := time.Now().UnixNano()
+		sess := table.get(key, nowNs)
+		if sess != nil && len(udpPool.targets) > 1 {
+			if sess.probeClaimed.Load() {
+				if expectSilentFailover && nowNs-sess.probeStartedNs >= int64(probeTimeout) {
+					sess.markFailedOnce()
+					sess.releaseProbe()
+					table.deleteIfMatch(key, sess)
+					_ = sess.target.Close()
+					sess = nil
+				}
+			} else {
+				if expectSilentFailover {
+					if since := sess.unansweredSinceNs.Load(); since > 0 && nowNs-since >= int64(probeTimeout) {
+						sess.markFailedOnce()
+						table.deleteIfMatch(key, sess)
+						_ = sess.target.Close()
+						sess = nil
+					}
+				}
+				if sess != nil && udpPool.shouldFailoverPinned(sess.targetIdx) {
+					table.deleteIfMatch(key, sess)
+					_ = sess.target.Close()
+					sess = nil
+				}
+			}
+		}
 		var redundant, evicted net.Conn
+		var newSess *protocolGuardUDPSession
 		if sess == nil {
-			dialed, derr := dialFn(dialCtx, "udp", targetAddr)
-			if derr != nil {
+			dialed, targetIdx, claimedProbe, derr := dialUDP(clientAddr, nil)
+			if derr != nil || dialed == nil {
 				if isChannelClosed(s.done) {
 					return
 				}
 				continue
 			}
 			var inserted bool
-			sess, inserted, evicted = table.getOrInsert(key, dialed, time.Now().UnixNano(), s.done)
+			sess, inserted, evicted = table.getOrInsertWithTarget(key, dialed, targetIdx, udpPool, claimedProbe, nowNs, s.done)
 			if sess == nil {
+				if claimedProbe {
+					udpPool.releaseHalfOpenProbe(targetIdx)
+				}
 				_ = dialed.Close()
 				return
 			}
 			if !inserted {
+				if claimedProbe {
+					udpPool.releaseHalfOpenProbe(targetIdx)
+				}
 				redundant = dialed
 			} else {
 				s.trafficConns.Add(1)
-				go func(k udpNATKey, ca net.Addr, activeSess *protocolGuardUDPSession) {
-					t, rb, transient := activeSess.target, getAgentByteBuffer(65535), 0
-					defer func() { putAgentByteBuffer(rb); table.deleteIfMatch(k, activeSess); _ = t.Close() }()
-					for {
-						_ = t.SetReadDeadline(time.Now().Add(protocolGuardUDPIdleTimeout))
-						rn, rerr := t.Read(rb)
-						if rerr != nil {
-							var ne net.Error
-							if !isChannelClosed(s.done) && errors.As(rerr, &ne) && ne.Timeout() && time.Now().UnixNano()-activeSess.lastNs.Load() <= int64(protocolGuardUDPIdleTimeout) {
-								continue
-							}
-							if !isChannelClosed(s.done) && !errors.Is(rerr, net.ErrClosed) && isTransientUDPError(rerr) && transient < 5 {
-								transient++
-								continue
-							}
-							return
-						}
-						transient = 0
-						if rn > 0 {
-							if s.waitRate(s.ctx, protocolGuardRateOut, rn) != nil {
-								return
-							}
-							w, werr := s.udpConn.WriteTo(rb[:rn], ca)
-							if w > 0 {
-								s.trafficOut.Add(uint64(w))
-							}
-							if werr != nil && !isTransientUDPError(werr) {
-								return
-							}
-						}
-						activeSess.lastNs.Store(time.Now().UnixNano())
-					}
-				}(key, clientAddr, sess)
+				newSess = sess
 			}
 		}
 		if redundant != nil {
@@ -1697,13 +2448,85 @@ func (s *protocolGuardServer) serveUDP() {
 		if evicted != nil {
 			_ = evicted.Close()
 		}
+		txNs := time.Now().UnixNano()
+		sess.refreshPendingTx(txNs)
+		if expectSilentFailover {
+			sess.unansweredSinceNs.CompareAndSwap(0, txNs)
+		}
 		w, werr := sess.target.Write(pkt)
 		if w > 0 {
 			s.trafficIn.Add(uint64(w))
 		}
-		if werr != nil && !isTransientUDPError(werr) {
+		if werr == nil {
+			if newSess != nil {
+				startUDPReader(key, clientAddr, newSess)
+			}
+			continue
+		}
+		if errors.Is(werr, syscall.EAGAIN) || errors.Is(werr, syscall.EWOULDBLOCK) {
+			if newSess != nil {
+				startUDPReader(key, clientAddr, newSess)
+			}
+			continue
+		}
+		if len(udpPool.targets) > 1 {
+			sess.markFailedOnce()
+			sess.releaseProbe()
 			table.deleteIfMatch(key, sess)
 			_ = sess.target.Close()
+			if w > 0 {
+				continue
+			}
+			tried := map[int]bool{sess.targetIdx: true}
+			for len(tried) < len(udpPool.targets) && !isChannelClosed(s.done) {
+				nextConn, nextIdx, nextClaimed, derr := dialUDP(clientAddr, tried)
+				if derr != nil || nextConn == nil {
+					break
+				}
+				tried[nextIdx] = true
+				ns, ins, ev := table.getOrInsertWithTarget(key, nextConn, nextIdx, udpPool, nextClaimed, time.Now().UnixNano(), s.done)
+				if ev != nil {
+					_ = ev.Close()
+				}
+				if ns == nil || !ins {
+					if nextClaimed {
+						udpPool.releaseHalfOpenProbe(nextIdx)
+					}
+					_ = nextConn.Close()
+					break
+				}
+				s.trafficConns.Add(1)
+				ntxNs := time.Now().UnixNano()
+				ns.pendingTxNs.Store(ntxNs)
+				if expectSilentFailover {
+					ns.unansweredSinceNs.Store(ntxNs)
+				}
+				nw, nwerr := ns.target.Write(pkt)
+				if nw > 0 {
+					s.trafficIn.Add(uint64(nw))
+				}
+				if nwerr != nil {
+					if errors.Is(nwerr, syscall.EAGAIN) || errors.Is(nwerr, syscall.EWOULDBLOCK) {
+						startUDPReader(key, clientAddr, ns)
+						break
+					}
+					ns.markFailedOnce()
+					ns.releaseProbe()
+					table.deleteIfMatch(key, ns)
+					_ = ns.target.Close()
+					if nw > 0 {
+						break
+					}
+					continue
+				}
+				startUDPReader(key, clientAddr, ns)
+				break
+			}
+		} else if !isTransientUDPError(werr) {
+			table.deleteIfMatch(key, sess)
+			_ = sess.target.Close()
+		} else if newSess != nil {
+			startUDPReader(key, clientAddr, newSess)
 		}
 	}
 }
@@ -2180,13 +3003,16 @@ func normalizeFailoverSpec(s failoverSpec) failoverSpec {
 		s.BindAddress = "127.0.0.1"
 	}
 	s.Strategy, _, _ = strings.Cut(strings.ToLower(strings.TrimSpace(s.Strategy)), ":")
-	if s.Strategy = strings.TrimSpace(s.Strategy); s.Strategy == "latency" || s.Strategy == "roundrobin" || s.Strategy == "round" || s.Strategy == "least_conn" {
+	switch strings.TrimSpace(s.Strategy) {
+	case "round_robin", "roundrobin", "round", "rr",
+		"latency", "least_latency", "rtt", "ewma",
+		"least_conn", "leastconn", "lc", "p2c":
 		s.Strategy = "round_robin"
-	} else if s.Strategy == "iphash" || s.Strategy == "hash" {
+	case "ip_hash", "iphash", "hash":
 		s.Strategy = "ip_hash"
-	} else if s.Strategy == "rand" {
+	case "random", "rand":
 		s.Strategy = "random"
-	} else if !slices.Contains([]string{"round_robin", "random", "ip_hash", "fallback"}, s.Strategy) {
+	default:
 		s.Strategy = "fallback"
 	}
 	if s.FailoverSeconds <= 0 {

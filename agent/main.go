@@ -681,6 +681,7 @@ type guardRule struct {
 	MarkValue            uint32              `json:"markValue,omitempty"`
 	InterfaceName        string              `json:"interfaceName,omitempty"`
 	Balance              string              `json:"balance,omitempty"`
+	UDPExpectReply       bool                `json:"udpExpectReply,omitempty"`
 }
 
 func getAgentByteBuffer(size int) []byte {

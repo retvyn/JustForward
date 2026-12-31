@@ -188,8 +188,8 @@ func TestBugPropUDPReplyStickySourceSymmetry(t *testing.T) {
 	cA1, cA2 := net.Pipe()
 	cB1, cB2 := net.Pipe()
 	defer func() { _, _, _, _ = cA1.Close(), cA2.Close(), cB1.Close(), cB2.Close() }()
-	sA, insA, _ := nat.getOrInsert(kA, cA1, now, closedCh)
-	sB, insB, _ := nat.getOrInsert(kB, cB1, now+1, closedCh)
+	sA, insA, _ := nat.getOrInsertWithTarget(kA, cA1, 0, nil, false, now, closedCh)
+	sB, insB, _ := nat.getOrInsertWithTarget(kB, cB1, 0, nil, false, now+1, closedCh)
 	tAssert(t, insA && insB && sA != nil && sB != nil && nat.get(kB, now+2) == sB && (kA.shard() == kB.shard() || nat.get(kA, now+2) == sA), "udpNATTable")
 }
 
@@ -710,7 +710,7 @@ func TestBugPropTrackCAgentIdempotencyDoubleDelivery(t *testing.T) {
 
 	t.Run("C-02_GuardSyncWaiterDedup", func(t *testing.T) {
 		blockCh, rules := make(chan struct{}), []guardRule{{RuleID: 201, ListenPort: 20101, TargetIP: "127.0.0.1", TargetPort: 80, Protocol: "tcp"}}
-		w1, w2 := syncProtocolGuardsAfterActions(Config{}, rules, []<-chan struct{}{blockCh}), syncProtocolGuardsAfterActions(Config{}, rules, []<-chan struct{}{blockCh})
+		w1, w2 := syncProtocolGuardsAfterActions(Config{}, rules, []<-chan struct{}{blockCh}, nil), syncProtocolGuardsAfterActions(Config{}, rules, []<-chan struct{}{blockCh}, nil)
 		tAssert(t, w1 != nil && w1 == w2 && !isChannelClosed(w1.cancel), "guard sync waiter dedup")
 		advanceProtocolGuardSyncWaiter("", nil)
 		close(blockCh)

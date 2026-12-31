@@ -410,6 +410,10 @@ func prepareConnectionCounterBaseline(s localRuleState, prev trafficPrevState, t
 
 // Native GOST & Guard traffic snapshots.
 func parseGostTrafficSnapshot(data []byte, states []localRuleState, runtimeEpoch string) (map[string]nativeTrafficSample, error) {
+	return parseGostTrafficSnapshotWithGuards(data, states, runtimeEpoch, activeAgentGuardRules())
+}
+
+func parseGostTrafficSnapshotWithGuards(data []byte, states []localRuleState, runtimeEpoch string, guards []guardRule) (map[string]nativeTrafficSample, error) {
 	var cfg struct {
 		Services []struct {
 			Name, Addr string
@@ -433,6 +437,18 @@ func parseGostTrafficSnapshot(data []byte, states []localRuleState, runtimeEpoch
 		_, dups[s.Name] = svcs[s.Name]
 		svcs[s.Name] = i
 	}
+	guardedGostTCPPort := func(ruleID int, listenPort string, host, port string) bool {
+		if iptablesAgentAddress(host) != "127.0.0.1" {
+			return false
+		}
+		lp, bp := atoi(listenPort), atoi(port)
+		for _, g := range guards {
+			if g.RuleID == ruleID && g.ListenPort == lp && g.BackendPort == bp && strings.EqualFold(strings.TrimSpace(g.BackendForwardType), "gost") && guardTCPEnabled(g) {
+				return true
+			}
+		}
+		return false
+	}
 	out := map[string]nativeTrafficSample{}
 	for _, st := range states {
 		if !strings.EqualFold(strings.TrimSpace(st.ForwardType), "gost") || !shouldCollectRuleTraffic(st) {
@@ -447,8 +463,9 @@ func parseGostTrafficSnapshot(data []byte, states []localRuleState, runtimeEpoch
 				break
 			}
 			svc := cfg.Services[idx]
-			_, port, err := net.SplitHostPort(svc.Addr)
-			if err != nil || port != st.Port || svc.Listener.Type != proto || !svc.Metadata.EnableStats || svc.Metadata.ResetTraffic ||
+			host, port, err := net.SplitHostPort(svc.Addr)
+			portMatch := err == nil && (port == st.Port || (proto == "tcp" && guardedGostTCPPort(st.RuleID, st.Port, host, port)))
+			if !portMatch || svc.Listener.Type != proto || !svc.Metadata.EnableStats || svc.Metadata.ResetTraffic ||
 				svc.Status == nil || svc.Status.Stats == nil || svc.Status.CreateTime <= 0 || (svc.Status.State != "running" && svc.Status.State != "ready") {
 				complete = false
 				break
@@ -523,6 +540,50 @@ func guardNativeTrafficSnapshotWithDP(states []localRuleState, preFetchedDP map[
 	}
 	protocolGuardMu.Unlock()
 	return out
+}
+
+func goProtocolGuardTrafficSnapshotForJustForward(states []localRuleState) map[string]nativeTrafficSample {
+	if len(states) == 0 {
+		return nil
+	}
+	var out map[string]nativeTrafficSample
+	protocolGuardMu.Lock()
+	for _, st := range states {
+		if !strings.EqualFold(strings.TrimSpace(st.ForwardType), "justforward") {
+			continue
+		}
+		if srv := protocolGuards[gid(st.RuleID, atoi(st.Port))]; srv != nil && !isChannelClosed(srv.done) && srv.trafficEpoch != "" && runtimeProtocolsOverlap(srv.rule.Protocol, st.Protocol) {
+			if out == nil {
+				out = make(map[string]nativeTrafficSample, len(states))
+			}
+			out[st.Port] = nativeTrafficSample{
+				counters: trafficCounters{srv.trafficIn.Load(), srv.trafficOut.Load(), srv.trafficConns.Load()},
+				epoch:    srv.trafficEpoch,
+				source:   trafficSourceGuardNative,
+			}
+		}
+	}
+	protocolGuardMu.Unlock()
+	return out
+}
+
+func mergeUserspaceDataplaneTrafficSamples(rustSamples, goSamples map[string]nativeTrafficSample) map[string]nativeTrafficSample {
+	if len(goSamples) == 0 {
+		return rustSamples
+	}
+	if len(rustSamples) == 0 {
+		return goSamples
+	}
+	merged := make(map[string]nativeTrafficSample, len(rustSamples)+len(goSamples))
+	for port, sample := range rustSamples {
+		merged[port] = sample
+	}
+	for port, sample := range goSamples {
+		if _, exists := merged[port]; !exists {
+			merged[port] = sample
+		}
+	}
+	return merged
 }
 
 func collectNativeTrafficSamples(states []localRuleState) map[string]nativeTrafficSample {

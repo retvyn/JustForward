@@ -166,7 +166,7 @@
 +        let bt = tokio::spawn(async move { let (mut s, _) = live.accept().await.unwrap(); s.write_all(b"OK").await.unwrap(); s.shutdown().await.unwrap(); });
 +        let target = Arc::new(TcpEndpointTarget {
 +            raddr: RemoteAddr::SocketAddr(dead_a), extra_raddrs: vec![RemoteAddr::SocketAddr(live_a)],
-+            conn_opts: ConnectOpts { connect_timeout: 1, balancer: realm_lb::Balancer::new(realm_lb::Strategy::Ha, &[1, 1], Some(realm_lb::HealthCheckConfig { max_fails: 1, fail_timeout_ms: 60_000 })), ..Default::default() },
++            conn_opts: ConnectOpts { connect_timeout: 1, balancer: realm_lb::Balancer::new(realm_lb::Strategy::Ha, &[1, 1], Some(realm_lb::HealthCheckConfig { max_fails: 1, fail_timeout_ms: 60_000, auto_failback: true })), ..Default::default() },
 +        });
 +        let rt = tokio::spawn(async move { let (s, p) = fl.accept().await.unwrap(); connect_and_relay(s, p, target).await });
 +        let mut c = TcpStream::connect(fa).await.unwrap(); let mut b = [0u8; 2]; c.read_exact(&mut b).await.unwrap();
@@ -1764,7 +1764,7 @@
 +            h0.store(0, Ordering::Relaxed);
 +            let _ = ttx.send(Arc::new(UdpEndpointTarget {
 +                raddr: RemoteAddr::SocketAddr("[::1]:9".parse().unwrap()),
-+                conn_opts: ConnectOpts { associate_timeout: 5, bind_address: Some("127.0.0.1:0".parse().unwrap()), balancer: Balancer::new(Strategy::Ha, &[1, 1], Some(HealthCheckConfig { max_fails: 1, fail_timeout_ms: 60_000 })), ..Default::default() },
++                conn_opts: ConnectOpts { associate_timeout: 5, bind_address: Some("127.0.0.1:0".parse().unwrap()), balancer: Balancer::new(Strategy::Ha, &[1, 1], Some(HealthCheckConfig { max_fails: 1, fail_timeout_ms: 60_000, auto_failback: true })), ..Default::default() },
 +                extra_raddrs: vec![RemoteAddr::SocketAddr(a0)],
 +            }));
 +            tokio::time::sleep(Duration::from_millis(20)).await;
@@ -2904,7 +2904,7 @@
 +        assert!(Balancer::try_parse_from_str("fifo: 1, 1", 2, None).unwrap().has_failover());
 +        assert!(Balancer::try_parse_from_str("ha", 256, None).is_err());
 +        assert!(Balancer::try_parse_from_str(&format!("roundrobin: {}", vec!["1"; 256].join(",")), 2, None).is_err());
-+        let tr = Balancer::try_parse_from_str("roundrobin: 1, 2, 3, 4", 2, Some(HealthCheckConfig { max_fails: 1, fail_timeout_ms: 60_000 })).unwrap();
++        let tr = Balancer::try_parse_from_str("roundrobin: 1, 2, 3, 4", 2, Some(HealthCheckConfig { max_fails: 1, fail_timeout_ms: 60_000, auto_failback: true })).unwrap();
 +        assert_eq!(tr.total(), 2);
 +        let ip = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
 +        tr.on_failure(Token(0));
@@ -2996,7 +2996,7 @@
 +    fn ih_failover_and_bounds() {
 +        let ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
 +        assert_eq!((IpHash::new(&[]).next(&ip), IpHash::new(&vec![1; 300]).total()), (None, u8::MAX));
-+        let ih = IpHash::with_health(&[1, 1, 1], Some(HealthCheckConfig { max_fails: 1, fail_timeout_ms: 60_000 }));
++        let ih = IpHash::with_health(&[1, 1, 1], Some(HealthCheckConfig { max_fails: 1, fail_timeout_ms: 60_000, auto_failback: true }));
 +        let p = ih.next(&ip).unwrap(); ih.on_failure(p);
 +        assert_ne!(ih.next(&ip).unwrap(), p);
 +        ih.on_success(p); assert_eq!(ih.next(&ip), Some(p));
@@ -3010,8 +3010,8 @@
 +
 @@ -4,0 +9,51 @@ pub struct Token(pub u8);
 +#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-+pub struct HealthCheckConfig { pub max_fails: u32, pub fail_timeout_ms: u64 }
-+impl Default for HealthCheckConfig { fn default() -> Self { Self { max_fails: 2, fail_timeout_ms: 120_000 } } }
++pub struct HealthCheckConfig { pub max_fails: u32, pub fail_timeout_ms: u64, pub auto_failback: bool }
++impl Default for HealthCheckConfig { fn default() -> Self { Self { max_fails: 2, fail_timeout_ms: 120_000, auto_failback: true } } }
 +
 +#[inline]
 +pub(crate) fn now_ms() -> u64 {
@@ -3187,7 +3187,7 @@
 +    #[test]
 +    fn rr_failover_and_bounds() {
 +        assert_eq!((RoundRobin::new(&[]).next(&()), RoundRobin::new(&vec![1; 300]).total()), (None, u8::MAX));
-+        let rr = RoundRobin::with_health(&[1, 1], Some(HealthCheckConfig { max_fails: 1, fail_timeout_ms: 60_000 }));
++        let rr = RoundRobin::with_health(&[1, 1], Some(HealthCheckConfig { max_fails: 1, fail_timeout_ms: 60_000, auto_failback: true }));
 +        rr.on_failure(Token(0));
 +        for _ in 0..4 { assert_eq!(rr.next(&()), Some(Token(1))); }
 +        rr.on_success(Token(0)); assert!(rr.next(&()).is_some());
@@ -3284,7 +3284,7 @@
 +        for ep in manager.list_endpoints().await { println!("inited: {} -> {}", ep.listen, ep.remote); }
 +        if !s.errors.is_empty() {
 +            for e in &s.errors { log::error!("[init] {e}"); eprintln!("[init] {e}"); }
-+            if !api_opts.enabled() && manager.len().await == 0 { std::process::exit(1); }
++            if !api_opts.enabled() && !s.errors.is_empty() { std::process::exit(1); }
 +        }
 @@ -116,9 +117,3 @@ fn execute(eps: Vec<EndpointInfo>) {
 -    #[cfg(not(feature = "multi-thread"))]
@@ -3594,7 +3594,7 @@
 -                tls: remote_tls,
 -            });
 -            Some((ac, cc))
-+        let NetInfo { mut bind_opts, mut conn_opts, no_tcp, use_udp, failover: net_fo, max_fails, fail_timeout_ms } = self.network.build();
++        let NetInfo { mut bind_opts, mut conn_opts, no_tcp, use_udp, failover: net_fo, max_fails, fail_timeout_ms, auto_failback } = self.network.build();
 +        if no_tcp && !use_udp { return Err("endpoint must enable at least one of TCP or UDP".into()); }
 +        #[cfg(feature = "proxy")]
 +        if conn_opts.proxy_opts.send_proxy && !matches!(conn_opts.proxy_opts.send_proxy_version, 1 | 2) {
@@ -3602,7 +3602,7 @@
 +        }
 +        #[cfg(feature = "balance")]
 +        {
-+            let net_hc = HealthCheckConfig { max_fails, fail_timeout_ms };
++            let net_hc = HealthCheckConfig { max_fails, fail_timeout_ms, auto_failback };
 +            let hc = (self.failover.unwrap_or(net_fo) && !self.extra_remotes.is_empty()).then_some(net_hc);
 +            conn_opts.balancer = self.try_build_balancer(hc, net_hc)?;
 @@ -137,0 +134,6 @@ impl EndpointConf {
@@ -3788,7 +3788,7 @@
 +#[derive(Serialize, Debug, Deserialize, Clone, Copy, Default, PartialEq, Eq)]
 @@ -44,0 +48 @@ pub struct NetConf {
 +    #[serde(skip_serializing_if = "Option::is_none")]
-@@ -61,0 +66,12 @@ pub struct NetConf {
+@@ -61,0 +66,16 @@ pub struct NetConf {
 +
 +    #[serde(default)]
 +    #[serde(skip_serializing_if = "Option::is_none")]
@@ -3801,39 +3801,49 @@
 +    #[serde(default)]
 +    #[serde(skip_serializing_if = "Option::is_none")]
 +    pub fail_timeout: Option<u64>,
-@@ -69,0 +86,3 @@ pub struct NetInfo {
++
++    #[serde(default)]
++    #[serde(skip_serializing_if = "Option::is_none")]
++    pub auto_failback: Option<bool>,
+@@ -69,0 +90,4 @@ pub struct NetInfo {
 +    pub failover: bool,
 +    pub max_fails: u32,
 +    pub fail_timeout_ms: u64,
-@@ -80 +99,2 @@ impl Config for NetConf {
++    pub auto_failback: bool,
+@@ -80 +104,2 @@ impl Config for NetConf {
 -            tcp_keepalive, tcp_keepalive_probe, tcp_timeout, udp_timeout
 +            tcp_keepalive, tcp_keepalive_probe, tcp_timeout, udp_timeout,
-+            failover, max_fails, fail_timeout
-@@ -102,0 +123,3 @@ impl Config for NetConf {
++            failover, max_fails, fail_timeout, auto_failback
+@@ -102,0 +128,4 @@ impl Config for NetConf {
 +        let failover = unbox!(failover);
 +        let max_fails = unbox!(max_fails, DEFAULT_MAX_FAILS);
 +        let fail_timeout_ms = unbox!(fail_timeout, DEFAULT_FAIL_TIMEOUT_MS);
-@@ -116 +138,0 @@ impl Config for NetConf {
++        let auto_failback = unbox!(auto_failback, true);
+@@ -116 +144,0 @@ impl Config for NetConf {
 -            // from endpoint
-@@ -146,0 +169,3 @@ impl Config for NetConf {
+@@ -146,0 +175,4 @@ impl Config for NetConf {
 +            failover,
 +            max_fails,
 +            fail_timeout_ms,
-@@ -166,0 +192,3 @@ impl Config for NetConf {
++            auto_failback,
+@@ -166,0 +199,4 @@ impl Config for NetConf {
 +        rst!(self, failover, other);
 +        rst!(self, max_fails, other);
 +        rst!(self, fail_timeout, other);
-@@ -186,0 +215,3 @@ impl Config for NetConf {
++        rst!(self, auto_failback, other);
+@@ -186,0 +223,4 @@ impl Config for NetConf {
 +        take!(self, failover, other);
 +        take!(self, max_fails, other);
 +        take!(self, fail_timeout, other);
-@@ -213 +244 @@ impl Config for NetConf {
++        take!(self, auto_failback, other);
+@@ -213 +253 @@ impl Config for NetConf {
 -        let tcp_keepalive_probe = unpack!("tcp_keepalive", usize);
 +        let tcp_keepalive_probe = unpack!("tcp_keepalive_probe", usize);
-@@ -236,0 +268,3 @@ impl Config for NetConf {
+@@ -236,0 +277,4 @@ impl Config for NetConf {
 +            failover: None,
 +            max_fails: None,
 +            fail_timeout: None,
++            auto_failback: None,
 --- a/src/lib.rs
 +++ b/src/lib.rs
 @@ -0,0 +1 @@

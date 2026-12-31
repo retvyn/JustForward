@@ -385,6 +385,7 @@ pub struct GuardRuleSpec {
     pub mark_value: u32,
     pub interface_name: String,
     pub balance: String,
+    pub udp_expect_reply: bool,
 }
 
 pub(crate) fn clean_host(host: &str) -> &str {
@@ -397,6 +398,24 @@ impl GuardRuleSpec {
     }
     pub fn is_justforward_sockmap(&self) -> bool {
         self.engine_mode.trim().eq_ignore_ascii_case("justforward_sockmap")
+    }
+    pub fn validate_balance_strategy(&self) -> Result<(), String> {
+        if self.backup_targets.is_empty() {
+            return Ok(());
+        }
+        let raw = self.balance.trim();
+        if raw.is_empty() {
+            return Ok(());
+        }
+        match raw.split(':').next().unwrap_or("").trim().to_ascii_lowercase().as_str() {
+            "fallback" | "fifo" | "ha" | "failover" | "round_robin" | "roundrobin" | "round" | "rr" | "random"
+            | "rand" | "ip_hash" | "iphash" | "hash" | "latency" | "least_latency" | "rtt" | "ewma" | "least_conn"
+            | "leastconn" | "lc" | "p2c" => Ok(()),
+            _ => Err(format!(
+                "protocol guard does not support load-balance strategy {:?} for rule {}",
+                self.balance, self.rule_id
+            )),
+        }
     }
     pub fn normalized_balance_strategy(&self) -> BalanceStrategy {
         match self.balance.trim().split(':').next().unwrap_or("").trim().to_ascii_lowercase().as_str() {
@@ -465,7 +484,16 @@ impl GuardRuleSpec {
         format!("{:?}", (a, b, c, d))
     }
     pub fn target_routing_signature(&self) -> String {
-        format!("{:?}", (clean_host(&self.target_ip), self.target_port, self.balance.trim(), &self.backup_targets))
+        format!(
+            "{:?}",
+            (
+                clean_host(&self.target_ip),
+                self.target_port,
+                self.balance.trim(),
+                &self.backup_targets,
+                self.udp_expect_reply
+            )
+        )
     }
     #[cfg(test)]
     pub fn routing_signature(&self) -> String {
@@ -523,6 +551,7 @@ impl GuardRuleSpec {
             mark_value: u32::try_from(val.i64_or("markValue", 0).max(0)).unwrap_or(0),
             interface_name: val.str_or("interfaceName", ""),
             balance: val.str_or("balance", ""),
+            udp_expect_reply: val.bool_or("udpExpectReply"),
         })
     }
 }

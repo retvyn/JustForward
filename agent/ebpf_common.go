@@ -293,8 +293,55 @@ func normalizeJustForwardTCPMode(mode string) string {
 	return "sockmap"
 }
 
+func normalizeJustForwardUDPMode(mode string) string {
+	if strings.EqualFold(strings.TrimSpace(mode), "userspace") {
+		return "userspace"
+	}
+	return "tc_l4"
+}
+
 func isJustForwardSockmapAction(a action) bool {
-	return strings.EqualFold(strings.TrimSpace(a.ForwardType), "justforward") && a.PortForward != nil && normalizeJustForwardTCPMode(a.PortForward.JustForwardTCPMode) == "sockmap"
+	return strings.EqualFold(strings.TrimSpace(a.ForwardType), "justforward") && a.PortForward != nil &&
+		normalizeForwardProtocol(a.PortForward.Protocol) != "udp" &&
+		normalizeJustForwardTCPMode(a.PortForward.JustForwardTCPMode) == "sockmap"
+}
+
+func isJustForwardUserspaceUDPAction(a action) bool {
+	return strings.EqualFold(strings.TrimSpace(a.ForwardType), "justforward") && a.PortForward != nil &&
+		normalizeForwardProtocol(a.PortForward.Protocol) != "tcp" &&
+		normalizeJustForwardUDPMode(a.PortForward.JustForwardUDPMode) == "userspace"
+}
+
+func isJustForwardDataplaneAction(a action) bool {
+	return isJustForwardSockmapAction(a) || isJustForwardUserspaceUDPAction(a)
+}
+
+func isPureJustForwardUserspaceSpec(spec PortForwardSpec) bool {
+	normProto := normalizeForwardProtocol(spec.Protocol)
+	wantUDP := (normProto == "udp" || normProto == "both") && normalizeJustForwardUDPMode(spec.JustForwardUDPMode) == "tc_l4"
+	wantTCPL4 := (normProto == "tcp" || normProto == "both") && normalizeJustForwardTCPMode(spec.JustForwardTCPMode) == "tc_l4"
+	return !wantUDP && !wantTCPL4
+}
+
+// matchJustForwardRuleRemoval decides whether an active JustForward rule (activeID, activePort, activeProto)
+// matches a removal request (reqRuleID, reqPort, reqProto):
+// - Both reqRuleID > 0 and reqPort > 0: BOTH must match (migrated ruleID on new port or different ruleID on old port is preserved).
+// - Only reqRuleID > 0 (reqPort <= 0): rule-ID-only removal.
+// - Only reqPort > 0 (reqRuleID <= 0): port-only removal (with protocol overlap check).
+func matchJustForwardRuleRemoval(activeID, activePort int, activeProto string, reqRuleID, reqPort int, reqProto string) bool {
+	if reqRuleID <= 0 && reqPort <= 0 {
+		return false
+	}
+	if reqRuleID > 0 && activeID != reqRuleID {
+		return false
+	}
+	if reqPort > 0 && activePort != reqPort {
+		return false
+	}
+	if reqProto != "" && normalizeForwardProtocol(reqProto) != "both" && !runtimeProtocolsOverlap(activeProto, reqProto) {
+		return false
+	}
+	return true
 }
 
 func justforwardXDPEnabled() bool {
@@ -311,7 +358,7 @@ func parseJustForwardBalanceStrategy(raw string) uint8 {
 		return jfBPFLBRandom
 	case "ip_hash", "iphash", "hash":
 		return jfBPFLBIPHash
-	case "latency", "least_latency", "rtt", "ewma", "least_conn", "lc", "p2c":
+	case "latency", "least_latency", "rtt", "ewma", "least_conn", "leastconn", "lc", "p2c":
 		return jfBPFLBLatency
 	default:
 		return jfBPFLBFallback

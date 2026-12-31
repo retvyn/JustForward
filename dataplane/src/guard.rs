@@ -664,6 +664,10 @@ impl FailoverTargets {
     pub(crate) fn len(&self) -> usize {
         self.states.len()
     }
+    #[inline]
+    pub(crate) fn strategy(&self) -> BalanceStrategy {
+        self.strategy
+    }
     #[cfg(test)]
     pub fn active_index(&self) -> usize {
         self.active.load(Ordering::Acquire)
@@ -815,6 +819,19 @@ impl FailoverTargets {
                 }
             }
             st.failed_at_ms.store(self.now_ms(), Ordering::Release);
+            if self.strategy == BalanceStrategy::Fallback && self.states.len() > 1 {
+                let cur_active = self.active.load(Ordering::Acquire);
+                if cur_active == idx {
+                    let n = self.states.len();
+                    for off in 1..n {
+                        let cand = (idx + off) % n;
+                        if self.states[cand].failed_at_ms.load(Ordering::Acquire) == 0 {
+                            let _ = self.active.compare_exchange(cur_active, cand, Ordering::AcqRel, Ordering::Acquire);
+                            break;
+                        }
+                    }
+                }
+            }
         }
     }
     #[inline]
@@ -1125,6 +1142,7 @@ pub(crate) struct AlignedCounter(pub(crate) AtomicU64);
 pub(crate) struct GuardRuntimeInner {
     pub(crate) rule: GuardRuleSpec,
     targets: RwLock<Arc<FailoverTargets>>,
+    udp_targets: RwLock<Arc<FailoverTargets>>,
     pub(crate) stop: AtomicBool,
     pub(crate) rates: GuardRateHandle,
     has_ip_limit: AtomicBool,
@@ -1132,6 +1150,7 @@ pub(crate) struct GuardRuntimeInner {
     pub(crate) conn_limiter: Arc<ConnLimiter>,
     pub(crate) half_close_timeout: Duration,
     pub(crate) udp_probe_timeout: Duration,
+    udp_expect_reply: AtomicBool,
     pub(crate) traffic_in: AlignedCounter,
     pub(crate) traffic_out: AlignedCounter,
     pub(crate) traffic_conns: AlignedCounter,
@@ -1144,9 +1163,12 @@ impl GuardRuntimeInner {
     #[cfg(test)]
     pub(crate) fn new_for_test(rule: GuardRuleSpec) -> GuardRuntime {
         let targets = RwLock::new(Arc::new(FailoverTargets::from_rule(&rule)));
+        let udp_targets = RwLock::new(Arc::new(FailoverTargets::from_rule(&rule)));
+        let udp_expect_reply = AtomicBool::new(rule.udp_expect_reply);
         Arc::new(Self {
             rule,
             targets,
+            udp_targets,
             stop: AtomicBool::new(false),
             rates: GuardRateHandle::new(Arc::new(RateLimiterRegistry::new())),
             has_ip_limit: AtomicBool::new(false),
@@ -1154,6 +1176,7 @@ impl GuardRuntimeInner {
             conn_limiter: ConnLimiter::new(16),
             half_close_timeout: Duration::from_secs(5),
             udp_probe_timeout: Duration::from_secs(3),
+            udp_expect_reply,
             traffic_in: AlignedCounter(AtomicU64::new(0)),
             traffic_out: AlignedCounter(AtomicU64::new(0)),
             traffic_conns: AlignedCounter(AtomicU64::new(0)),
@@ -1165,9 +1188,24 @@ impl GuardRuntimeInner {
     pub(crate) fn targets_snapshot(&self) -> Arc<FailoverTargets> {
         Arc::clone(&read_unpoison(&self.targets))
     }
+    #[inline]
+    pub(crate) fn udp_targets_snapshot(&self) -> Arc<FailoverTargets> {
+        Arc::clone(&read_unpoison(&self.udp_targets))
+    }
+    #[inline]
+    pub(crate) fn udp_expect_reply(&self) -> bool {
+        self.udp_expect_reply.load(Ordering::Acquire)
+    }
     pub(crate) fn update_targets(&self, rule: &GuardRuleSpec) {
-        let mut guard = write_unpoison(&self.targets);
-        *guard = Arc::new(FailoverTargets::from_rule_preserving(rule, &guard));
+        self.udp_expect_reply.store(rule.udp_expect_reply, Ordering::Release);
+        {
+            let mut guard = write_unpoison(&self.targets);
+            *guard = Arc::new(FailoverTargets::from_rule_preserving(rule, &guard));
+        }
+        {
+            let mut guard = write_unpoison(&self.udp_targets);
+            *guard = Arc::new(FailoverTargets::from_rule_preserving(rule, &guard));
+        }
     }
     pub(crate) fn emit_blocked(&self, proto: &'static str) {
         if self.cooldown.should_emit(self.rule.rule_id, proto) {
@@ -1303,9 +1341,12 @@ impl GuardServer {
         let wake = Arc::new(WakePipe::new().map_err(|e| e.to_string())?);
         let (listener_sig, target_sig) = (rule.listener_signature(), rule.target_routing_signature());
         let targets = RwLock::new(Arc::new(FailoverTargets::from_rule(&rule)));
+        let udp_targets = RwLock::new(Arc::new(FailoverTargets::from_rule(&rule)));
+        let udp_expect_reply = AtomicBool::new(rule.udp_expect_reply);
         let rt: GuardRuntime = Arc::new(GuardRuntimeInner {
             rule,
             targets,
+            udp_targets,
             stop: AtomicBool::new(false),
             rates: GuardRateHandle::new(registry),
             has_ip_limit: AtomicBool::new(false),
@@ -1313,6 +1354,7 @@ impl GuardServer {
             conn_limiter,
             half_close_timeout,
             udp_probe_timeout,
+            udp_expect_reply,
             traffic_in: AlignedCounter(AtomicU64::new(0)),
             traffic_out: AlignedCounter(AtomicU64::new(0)),
             traffic_conns: AlignedCounter(AtomicU64::new(0)),
@@ -1464,16 +1506,30 @@ impl GuardManager {
     }
     #[cfg(test)]
     pub(crate) fn active_target_index(&self, guard_id: &str) -> Option<usize> {
-        self.servers.get(guard_id).map(|s| s.rt.targets_snapshot().active_index())
+        self.targets_snapshot_for(guard_id).map(|ts| ts.active_index())
     }
     #[cfg(test)]
     pub(crate) fn targets_snapshot_for(&self, guard_id: &str) -> Option<Arc<FailoverTargets>> {
-        self.servers.get(guard_id).map(|s| s.rt.targets_snapshot())
+        self.servers.get(guard_id).map(|s| {
+            if !s.rt.rule.tcp_enabled() && s.rt.rule.udp_enabled() {
+                s.rt.udp_targets_snapshot()
+            } else {
+                s.rt.targets_snapshot()
+            }
+        })
+    }
+    #[cfg(test)]
+    pub(crate) fn udp_targets_snapshot_for(&self, guard_id: &str) -> Option<Arc<FailoverTargets>> {
+        self.servers.get(guard_id).map(|s| s.rt.udp_targets_snapshot())
     }
     #[cfg(test)]
     pub(crate) fn replace_targets_for(&self, guard_id: &str, targets: Arc<FailoverTargets>) {
         if let Some(s) = self.servers.get(guard_id) {
-            *write_unpoison(&s.rt.targets) = targets;
+            if !s.rt.rule.tcp_enabled() && s.rt.rule.udp_enabled() {
+                *write_unpoison(&s.rt.udp_targets) = targets;
+            } else {
+                *write_unpoison(&s.rt.targets) = targets;
+            }
         }
     }
     #[cfg(all(target_os = "linux", test))]
@@ -1499,6 +1555,10 @@ impl GuardManager {
             .sort_by(|(a, _), (b, _)| (!self.servers.contains_key(a), a).cmp(&(!self.servers.contains_key(b), b)));
         let mut wanted = Vec::<(String, String, GuardRuleSpec)>::with_capacity(candidates.len());
         for (id, (lsig, rule)) in candidates {
+            if let Err(e) = rule.validate_balance_strategy() {
+                first_err.get_or_insert(e);
+                continue;
+            }
             if let Some((owner_id, proto)) =
                 wanted.iter().find_map(|(_, _, ex)| rules_listen_conflict(ex, &rule).map(|p| (ex.rule_id, p)))
             {
@@ -1617,6 +1677,8 @@ struct UdpSlot<S = UdpSocket> {
     target_idx: usize,
     probe_guard: Option<HalfOpenProbeGuard>,
     probe_deadline: Option<Instant>,
+    pending_tx_at: Option<Instant>,
+    first_unanswered_at: Option<Instant>,
     last_active: Instant,
     transient_errs: u8,
     lru_link: ListLink,
@@ -1677,11 +1739,63 @@ impl<S> UdpSessionTable<S> {
     pub(crate) fn mark_reply_received(&mut self, key: SlabKey) {
         if let Some(slot) = self.slab.get_mut(key) {
             slot.transient_errs = 0;
+            slot.pending_tx_at = None;
+            slot.first_unanswered_at = None;
             let had_deadline = slot.probe_deadline.take().is_some();
             let had_guard = slot.probe_guard.take().is_some();
             if had_deadline || had_guard {
                 if let Some(pos) = self.probe_keys.iter().position(|&k| k == key) {
                     self.probe_keys.swap_remove(pos);
+                }
+            }
+        }
+    }
+    pub(crate) fn mark_unanswered_tx(
+        &mut self,
+        key: SlabKey,
+        now: Instant,
+        track_reply_deadline: bool,
+        probe_timeout: Duration,
+    ) {
+        if let Some(slot) = self.slab.get_mut(key) {
+            if slot.pending_tx_at.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(5)) {
+                slot.pending_tx_at = Some(now);
+            }
+            if track_reply_deadline && slot.probe_guard.is_none() {
+                // Preserve the timestamp of the first unanswered datagram sent under the reply
+                // contract until an upstream reply arrives.
+                let first_tx = *slot.first_unanswered_at.get_or_insert(now);
+                if slot.probe_deadline.is_none() {
+                    slot.probe_deadline = Some(first_tx + probe_timeout);
+                    if !self.probe_keys.contains(&key) {
+                        self.probe_keys.push(key);
+                    }
+                }
+            } else if !track_reply_deadline && slot.probe_guard.is_none() {
+                slot.first_unanswered_at = None;
+            }
+        }
+    }
+    fn settle_one_way_probes(&mut self, now: Instant) {
+        let mut i = 0usize;
+        while i < self.probe_keys.len() {
+            let key = self.probe_keys[i];
+            match self.slab.get_mut(key) {
+                Some(s) if s.probe_guard.is_some() && s.probe_deadline.is_some_and(|dl| now < dl) => i += 1,
+                Some(s) => {
+                    // A one-way probe needs no reply. Explicit socket errors are handled by note_err.
+                    if s.probe_guard.is_some() {
+                        if let Some(ts) = &s.targets {
+                            ts.mark_healthy(s.target_idx);
+                        }
+                        s.probe_guard = None;
+                    }
+                    s.probe_deadline = None;
+                    s.first_unanswered_at = None;
+                    self.probe_keys.swap_remove(i);
+                }
+                None => {
+                    self.probe_keys.swap_remove(i);
                 }
             }
         }
@@ -1698,10 +1812,10 @@ impl<S> UdpSessionTable<S> {
             if let Some(pos) = self.probe_keys.iter().position(|&k| k == key) {
                 self.probe_keys.swap_remove(pos);
             }
-            if fail_pending_probe && entry.probe_guard.is_some() {
+            if fail_pending_probe && (entry.probe_guard.is_some() || entry.probe_deadline.is_some()) {
                 if let Some(ts) = entry.targets.as_ref() {
-                    // Mark silent half-open probe failed BEFORE dropping probe_guard so
-                    // probe_in_flight is released only after cooldown/backoff is recorded.
+                    // Mark failed BEFORE dropping probe_guard so probe_in_flight is released only
+                    // after cooldown/backoff is recorded.
                     ts.mark_failed(entry.target_idx);
                 }
             }
@@ -1721,9 +1835,10 @@ impl<S> UdpSessionTable<S> {
     pub(crate) fn evict_failing_probe(&mut self, key: SlabKey, on_del: impl FnMut(RawFd)) -> bool {
         self.evict_inner(key, true, on_del)
     }
-    pub(crate) fn evict_oldest_at(&mut self, now: Instant, on_del: impl FnMut(RawFd)) {
+    pub(crate) fn evict_oldest_at(&mut self, now: Instant, expect_silent_failover: bool, on_del: impl FnMut(RawFd)) {
         if let Some(oldest) = self.oldest_key() {
-            let expired_probe = self.slab.get(oldest).is_some_and(|s| s.probe_deadline.is_some_and(|dl| now >= dl));
+            let expired_probe = expect_silent_failover
+                && self.slab.get(oldest).is_some_and(|s| s.probe_deadline.is_some_and(|dl| now >= dl));
             self.evict_inner(oldest, expired_probe, on_del);
         }
     }
@@ -1819,6 +1934,8 @@ impl<S> UdpSessionTable<S> {
             target_idx: route.target_idx,
             probe_guard: route.probe_guard,
             probe_deadline,
+            pending_tx_at: None,
+            first_unanswered_at: None,
             last_active: now,
             transient_errs: 0,
             lru_link: ListLink::UNLINKED,
@@ -1923,7 +2040,8 @@ impl UdpWorker {
         let poller = init_poller(wake.read_fd(), sock.as_raw_fd())?;
         let rt: GuardRuntime = Arc::new(GuardRuntimeInner {
             rule: rule.clone(),
-            targets: RwLock::new(targets),
+            targets: RwLock::new(Arc::clone(&targets)),
+            udp_targets: RwLock::new(targets),
             stop: AtomicBool::new(false),
             rates: GuardRateHandle::new(Arc::new(RateLimiterRegistry::new())),
             has_ip_limit: AtomicBool::new(false),
@@ -1931,6 +2049,7 @@ impl UdpWorker {
             conn_limiter: ConnLimiter::new(16),
             half_close_timeout: HALF_CLOSE_DRAIN_TIMEOUT,
             udp_probe_timeout,
+            udp_expect_reply: AtomicBool::new(rule.udp_expect_reply),
             traffic_in: AlignedCounter(AtomicU64::new(0)),
             traffic_out: AlignedCounter(AtomicU64::new(0)),
             traffic_conns: AlignedCounter(AtomicU64::new(0)),
@@ -1963,6 +2082,7 @@ impl UdpWorker {
         self.rt.stop.load(Ordering::Acquire) || self.wake.is_woken()
     }
     fn note_err(&mut self, key: SlabKey, targets: Option<Arc<FailoverTargets>>, tidx: Option<usize>, hard: bool) {
+        let multi_target = targets.as_ref().is_some_and(|ts| ts.len() > 1);
         let evict = hard
             || self.table.slab.get_mut(key).is_some_and(|s| {
                 if s.probe_guard.is_some() {
@@ -1972,7 +2092,11 @@ impl UdpWorker {
                     return true;
                 }
                 s.transient_errs = s.transient_errs.saturating_add(1);
-                s.transient_errs > 5
+                if multi_target {
+                    true
+                } else {
+                    s.transient_errs > 5
+                }
             });
         if evict {
             if let (Some(ts), Some(t)) = (targets, tidx) {
@@ -1997,7 +2121,9 @@ impl UdpWorker {
         if limited {
             *now = Instant::now();
         }
-        let targets = self.rt.targets_snapshot();
+        let targets = self.rt.udp_targets_snapshot();
+        let expect_silent_failover =
+            targets.strategy() == BalanceStrategy::Fallback && targets.len() > 1 && self.rt.udp_expect_reply();
         let mut replaced_key = None;
         if let Some(&k) = self.table.by_client.get(&addr) {
             enum ReuseAction {
@@ -2005,12 +2131,33 @@ impl UdpWorker {
                 Evict,
                 FailProbeAndEvict,
             }
+            let mut clear_stale_deadline = false;
             let action = match self.table.slab.get_mut(k) {
                 None => ReuseAction::Evict,
                 Some(slot) => {
-                    if slot.probe_guard.is_some() && slot.probe_deadline.is_some_and(|dl| *now >= dl) {
+                    if expect_silent_failover
+                        && slot.probe_guard.is_some()
+                        && slot.probe_deadline.is_some_and(|dl| *now >= dl)
+                    {
+                        ReuseAction::FailProbeAndEvict
+                    } else if slot.probe_guard.is_none()
+                        && expect_silent_failover
+                        && slot
+                            .first_unanswered_at
+                            .is_some_and(|t0| now.saturating_duration_since(t0) >= self.rt.udp_probe_timeout)
+                    {
+                        if slot.probe_deadline.is_none() {
+                            slot.probe_deadline = Some(*now);
+                        }
                         ReuseAction::FailProbeAndEvict
                     } else {
+                        if slot.probe_guard.is_none() && !expect_silent_failover {
+                            slot.first_unanswered_at = None;
+                            if slot.probe_deadline.is_some() {
+                                slot.probe_deadline = None;
+                                clear_stale_deadline = true;
+                            }
+                        }
                         // Preserve live UDP flows across zero-drop hot reloads (scale-out/weight changes)
                         // when the pinned TargetState still exists in the current snapshot; evict immediately
                         // if the backend was removed/replaced or entered cooldown while alternatives exist.
@@ -2057,6 +2204,11 @@ impl UdpWorker {
                     }
                 }
             };
+            if clear_stale_deadline {
+                if let Some(pos) = self.table.probe_keys.iter().position(|&pk| pk == k) {
+                    self.table.probe_keys.swap_remove(pos);
+                }
+            }
             match action {
                 ReuseAction::Keep => {
                     self.table.touch(k, *now);
@@ -2075,7 +2227,7 @@ impl UdpWorker {
         let (mark, iface) = (self.rt.rule.mark_value, self.rt.rule.interface_name.as_str());
         let mut conn_res = targets.connect_udp(Some(addr.ip()), &self.rt.stop, mark, iface);
         if conn_res.as_ref().is_err_and(|e| matches!(e.raw_os_error(), Some(23 | 24))) {
-            self.table.evict_oldest_at(*now, |fd| self.poller.del(fd));
+            self.table.evict_oldest_at(*now, expect_silent_failover, |fd| self.poller.del(fd));
             conn_res = targets.connect_udp(Some(addr.ip()), &self.rt.stop, mark, iface);
         }
         let (up, target_idx, probe_guard, upstream_addr, dns_gen) = match conn_res {
@@ -2087,7 +2239,7 @@ impl UdpWorker {
             return Ok((None, replaced_key));
         }
         if self.table.active_count() >= self.max_sessions {
-            self.table.evict_oldest_at(*now, |fd| self.poller.del(fd));
+            self.table.evict_oldest_at(*now, expect_silent_failover, |fd| self.poller.del(fd));
         }
         let up_fd = up.as_raw_fd();
         let k = self.table.insert_slot(
@@ -2158,7 +2310,7 @@ impl UdpWorker {
                 }
                 let (key, first) = routed[r_i];
                 done[r_i] = true;
-                let (res, targets, tidx) = self.table.slab.get(key).map_or((UdpSend::Ok, None, None), |slot| {
+                let (res, targets, tidx) = self.table.slab.get_mut(key).map_or((UdpSend::Ok, None, None), |slot| {
                     let (mut slices, mut m) = ([&[][..]; UDP_DISPATCH_MAX], 1usize);
                     slices[0] = chunk[first].1;
                     for r_j in (r_i + 1)..rlen {
@@ -2179,7 +2331,13 @@ impl UdpWorker {
                     (r, slot.targets.clone(), Some(slot.target_idx))
                 });
                 match res {
-                    UdpSend::Ok => {}
+                    UdpSend::Ok => {
+                        let track_reply_deadline = targets
+                            .as_ref()
+                            .is_some_and(|ts| ts.strategy() == BalanceStrategy::Fallback && ts.len() > 1)
+                            && self.rt.udp_expect_reply();
+                        self.table.mark_unanswered_tx(key, *now, track_reply_deadline, self.rt.udp_probe_timeout);
+                    }
                     UdpSend::Stopped => return (false, fd_exhausted),
                     UdpSend::ConnRefused => self.note_err(key, targets, tidx, false),
                     UdpSend::Failed => self.note_err(key, targets, tidx, true),
@@ -2253,12 +2411,9 @@ impl UdpWorker {
             if self.stopped() {
                 break;
             }
-            let Some((client_addr, targets, target_idx, recv_res)) = self
-                .table
-                .slab
-                .get(key)
-                .map(|s| (s.client_addr, s.targets.clone(), s.target_idx, rx.recv(&s.upstream, false)))
-            else {
+            let Some((client_addr, targets, target_idx, pending_tx_at, recv_res)) = self.table.slab.get(key).map(|s| {
+                (s.client_addr, s.targets.clone(), s.target_idx, s.pending_tx_at, rx.recv(&s.upstream, false))
+            }) else {
                 break;
             };
             let count = match recv_res {
@@ -2275,6 +2430,7 @@ impl UdpWorker {
                     return;
                 }
             };
+            let recv_at = Instant::now();
             let (mut slices, mut m) = ([&[][..]; UDP_BATCH], 0usize);
             for i in 0..count {
                 let data = rx.packet_data(i);
@@ -2293,7 +2449,13 @@ impl UdpWorker {
                 // Mark target healthy BEFORE releasing HalfOpenProbeGuard so concurrent packets
                 // see the recovered state immediately instead of launching a redundant probe.
                 if let Some(ts) = targets {
-                    ts.mark_healthy(target_idx);
+                    if let Some(sent_at) = pending_tx_at {
+                        let rtt_us =
+                            recv_at.saturating_duration_since(sent_at).as_micros().min(u128::from(u64::MAX)) as u64;
+                        ts.record_connect_success(target_idx, rtt_us.max(1));
+                    } else {
+                        ts.mark_healthy(target_idx);
+                    }
                 }
                 self.table.mark_reply_received(key);
                 let res = send_udp_batch_retry(
@@ -2359,9 +2521,15 @@ pub(crate) fn sweep_idle_udp_sessions_at<S>(
 ) -> usize {
     let mut evicted = 0usize;
     while let Some(key) = table.oldest_key() {
-        if !table.slab.get(key).is_some_and(|s| now.saturating_duration_since(s.last_active) > idle_timeout)
-            || !table.evict_failing_probe(key, &mut on_del)
-        {
+        let Some(fail_on_idle) = table
+            .slab
+            .get(key)
+            .filter(|s| now.saturating_duration_since(s.last_active) > idle_timeout)
+            .map(|s| s.probe_guard.is_some() || s.probe_deadline.is_some_and(|dl| now >= dl))
+        else {
+            break;
+        };
+        if !table.evict_inner(key, fail_on_idle, &mut on_del) {
             break;
         }
         evicted += 1;
@@ -2423,7 +2591,14 @@ fn serve_udp(sock: UdpSocket, wake: Arc<WakePipe>, rt: GuardRuntime, max_session
             }
         }
         if w.table.has_active_probes() {
-            let _ = sweep_expired_udp_probes_at(&mut w.table, Instant::now(), |fd| w.poller.del(fd));
+            let cur_ts = w.rt.udp_targets_snapshot();
+            let expect_silent =
+                cur_ts.strategy() == BalanceStrategy::Fallback && cur_ts.len() > 1 && w.rt.udp_expect_reply();
+            if expect_silent {
+                sweep_expired_udp_probes_at(&mut w.table, Instant::now(), |fd| w.poller.del(fd));
+            } else {
+                w.table.settle_one_way_probes(Instant::now());
+            }
         }
         if w.table.active_count() > 0 && last_sweep.elapsed() >= UDP_SWEEP_INTERVAL {
             let _ = sweep_idle_udp_sessions_at(&mut w.table, Instant::now(), UDP_IDLE_TIMEOUT, |fd| w.poller.del(fd));

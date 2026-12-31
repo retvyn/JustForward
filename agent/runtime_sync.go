@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -17,6 +18,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -78,7 +80,10 @@ type realmEndpointSnapshot struct {
 	UDPListening       bool `json:"udp_listening"`
 }
 
-type realmEndpointsResp struct{ Endpoints []realmEndpointSnapshot }
+type realmEndpointsResp struct {
+	Code      int
+	Endpoints []realmEndpointSnapshot
+}
 
 type rustDataplaneGuardStat struct {
 	RuleID   int    `json:"ruleId"`
@@ -750,22 +755,151 @@ func buildRealmAPIEndpointPayload(id string, s PortForwardSpec) map[string]any {
 			bal = "roundrobin: 1" + strings.Repeat(", 1", len(s.ExtraRemotes))
 		}
 		p["extra_remotes"], p["balance"], p["failover"], netCfg["failover"] = slices.Clone(s.ExtraRemotes), bal, true, true
+		if s.AutoFailback != nil && !*s.AutoFailback {
+			netCfg["auto_failback"] = false
+		}
 	}
 	return p
 }
 
+type realmDesiredEndpoint struct {
+	ID, Remote string
+	Port       int
+	WantTCP    bool
+	WantUDP    bool
+}
+
+var realmTomlRemotePattern = regexp.MustCompile(`(?m)^\s*remote\s*=\s*"([^"]+)"`)
+var realmTomlIDPattern = regexp.MustCompile(`(?m)^\s*id\s*=\s*"([^"]+)"`)
+
+func parseRealmTunnelExitDesiredEndpoints(data string) []realmDesiredEndpoint {
+	secs := strings.Split(data, "[[endpoints]]")
+	if len(secs) <= 1 {
+		return nil
+	}
+	defU, defNT, _ := parseRealmTomlProtoFlags(secs[0], false, false)
+	out := make([]realmDesiredEndpoint, 0, len(secs)-1)
+	for _, sec := range secs[1:] {
+		u, nt, _ := parseRealmTomlProtoFlags(sec, defU, defNT)
+		if nt && !u {
+			continue
+		}
+		lm := managedRuntimePatterns.realmTomlListen.FindStringSubmatch(sec)
+		if len(lm) < 2 {
+			continue
+		}
+		port := addrPort(lm[1])
+		if !validActionPort(port) {
+			continue
+		}
+		id := ""
+		if im := realmTomlIDPattern.FindStringSubmatch(sec); len(im) >= 2 {
+			id = strings.TrimSpace(im[1])
+		}
+		remote := realmTomlRemotePattern.FindStringSubmatch(sec)
+		if len(remote) != 2 {
+			continue
+		}
+		out = append(out, realmDesiredEndpoint{ID: id, Remote: remote[1], Port: port, WantTCP: !nt, WantUDP: u})
+	}
+	return out
+}
+
+func (want realmDesiredEndpoint) matches(ep realmEndpointSnapshot) bool {
+	return want.ID == ep.ID && addrPort(ep.Listen) == want.Port && ep.Remote == want.Remote &&
+		ep.TCPListening == want.WantTCP && ep.UDPListening == want.WantUDP
+}
+
+func missingRealmTunnelExitEndpoints(desired []realmDesiredEndpoint, live []realmEndpointSnapshot) []string {
+	var missing []string
+	for _, want := range desired {
+		if !slices.ContainsFunc(live, want.matches) {
+			missing = append(missing, fmt.Sprintf("%s(:%d tcp=%t udp=%t)", cmp.Or(want.ID, "endpoint"), want.Port, want.WantTCP, want.WantUDP))
+		}
+	}
+	return missing
+}
+
+func verifyRealmTunnelExitEndpoints(ctx context.Context, api unixAPIClient, desired []realmDesiredEndpoint) error {
+	if len(desired) == 0 {
+		return errors.New("realm tunnel exit config contains no valid endpoints")
+	}
+	var resp realmEndpointsResp
+	if !api.getJSON(ctx, "/endpoints", &resp) {
+		return errors.New("realm tunnel exit failed to query bound endpoints")
+	}
+	if missing := missingRealmTunnelExitEndpoints(desired, resp.Endpoints); len(missing) > 0 {
+		return fmt.Errorf("realm tunnel exit endpoints not bound: %s", strings.Join(missing, ", "))
+	}
+	return nil
+}
+
+func realmTunnelExitListenersReady(desired []realmDesiredEndpoint) bool {
+	if len(desired) == 0 {
+		return false
+	}
+	snap := newRuntimeListenSnapshot()
+	for _, want := range desired {
+		proto := realmProtoFromFlags(want.WantUDP, !want.WantTCP)
+		if proto == "" || !runtimeListenPortReady(snap, want.Port, proto, []string{"realm"}) {
+			return false
+		}
+	}
+	return true
+}
+
+func realmTunnelExitRuntimeReady(raw string) bool {
+	desired := parseRealmTunnelExitDesiredEndpoints(raw)
+	if len(desired) == 0 {
+		return false
+	}
+	sock := realmTunnelExitSocketPath()
+	if info, err := os.Stat(sock); err == nil && !info.IsDir() {
+		var h struct{ Code int }
+		if !probeUnixJSON(sock, "/health", 2*time.Second, false, &h) || h.Code != 0 {
+			return false
+		}
+		var resp realmEndpointsResp
+		if !probeUnixJSON(sock, "/endpoints", 2*time.Second, false, &resp) {
+			return false
+		}
+		return len(missingRealmTunnelExitEndpoints(desired, resp.Endpoints)) == 0
+	}
+	return realmTunnelExitListenersReady(desired)
+}
+
+func realmTunnelExitControlAPILive(sock string) bool {
+	var resp realmEndpointsResp
+	return probeUnixJSON(sock, "/endpoints", 2*time.Second, false, &resp) && resp.Code == 0
+}
+
 func adoptedRealm(tunnel bool) bool {
-	kind, svc, n := "realm-shared", realmRuntimeServiceName, 0
+	kind, svc, n, pid := "realm-shared", realmRuntimeServiceName, 0, 0
 	if tunnel {
 		kind, svc = "realm-tunnel", realmTunnelExitServiceName
 	}
 	for _, p := range scanOrphanedManagedProcesses() {
 		if p.Kind == kind && p.ServiceName == svc {
 			n++
+			pid = p.PID
 		}
 	}
+	if n != 1 {
+		return false
+	}
+	if bin, err := resolveRealmBinary(); err == nil && !processMatchesBinaryOnDisk(pid, bin) {
+		return false
+	}
+	if tunnel {
+		// Check control-API liveness rather than comparing against the newly written config or
+		// requiring /health=200: prepareRealmTunnelBeforeSync and syncRealmTunnelExitRuntimeDynamic
+		// call adoptedRealm(true) after overwriting realmTunnelExitConfigPath (before POST /reload)
+		// and after a 409 reload conflict (before tx.rollback() reloads the prior config).
+		// Steady-state endpoint & /health readiness is verified by runtimeActionReady via realmTunnelExitRuntimeReady.
+		return bytes.Contains(readBytes(realmTunnelExitConfigPath), []byte("[[endpoints]]")) && realmTunnelExitControlAPILive(realmSock(svc))
+	}
 	var p struct{ Code int }
-	return n == 1 && (!tunnel || bytes.Contains(readBytes(realmTunnelExitConfigPath), []byte("[[endpoints]]"))) && probeUnixJSON(realmSock(svc), "/health", 2*time.Second, false, &p) && p.Code == 0
+	return probeUnixJSON(realmSock(svc), "/health", 2*time.Second, false, &p) && p.Code == 0
 }
 
 func hasTrackedRealmCoverage(port int, proto string) bool {
@@ -861,16 +995,23 @@ func triggerDynamicRealmRehydrate() {
 	}
 }
 
+func supervisedServiceMatchesBinary(svc, binary string) bool {
+	pid := processSupervisor.pidOf(svc)
+	return pid > 1 && processMatchesBinaryOnDisk(pid, binary)
+}
+
 func applyDynamicRealmEndpoint(binary string, spec PortForwardSpec) error {
 	realmRt.mu.Lock()
 	defer realmRt.mu.Unlock()
 	processSupervisor.setOnRestart(realmRuntimeServiceName, triggerDynamicRealmRehydrate)
 	sock := realmSock(realmRuntimeServiceName)
-	if !processSupervisor.isActive(realmRuntimeServiceName) && !adoptedRealm(false) {
+	supActive := processSupervisor.isActive(realmRuntimeServiceName)
+	supMatch := supActive && supervisedServiceMatchesBinary(realmRuntimeServiceName, binary)
+	if !supMatch && !adoptedRealm(false) {
 		reclaimOrphanedManagedServiceByName(realmRuntimeServiceName)
 		_ = os.Remove(sock)
 		realmRt.syncedGen = 0
-		if err := startRealmUnixService(realmRuntimeServiceName, binary, sock, []string{"--api-unix", sock}, false); err != nil {
+		if err := startRealmUnixService(realmRuntimeServiceName, binary, sock, []string{"--api-unix", sock}, supActive); err != nil {
 			return err
 		}
 	}
@@ -926,6 +1067,11 @@ func rmRealmLanes(port int, proto string, lanes []string) {
 
 func isDynamicRealmPortActive(port int, proto string) bool {
 	supGen, supActive := processSupervisor.generation(realmRuntimeServiceName)
+	if supActive {
+		if bin, err := resolveRealmBinary(); err == nil && !supervisedServiceMatchesBinary(realmRuntimeServiceName, bin) {
+			return false
+		}
+	}
 	if !validActionPort(port) || (!supActive && !adoptedRealm(false)) {
 		return false
 	}
@@ -977,23 +1123,43 @@ func pruneUndesiredDynamicRealmEndpoints(isDesired, isProt func(int, string) boo
 }
 
 func syncRealmTunnelExitRuntimeDynamic(binary, cfgPath string, forceRestart bool) error {
+	rawCfg, err := os.ReadFile(cfgPath)
+	if err != nil {
+		return err
+	}
+	desired := parseRealmTunnelExitDesiredEndpoints(string(rawCfg))
+	if len(desired) == 0 {
+		return errors.New("realm tunnel exit config contains no valid endpoints")
+	}
 	sock := realmTunnelExitSocketPath()
-	if !forceRestart && (processSupervisor.isActive(realmTunnelExitServiceName) || adoptedRealm(true)) {
+	supActive := processSupervisor.isActive(realmTunnelExitServiceName)
+	supMatch := supActive && supervisedServiceMatchesBinary(realmTunnelExitServiceName, binary)
+	if supActive && !supMatch {
+		forceRestart = true
+	}
+	if !forceRestart && (supMatch || adoptedRealm(true)) {
 		err := unixDo(sock, false, 20*time.Second, func(c context.Context, a unixAPIClient) error {
-			_, e := a.request(c, "POST", "/reload", nil)
-			return e
+			if _, e := a.request(c, "POST", "/reload", nil); e != nil {
+				return e
+			}
+			return verifyRealmTunnelExitEndpoints(c, a, desired)
 		})
 		if err == nil {
 			return nil
 		}
-		if (processSupervisor.isActive(realmTunnelExitServiceName) || adoptedRealm(true)) && !isDeadUnixSocketError(err) {
+		if (supMatch || adoptedRealm(true)) && !isDeadUnixSocketError(err) {
 			return fmt.Errorf("realm tunnel exit live reload failed (daemon preserved): %w", err)
 		}
 		forceRestart = true
 	}
 	reclaimOrphanedManagedServiceByName(realmTunnelExitServiceName)
 	_ = os.Remove(sock)
-	return startRealmUnixService(realmTunnelExitServiceName, binary, sock, []string{"-c", cfgPath, "--api-unix", sock}, forceRestart)
+	if err := startRealmUnixService(realmTunnelExitServiceName, binary, sock, []string{"-c", cfgPath, "--api-unix", sock}, forceRestart); err != nil {
+		return err
+	}
+	return unixDo(sock, false, 5*time.Second, func(c context.Context, a unixAPIClient) error {
+		return verifyRealmTunnelExitEndpoints(c, a, desired)
+	})
 }
 
 func resolveRustDataplaneBinary() string {
@@ -1259,9 +1425,12 @@ func (c *rustDataplaneClient) syncGuardsLocked(cfg Config, readyRules, allDesire
 		return nil, err
 	}
 	nextActive := make(map[string]guardRule, len(readyRules))
+	var failedRules []guardRule
 	for _, r := range readyRules {
 		if id := guardID(r); slices.Contains(resp.ActiveGuards, id) {
 			nextActive[id] = r
+		} else {
+			failedRules = append(failedRules, r)
 		}
 	}
 	c.mu.Lock()
@@ -1272,6 +1441,11 @@ func (c *rustDataplaneClient) syncGuardsLocked(cfg Config, readyRules, allDesire
 	c.mu.Unlock()
 	if !valid {
 		return nil, errors.New("rust dataplane stopped")
+	}
+	for _, fr := range failedRules {
+		msg := cmp.Or(strings.TrimSpace(resp.Error), fmt.Sprintf("rust dataplane failed to start guard listener rule=%d port=%d", fr.RuleID, fr.ListenPort))
+		logf("%s", msg)
+		reportProtocolGuardFailure(cfg, fr, msg)
 	}
 	var stopped []guardRule
 	for id, o := range prevActive {

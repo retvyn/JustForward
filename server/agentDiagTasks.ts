@@ -5,7 +5,7 @@ import { NOT_ADMIN_ERR_MSG } from "../shared/const";
 import { forwardGroupRouteMembers } from "../shared/forwardGroup";
 import { hostTrafficExcluded } from "../shared/hostMeta";
 import { linkSpeedActive, type LinkSpeedMeasurement, type LinkSpeedProtocol, type LinkSpeedSample, type LinkSpeedStatus } from "../shared/diagnostics";
-import { isReverseTunnel, isTunnelRelayFailover } from "../shared/forwardTypes";
+import { GOST_TUNNEL_PROTOCOLS, isReverseTunnel, isTunnelRelayFailover } from "../shared/forwardTypes";
 import { APP_VERSION } from "../shared/versions";
 import * as db from "./db";
 import { pushAgentRefresh } from "./agentEvents";
@@ -127,7 +127,7 @@ export type SpeedPlan = { hosts: Map<number, SpeedComponent[]>; sourceHostId: nu
 export type LinkSpeedTask = { taskId: string; jobId: string; op: "prepare" | "run" | "stop"; token: string; protocol: "tcp" | "udp"; duration: number; rateMbps: number; expiresAt: number; target?: string; components?: SpeedComponent[] };
 type SpeedJob = { userId: number; status: LinkSpeedStatus; plan: SpeedPlan; token: string; ready: Set<number>; pending: Map<string, { hostId: number; op: LinkSpeedTask["op"] }>; timer?: ReturnType<typeof setTimeout>; cleanupTimer?: ReturnType<typeof setTimeout>; cleanupUntil?: number };
 const speedEndpoint = (host: string, port: number) => `${host.includes(":") && !host.startsWith("[") ? `[${host}]` : host}:${port}`;
-const spEnabled = (v: unknown) => ![false, 0, "0", "false"].includes(v as any), GOST_TRANSPORTS = new Set(["tcp", "tls", "wss", "mtcp", "mtls", "mwss"]);
+const spEnabled = (v: unknown) => ![false, 0, "0", "false"].includes(v as any), GOST_TRANSPORTS = new Set<string>(GOST_TUNNEL_PROTOCOLS);
 export async function buildLinkSpeedPlan(resource: any, type: "tunnel" | "chain", protocol: LinkSpeedProtocol, token: string, options: { entryHostId?: number; exitHostId?: number } = {}): Promise<SpeedPlan> {
   const plan: SpeedPlan = { hosts: new Map(), sourceHostId: 0, target: "", route: [], reservations: [], limitMbps: 0 }, hostCache = new Map<number, any>();
   const limit = (v: unknown) => { const n = Number(v); if (n > 0) plan.limitMbps = plan.limitMbps > 0 ? Math.min(plan.limitMbps, n) : n; };

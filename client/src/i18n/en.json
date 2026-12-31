@@ -101,7 +101,7 @@
   "最大连接数": "Max connections", "最大速度": "Max speed", "最小延迟": "Min latency", "最早重试 {0}": "Retry eligible {0}", "最终目标 {0}": "Final target {0}", "最近 30 天": "Last 30 days",
   "最近一次独立探测不可达": "Last independent probe: unreachable", "最近一次独立探测可达（{0}ms）": "Last independent probe succeeded ({0}ms)", "最近一次端到端探测可达（{0}ms）": "Last end-to-end probe succeeded ({0}ms)",
   "最近一次端到端探测超时": "Last end-to-end probe timed out", "最近使用率 {0}%": "Latest utilization: {0}%", "最近失败 {0}": "Last failure {0}", "最近心跳": "Last Heartbeat", "最近检查：": "Last checked:",
-  "最近测试": "Recent Tests", "最近解析": "Last Resolved", "准备升级": "Preparing upgrade", "准备链路": "Preparing path", "出口": "Exit", "出口主机": "Exit Host", "出口主机（可多选）": "Exit Hosts (Multi-select)",
+  "最近测试": "Recent Tests", "最近解析": "Last Resolved", "准备升级": "Preparing upgrade", "准备链路": "Preparing path", "出口": "Exit", "出口主机": "Exit Host", "出口主机（可多选）": "Exit Hosts (Multi-select)", "出口主机（可多选，最多 {0} 台）": "Exit Hosts (Multi-select, max {0})", "出口主机最多支持 {0} 台": "Up to {0} exit hosts are supported", "当前隧道引擎不支持所选负载策略": "The selected load-balance strategy is not supported by this tunnel engine", "当前引擎不支持": "Unsupported by engine", "{0} 引擎不支持「{1}」负载策略，请切换为支持的策略后再保存": "{0} engine does not support \"{1}\" load-balance strategy; switch to a supported strategy before saving", "{0} 引擎出口主机最多支持 {1} 台，当前已选 {2} 台": "{0} engine supports at most {1} exit hosts ({2} selected)", "当前转发引擎不支持所选负载策略，请切换为支持的策略": "The current forwarding engine does not support the selected load-balance strategy; switch to a supported strategy",
   "出口离线": "Exit Offline", "出口组": "Exit Group", "出向": "Outbound", "出向流量": "Outbound Traffic", "出错了": "Something went wrong", "分段探测": "Segment probes", "切换状态失败": "Failed to toggle status",
   "切换规则状态失败": "Failed to toggle rule status", "列表": "List", "列表设置": "List settings", "列表设置保存失败": "Could not save list settings", "创建": "Create", "创建中...": "Creating...",
   "创建失败": "Failed to create", "创建并获取安装命令": "Create & Get Install Command", "创建成功": "Created", "创建成功（端口 {0}）": "Created (port {0})", "创建时间": "Created", "创建用户": "Create User",
@@ -427,6 +427,7 @@
   "近期收到 Agent 通讯": "Recent Agent communication received",
   "近期未确认通讯，请核对 Agent 状态，不据此推断业务链路必然断开": "No recent communication confirmed. Check Agent status; this alone does not prove a business connection failure", "返回首页": "Back to Home",
   "还原默认": "Restore Default", "这里只清除规则页面展示的统计数据，不会清除用户账户的已用流量配额。": "Only the statistics displayed on the Rules page are cleared; user traffic usage quotas remain unaffected.",
+  "备用目标配置无效，已阻止覆盖或复制该规则": "Invalid backup targets. This rule cannot be overwritten or copied.",
   "远程地址": "Remote Addresses", "远程地址最多支持 21 个（1 个主地址 + 20 个扩展地址）": "Up to 21 remote addresses are supported (1 primary + 20 additional)", "连同关联规则一并删除": "Delete together with linked rules",
   "连接": "Connections", "连接 ": "Connections ", "连接与写入已验证": "Connection and write access verified", "连接地址": "Connection address",
   "连接故障恢复后会自动重试初始化；若为结构、配置或存储错误，请检查日志，修正后重启面板。": "Initialization is retried automatically once the connection recovers. For schema, configuration or storage errors, check the logs, fix the problem and restart the panel.",
@@ -519,5 +520,8 @@
   "iptables / nftables / socat 仅支持单个远程地址，多地址负载请使用隧道转发或 JustForward / GOST / Realm 端口转发。": "iptables / nftables / socat only support a single remote address. Use a tunnel or JustForward / GOST / Realm port forwarding for multi-target load balancing.",
   "JustForward 不可用原因：{0}": "JustForward unavailable reason: {0}", "所选入口不支持 {0} 转发引擎：{1}": "Selected entry host(s) do not support {0} forwarding engine: {1}",
   "所选主机不支持 {0} 转发引擎：{1}": "Selected host(s) do not support {0} forwarding engine: {1}", "端口转发需要配置入口主机或有效入口组": "Port forwarding requires at least one entry host or a valid entry group",
-  "端口转发需要至少一台所属主机": "Port forwarding requires at least one entry host", "JustForward 隧道": "JustForward Tunnel", "隧道 / JustForward": "Tunnel / JustForward"
+  "端口转发需要至少一台所属主机": "Port forwarding requires at least one entry host", "JustForward 隧道": "JustForward Tunnel", "隧道 / JustForward": "Tunnel / JustForward",
+  "UDP 主备无回复自动切换": "UDP Fallback Auto-Switch on No Reply",
+  "仅适用于需要后端返回响应的 UDP 协议（如 DNS / RPC）。单向 UDP 流量请保持关闭，避免误判故障。": "Enable only for request/reply UDP services (such as DNS or RPC). Keep off for one-way UDP streams to avoid false failover.",
+  "Realm TCP / JustForward 隧道的 UDP 多目标转发无法在出口保留客户端源 IP，不支持 IP 哈希策略，请切换其他负载策略或改用 GOST 隧道": "Realm TCP and JustForward tunnels cannot preserve the client source IP across UDP hops at the exit, so IP Hash is not supported for multi-target UDP rules. Choose another strategy or use a GOST tunnel."
 }

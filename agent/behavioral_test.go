@@ -416,14 +416,13 @@ func TestBehavioralProtocolGuardDPIAndProxyProtocol(t *testing.T) {
 
 	runInitialWrite := func(stallAt int, timeout time.Duration) (*stallingWriteConn, chan struct{}) {
 		sc := newStallingWriteConn(stallAt)
-		gs := newProtocolGuardServer(guardRule{RuleID: 9302 + stallAt, ListenPort: 19302 + stallAt, TargetIP: "127.0.0.1", TargetPort: 80, Protocol: "tcp", ProxyProtocolSend: true, ProxyProtocolVersion: 2})
-		gs.initialWriteTimeout, gs.tcpDialContext = timeout, func(context.Context, string, string) (net.Conn, error) { return sc, nil }
-		t.Cleanup(gs.close)
-		cIn, cOut := net.Pipe()
+		proxyHdr := buildProxyProtocol(2, proxyProtocolInfo{}, &net.TCPAddr{IP: net.ParseIP("198.51.100.77"), Port: 55111}, &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 40000}, &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 80})
+		var trafficIn atomic.Uint64
 		done := make(chan struct{})
-		go func() { gs.handleConn(Config{}, cOut); close(done) }()
-		_, _ = cIn.Write([]byte("HELLO"))
-		_ = cIn.Close()
+		go func() {
+			_ = writeProtocolGuardInitial(sc, timeout, proxyHdr, []byte("HELLO"), nil, &trafficIn)
+			close(done)
+		}()
 		return sc, done
 	}
 	_, doneStall := runInitialWrite(1, 40*time.Millisecond)

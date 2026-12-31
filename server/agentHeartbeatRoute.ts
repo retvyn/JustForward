@@ -4,7 +4,7 @@ import { resolve4, resolve6 } from "node:dns/promises";
 import { Router, type Request, type Response } from "express";
 import * as db from "./db";
 import { appendPanelLog } from "./_core/panelLogger";
-import { exitGroupUsesMultipleExits, FORWARD_TYPES, forwardRuleProtocols, isForwardProtocolEnabled, isForwardRuleProtocolTcpEnabled, isForwardRuleProtocolUdpEnabled, isJustForwardTunnelProtocol, isReverseTunnel, justForwardTunnelTcpMode, normalizeForwardProtocolSettings, normalizeForwardRuleProtocol, normalizeJustForwardTcpMode, type ForwardType, type JustForwardTcpMode } from "@shared/forwardTypes";
+import { parseRuleFailoverTargetsStrict, exitGroupUsesMultipleExits, FORWARD_TYPES, forwardRuleProtocols, isForwardProtocolEnabled, isForwardRuleProtocolTcpEnabled, isForwardRuleProtocolUdpEnabled, isJustForwardTunnelProtocol, isLoadBalanceStrategySupported, isReverseTunnel, isTunnelRuleMultiTargetIpHashUnsupported, JUSTFORWARD_MAX_BACKENDS_PER_RULE, justForwardTunnelTcpMode, normalizeForwardRuleProtocol, normalizeJustForwardTcpMode, type ForwardType, type JustForwardTcpMode } from "@shared/forwardTypes";
 import { hostPolicyBool, hostTrafficExcluded } from "../shared/hostMeta";
 import { normalizeLinkProbeMethod, normalizeRuleLatencyProbeMethod, ruleLatencyProbeMethodForRule } from "@shared/diagnostics";
 import { AGENT_VERSION, isReleaseSemver } from "../shared/versions";
@@ -16,29 +16,29 @@ import { agentHeartbeatBodySchema, agentPresenceBodySchema, claimPendingSelfTest
 import { getHostExternallyOccupiedPorts, handleHostAddressChanged, hostNetworkLive, mergeAgentReportedAddress, normalizeAgentText, normalizeNetworkInterface, observePresenceCapableHostActivity, pruneAuthenticatedAgentActivity, pruneHostOccupiedPorts, recordAgentConnectionStats, recordAuthenticatedAgentActivity, refreshAgentsAffectedByHostAddress, registerPresenceCapableHost, runAgentRuntimeRecovery, updateAgentToolInventory, updateHostOccupiedPorts } from "./agentRuntimeState";
 import { agentStatusOrderGuard, agentStatusOrderingKey } from "./agentStatusOrdering";
 import { isAgentUpgradeRequestExpired, parseUpgradeRequestedAtMs } from "./agentUpgradeRollout";
-import { mapWithConcurrency, pruneMapEntries, setBoundedMapValue } from "./boundedCache";
+import { createLogThrottle, mapWithConcurrency, pruneMapEntries, setBoundedMapValue } from "./boundedCache";
 import { respondIfDatabaseUnavailable } from "./databaseHealthRoutes";
 import { registerDatabaseCloseHook } from "./dbRuntime";
-import { defaultTunnelHostAddress, formatRealmBalance, gostExitSelector, gostMuxKeepaliveMetadata, gostProxyProtocolMetadata, gostTunnelHandlerMetadata, gostTunnelProxyProtocolPlan, isIpHashStrategy, isRealmTunnelMode, isTunnelProtocolEnabled, needsInternalRealmExitProxy, planGostTunnelExitRelay, planGuardAndBackendProxyProtocol, planRealmTunnelTransport, realmTunnelSupportsUdp, renderRealmTunnelExitToml, resolveRuleProxyProtocolOptions, selectResolvedTargetIp, selectTunnelDialAddress, shouldUseFastTunnelFailover, type RealmTunnelExitEndpoint } from "./forwardProtocols";
+import { defaultTunnelHostAddress, formatRealmBalance, gostExitSelector, gostMuxKeepaliveMetadata, gostProxyProtocolMetadata, gostTunnelHandlerMetadata, gostTunnelProxyProtocolPlan, isIpHashStrategy, isRealmTunnelMode, isTunnelProtocolEnabled, needsInternalRealmExitProxy, parseForwardProtocolSettingsValue, planGostTunnelExitRelay, planGuardAndBackendProxyProtocol, planRealmTunnelTransport, realmTunnelSupportsUdp, renderRealmTunnelExitToml, resolveRuleProxyProtocolOptions, selectResolvedTargetIp, selectTunnelDialAddress, shouldUseFastTunnelFailover, UnsupportedLoadBalanceStrategyError, type RealmTunnelExitEndpoint } from "./forwardProtocols";
 import { gateForwardRulesForRuntime } from "./linkAccessView";
 import { buildTunnelRuleLatencyProbe, clearTunnelRuntimeStatusForHost, forwardGroupProbeTopologyKey, tunnelProbeTopologyKey } from "./linkLatencyState";
 import { groupByNum, optDate, rowBool as runtimeBool } from "./repositories/repositoryUtils";
 
 export type PortForwardTool = "iptables" | "nftables" | "realm" | "socat" | "gost" | "justforward";
 export type CountingRuleMode = "none" | "kernel" | "process";
-export type PortForwardSpec = { ruleId: number; tool: PortForwardTool; protocol: "tcp" | "udp" | "both"; listenPort: number; targetHost: string; targetPort: number; justforwardTcpMode?: JustForwardTcpMode; extraRemotes?: string[]; balance?: string; bindIp?: string; interfaceName?: string; proxyProtocolReceive?: boolean; proxyProtocolSend?: boolean; proxyProtocolVersion?: 1 | 2; rateLimitMbps?: number; tcpFastOpen?: boolean; zeroCopy?: boolean; listenTransport?: string; remoteTransport?: string };
+export type PortForwardSpec = { ruleId: number; tool: PortForwardTool; protocol: "tcp" | "udp" | "both"; listenPort: number; targetHost: string; targetPort: number; justforwardTcpMode?: JustForwardTcpMode; justforwardUdpMode?: "tc_l4" | "userspace"; extraRemotes?: string[]; balance?: string; autoFailback?: boolean; bindIp?: string; interfaceName?: string; proxyProtocolReceive?: boolean; proxyProtocolSend?: boolean; proxyProtocolVersion?: 1 | 2; rateLimitMbps?: number; tcpFastOpen?: boolean; zeroCopy?: boolean; listenTransport?: string; remoteTransport?: string };
 export const countingRuleModeForForwardType = (t?: string): CountingRuleMode => { const n = String(t || "").trim().toLowerCase(); return n === "nftables" || n === "justforward" ? "none" : n === "iptables" ? "kernel" : "process"; };
 const GOST_API_DIR = "/run/justforward-agent/gost-api", gostRuntimeApiConfig = (s: string) => ({ addr: `unix://${GOST_API_DIR}/${s}.sock` });
 const cleanTarget = (v: unknown) => { const a = String(v || "").trim().replace(/^\[(.*)\]$/, "$1"); if (a && (a.length > 253 || !/^[A-Za-z0-9_:][A-Za-z0-9_.:-]*$/.test(a))) throw new Error("Invalid forwarding target address"); return a; };
 const cleanStr = (v: unknown, max: number, re: RegExp, err: string) => { const s = String(v || "").trim(); if (s && (s.length > max || !re.test(s))) throw new Error(err); return s; };
-const cleanTool = (v: unknown): PortForwardTool => { const t = String(v || "").trim().toLowerCase(); return t === "iptables" || t === "nftables" || t === "realm" || t === "socat" || t === "gost" || t === "justforward" ? t : "gost"; };
-export function buildPortForwardSpec(i: { ruleId: number; tool: unknown; protocol?: unknown; listenPort: number; targetHost: unknown; targetPort: number; justforwardTcpMode?: unknown; extraRemotes?: string[]; balance?: unknown; bindIp?: unknown; interfaceName?: unknown; proxyProtocolReceive?: boolean; proxyProtocolSend?: boolean; proxyProtocolVersion?: number; rateLimitMbps?: number; tcpFastOpen?: boolean; zeroCopy?: boolean; listenTransport?: unknown; remoteTransport?: unknown }): PortForwardSpec {
+const cleanTool = (v: unknown): PortForwardTool => { const t = String(v || "").trim().toLowerCase(); if (t === "iptables" || t === "nftables" || t === "realm" || t === "socat" || t === "gost" || t === "justforward") return t; throw new Error(`Unsupported forwarding tool: ${String(v ?? "")}`); };
+export function buildPortForwardSpec(i: { ruleId: number; tool: unknown; protocol?: unknown; listenPort: number; targetHost: unknown; targetPort: number; justforwardTcpMode?: unknown; justforwardUdpMode?: unknown; extraRemotes?: string[]; balance?: unknown; autoFailback?: boolean; bindIp?: unknown; interfaceName?: unknown; proxyProtocolReceive?: boolean; proxyProtocolSend?: boolean; proxyProtocolVersion?: number; rateLimitMbps?: number; tcpFastOpen?: boolean; zeroCopy?: boolean; listenTransport?: unknown; remoteTransport?: unknown }): PortForwardSpec {
   const tool = cleanTool(i.tool), cp = (p: number) => Math.max(0, Math.min(65535, Math.floor(Number(p) || 0)));
   const extraRemotes = Array.isArray(i.extraRemotes) ? i.extraRemotes.map((x) => cleanStr(x, 265, /^[A-Za-z0-9_.:[\]-]+$/, "Invalid extra remote endpoint")).filter(Boolean) : [];
   const balance = extraRemotes.length ? cleanStr(i.balance, 256, /^[A-Za-z0-9_:,.\s-]+$/, "Invalid realm balance specification") : "";
   const listenTransport = cleanStr(i.listenTransport, 256, /^[A-Za-z0-9._:/;=-]+$/, "Invalid realm transport specification"), remoteTransport = cleanStr(i.remoteTransport, 256, /^[A-Za-z0-9._:/;=-]+$/, "Invalid realm transport specification");
-  const iface = String(i.interfaceName || "").trim();
-  return { ruleId: Math.max(0, Math.floor(Number(i.ruleId) || 0)), tool, protocol: normalizeForwardRuleProtocol(i.protocol, "both"), ...(tool === "justforward" ? { justforwardTcpMode: normalizeJustForwardTcpMode(i.justforwardTcpMode) } : {}), listenPort: cp(i.listenPort), targetHost: cleanTarget(i.targetHost), targetPort: cp(i.targetPort), ...(extraRemotes.length ? { extraRemotes } : {}), ...(balance ? { balance } : {}), bindIp: cleanTarget(i.bindIp || ""), interfaceName: iface.length <= 15 && /^[a-zA-Z0-9_.:-]+$/.test(iface) ? iface : "", proxyProtocolReceive: !!i.proxyProtocolReceive, proxyProtocolSend: !!i.proxyProtocolSend, proxyProtocolVersion: Number(i.proxyProtocolVersion) === 2 ? 2 : 1, rateLimitMbps: Math.max(0, Math.round(Number(i.rateLimitMbps) || 0)), tcpFastOpen: !!i.tcpFastOpen, zeroCopy: !!i.zeroCopy, ...(listenTransport ? { listenTransport } : {}), ...(remoteTransport ? { remoteTransport } : {}) };
+  const iface = String(i.interfaceName || "").trim(), jfUdpMode = String(i.justforwardUdpMode || "").trim().toLowerCase() === "userspace" ? ("userspace" as const) : undefined;
+  return { ruleId: Math.max(0, Math.floor(Number(i.ruleId) || 0)), tool, protocol: normalizeForwardRuleProtocol(i.protocol, "both"), ...(tool === "justforward" ? { justforwardTcpMode: normalizeJustForwardTcpMode(i.justforwardTcpMode), ...(jfUdpMode ? { justforwardUdpMode: jfUdpMode } : {}) } : {}), listenPort: cp(i.listenPort), targetHost: cleanTarget(i.targetHost), targetPort: cp(i.targetPort), ...(extraRemotes.length ? { extraRemotes, ...(i.autoFailback === false ? { autoFailback: false } : {}) } : {}), ...(balance ? { balance } : {}), bindIp: cleanTarget(i.bindIp || ""), interfaceName: iface.length <= 15 && /^[a-zA-Z0-9_.:-]+$/.test(iface) ? iface : "", proxyProtocolReceive: !!i.proxyProtocolReceive, proxyProtocolSend: !!i.proxyProtocolSend, proxyProtocolVersion: Number(i.proxyProtocolVersion) === 2 ? 2 : 1, rateLimitMbps: Math.max(0, Math.round(Number(i.rateLimitMbps) || 0)), tcpFastOpen: !!i.tcpFastOpen, zeroCopy: !!i.zeroCopy, ...(listenTransport ? { listenTransport } : {}), ...(remoteTransport ? { remoteTransport } : {}) };
 }
 const FORBIDDEN_ACTION_KEYS = ["preCommands", "commands", "postCommands", "removalCommands", "removalToken", "rollbackCommands", "svcName", "svcNameExtra", "unit", "unitExtra", "validateCommand", "pluginId", "fxp", "wireGuard", "requiresMimicEnvironment"] as const;
 export function sanitizeStructuredAgentAction<T extends Record<string, any>>(action: T): T {
@@ -62,7 +62,7 @@ function collectUserLimits(rules: any[], limitOf: (uid: number) => number, tcpOn
 const mkLimitAction = (forwardType: string, protocol: "tcp" | "both", key: string, specs: any[]) => ({ statusType: "runtime", op: "apply", forwardType, sourcePort: 0, targetIp: "", targetPort: 0, protocol, reportStatus: true, [key]: specs, knownRunning: true, commands: [] });
 export const onlyPortAccessLimitChanged = (b: any, a: any) => !!b && !!a && Number(b.maxIPs || 0) !== Number(a.maxIPs || 0) && ["maxConnections", "gostRateLimitIn", "gostRateLimitOut"].every((k) => Number(b[k] || 0) === Number(a[k] || 0));
 const GOST_TUNNEL_MODES = new Set(["tls", "wss", "tcp", "mtls", "mwss", "mtcp"]);
-const gostTunnelTransportType = (m: unknown): "tls" | "wss" | "tcp" | "mtls" | "mwss" | "mtcp" => { const s = String(m || "").trim().toLowerCase(); return GOST_TUNNEL_MODES.has(s) ? s as any : "tls"; };
+const gostTunnelTransportType = (m: unknown): "tls" | "wss" | "tcp" | "mtls" | "mwss" | "mtcp" => { const s = String(m || "").trim().toLowerCase(); if (GOST_TUNNEL_MODES.has(s)) return s as any; throw new Error(`Unsupported GOST tunnel transport mode: ${String(m ?? "")}`); };
 const makeJustForwardExitRuleId = (id: number) => 0x0040_0000 | (Math.max(1, Math.floor(id)) & 0x003f_ffff);
 const normalizeIpLower = (raw: unknown) => { const s = String(raw || "").trim().replace(/^\[|\]$/g, "").toLowerCase(); return s.startsWith("::ffff:") && isIP(s.slice(7)) === 4 ? s.slice(7) : s; };
 function collectHostSelfIps(host: any): Set<string> {
@@ -82,10 +82,11 @@ type SectionName = (typeof SECTION_NAMES)[number];
 const OMITTED_ACTION_KEYS = new Set(["issuedAt", "configRevision", "configHash", "forceRuntimeSync", "reportStatus"]);
 const desiredStateSendCache = new Map<number, { signature: string; sentAt: number }>(), configRevisionByHost = new Map<number, number>(), agentDnsCache = new Map<string, { ip: string; resolvedAt: number }>(), hostMetricsLastInsertAt = new Map<number, number>();
 const steadyHostAuthCache = new Map<string, { host: any; epoch: number; persistedAt: number }>(), presenceHostAuthCache = new Map<string, { hostId: number; epoch: number; persistedAt: number }>();
+const quarantineLogs = createLogThrottle(2000, 300_000);
 const fastPathStats = { hits: 0, misses: 0 }, presenceFastPathStats = { hits: 0, misses: 0 };
 const PRESENCE_ACK_PAYLOAD_IDLE = buildPresenceAgentHeartbeatResponse({ metricsWatching: false }), PRESENCE_ACK_JSON_IDLE = JSON.stringify(PRESENCE_ACK_PAYLOAD_IDLE);
 const PRESENCE_ACK_PAYLOAD_WATCH = buildPresenceAgentHeartbeatResponse({ metricsWatching: true }), PRESENCE_ACK_JSON_WATCH = JSON.stringify(PRESENCE_ACK_PAYLOAD_WATCH);
-registerDatabaseCloseHook(() => { desiredStateSendCache.clear(); configRevisionByHost.clear(); agentDnsCache.clear(); hostMetricsLastInsertAt.clear(); steadyHostAuthCache.clear(); presenceHostAuthCache.clear(); fastPathStats.hits = fastPathStats.misses = presenceFastPathStats.hits = presenceFastPathStats.misses = 0; });
+registerDatabaseCloseHook(() => { desiredStateSendCache.clear(); configRevisionByHost.clear(); agentDnsCache.clear(); hostMetricsLastInsertAt.clear(); steadyHostAuthCache.clear(); presenceHostAuthCache.clear(); quarantineLogs.clear(); fastPathStats.hits = fastPathStats.misses = presenceFastPathStats.hits = presenceFastPathStats.misses = 0; });
 export const getHeartbeatFastPathStats = () => ({ ...fastPathStats });
 export const resetHeartbeatFastPathStats = () => { fastPathStats.hits = fastPathStats.misses = 0; };
 export const getPresenceFastPathStats = () => ({ ...presenceFastPathStats });
@@ -101,19 +102,20 @@ export function evaluatePresenceFastPath(cacheKey: string, now = Date.now(), met
   const w = metricsWatching ?? isHostMetricsWatching(c.hostId);
   return { hostId: c.hostId, json: w ? PRESENCE_ACK_JSON_WATCH : PRESENCE_ACK_JSON_IDLE, payload: w ? PRESENCE_ACK_PAYLOAD_WATCH : PRESENCE_ACK_PAYLOAD_IDLE };
 }
-const SIMPLE_KEY_RE = /^[A-Za-z0-9_.-]+$/;
-function canonicalJsonString(v: any, omit?: ReadonlySet<string>): string | undefined {
+const SIMPLE_KEY_RE = /^[A-Za-z0-9_.-]+$/, ORDERED_ARRAY_KEYS = new Set(["backupTargets", "extraRemotes"]);
+function canonicalJsonString(v: any, omit?: ReadonlySet<string>, preserveOrder = false): string | undefined {
   if (v === undefined) return undefined; if (v === null) return "null";
   const t = typeof v; if (t === "boolean") return v ? "true" : "false"; if (t === "number") return Number.isFinite(v) ? String(v) : "null"; if (t !== "object") return JSON.stringify(v);
   if (Array.isArray(v)) {
     if (!v.length) return "[]"; if (v.length === 1) { const s = canonicalJsonString(v[0]); return s === undefined ? "[null]" : `[${s}]`; }
+    if (preserveOrder) return `[${v.map((x) => canonicalJsonString(x) ?? "null").join(",")}]`;
     const strs = v.map((x) => canonicalJsonString(x) ?? ""); strs.sort();
     for (let i = 0; i < strs.length && strs[i] === ""; i++) strs[i] = "null";
     return `[${strs.join(",")}]`;
   }
   if (typeof v.toJSON === "function") return JSON.stringify(v);
   const keys = Object.keys(v).sort(); let out = "{", first = true;
-  for (const key of keys) { if (omit?.has(key)) continue; const s = canonicalJsonString(v[key]); if (s === undefined) continue; out += `${first ? "" : ","}${SIMPLE_KEY_RE.test(key) ? `"${key}"` : JSON.stringify(key)}:${s}`; first = false; }
+  for (const key of keys) { if (omit?.has(key)) continue; const s = canonicalJsonString(v[key], undefined, ORDERED_ARRAY_KEYS.has(key)); if (s === undefined) continue; out += `${first ? "" : ","}${SIMPLE_KEY_RE.test(key) ? `"${key}"` : JSON.stringify(key)}:${s}`; first = false; }
   return `${out}}`;
 }
 const sha256Short = (text: string) => crypto.createHash("sha256").update(text).digest("hex").slice(0, 24);
@@ -176,32 +178,46 @@ function buildStateSections(sections: Record<SectionName, any[]>, rawClient: any
 export async function resetAgentRuntimeStateForRecovery(hostId: number, reason: string, force = false) {
   await runAgentRuntimeRecovery(hostId, { preserveReportedRuntime: false, force }, async () => { await db.resetAgentRuntimeStateForHost(hostId); clearTunnelRuntimeStatusForHost(hostId); invalidateAgentDesiredStateCache(hostId); await refreshAgentsAffectedByHostAddress(hostId, reason); appendPanelLog("info", `[AgentRecovery] host=${hostId} reason=${reason}`); });
 }
-const mapGostSelector = (s: unknown): "fifo" | "round" | "rand" | "hash" => { const k = String(s || "fallback").trim().toLowerCase(); return k === "round_robin" || k === "round" || k === "latency" ? "round" : k === "random" || k === "rand" ? "rand" : k === "ip_hash" || k === "hash" ? "hash" : "fifo"; };
-const parseExtraTargets = (raw: unknown) => { if (!raw || typeof raw !== "string") return []; try { const a = JSON.parse(raw); return Array.isArray(a) ? a.map((x: any) => ({ targetIp: cleanHost(x?.targetIp), targetPort: Math.floor(Number(x?.targetPort || 0)) })).filter((x) => x.targetIp && x.targetPort >= 1 && x.targetPort <= 65535) : []; } catch { return []; } };
+const mapGostSelector = (s: unknown): "fifo" | "round" | "rand" | "hash" => {
+  const raw = String(s ?? "").trim().toLowerCase(), k = raw || "fallback";
+  if (k === "fallback" || k === "fifo") return "fifo";
+  if (k === "round_robin" || k === "round") return "round";
+  if (k === "random" || k === "rand") return "rand";
+  if (k === "ip_hash" || k === "hash" || k === "iphash") return "hash";
+  throw new UnsupportedLoadBalanceStrategyError(`GOST does not support load-balance strategy "${String(s ?? "")}"`);
+};
 async function resolveRuleTargets(ruleId: number, rule: any, force: boolean, dnsWatches: Map<string, { host: string; scope: string; refId?: number }>, watch: boolean) {
   const cands: Array<{ targetIp: string; targetPort: number }> = [], pIp = cleanHost(rule?.targetIp), pPort = Math.floor(Number(rule?.targetPort || 0));
   if (pIp && pPort >= 1 && pPort <= 65535) cands.push({ targetIp: pIp, targetPort: pPort });
-  if (runtimeBool(rule?.failoverEnabled)) cands.push(...parseExtraTargets(rule?.failoverTargets));
-  const seen = new Set<string>(), out: Array<{ rawIp: string; resolvedIp: string; port: number; addr: string }> = [];
-  for (const it of cands) { const k = `${it.targetIp}:${it.targetPort}`; if (seen.has(k)) continue; seen.add(k); if (watch && isHostname(it.targetIp)) dnsWatches.set(`rule:${ruleId}:${it.targetIp}`, { host: it.targetIp, scope: "rule", refId: ruleId }); const ip = (await resolveTargetIpCached(it.targetIp, force)) || it.targetIp; out.push({ rawIp: it.targetIp, resolvedIp: ip, port: it.targetPort, addr: hostPort(ip, it.targetPort) }); }
-  return out;
+  let failoverError: string | undefined;
+  if (runtimeBool(rule?.failoverEnabled)) {
+    const parsed = parseRuleFailoverTargetsStrict(rule?.failoverTargets);
+    if (parsed.ok) cands.push(...parsed.targets);
+    else failoverError = parsed.error;
+  }
+  const seen = new Set<string>(), targets: Array<{ rawIp: string; resolvedIp: string; port: number; addr: string }> = [];
+  for (const it of cands) { const k = `${it.targetIp}:${it.targetPort}`; if (seen.has(k)) continue; seen.add(k); if (watch && isHostname(it.targetIp)) dnsWatches.set(`rule:${ruleId}:${it.targetIp}`, { host: it.targetIp, scope: "rule", refId: ruleId }); const ip = (await resolveTargetIpCached(it.targetIp, force)) || it.targetIp; targets.push({ rawIp: it.targetIp, resolvedIp: ip, port: it.targetPort, addr: hostPort(ip, it.targetPort) }); }
+  return { targets, failoverError };
 }
 const pickRateLimits = (rule: any, tunnel: any, group: any, user: any) => { const mp = (v: number[]) => { const p = v.filter((x) => x > 0); return p.length ? Math.min(...p) : 0; }, sh = [normMbps(tunnel?.rateLimitMbps), normMbps(group?.rateLimitMbps)]; return { inMbps: mp([normMbps(rule?.rateLimitIn) || normMbps(rule?.rateLimitMbps), ...sh, normMbps(user?.gostRateLimitIn)]), outMbps: mp([normMbps(rule?.rateLimitOut) || normMbps(rule?.rateLimitMbps), ...sh, normMbps(user?.gostRateLimitOut)]) }; };
-export function allocateGuardBackendPort(ruleId: number, reserved: Set<number>): number { const s = ((Math.max(1, Math.floor(ruleId)) * 2_654_435_761) >>> 0) % 20_000; for (let i = 0; i < 20_000; i++) { const c = 40_000 + ((s + i) % 20_000); if (!reserved.has(c)) { reserved.add(c); return c; } } return 40_000 + s; }
+export function allocateGuardBackendPort(ruleId: number, reserved: Set<number>): number { const s = ((Math.max(1, Math.floor(ruleId)) * 2_654_435_761) >>> 0) % 20_000; for (let i = 0; i < 20_000; i++) { const c = 40_000 + ((s + i) % 20_000); if (!reserved.has(c)) { reserved.add(c); return c; } } throw new Error(`No available local guard backend port in 40000-59999 for rule ${ruleId}`); }
 const fgHealthSpec = (rule: any, group: any) => { if (!rule || !group || String(group.groupMode || "") !== "failover" || !runtimeBool(group.isEnabled) || runtimeBool(group.chinaHealthCheckEnabled)) return undefined; const gid = Number(group.id || rule.forwardGroupId || 0), mid = Number(rule.forwardGroupMemberId || 0); return gid > 0 && mid > 0 ? { groupId: gid, memberId: mid, failoverSeconds: Math.max(10, Math.floor(Number(group.failoverSeconds || 60))), recoverSeconds: Math.max(10, Math.floor(Number(group.recoverSeconds || 120))) } : undefined; };
 const activeExitsFor = <T extends { hostId: number; primary: boolean }>(t: any, all: T[]) => (runtimeBool(t?.loadBalanceEnabled) && exitGroupUsesMultipleExits(t?.loadBalanceStrategy) ? all : all.slice(0, 1));
-function buildGuardPayload(i: { ruleId: number; tunnelId: number; sourcePort: number; targetIp: string; targetPort: number; backendPort: number; backendForwardType: string; protocol: string; blockHttp: boolean; blockSocks: boolean; blockTls: boolean; proxyProtocolReceive?: boolean; proxyProtocolSend?: boolean; proxyProtocolVersion?: number; limits: { inMbps: number; outMbps: number }; engineMode?: string; backupTargets?: Array<{ targetIp: string; targetPort: number }>; interfaceName?: string; balance?: string }) {
+function buildGuardPayload(i: { ruleId: number; tunnelId: number; sourcePort: number; targetIp: string; targetPort: number; backendPort: number; backendForwardType: string; protocol: string; blockHttp: boolean; blockSocks: boolean; blockTls: boolean; proxyProtocolReceive?: boolean; proxyProtocolSend?: boolean; proxyProtocolVersion?: number; limits: { inMbps: number; outMbps: number }; engineMode?: string; backupTargets?: Array<{ targetIp: string; targetPort: number }>; interfaceName?: string; balance?: string; udpExpectReply?: boolean }) {
   const apply = i.backendForwardType !== "gost" && i.engineMode !== "justforward_sockmap", limitIn = apply && i.limits.inMbps > 0 ? mbpsToBps(i.limits.inMbps) : 0, limitOut = apply && i.limits.outMbps > 0 ? mbpsToBps(i.limits.outMbps) : 0;
-  return { ruleId: i.ruleId, tunnelId: i.tunnelId, listenPort: i.sourcePort, sourcePort: i.sourcePort, bindAddress: "", targetIp: i.targetIp, targetPort: i.targetPort, backendPort: i.backendPort, backendForwardType: i.backendForwardType, protocol: i.protocol, policy: { blockHttp: i.blockHttp, blockSocks: i.blockSocks, blockTls: i.blockTls }, blockHttp: i.blockHttp, blockSocks: i.blockSocks, blockTls: i.blockTls, proxyProtocolReceive: !!i.proxyProtocolReceive, proxyProtocolSend: !!i.proxyProtocolSend, proxyProtocolVersion: Number(i.proxyProtocolVersion) === 2 ? 2 : 1, limitIn, limitOut, rateLimitScope: limitIn > 0 || limitOut > 0 ? `rule:${i.ruleId}` : "", ...(i.engineMode ? { engineMode: i.engineMode } : {}), ...(i.backupTargets?.length ? { backupTargets: i.backupTargets } : {}), ...(i.interfaceName ? { interfaceName: i.interfaceName } : {}), ...(i.balance ? { balance: i.balance } : {}) };
+  return { ruleId: i.ruleId, tunnelId: i.tunnelId, listenPort: i.sourcePort, sourcePort: i.sourcePort, bindAddress: "", targetIp: i.targetIp, targetPort: i.targetPort, backendPort: i.backendPort, backendForwardType: i.backendForwardType, protocol: i.protocol, policy: { blockHttp: i.blockHttp, blockSocks: i.blockSocks, blockTls: i.blockTls }, blockHttp: i.blockHttp, blockSocks: i.blockSocks, blockTls: i.blockTls, proxyProtocolReceive: !!i.proxyProtocolReceive, proxyProtocolSend: !!i.proxyProtocolSend, proxyProtocolVersion: Number(i.proxyProtocolVersion) === 2 ? 2 : 1, limitIn, limitOut, rateLimitScope: limitIn > 0 || limitOut > 0 ? `rule:${i.ruleId}` : "", ...(i.engineMode ? { engineMode: i.engineMode } : {}), ...(i.backupTargets?.length ? { backupTargets: i.backupTargets } : {}), ...(i.interfaceName ? { interfaceName: i.interfaceName } : {}), ...(i.balance ? { balance: i.balance } : {}), ...(i.udpExpectReply ? { udpExpectReply: true } : {}) };
 }
-export function compileJustForwardDataplanePlan(i: { ruleId: number; tunnelId: number; sourcePort: number; protocol: "tcp" | "udp" | "both"; targets: Array<{ resolvedIp: string; port: number; addr: string }>; host: any; localHostSelfIps: Set<string>; primaryFamily?: number; blockHttp: boolean; blockSocks: boolean; blockTls: boolean; proxyProtocolReceive: boolean; proxyProtocolSend: boolean; proxyProtocolVersion: number; guardProxyReceive?: boolean; guardProxySend?: boolean; needInternalProxy?: boolean; limits: { inMbps: number; outMbps: number }; interfaceName: string; balance: string; tcpFastOpen?: boolean; zeroCopy?: boolean; rateLimitMbps?: number }) {
+export function compileJustForwardDataplanePlan(i: { ruleId: number; tunnelId: number; sourcePort: number; protocol: "tcp" | "udp" | "both"; targets: Array<{ resolvedIp: string; port: number; addr: string }>; host: any; localHostSelfIps: Set<string>; primaryFamily?: number; blockHttp: boolean; blockSocks: boolean; blockTls: boolean; proxyProtocolReceive: boolean; proxyProtocolSend: boolean; proxyProtocolVersion: number; guardProxyReceive?: boolean; guardProxySend?: boolean; needInternalProxy?: boolean; limits: { inMbps: number; outMbps: number }; interfaceName: string; balance: string; tcpFastOpen?: boolean; zeroCopy?: boolean; rateLimitMbps?: number; udpExpectReply?: boolean }) {
+  if (i.targets.length > JUSTFORWARD_MAX_BACKENDS_PER_RULE) throw new Error(`JustForward rule ${i.ruleId} exceeds maximum backend count (${i.targets.length} > ${JUSTFORWARD_MAX_BACKENDS_PER_RULE})`);
   const v4Raw = String((i.host as any)?.ipv4 || (i.host as any)?.ip || "").trim(), hasV4 = Boolean(v4Raw && !v4Raw.includes(":")), hasV6 = Boolean(String((i.host as any)?.ipv6 || "").trim()), pf = i.primaryFamily ?? 0;
   const hasCross = i.targets.some((t) => { const tf = isIP(t.resolvedIp); return tf !== 0 && ((pf !== 0 && tf !== pf) || (tf === 6 && hasV4 && !hasV6) || (tf === 4 && hasV6 && !hasV4)); });
   const hasLocal = i.targets.some((t) => isLoopbackOrSelfHostIp(t.resolvedIp, i.localHostSelfIps));
   const tcpMode: "tc_l4" | "sockmap" = (i.blockHttp || i.blockSocks || i.blockTls || i.proxyProtocolReceive || i.proxyProtocolSend || i.needInternalProxy || hasCross || hasLocal) ? "sockmap" : "tc_l4";
-  const usesSockmap = i.protocol !== "udp" && tcpMode === "sockmap", userspaceUdp = i.protocol !== "tcp" && (hasCross || hasLocal), needsDataplane = usesSockmap || userspaceUdp, extraRemotes = i.targets.length > 1 ? i.targets.slice(1).map((t) => t.addr) : [], first = i.targets[0];
-  const portForward = buildPortForwardSpec({ ruleId: i.ruleId, tool: "justforward", justforwardTcpMode: tcpMode, protocol: i.protocol, listenPort: i.sourcePort, targetHost: first.resolvedIp, targetPort: first.port, ...(extraRemotes.length ? { extraRemotes, balance: i.balance } : {}), interfaceName: i.interfaceName, rateLimitMbps: i.rateLimitMbps ?? scalarMbps(i.limits), ...(i.tcpFastOpen !== undefined ? { tcpFastOpen: i.tcpFastOpen } : {}), ...(i.zeroCopy !== undefined ? { zeroCopy: i.zeroCopy } : {}) });
-  const guardRule = needsDataplane ? buildGuardPayload({ ruleId: i.ruleId, tunnelId: i.tunnelId, sourcePort: i.sourcePort, targetIp: first.resolvedIp, targetPort: first.port, backendPort: 0, backendForwardType: "justforward", protocol: usesSockmap ? (userspaceUdp ? "both" : "tcp") : "udp", blockHttp: i.blockHttp, blockSocks: i.blockSocks, blockTls: i.blockTls, proxyProtocolReceive: usesSockmap && (i.guardProxyReceive ?? i.proxyProtocolReceive), proxyProtocolSend: usesSockmap && (i.guardProxySend ?? (i.proxyProtocolSend || Boolean(i.needInternalProxy))), proxyProtocolVersion: i.proxyProtocolVersion, limits: i.limits, engineMode: "justforward_sockmap", backupTargets: i.targets.slice(1).map((t) => ({ targetIp: t.resolvedIp, targetPort: t.port })), interfaceName: i.interfaceName, balance: i.balance }) : null;
+  const usesSockmap = i.protocol !== "udp" && tcpMode === "sockmap", userspaceUdp = i.protocol !== "tcp" && (hasCross || hasLocal || i.targets.length > 1), needsDataplane = usesSockmap || userspaceUdp, extraRemotes = i.targets.length > 1 ? i.targets.slice(1).map((t) => t.addr) : [], first = i.targets[0];
+  const portForward = buildPortForwardSpec({ ruleId: i.ruleId, tool: "justforward", justforwardTcpMode: tcpMode, ...(userspaceUdp ? { justforwardUdpMode: "userspace" as const } : {}), protocol: i.protocol, listenPort: i.sourcePort, targetHost: first.resolvedIp, targetPort: first.port, ...(extraRemotes.length ? { extraRemotes, balance: i.balance } : {}), interfaceName: i.interfaceName, rateLimitMbps: i.rateLimitMbps ?? scalarMbps(i.limits), ...(i.tcpFastOpen !== undefined ? { tcpFastOpen: i.tcpFastOpen } : {}), ...(i.zeroCopy !== undefined ? { zeroCopy: i.zeroCopy } : {}) });
+  const balKind = String(i.balance || "").split(":")[0].trim().toLowerCase();
+  const isFallbackBal = balKind === "" || balKind === "fallback" || balKind === "fifo" || balKind === "ha" || balKind === "failover";
+  const guardRule = needsDataplane ? buildGuardPayload({ ruleId: i.ruleId, tunnelId: i.tunnelId, sourcePort: i.sourcePort, targetIp: first.resolvedIp, targetPort: first.port, backendPort: 0, backendForwardType: "justforward", protocol: usesSockmap ? (userspaceUdp ? "both" : "tcp") : "udp", blockHttp: usesSockmap && i.blockHttp, blockSocks: usesSockmap && i.blockSocks, blockTls: usesSockmap && i.blockTls, proxyProtocolReceive: usesSockmap && (i.guardProxyReceive ?? i.proxyProtocolReceive), proxyProtocolSend: usesSockmap && (i.guardProxySend ?? (i.proxyProtocolSend || Boolean(i.needInternalProxy))), proxyProtocolVersion: i.proxyProtocolVersion, limits: i.limits, engineMode: "justforward_sockmap", backupTargets: i.targets.slice(1).map((t) => ({ targetIp: t.resolvedIp, targetPort: t.port })), interfaceName: i.interfaceName, balance: i.balance, udpExpectReply: userspaceUdp && i.targets.length > 1 && isFallbackBal && Boolean(i.udpExpectReply) }) : null;
   return { tcpMode, usesSockmap, userspaceUdp, needsDataplane, portForward, guardRule };
 }
 const buildGostForwarder = (ruleId: number, proto: "tcp" | "udp", targets: Array<{ addr: string }>, strategy: unknown) => ({ ...(targets.length > 1 ? { selector: { strategy: mapGostSelector(strategy), maxFails: 3, failTimeout: "15s" } } : {}), nodes: targets.map((t, idx) => ({ name: idx === 0 ? `target-${ruleId}` : `target-${ruleId}-${idx}`, addr: t.addr, connector: { type: proto }, dialer: { type: proto } })) });
@@ -223,7 +239,10 @@ async function persistHostMetric(hostId: number, now: number, m: { cpuUsage: any
 function collectRuleTargetDns(rule: any, force: boolean, dnsChanged: Set<string> | null, out: Array<{ host: string; force: boolean }>) {
   const f = (h: string) => force || Boolean(dnsChanged?.has(h.replace(/\.$/, "").toLowerCase())), tip = cleanHost(rule.targetIp);
   if (isHostname(tip)) out.push({ host: tip, force: f(tip) });
-  if (runtimeBool(rule.failoverEnabled)) for (const ex of parseExtraTargets(rule.failoverTargets)) if (isHostname(ex.targetIp)) out.push({ host: ex.targetIp, force: f(ex.targetIp) });
+  if (runtimeBool(rule.failoverEnabled)) {
+    const parsed = parseRuleFailoverTargetsStrict(rule.failoverTargets);
+    if (parsed.ok) for (const ex of parsed.targets) if (isHostname(ex.targetIp)) out.push({ host: ex.targetIp, force: f(ex.targetIp) });
+  }
 }
 const buildRevPatch = (h: any, rRev: number, aRev: number, rHash: string, aHash: string) => ({ ...(rRev > 0 && rRev !== normRev(h.agentLastReceivedRevision) ? { agentLastReceivedRevision: rRev } : {}), ...(aRev > 0 && aRev !== normRev(h.agentLastAppliedRevision) ? { agentLastAppliedRevision: aRev } : {}), ...(rHash && rHash !== String(h.agentLastReceivedHash || "") ? { agentLastReceivedHash: rHash } : {}), ...(aHash && aHash !== String(h.agentLastAppliedHash || "") ? { agentLastAppliedHash: aHash } : {}) });
 export function registerAgentHeartbeatRoute(agentRouter: Router) {
@@ -321,7 +340,7 @@ export function registerAgentHeartbeatRoute(agentRouter: Router) {
       ]);
       let agentUpgrade: { targetVersion: string; releaseVersion: string | null; githubAccelerator?: string } | null = null;
       if (pendingUpgradeTarget) { const accel = effectiveGithubAcceleratorFromRecord(allSettings); agentUpgrade = { targetVersion: pendingUpgradeTarget, releaseVersion: (host as any).agentUpgradeReleaseVersion || null, ...(accel.enabled ? { githubAccelerator: accel.url } : {}) }; }
-      const protoSettings = normalizeForwardProtocolSettings(allSettings), hostIface = normalizeNetworkInterface((host as any).networkInterface || "");
+      const protoSettings = parseForwardProtocolSettingsValue(allSettings.forwardProtocols), hostIface = normalizeNetworkInterface((host as any).networkInterface || "");
       const updatedHost = { ...host, ...hostPatch, ...(clearedUpgradeRequest ? { agentUpgradeRequested: false, agentUpgradeTargetVersion: null, agentUpgradeReleaseVersion: null } : {}), isOnline: true, lastHeartbeat: new Date(now) };
       const tunnelById = new Map<number, any>((hostTunnels as any[]).map((t) => [Number(t.id), t])), hostTunnelIds = (hostTunnels as any[]).map((t) => Number(t.id)).filter((id) => id > 0);
       const entryGroupIds = Array.from(new Set((hostTunnels as any[]).map((t) => Number(t.entryGroupId || 0)).filter((id) => id > 0)));
@@ -342,12 +361,12 @@ export function registerAgentHeartbeatRoute(agentRouter: Router) {
       peerIds.delete(logHostId);
       const hostById = new Map<number, any>((peerIds.size ? await db.getHostsByIds(Array.from(peerIds)) as any[] : []).map((h) => [Number(h.id), h])); hostById.set(logHostId, updatedHost);
       const groupsById = new Map<number, any>(entryGroupById);
-      const loadGroups = async (ids: number[]) => { const miss = ids.filter((id) => id > 0 && !groupsById.has(id)); if (miss.length) for (const g of await db.getForwardGroupsBasicByIds(miss).catch(() => [] as any[])) if (g) groupsById.set(Number((g as any).id), g); };
+      const loadGroups = async (ids: number[]) => { const miss = ids.filter((id) => id > 0 && !groupsById.has(id)); if (miss.length) for (const g of await db.getForwardGroupsBasicByIds(miss)) if (g) groupsById.set(Number((g as any).id), g); };
       await loadGroups(Array.from(new Set((hostRulesRaw as any[]).map((r) => Number(r.forwardGroupId || 0)).filter((id) => id > 0))));
       const gatedRules = await gateForwardRulesForRuntime(hostRulesRaw as any[]);
       const perRuleExitIds = gatedRules.filter((r: any) => { const tm = tunnelById.get(Number(r.tunnelId))?.mode; return Number(r.tunnelId || 0) > 0 && (isRealmTunnelMode(tm) || isJustForwardTunnelProtocol(tm)); }).map((r: any) => Number(r.id));
       const ruleExitMapByRid = groupByNum(perRuleExitIds.length ? await db.getForwardRuleTunnelExitsByRuleIds(perRuleExitIds) as any[] : [], (m) => Number(m.ruleId || 0));
-      const ownerIds = Array.from(new Set(gatedRules.map((r) => Number(r.userId || 0)).filter((id) => id > 0))), ownerById = new Map<number, any>((ownerIds.length ? await db.getUsersRuntimeLimitsByIds(ownerIds).catch(() => [] as any[]) : []).filter(Boolean).map((u: any) => [Number(u.id), u]));
+      const ownerIds = Array.from(new Set(gatedRules.map((r) => Number(r.userId || 0)).filter((id) => id > 0))), ownerById = new Map<number, any>((ownerIds.length ? await db.getUsersRuntimeLimitsByIds(ownerIds) : []).filter(Boolean).map((u: any) => [Number(u.id), u]));
       const rawActions: any[] = [], gostServices: any[] = [], gostChains: any[] = [], gostLimiters: any[] = [], tunnelGostServices: any[] = [], runningRules: any[] = [], ruleLatencyProbes: any[] = [], tunnelProbes: any[] = [], guardRules: any[] = [], activeRulesForLimits: any[] = [];
       const dnsWatches = new Map<string, { host: string; scope: string; refId?: number }>(), localHostSelfIps = collectHostSelfIps(updatedHost);
       const [blockHttp, blockSocks, blockTls] = [runtimeBool((host as any).blockHttp), runtimeBool((host as any).blockSocks), runtimeBool((host as any).blockTls)];
@@ -384,91 +403,204 @@ export function registerAgentHeartbeatRoute(agentRouter: Router) {
         const tunnel = tunnelId > 0 ? tunnelById.get(tunnelId) : null, group = Number(rule.forwardGroupId || 0) > 0 ? groupsById.get(Number(rule.forwardGroupId)) : null, owner = ownerById.get(Number(rule.userId || 0));
         const isPendingDelete = runtimeBool(rule.pendingDelete), isRuleEnabled = runtimeBool(rule.isEnabled) && !isPendingDelete;
         if (!isRuleEnabled && !isPendingDelete && !runtimeBool(rule.isRunning)) continue;
-        const rawTip = cleanHost(rule.targetIp), targetEps = await resolveRuleTargets(ruleId, rule, false, dnsWatches, isRuleEnabled), resTip = targetEps[0]?.resolvedIp || (rawTip ? await resolveTargetIpCached(rawTip, false) : ""), effTip = resTip || rawTip;
+        const rawTip = cleanHost(rule.targetIp), { targets: targetEps, failoverError } = await resolveRuleTargets(ruleId, rule, false, dnsWatches, isRuleEnabled), resTip = targetEps[0]?.resolvedIp || (rawTip ? await resolveTargetIpCached(rawTip, false) : ""), effTip = resTip || rawTip;
         const targets = targetEps.length ? targetEps : [{ rawIp: rawTip, resolvedIp: effTip, port: targetPort, addr: hostPort(effTip, targetPort) }];
         if (tunnelId > 0) {
           const isRealm = !!tunnel && isRealmTunnelMode(tunnel.mode), isJfTunnel = !!tunnel && isJustForwardTunnelProtocol(tunnel.mode), isGost = !!tunnel && isGostMode(tunnel);
           const entryIds = entryIdsByTid.get(tunnelId) || (tunnel ? [Number(tunnel.entryHostId || 0)] : []), exits = (tunnel ? activeExitsFor(tunnel, exitsByTid.get(tunnelId) || []) : []).filter((ep) => !hostTrafficExcluded(hostById.get(ep.hostId)));
-          const ready = !!tunnel && !isReverseTunnel(tunnel) && runtimeBool(tunnel.isEnabled) && (isGost || isRealm || isJfTunnel) && isTunnelProtocolEnabled(protoSettings, tunnel) && entryIds.includes(logHostId) && !localTrafficExcluded && exits.length > 0;
+          const protoAllowed = !!tunnel && isTunnelProtocolEnabled(protoSettings, tunnel);
+          if (isRuleEnabled && tunnel && !isReverseTunnel(tunnel) && runtimeBool(tunnel.isEnabled) && !isGost && !isRealm && !isJfTunnel) {
+            throw new Error(`Unsupported tunnel mode "${String(tunnel.mode ?? "")}" for tunnel ${tunnelId}`);
+          }
+          const ready = !!tunnel && !isReverseTunnel(tunnel) && runtimeBool(tunnel.isEnabled) && (isGost || isRealm || isJfTunnel) && protoAllowed && entryIds.includes(logHostId) && !localTrafficExcluded && exits.length > 0;
+          const emitTunnelRuleRemove = () => {
+            const rProto = isRealm && !realmTunnelSupportsUdp(tunnel?.mode) ? "tcp" : protocol, rLimits = isRealm ? pickRateLimits(rule, tunnel, group, owner) : { inMbps: 0, outMbps: 0 }, rGuard = isRealm && (((blockHttp || runtimeBool(tunnel?.blockHttp) || blockSocks || runtimeBool(tunnel?.blockSocks) || blockTls || runtimeBool(tunnel?.blockTls)) && rProto !== "udp") || rLimits.inMbps > 0 || rLimits.outMbps > 0);
+            const rDirectGuard = rGuard && rProto !== "tcp" && exits.length > 1 && isIpHashStrategy(tunnel?.loadBalanceStrategy);
+            rawActions.push({ op: "remove", ruleId, tunnelId, forwardType: isJfTunnel ? "justforward" : isRealm ? "realm" : "gost", protocol, sourcePort, targetIp: effTip, targetPort, ...(isRealm ? { portForward: buildPortForwardSpec({ ruleId, tool: "realm", protocol: rProto, listenPort: rGuard && !rDirectGuard ? allocateGuardBackendPort(ruleId, new Set(reservedPorts)) : sourcePort, targetHost: effTip || "127.0.0.1", targetPort: targetPort || 1 }) } : {}), ...(isJfTunnel ? { portForward: buildPortForwardSpec({ ruleId, tool: "justforward", justforwardTcpMode: justForwardTunnelTcpMode(tunnel?.mode), protocol, listenPort: sourcePort, targetHost: effTip || "127.0.0.1", targetPort: targetPort || 1 }) } : {}) });
+          };
           if (!isRuleEnabled || !ready) {
-            if (isPendingDelete || runtimeBool(rule.isRunning) || ((isRealm || isJfTunnel) && isRuleEnabled && (localTrafficExcluded || !exits.length))) {
-              const rProto = isRealm && !realmTunnelSupportsUdp(tunnel?.mode) ? "tcp" : protocol, rGuard = isRealm && (blockHttp || runtimeBool(tunnel?.blockHttp) || blockSocks || runtimeBool(tunnel?.blockSocks) || blockTls || runtimeBool(tunnel?.blockTls)) && rProto !== "udp";
-              rawActions.push({ op: "remove", ruleId, tunnelId, forwardType: isJfTunnel ? "justforward" : isRealm ? "realm" : "gost", protocol, sourcePort, targetIp: effTip, targetPort, ...(isRealm ? { portForward: buildPortForwardSpec({ ruleId, tool: "realm", protocol: rProto, listenPort: rGuard ? allocateGuardBackendPort(ruleId, new Set(reservedPorts)) : sourcePort, targetHost: effTip || "127.0.0.1", targetPort: targetPort || 1 }) } : {}), ...(isJfTunnel ? { portForward: buildPortForwardSpec({ ruleId, tool: "justforward", justforwardTcpMode: justForwardTunnelTcpMode(tunnel?.mode), protocol, listenPort: sourcePort, targetHost: effTip || "127.0.0.1", targetPort: targetPort || 1 }) } : {}) });
-            }
+            if (isPendingDelete || runtimeBool(rule.isRunning) || ((isRealm || isJfTunnel) && isRuleEnabled && (localTrafficExcluded || !exits.length || !protoAllowed))) emitTunnelRuleRemove();
             continue;
           }
+          if (failoverError) {
+            if (quarantineLogs.allowValue(`tunnel-failover-targets:${logHostId}:${tunnelId}:${ruleId}`, failoverError, true)) {
+              appendPanelLog("warn", `[AgentHeartbeat] quarantined tunnel rule=${ruleId} tunnel=${tunnelId} host=${logHostId} invalid failoverTargets: ${failoverError}`);
+            }
+            if (runtimeBool(rule.isRunning)) emitTunnelRuleRemove();
+            continue;
+          }
+          if (sourcePort < 1 || sourcePort > 65535) throw new Error(`Rule ${ruleId} has invalid source port (${sourcePort})`);
           const proxyOpts = resolveRuleProxyProtocolOptions(rule, tunnel), limits = pickRateLimits(rule, tunnel, group, owner), ruleIface = normalizeNetworkInterface(rule.networkInterface || "") || hostIface;
           const [rHttp, rSocks, rTls] = [blockHttp || runtimeBool(tunnel?.blockHttp), blockSocks || runtimeBool(tunnel?.blockSocks), blockTls || runtimeBool(tunnel?.blockTls)];
-          const commitTunnelRule = (actionFt: string, runFt: string, effProto: string, actionTip: string, actionTp: number, pf: PortForwardSpec, iface: string | undefined, guardObj: any) => {
-            rawActions.push({ op: "apply", ruleId, tunnelId, forwardType: actionFt, protocol: effProto, sourcePort, targetIp: actionTip, targetPort: actionTp, networkInterface: iface || undefined, portForward: pf, ...(runtimeBool(rule.isRunning) ? {} : { reportStatus: true }) });
+          const commitTunnelRule = (actionFt: string, runFt: string, effProto: string, actionTip: string, actionTp: number, pf: PortForwardSpec | undefined, iface: string | undefined, guardObj: any) => {
+            rawActions.push({ op: "apply", ruleId, tunnelId, forwardType: actionFt, protocol: effProto, sourcePort, targetIp: actionTip, targetPort: actionTp, networkInterface: iface || undefined, ...(pf ? { portForward: pf } : {}), ...(runtimeBool(rule.isRunning) ? {} : { reportStatus: true }) });
             activeRulesForLimits.push(rule); runningRules.push({ ruleId, tunnelId, sourcePort, targetIp: effTip, targetPort, protocol: effProto, forwardType: runFt });
             if (guardObj) guardRules.push(guardObj);
             emitTunnelProbe(rule, tunnel, group, exits.map((e) => e.hostId), rawTip || resTip);
           };
           if (isJfTunnel) {
             const rawDials = collectExitDials(ruleId, rule, tunnelId, tunnel, exits); if (!rawDials.length) continue;
+            if (exits.length > JUSTFORWARD_MAX_BACKENDS_PER_RULE || rawDials.length > JUSTFORWARD_MAX_BACKENDS_PER_RULE || targets.length > JUSTFORWARD_MAX_BACKENDS_PER_RULE) {
+              if (quarantineLogs.allowValue(`jf-tunnel-entry:${logHostId}:${tunnelId}:${ruleId}`, `${exits.length}:${rawDials.length}:${targets.length}`, true)) {
+                appendPanelLog("warn", `[AgentHeartbeat] quarantined over-limit JustForward tunnel rule=${ruleId} tunnel=${tunnelId} host=${logHostId} exits=${exits.length} dials=${rawDials.length} targets=${targets.length} max=${JUSTFORWARD_MAX_BACKENDS_PER_RULE}`);
+              }
+              if (runtimeBool(rule.isRunning)) emitTunnelRuleRemove();
+              continue;
+            }
+            if (targets.length > 1 && isTunnelRuleMultiTargetIpHashUnsupported({ tunnelMode: tunnel.mode, protocol, failoverEnabled: true, failoverStrategy: rule.failoverStrategy })) {
+              if (quarantineLogs.allowValue(`jf-tunnel-udp-iphash:${logHostId}:${tunnelId}:${ruleId}`, `${protocol}:${rule.failoverStrategy}`, true)) {
+                appendPanelLog("warn", `[AgentHeartbeat] quarantined unsupported JustForward UDP multi-target ip_hash rule=${ruleId} tunnel=${tunnelId} host=${logHostId} protocol=${protocol}`);
+              }
+              if (runtimeBool(rule.isRunning)) emitTunnelRuleRemove();
+              continue;
+            }
             const dials = await Promise.all(rawDials.map(async (d) => { const ip = (await resolveTargetIpCached(d.rawAddr, false)) || d.rawAddr; return { resolvedIp: ip, port: d.port, addr: hostPort(ip, d.port) }; }));
             const jfEntryIface = normalizeNetworkInterface(rule.networkInterface || ""), needInternalExitProxy = targets.length > 1 && isIpHashStrategy(rule.failoverStrategy) && protocol !== "udp";
-            const jfPlan = compileJustForwardDataplanePlan({ ruleId, tunnelId, sourcePort, protocol, targets: dials, host: updatedHost, localHostSelfIps, primaryFamily: isIP(defaultTunnelHostAddress(updatedHost)), blockHttp: rHttp, blockSocks: rSocks, blockTls: rTls, proxyProtocolReceive: proxyOpts.proxyProtocolReceive, proxyProtocolSend: proxyOpts.proxyProtocolSend, proxyProtocolVersion: proxyOpts.proxyProtocolVersion, needInternalProxy: needInternalExitProxy, limits, interfaceName: jfEntryIface, balance: String(tunnel.loadBalanceStrategy || "round_robin") });
+            const jfPlan = compileJustForwardDataplanePlan({ ruleId, tunnelId, sourcePort, protocol, targets: dials, host: updatedHost, localHostSelfIps, primaryFamily: isIP(defaultTunnelHostAddress(updatedHost)), blockHttp: rHttp, blockSocks: rSocks, blockTls: rTls, proxyProtocolReceive: proxyOpts.proxyProtocolReceive, proxyProtocolSend: proxyOpts.proxyProtocolSend, proxyProtocolVersion: proxyOpts.proxyProtocolVersion, needInternalProxy: needInternalExitProxy, limits, interfaceName: jfEntryIface, balance: String(tunnel.loadBalanceStrategy || "round_robin"), udpExpectReply: runtimeBool(tunnel.udpExpectReply) });
             commitTunnelRule("justforward", "justforward", protocol, dials[0].resolvedIp, dials[0].port, jfPlan.portForward, jfEntryIface, jfPlan.guardRule); continue;
           }
           if (isRealm) {
             const dials = collectExitDials(ruleId, rule, tunnelId, tunnel, exits); if (!dials.length) continue;
-            const tp = getRealmTp(tunnel), effProto = realmTunnelSupportsUdp(tunnel.mode) ? protocol : "tcp", useGuard = (rHttp || rSocks || rTls) && effProto !== "udp", gPort = useGuard ? allocateGuardBackendPort(ruleId, reservedPorts) : 0;
+            const tp = getRealmTp(tunnel), effProto = realmTunnelSupportsUdp(tunnel.mode) ? protocol : "tcp";
+            const badTunStrat = dials.length > 1 && !isLoadBalanceStrategySupported("realm", tunnel.loadBalanceStrategy || "round_robin");
+            const badRuleStrat = targets.length > 1 && !isLoadBalanceStrategySupported("realm", rule.failoverStrategy || "fallback");
+            const badUdpIpHash = targets.length > 1 && isTunnelRuleMultiTargetIpHashUnsupported({ tunnelMode: tunnel.mode, protocol: effProto, failoverEnabled: true, failoverStrategy: rule.failoverStrategy });
+            if (badTunStrat || badRuleStrat || badUdpIpHash) {
+              if (quarantineLogs.allowValue(`tunnel-entry:${logHostId}:${tunnelId}:${ruleId}`, `${tunnel.loadBalanceStrategy}:${rule.failoverStrategy}:${effProto}:${badUdpIpHash}`, true)) {
+                appendPanelLog("warn", `[AgentHeartbeat] quarantined incompatible Realm tunnel rule=${ruleId} tunnel=${tunnelId} host=${logHostId} tunnelStrategy=${String(tunnel.loadBalanceStrategy || "")} ruleStrategy=${String(rule.failoverStrategy || "")} protocol=${effProto}`);
+              }
+              if (runtimeBool(rule.isRunning)) emitTunnelRuleRemove();
+              continue;
+            }
+            const useGuard = ((rHttp || rSocks || rTls) && effProto !== "udp") || limits.inMbps > 0 || limits.outMbps > 0;
             const needInternalRealm = needsInternalRealmExitProxy({ tunnelMode: tunnel.mode, protocol, targetCount: targets.length, strategy: rule.failoverStrategy });
-            const gp = planGuardAndBackendProxyProtocol({ useGuard, hasLocalBackend: useGuard, receive: proxyOpts.proxyProtocolReceive, send: proxyOpts.proxyProtocolSend, version: proxyOpts.proxyProtocolVersion, preserveClientIp: (dials.length > 1 && isIpHashStrategy(tunnel.loadBalanceStrategy)) || needInternalRealm });
+            const realmUdpDirectGuard = useGuard && effProto !== "tcp" && dials.length > 1 && isIpHashStrategy(tunnel.loadBalanceStrategy);
+            if (realmUdpDirectGuard) {
+              const gp = planGuardAndBackendProxyProtocol({ useGuard: true, hasLocalBackend: false, receive: proxyOpts.proxyProtocolReceive, send: proxyOpts.proxyProtocolSend || needInternalRealm, version: proxyOpts.proxyProtocolVersion });
+              commitTunnelRule("guard", "guard", effProto, dials[0].rawAddr, dials[0].port, undefined, ruleIface, buildGuardPayload({ ruleId, tunnelId, sourcePort, targetIp: dials[0].rawAddr, targetPort: dials[0].port, backendPort: 0, backendForwardType: "", protocol: effProto, blockHttp: effProto !== "udp" && rHttp, blockSocks: effProto !== "udp" && rSocks, blockTls: effProto !== "udp" && rTls, proxyProtocolReceive: gp.guardReceive, proxyProtocolSend: gp.guardSend, proxyProtocolVersion: gp.version, limits, backupTargets: dials.slice(1).map((d) => ({ targetIp: d.rawAddr, targetPort: d.port })), interfaceName: ruleIface, balance: "ip_hash" }));
+              continue;
+            }
+            const gPort = useGuard ? allocateGuardBackendPort(ruleId, reservedPorts) : 0;
+            const gp = planGuardAndBackendProxyProtocol({ useGuard, hasLocalBackend: useGuard, receive: proxyOpts.proxyProtocolReceive, send: proxyOpts.proxyProtocolSend, version: proxyOpts.proxyProtocolVersion, preserveClientIp: effProto !== "udp" && ((dials.length > 1 && isIpHashStrategy(tunnel.loadBalanceStrategy)) || needInternalRealm) });
             const extraRemotes = dials.slice(1).map((d) => hostPort(d.rawAddr, d.port));
             const pf = buildPortForwardSpec({ ruleId, tool: "realm", protocol: effProto, listenPort: useGuard ? gPort : sourcePort, bindIp: useGuard ? "127.0.0.1" : "", targetHost: dials[0].rawAddr, targetPort: dials[0].port, ...(extraRemotes.length ? { extraRemotes, balance: formatRealmBalance(tunnel.loadBalanceStrategy, dials.length) } : {}), interfaceName: ruleIface, proxyProtocolReceive: gp.backendReceive, proxyProtocolSend: gp.backendSend || needInternalRealm, proxyProtocolVersion: gp.version, rateLimitMbps: scalarMbps(limits), remoteTransport: tp.entryRemoteTransport });
-            commitTunnelRule("realm", useGuard ? "guard" : "realm", effProto, dials[0].rawAddr, dials[0].port, pf, ruleIface, useGuard ? buildGuardPayload({ ruleId, tunnelId, sourcePort, targetIp: "127.0.0.1", targetPort: gPort, backendPort: gPort, backendForwardType: "realm", protocol: effProto, blockHttp: rHttp, blockSocks: rSocks, blockTls: rTls, proxyProtocolReceive: gp.guardReceive, proxyProtocolSend: gp.guardSend, proxyProtocolVersion: gp.version, limits }) : null); continue;
+            commitTunnelRule("realm", useGuard ? "guard" : "realm", effProto, dials[0].rawAddr, dials[0].port, pf, ruleIface, useGuard ? buildGuardPayload({ ruleId, tunnelId, sourcePort, targetIp: "127.0.0.1", targetPort: gPort, backendPort: gPort, backendForwardType: "realm", protocol: effProto, blockHttp: effProto !== "udp" && rHttp, blockSocks: effProto !== "udp" && rSocks, blockTls: effProto !== "udp" && rTls, proxyProtocolReceive: gp.guardReceive, proxyProtocolSend: gp.guardSend, proxyProtocolVersion: gp.version, limits }) : null); continue;
           }
           const gPlan = getGostPlan(tunnel, exits), exitNodes = gPlan.dialTargets.map((dt, idx) => ({ name: `exit-${ruleId}-${idx}`, addr: dt.addr, connector: gPlan.relay, dialer: { type: gPlan.mode, ...(gPlan.mux ? { metadata: gPlan.mux } : {}) } }));
           if (!exitNodes.length) continue;
+          const badGostTunStrat = exitNodes.length > 1 && !isLoadBalanceStrategySupported("gost", tunnel.loadBalanceStrategy || "round_robin");
+          const badGostRuleStrat = targets.length > 1 && !isLoadBalanceStrategySupported("gost", rule.failoverStrategy || "fallback");
+          if (badGostTunStrat || badGostRuleStrat) {
+            if (quarantineLogs.allowValue(`tunnel-entry:${logHostId}:${tunnelId}:${ruleId}`, `${tunnel.loadBalanceStrategy}:${rule.failoverStrategy}`, true)) {
+              appendPanelLog("warn", `[AgentHeartbeat] quarantined incompatible GOST tunnel rule=${ruleId} tunnel=${tunnelId} host=${logHostId} tunnelStrategy=${String(tunnel.loadBalanceStrategy || "")} ruleStrategy=${String(rule.failoverStrategy || "")}`);
+            }
+            if (runtimeBool(rule.isRunning)) emitTunnelRuleRemove();
+            continue;
+          }
+          if (!effTip || targetPort < 1 || targetPort > 65535) throw new Error(`Rule ${ruleId} is missing valid target address (${effTip}:${targetPort})`);
           const useGuard = (rHttp || rSocks || rTls) && protocol !== "udp", gPort = useGuard ? allocateGuardBackendPort(ruleId, reservedPorts) : 0;
-          const gp = planGuardAndBackendProxyProtocol({ useGuard, hasLocalBackend: useGuard, receive: proxyOpts.proxyProtocolReceive, send: proxyOpts.proxyProtocolSend, version: proxyOpts.proxyProtocolVersion, preserveClientIp: (exitNodes.length > 1 && isIpHashStrategy(tunnel.loadBalanceStrategy)) || (targets.length > 1 && isIpHashStrategy(rule.failoverStrategy)) });
+          const preserveClientIp = (exitNodes.length > 1 && isIpHashStrategy(tunnel.loadBalanceStrategy)) || (targets.length > 1 && isIpHashStrategy(rule.failoverStrategy));
+          const gostSplitUdp = useGuard && protocol === "both" && preserveClientIp;
+          const gp = planGuardAndBackendProxyProtocol({ useGuard, hasLocalBackend: useGuard, receive: proxyOpts.proxyProtocolReceive, send: proxyOpts.proxyProtocolSend, version: proxyOpts.proxyProtocolVersion, preserveClientIp });
           const tp = gostTunnelProxyProtocolPlan({ entryReceive: gp.backendReceive, entrySend: gp.backendSend, exitReceive: proxyOpts.proxyProtocolExitReceive, exitSend: proxyOpts.proxyProtocolExitSend, version: gp.version });
-          const limName = addLimiter(ruleId, limits), chainName = `chain-tunnel-${ruleId}`, listenAddr = useGuard ? `127.0.0.1:${gPort}` : `:${sourcePort}`, retries = Math.max(0, exitNodes.length - 1), fastFail = shouldUseFastTunnelFailover(exitNodes.length) || targets.length > 1;
+          const limName = addLimiter(ruleId, limits), chainName = `chain-tunnel-${ruleId}`, retries = Math.max(0, exitNodes.length - 1), fastFail = shouldUseFastTunnelFailover(exitNodes.length) || targets.length > 1;
           gostChains.push({ name: chainName, hops: [{ name: `hop-tunnel-${ruleId}`, ...(exitNodes.length > 1 ? { selector: gostExitSelector(tunnel.loadBalanceStrategy || "round_robin") } : {}), nodes: exitNodes }] });
           for (const proto of forwardRuleProtocols(protocol, "both")) {
+            // When ip_hash is active on GOST dual-protocol rules, Protocol Guard only inspects TCP while GOST binds UDP directly on :sourcePort so UDP ip_hash sees the real client IP.
+            const svcAddr = useGuard && (!gostSplitUdp || proto === "tcp") ? `127.0.0.1:${gPort}` : `:${sourcePort}`;
             const hBase = { ...(proto === "tcp" && tp.entryHandler ? tp.entryHandler : {}), ...(targets.length > 1 ? { maxTries: targets.length } : {}) };
-            gostServices.push({ name: `jf-${ruleId}-${proto}`, addr: listenAddr, handler: { type: proto, chain: chainName, ...(retries > 0 ? { retries } : {}), metadata: gostTunnelHandlerMetadata(Object.keys(hBase).length ? hBase : undefined) }, listener: buildGostRuleListener(proto), forwarder: buildGostForwarder(ruleId, proto, targets, rule.failoverStrategy), metadata: { ...(proto === "tcp" && tp.entryListener ? tp.entryListener : {}), ...(fastFail ? { dialTimeout: "10s" } : {}), ...(limName ? { "limiter.scope": "service" } : {}), enableStats: true, "observer.resetTraffic": false }, ...(limName ? { limiter: limName } : {}) });
+            gostServices.push({ name: `jf-${ruleId}-${proto}`, addr: svcAddr, handler: { type: proto, chain: chainName, ...(retries > 0 ? { retries } : {}), metadata: gostTunnelHandlerMetadata(Object.keys(hBase).length ? hBase : undefined) }, listener: buildGostRuleListener(proto), forwarder: buildGostForwarder(ruleId, proto, targets, rule.failoverStrategy), metadata: { ...(proto === "tcp" && tp.entryListener ? tp.entryListener : {}), ...(fastFail ? { dialTimeout: "10s" } : {}), ...(limName ? { "limiter.scope": "service" } : {}), enableStats: true, "observer.resetTraffic": false }, ...(limName ? { limiter: limName } : {}) });
           }
           const pf = buildPortForwardSpec({ ruleId, tool: "gost", protocol, listenPort: useGuard ? gPort : sourcePort, bindIp: useGuard ? "127.0.0.1" : "", targetHost: effTip, targetPort, interfaceName: ruleIface, proxyProtocolReceive: gp.backendReceive, proxyProtocolSend: gp.backendSend, proxyProtocolVersion: gp.version, rateLimitMbps: scalarMbps(limits) });
-          commitTunnelRule("gost", useGuard ? "guard" : "gost", protocol, effTip, targetPort, pf, ruleIface, useGuard ? buildGuardPayload({ ruleId, tunnelId, sourcePort, targetIp: "127.0.0.1", targetPort: gPort, backendPort: gPort, backendForwardType: "gost", protocol, blockHttp: rHttp, blockSocks: rSocks, blockTls: rTls, proxyProtocolReceive: gp.guardReceive, proxyProtocolSend: gp.guardSend, proxyProtocolVersion: gp.version, limits }) : null); continue;
+          commitTunnelRule("gost", useGuard && !gostSplitUdp ? "guard" : "gost", protocol, effTip, targetPort, pf, ruleIface, useGuard ? buildGuardPayload({ ruleId, tunnelId, sourcePort, targetIp: "127.0.0.1", targetPort: gPort, backendPort: gPort, backendForwardType: "gost", protocol: gostSplitUdp ? "tcp" : protocol, blockHttp: rHttp, blockSocks: rSocks, blockTls: rTls, proxyProtocolReceive: gp.guardReceive, proxyProtocolSend: gp.guardSend, proxyProtocolVersion: gp.version, limits }) : null); continue;
         }
-        const fType: ForwardType = (FORWARD_TYPES as readonly string[]).includes(String(rule.forwardType || "")) ? (rule.forwardType as ForwardType) : "gost";
+        const rawFType = String(rule.forwardType || "").trim().toLowerCase();
+        if (!(FORWARD_TYPES as readonly string[]).includes(rawFType)) throw new Error(`Unsupported forwardType "${String(rule.forwardType ?? "")}" for rule ${ruleId}`);
+        const fType = rawFType as ForwardType;
         const allowed = isForwardProtocolEnabled(protoSettings, fType), ruleIface = normalizeNetworkInterface(rule.networkInterface || "") || hostIface, limits = pickRateLimits(rule, null, group, owner), proxyOpts = resolveRuleProxyProtocolOptions(rule, null), isJf = fType === "justforward";
-        const jfDirect = isJf ? compileJustForwardDataplanePlan({ ruleId, tunnelId: 0, sourcePort, protocol, targets, host: updatedHost, localHostSelfIps, blockHttp, blockSocks, blockTls, proxyProtocolReceive: proxyOpts.proxyProtocolReceive, proxyProtocolSend: proxyOpts.proxyProtocolSend, proxyProtocolVersion: proxyOpts.proxyProtocolVersion, limits, interfaceName: ruleIface, balance: rule.failoverStrategy || "fallback", tcpFastOpen: runtimeBool(rule.tcpFastOpen), zeroCopy: runtimeBool(rule.zeroCopy) }) : null;
-        const extraRemotes = fType === "realm" && targets.length > 1 ? targets.slice(1).map((t) => t.addr) : [], useGuard = !isJf && (blockHttp || blockSocks || blockTls) && protocol !== "udp", isProc = fType === "gost" || fType === "realm" || fType === "socat";
         const willApply = isRuleEnabled && allowed && !(Number(rule.forwardGroupId || 0) > 0 && String(group?.groupMode || "") !== "port" && !rule.isForwardGroupTemplate && localTrafficExcluded);
-        const gPort = useGuard && isProc && (willApply || isPendingDelete || runtimeBool(rule.isRunning)) ? allocateGuardBackendPort(ruleId, willApply ? reservedPorts : new Set(reservedPorts)) : 0;
-        const gp = isJf ? { guardReceive: false, guardSend: false, backendReceive: false, backendSend: false, version: proxyOpts.proxyProtocolVersion } : planGuardAndBackendProxyProtocol({ useGuard, hasLocalBackend: (fType === "gost" || fType === "realm") && gPort > 0, receive: proxyOpts.proxyProtocolReceive, send: proxyOpts.proxyProtocolSend, version: proxyOpts.proxyProtocolVersion, preserveClientIp: (fType === "gost" || fType === "realm") && targets.length > 1 && isIpHashStrategy(rule.failoverStrategy) });
-        const spec = jfDirect ? jfDirect.portForward : buildPortForwardSpec({ ruleId, tool: fType, protocol, listenPort: gPort > 0 ? gPort : sourcePort, targetHost: effTip, targetPort, ...(extraRemotes.length ? { extraRemotes, balance: formatRealmBalance(rule.failoverStrategy || "fallback", targets.length) } : {}), bindIp: gPort > 0 ? "127.0.0.1" : "", interfaceName: ruleIface, proxyProtocolReceive: gp.backendReceive, proxyProtocolSend: gp.backendSend, proxyProtocolVersion: gp.version, rateLimitMbps: scalarMbps(limits), tcpFastOpen: runtimeBool(rule.tcpFastOpen), zeroCopy: runtimeBool(rule.zeroCopy) });
-        if (!willApply) { if (isPendingDelete || runtimeBool(rule.isRunning)) rawActions.push({ op: "remove", ruleId, forwardType: fType, protocol, sourcePort, targetIp: effTip, targetPort, networkInterface: ruleIface || undefined, portForward: spec }); continue; }
+        const useGuard = !isJf && (((blockHttp || blockSocks || blockTls) && protocol !== "udp") || (fType === "realm" && (limits.inMbps > 0 || limits.outMbps > 0))), isProc = fType === "gost" || fType === "realm" || fType === "socat";
+        const realmDirectUdpGuard = fType === "realm" && useGuard && protocol !== "tcp" && targets.length > 1 && isIpHashStrategy(rule.failoverStrategy);
+        const emitDirectRuleRemove = () => {
+          const remGPort = useGuard && isProc && !realmDirectUdpGuard ? allocateGuardBackendPort(ruleId, new Set(reservedPorts)) : 0;
+          const remSpec = buildPortForwardSpec({ ruleId, tool: fType, ...(isJf ? { justforwardTcpMode: rule.justforwardTcpMode } : {}), protocol, listenPort: remGPort > 0 ? remGPort : sourcePort, targetHost: effTip || "127.0.0.1", targetPort: targetPort || 1, bindIp: remGPort > 0 ? "127.0.0.1" : "", interfaceName: ruleIface });
+          rawActions.push({ op: "remove", ruleId, forwardType: fType, protocol, sourcePort, targetIp: effTip, targetPort, networkInterface: ruleIface || undefined, portForward: remSpec });
+        };
+        if (!willApply) {
+          if (isPendingDelete || runtimeBool(rule.isRunning) || (isRuleEnabled && !allowed)) emitDirectRuleRemove();
+          continue;
+        }
+        if (failoverError) {
+          if (quarantineLogs.allowValue(`direct-failover-targets:${logHostId}:${ruleId}`, failoverError, true)) {
+            appendPanelLog("warn", `[AgentHeartbeat] quarantined direct rule=${ruleId} host=${logHostId} invalid failoverTargets: ${failoverError}`);
+          }
+          if (runtimeBool(rule.isRunning)) emitDirectRuleRemove();
+          continue;
+        }
+        if (!effTip || targetPort < 1 || targetPort > 65535 || sourcePort < 1 || sourcePort > 65535) {
+          throw new Error(`Rule ${ruleId} is missing valid source port or target address (sourcePort=${sourcePort}, target=${effTip}:${targetPort})`);
+        }
+        if ((fType === "gost" || fType === "realm") && targets.length > 1 && !isLoadBalanceStrategySupported(fType, rule.failoverStrategy || "fallback")) {
+          if (quarantineLogs.allowValue(`direct-rule:${logHostId}:${ruleId}`, `${fType}:${rule.failoverStrategy}`, true)) {
+            appendPanelLog("warn", `[AgentHeartbeat] quarantined incompatible direct rule=${ruleId} host=${logHostId} engine=${fType} strategy=${String(rule.failoverStrategy || "")} targets=${targets.length}`);
+          }
+          if (runtimeBool(rule.isRunning)) emitDirectRuleRemove();
+          continue;
+        }
+        if (isJf && targets.length > JUSTFORWARD_MAX_BACKENDS_PER_RULE) {
+          if (quarantineLogs.allowValue(`jf-direct-rule:${logHostId}:${ruleId}`, String(targets.length), true)) {
+            appendPanelLog("warn", `[AgentHeartbeat] quarantined over-limit JustForward direct rule=${ruleId} host=${logHostId} targets=${targets.length} max=${JUSTFORWARD_MAX_BACKENDS_PER_RULE}`);
+          }
+          if (runtimeBool(rule.isRunning)) emitDirectRuleRemove();
+          continue;
+        }
+        const jfDirect = isJf ? compileJustForwardDataplanePlan({ ruleId, tunnelId: 0, sourcePort, protocol, targets, host: updatedHost, localHostSelfIps, blockHttp, blockSocks, blockTls, proxyProtocolReceive: proxyOpts.proxyProtocolReceive, proxyProtocolSend: proxyOpts.proxyProtocolSend, proxyProtocolVersion: proxyOpts.proxyProtocolVersion, limits, interfaceName: ruleIface, balance: rule.failoverStrategy || "fallback", tcpFastOpen: runtimeBool(rule.tcpFastOpen), zeroCopy: runtimeBool(rule.zeroCopy), udpExpectReply: runtimeBool(rule.udpExpectReply) }) : null;
+        const guardOwns = useGuard && (!isProc || realmDirectUdpGuard);
+        const gPort = useGuard && !guardOwns ? allocateGuardBackendPort(ruleId, reservedPorts) : 0;
+        const gp = isJf ? { guardReceive: false, guardSend: false, backendReceive: false, backendSend: false, version: proxyOpts.proxyProtocolVersion } : planGuardAndBackendProxyProtocol({ useGuard, hasLocalBackend: (fType === "gost" || fType === "realm") && gPort > 0, receive: proxyOpts.proxyProtocolReceive, send: proxyOpts.proxyProtocolSend, version: proxyOpts.proxyProtocolVersion, preserveClientIp: protocol !== "udp" && (fType === "gost" || fType === "realm") && targets.length > 1 && isIpHashStrategy(rule.failoverStrategy) });
+        const extraRemotes = fType === "realm" && !guardOwns && targets.length > 1 ? targets.slice(1).map((t) => t.addr) : [];
+        const spec = jfDirect ? jfDirect.portForward : guardOwns ? undefined : buildPortForwardSpec({ ruleId, tool: fType, protocol, listenPort: gPort > 0 ? gPort : sourcePort, targetHost: effTip, targetPort, ...(extraRemotes.length ? { extraRemotes, balance: formatRealmBalance(rule.failoverStrategy || "fallback", targets.length), autoFailback: runtimeBool(rule.autoFailback, true) } : {}), bindIp: gPort > 0 ? "127.0.0.1" : "", interfaceName: ruleIface, proxyProtocolReceive: gp.backendReceive, proxyProtocolSend: gp.backendSend, proxyProtocolVersion: gp.version, rateLimitMbps: scalarMbps(limits), tcpFastOpen: runtimeBool(rule.tcpFastOpen), zeroCopy: runtimeBool(rule.zeroCopy) });
+        const gostSplitGuard = fType === "gost" && useGuard && protocol === "both" && targets.length > 1 && isIpHashStrategy(rule.failoverStrategy);
         if (fType === "gost") {
-          const limName = addLimiter(ruleId, limits), addr = gPort > 0 ? `127.0.0.1:${gPort}` : `:${sourcePort}`;
+          const limName = addLimiter(ruleId, limits);
           for (const proto of forwardRuleProtocols(protocol, "both")) {
+            const addr = gPort > 0 && (!gostSplitGuard || proto === "tcp") ? `127.0.0.1:${gPort}` : `:${sourcePort}`;
             const hMeta: Record<string, unknown> = { ...(proto === "tcp" && gp.backendSend ? gostProxyProtocolMetadata(gp.version) : {}), ...(targets.length > 1 ? { maxTries: targets.length } : {}) };
             gostServices.push({ name: `jf-${ruleId}-${proto}`, addr, handler: { type: proto, ...(Object.keys(hMeta).length ? { metadata: hMeta } : {}) }, listener: buildGostRuleListener(proto), forwarder: buildGostForwarder(ruleId, proto, targets, rule.failoverStrategy), metadata: { ...(proto === "tcp" && gp.backendReceive ? gostProxyProtocolMetadata(gp.version) : {}), ...(targets.length > 1 ? { dialTimeout: "8s" } : {}), ...(limName ? { "limiter.scope": "service" } : {}), enableStats: true, "observer.resetTraffic": false }, ...(limName ? { limiter: limName } : {}) });
           }
         }
-        const fgHealth = fgHealthSpec(rule, group), guardOwns = useGuard && !isProc;
-        rawActions.push({ op: "apply", ruleId, forwardType: guardOwns ? "guard" : fType, protocol, sourcePort, targetIp: effTip, targetPort, networkInterface: ruleIface || undefined, portForward: guardOwns ? undefined : spec, ...(runtimeBool(rule.isRunning) ? {} : { reportStatus: true }) });
+        const fgHealth = fgHealthSpec(rule, group);
+        rawActions.push({ op: "apply", ruleId, forwardType: guardOwns ? "guard" : fType, protocol, sourcePort, targetIp: effTip, targetPort, networkInterface: ruleIface || undefined, ...(spec ? { portForward: spec } : {}), ...(runtimeBool(rule.isRunning) ? {} : { reportStatus: true }) });
         activeRulesForLimits.push(rule);
-        runningRules.push({ ruleId, sourcePort, targetIp: effTip, targetPort, protocol, forwardType: isJf ? "justforward" : (useGuard ? "guard" : fType), ...(fgHealth ? { forwardGroupHealth: fgHealth } : {}) });
+        runningRules.push({ ruleId, sourcePort, targetIp: effTip, targetPort, protocol, forwardType: isJf ? "justforward" : (useGuard && !gostSplitGuard ? "guard" : fType), ...(fgHealth ? { forwardGroupHealth: fgHealth } : {}) });
         ruleLatencyProbes.push({ ruleId, targetIp: effTip, targetPort, method: normalizeRuleLatencyProbeMethod(rule.latencyProbeMethod || ruleLatencyProbeMethodForRule(rule)), ...(fgHealth ? { forwardGroupHealth: fgHealth } : {}) });
         if (jfDirect?.guardRule) guardRules.push(jfDirect.guardRule);
-        else if (useGuard) guardRules.push(buildGuardPayload({ ruleId, tunnelId: 0, sourcePort, targetIp: gPort > 0 ? "127.0.0.1" : effTip, targetPort: gPort > 0 ? gPort : targetPort, backendPort: gPort, backendForwardType: gPort > 0 ? fType : "", protocol, blockHttp, blockSocks, blockTls, proxyProtocolReceive: gp.guardReceive, proxyProtocolSend: gp.guardSend, proxyProtocolVersion: gp.version, limits }));
+        else if (useGuard) guardRules.push(buildGuardPayload({ ruleId, tunnelId: 0, sourcePort, targetIp: gPort > 0 ? "127.0.0.1" : effTip, targetPort: gPort > 0 ? gPort : targetPort, backendPort: gPort, backendForwardType: gPort > 0 ? fType : "", protocol: gostSplitGuard ? "tcp" : protocol, blockHttp: protocol !== "udp" && blockHttp, blockSocks: protocol !== "udp" && blockSocks, blockTls: protocol !== "udp" && blockTls, proxyProtocolReceive: gp.guardReceive, proxyProtocolSend: gp.guardSend, proxyProtocolVersion: gp.version, limits, ...(realmDirectUdpGuard ? { backupTargets: targets.slice(1).map((t) => ({ targetIp: t.resolvedIp, targetPort: t.port })), interfaceName: ruleIface, balance: "ip_hash" } : {}) }));
       }
       const realmExitEps: RealmTunnelExitEndpoint[] = [];
       const electProbeExit = (exits: Array<{ hostId: number; primary: boolean }>) => { const avail = (hid: number) => { const h = hostById.get(hid); return !!h && !hostTrafficExcluded(h) && runtimeBool(h.isOnline) && db.isFreshHostHeartbeat(h.lastHeartbeat); }; const prim = exits.find((e) => e.primary); return prim && avail(prim.hostId) ? prim.hostId : exits.find((e) => avail(e.hostId))?.hostId ?? exits[0]?.hostId ?? 0; };
       const emitExitRuleProbes = (tunnel: any, exits: Array<{ hostId: number; primary: boolean }>, gatedExitRules: any[]) => { if (!exits.length || electProbeExit(exits) !== logHostId) return; const allowed = exits.map((e) => e.hostId); for (const r of gatedExitRules) if (!r.isForwardGroupTemplate && runtimeBool(r.isEnabled) && !runtimeBool(r.pendingDelete)) emitTunnelProbe(r, tunnel, Number(r.forwardGroupId || 0) > 0 ? groupsById.get(Number(r.forwardGroupId)) : null, allowed); };
       const activeHostTunnels: Array<{ tunnel: any; tid: number; exits: Array<{ hostId: number; listenPort: number; connectHost: string | null; primary: boolean; exitNodeId: number; origIdx: number }>; localExits: Array<{ hostId: number; listenPort: number; connectHost: string | null; primary: boolean; exitNodeId: number; origIdx: number }>; isEntry: boolean; isMultiExit: boolean; topoKey: string; isGost: boolean; isRealm: boolean; isJfTunnel: boolean; needExitRules: boolean }> = [];
       for (const tunnel of hostTunnels as any[]) {
-        if (isReverseTunnel(tunnel) || !runtimeBool(tunnel.isEnabled) || !isTunnelProtocolEnabled(protoSettings, tunnel)) continue;
-        const tid = Number(tunnel.id), eIds = entryIdsByTid.get(tid) || [Number(tunnel.entryHostId || 0)], rawExits = activeExitsFor(tunnel, exitsByTid.get(tid) || []).map((ep, origIdx) => ({ ...ep, origIdx })), exits = rawExits.filter((e) => !hostTrafficExcluded(hostById.get(e.hostId))), localExits = localTrafficExcluded ? [] : exits.filter((e) => e.hostId === logHostId);
-        const isEntry = eIds.includes(logHostId) && !localTrafficExcluded, isMultiExit = runtimeBool(tunnel.loadBalanceEnabled) && exitGroupUsesMultipleExits(tunnel.loadBalanceStrategy) && rawExits.length > 1, topoKey = tunnelProbeTopologyKey(tunnel, hopsByTid.get(tid) || [], rawExtraExitsByTid.get(tid) || []);
+        if (isReverseTunnel(tunnel) || !runtimeBool(tunnel.isEnabled)) continue;
         const isGost = isGostMode(tunnel), isRealm = !isGost && isRealmTunnelMode(tunnel.mode), isJfTunnel = !isGost && !isRealm && isJustForwardTunnelProtocol(tunnel.mode);
-        if (isGost || isRealm || isJfTunnel) activeHostTunnels.push({ tunnel, tid, exits, localExits, isEntry, isMultiExit, topoKey, isGost, isRealm, isJfTunnel, needExitRules: localExits.length > 0 && (isRealm || isJfTunnel || electProbeExit(exits) === logHostId) });
+        if (!isGost && !isRealm && !isJfTunnel) throw new Error(`Unsupported tunnel mode "${String(tunnel.mode ?? "")}" for tunnel ${Number(tunnel.id || 0)}`);
+        if (!isTunnelProtocolEnabled(protoSettings, tunnel)) continue;
+        const tid = Number(tunnel.id), eIds = entryIdsByTid.get(tid) || [Number(tunnel.entryHostId || 0)], rawExits = activeExitsFor(tunnel, exitsByTid.get(tid) || []).map((ep, origIdx) => ({ ...ep, origIdx })), exits = rawExits.filter((e) => !hostTrafficExcluded(hostById.get(e.hostId))), localExits = localTrafficExcluded ? [] : exits.filter((e) => e.hostId === logHostId);
+        if ((isGost || isRealm) && exits.length > 1 && !isLoadBalanceStrategySupported(isRealm ? "realm" : "gost", tunnel.loadBalanceStrategy || "round_robin")) {
+          if (quarantineLogs.allowValue(`tunnel-exit:${logHostId}:${tid}`, `${tunnel.mode}:${tunnel.loadBalanceStrategy}`, true)) {
+            appendPanelLog("warn", `[AgentHeartbeat] quarantined incompatible multi-exit tunnel=${tid} host=${logHostId} mode=${String(tunnel.mode || "")} strategy=${String(tunnel.loadBalanceStrategy || "")}`);
+          }
+          continue;
+        }
+        if (isJfTunnel && exits.length > JUSTFORWARD_MAX_BACKENDS_PER_RULE) {
+          if (quarantineLogs.allowValue(`jf-tunnel-exit:${logHostId}:${tid}`, String(exits.length), true)) {
+            appendPanelLog("warn", `[AgentHeartbeat] quarantined over-limit JustForward multi-exit tunnel=${tid} host=${logHostId} exits=${exits.length} max=${JUSTFORWARD_MAX_BACKENDS_PER_RULE}`);
+          }
+          continue;
+        }
+        const isEntry = eIds.includes(logHostId) && !localTrafficExcluded, isMultiExit = runtimeBool(tunnel.loadBalanceEnabled) && exitGroupUsesMultipleExits(tunnel.loadBalanceStrategy) && rawExits.length > 1, topoKey = tunnelProbeTopologyKey(tunnel, hopsByTid.get(tid) || [], rawExtraExitsByTid.get(tid) || []);
+        activeHostTunnels.push({ tunnel, tid, exits, localExits, isEntry, isMultiExit, topoKey, isGost, isRealm, isJfTunnel, needExitRules: localExits.length > 0 && (isRealm || isJfTunnel || electProbeExit(exits) === logHostId) });
       }
       const exitRuleTids = activeHostTunnels.filter((t) => t.needExitRules).map((t) => t.tid), rawExitRules = exitRuleTids.length ? await db.getForwardRulesByTunnelIds(exitRuleTids) as any[] : [];
       const gatedExitRulesAll = rawExitRules.length ? await gateForwardRulesForRuntime(rawExitRules) : [], gatedExitRulesByTid = groupByNum(gatedExitRulesAll, (r) => Number(r.tunnelId || 0));
@@ -493,25 +625,57 @@ export function registerAgentHeartbeatRoute(agentRouter: Router) {
             if (isJfTunnel) rawActions.push({ op: "apply", statusType: "tunnel", ruleId: 0, tunnelId: tid, forwardType: "justforward-tunnel-probe", protocol: "both", sourcePort: ep.listenPort, reportStatus: true });
             else realmExitEps.push({ listenPort: ep.listenPort, remoteAddr: "127.0.0.1:9", listenTransport: tp!.exitListenTransport, useUdp: tp!.supportsUdp });
           }
-          const gatedExitRules = gatedExitRulesByTid.get(tid) || []; emitExitRuleProbes(tunnel, exits, gatedExitRules);
+          const gatedExitRules = gatedExitRulesByTid.get(tid) || [], validExitRules: any[] = [];
           for (const er of gatedExitRules as any[]) {
             if (er.isForwardGroupTemplate || !runtimeBool(er.isEnabled) || runtimeBool(er.pendingDelete)) continue;
-            const tgs = await resolveRuleTargets(Number(er.id), er, false, dnsWatches, true); if (!tgs.length) continue;
+            const { targets: tgs, failoverError: erFailoverErr } = await resolveRuleTargets(Number(er.id), er, false, dnsWatches, true);
+            if (erFailoverErr) {
+              if (quarantineLogs.allowValue(`exit-failover-targets:${logHostId}:${tid}:${Number(er.id)}`, erFailoverErr, true)) {
+                appendPanelLog("warn", `[AgentHeartbeat] quarantined exit rule=${Number(er.id)} tunnel=${tid} host=${logHostId} invalid failoverTargets: ${erFailoverErr}`);
+              }
+              continue;
+            }
+            if (!tgs.length) continue;
             const erProto = normalizeForwardRuleProtocol(er.protocol, "both"), erProxy = resolveRuleProxyProtocolOptions(er, tunnel), erProxySend = Boolean(erProxy.proxyProtocolSend);
+            let emittedExitEp = false;
             for (const ep of localExits) {
               const port = ep.primary ? Number(er.tunnelExitPort || 0) : Number(realmExitMap.get(`${Number(er.id)}:${logHostId}`) || 0); if (port <= 0 || port === ep.listenPort) continue;
               if (isJfTunnel) {
+                if (tgs.length > JUSTFORWARD_MAX_BACKENDS_PER_RULE) {
+                  if (quarantineLogs.allowValue(`jf-exit-rule:${logHostId}:${tid}:${Number(er.id)}`, String(tgs.length), true)) {
+                    appendPanelLog("warn", `[AgentHeartbeat] quarantined over-limit JustForward exit rule=${Number(er.id)} tunnel=${tid} host=${logHostId} targets=${tgs.length} max=${JUSTFORWARD_MAX_BACKENDS_PER_RULE}`);
+                  }
+                  continue;
+                }
+                if (tgs.length > 1 && isTunnelRuleMultiTargetIpHashUnsupported({ tunnelMode: tunnel.mode, protocol: erProto, failoverEnabled: true, failoverStrategy: er.failoverStrategy })) {
+                  if (quarantineLogs.allowValue(`jf-exit-udp-iphash:${logHostId}:${tid}:${Number(er.id)}`, `${erProto}:${er.failoverStrategy}`, true)) {
+                    appendPanelLog("warn", `[AgentHeartbeat] quarantined unsupported JustForward UDP multi-target ip_hash exit rule=${Number(er.id)} tunnel=${tid} host=${logHostId} protocol=${erProto}`);
+                  }
+                  continue;
+                }
                 const erNeedInternalProxy = tgs.length > 1 && isIpHashStrategy(er.failoverStrategy) && erProto !== "udp", exitRuleId = makeJustForwardExitRuleId(Number(er.id));
                 const rawEpDial = selectTunnelDialAddress(ep.primary ? tunnel : { ...tunnel, connectHost: ep.connectHost }, updatedHost), resolvedEpDial = rawEpDial && isIP(rawEpDial) === 0 ? ((await resolveTargetIpCached(rawEpDial, false)) || rawEpDial) : rawEpDial;
-                const exitPlan = compileJustForwardDataplanePlan({ ruleId: exitRuleId, tunnelId: tid, sourcePort: port, protocol: erProto, targets: tgs, host: updatedHost, localHostSelfIps, primaryFamily: isIP(resolvedEpDial), blockHttp, blockSocks, blockTls, proxyProtocolReceive: false, proxyProtocolSend: erProxySend, guardProxyReceive: erProxySend || erNeedInternalProxy, guardProxySend: erProxySend, proxyProtocolVersion: erProxy.proxyProtocolVersion, needInternalProxy: erNeedInternalProxy, limits: { inMbps: 0, outMbps: 0 }, rateLimitMbps: 0, interfaceName: "", balance: String(er.failoverStrategy || "fallback") });
+                const exitPlan = compileJustForwardDataplanePlan({ ruleId: exitRuleId, tunnelId: tid, sourcePort: port, protocol: erProto, targets: tgs, host: updatedHost, localHostSelfIps, primaryFamily: isIP(resolvedEpDial), blockHttp, blockSocks, blockTls, proxyProtocolReceive: false, proxyProtocolSend: erProxySend, guardProxyReceive: erProxySend || erNeedInternalProxy, guardProxySend: erProxySend, proxyProtocolVersion: erProxy.proxyProtocolVersion, needInternalProxy: erNeedInternalProxy, limits: { inMbps: 0, outMbps: 0 }, rateLimitMbps: 0, interfaceName: "", balance: String(er.failoverStrategy || "fallback"), udpExpectReply: runtimeBool(er.udpExpectReply) });
                 rawActions.push({ op: "apply", ruleId: exitRuleId, tunnelId: tid, forwardType: "justforward", protocol: erProto, sourcePort: port, targetIp: tgs[0].resolvedIp, targetPort: tgs[0].port, portForward: exitPlan.portForward, reportStatus: false });
                 if (exitPlan.guardRule) guardRules.push(exitPlan.guardRule);
+                emittedExitEp = true;
               } else {
-                const extras = tgs.slice(1).map((t) => t.addr), erNeedInternalProxy = needsInternalRealmExitProxy({ tunnelMode: tunnel.mode, protocol: er.protocol, targetCount: tgs.length, strategy: er.failoverStrategy });
-                realmExitEps.push({ listenPort: port, remoteAddr: tgs[0].addr, ...(extras.length ? { extraRemotes: extras, balance: formatRealmBalance(er.failoverStrategy || "fallback", tgs.length) } : {}), listenTransport: tp!.exitListenTransport, useUdp: tp!.supportsUdp && erProto !== "tcp", acceptProxy: erProxySend || erNeedInternalProxy, sendProxy: erProxySend, sendProxyVersion: erProxy.proxyProtocolVersion });
+                const badRealmExitStrat = tgs.length > 1 && !isLoadBalanceStrategySupported("realm", er.failoverStrategy || "fallback");
+                const badRealmExitUdpIpHash = tgs.length > 1 && isTunnelRuleMultiTargetIpHashUnsupported({ tunnelMode: tunnel.mode, protocol: erProto, failoverEnabled: true, failoverStrategy: er.failoverStrategy });
+                if (badRealmExitStrat || badRealmExitUdpIpHash) {
+                  if (quarantineLogs.allowValue(`realm-exit-rule:${logHostId}:${tid}:${Number(er.id)}`, `${er.failoverStrategy}:${erProto}:${badRealmExitUdpIpHash}`, true)) {
+                    appendPanelLog("warn", `[AgentHeartbeat] quarantined incompatible Realm exit rule=${Number(er.id)} tunnel=${tid} host=${logHostId} strategy=${String(er.failoverStrategy || "")} protocol=${erProto}`);
+                  }
+                  continue;
+                }
+                const extras = tgs.slice(1).map((t) => t.addr), erNeedInternalProxy = needsInternalRealmExitProxy({ tunnelMode: tunnel.mode, protocol: er.protocol, targetCount: tgs.length, strategy: er.failoverStrategy }), epNoTcp = tp!.supportsUdp && erProto === "udp", epUseUdp = tp!.supportsUdp && erProto !== "tcp";
+                realmExitEps.push({ listenPort: port, remoteAddr: tgs[0].addr, ...(extras.length ? { extraRemotes: extras, balance: formatRealmBalance(er.failoverStrategy || "fallback", tgs.length), ...(runtimeBool(er.autoFailback, true) ? {} : { autoFailback: false }) } : {}), listenTransport: tp!.exitListenTransport, ...(epNoTcp ? { noTcp: true } : {}), useUdp: epUseUdp, acceptProxy: !epNoTcp && (erProxySend || erNeedInternalProxy), sendProxy: !epNoTcp && erProxySend, sendProxyVersion: erProxy.proxyProtocolVersion });
+                emittedExitEp = true;
               }
             }
+            if (emittedExitEp) validExitRules.push(er);
           }
+          emitExitRuleProbes(tunnel, exits, validExitRules);
         }
         if (isEntry) {
           const m = normalizeLinkProbeMethod(tunnel.probeMethod || "ping_tcp");
@@ -547,7 +711,12 @@ export function registerAgentHeartbeatRoute(agentRouter: Router) {
       const tcpingRequested = hasHostTcpingRequest(logHostId); if (tcpingRequested) clearHostTcpingRequest(logHostId);
       const hasInteractive = !!(lookingGlassTests.length || iperf3Tasks.length || linkSpeedTasks.length || selfTests.length || tcpingRequested || hasQueuedLookingGlassAgentTasks(logHostId) || hasQueuedIperf3AgentTasks(logHostId) || hasQueuedLinkSpeedTasks(logHostId));
       const prevSig = desiredStateSendCache.get(logHostId)?.signature, sendDesired = shouldSendDesiredState(logHostId, desiredStateHash, forceReconcile, issuedAt);
-      if (sendDesired && prevSig !== desiredStateHash) for (const a of orderedActions) agentStatusOrderGuard.expect(agentStatusOrderingKey(logHostId, a), a.issuedAt, issuedAt);
+      if (sendDesired && prevSig !== desiredStateHash) {
+        for (const a of orderedActions) agentStatusOrderGuard.expect(agentStatusOrderingKey(logHostId, a), a.issuedAt, issuedAt);
+        if (orderedActions.some((a) => a.forwardType === "justforward-tunnel-probe")) {
+          agentStatusOrderGuard.expect(agentStatusOrderingKey(logHostId, { statusType: "runtime", forwardType: "justforward-tunnel-sync" }), issuedAt, issuedAt);
+        }
+      }
       const desiredState = sendDesired ? { version: 1, issuedAt, configRevision, configHash: desiredStateHash, actions: orderedActions } : undefined;
       const stateSections = buildStateSections(compiledSections, req.body?.stateSignatures), panelUrlUpdate = evaluateAgentHeartbeatPanelUrl({ host, reportedPanelUrl: req.body?.panelUrl, configuredPanelUrl: allSettings.panelPublicUrl || "" });
       const idleNextInterval = selectAgentHeartbeatInterval({ requestLocalState: false, hasInteractiveTasks: false, metricsWatching }), nextInterval = selectAgentHeartbeatInterval({ requestLocalState: false, hasInteractiveTasks: hasInteractive, metricsWatching });

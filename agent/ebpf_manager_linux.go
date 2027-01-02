@@ -64,6 +64,7 @@ type justforwardEBPFManager struct {
 	hostPortsFetchedAtUnix atomic.Int64
 	perCPUStats            []jfBPFRuleStats
 	stopCh                 chan struct{}
+	probeTrigger           chan struct{}
 	bgCancel               context.CancelFunc
 	stopping               atomic.Bool
 	resolveFn              func(context.Context, PortForwardSpec) ([]jfBPFBackendVal, []string, []int, error)
@@ -645,10 +646,10 @@ func (m *justforwardEBPFManager) startBackgroundLoopsLocked() {
 	if m.watcherStarted {
 		return
 	}
-	m.watcherStarted, m.stopCh = true, make(chan struct{})
+	m.watcherStarted, m.stopCh, m.probeTrigger = true, make(chan struct{}), make(chan struct{}, 1)
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 	m.bgCancel = bgCancel
-	stopCh := m.stopCh
+	stopCh, probeTrigger := m.stopCh, m.probeTrigger
 	go func() {
 		ch, done := make(chan netlink.LinkUpdate, 32), make(chan struct{})
 		defer close(done)
@@ -713,12 +714,17 @@ func (m *justforwardEBPFManager) startBackgroundLoopsLocked() {
 		}
 	}()
 	go func() {
-		t := time.NewTicker(5 * time.Second)
+		t := time.NewTicker(2 * time.Second)
 		defer t.Stop()
 		for {
 			select {
 			case <-stopCh:
 				return
+			case <-probeTrigger:
+				if m.stopping.Load() {
+					return
+				}
+				m.probeMultiBackendHealthContext(bgCtx)
 			case <-t.C:
 				if m.stopping.Load() {
 					return
@@ -727,6 +733,16 @@ func (m *justforwardEBPFManager) startBackgroundLoopsLocked() {
 			}
 		}
 	}()
+}
+
+func (m *justforwardEBPFManager) triggerMultiBackendProbeLocked() {
+	if m.probeTrigger == nil || m.stopping.Load() {
+		return
+	}
+	select {
+	case m.probeTrigger <- struct{}{}:
+	default:
+	}
 }
 
 func (m *justforwardEBPFManager) syncRuleBackendsAndTotalsLocked(active *justforwardActiveRule, backendsMap, rulesMap *ebpf.Map) {
@@ -1380,6 +1396,9 @@ func applyJustForwardForward(spec PortForwardSpec) error {
 	}
 	jfEBPFManager.syncLocalPortsBitmapLocked()
 	jfEBPFManager.syncActivePortsBitmapLocked()
+	if len(addrs) > 1 && normalizeForwardProtocol(spec.Protocol) != "udp" {
+		jfEBPFManager.triggerMultiBackendProbeLocked()
+	}
 	return nil
 }
 

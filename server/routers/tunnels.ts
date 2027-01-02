@@ -6,7 +6,7 @@ import * as db from "../db";
 import { afterDatabaseCommit, afterDatabaseTransactionSettled } from "../dbRuntime";
 import { appendPanelLog } from "../_core/panelLogger";
 import { pushAgentRefresh } from "../agentEvents";
-import { invalidateAgentDesiredStateCache } from "../agentHeartbeatRoute";
+import { invalidateAgentDesiredStateCache, isHostAvailableForTunnelRouting } from "../agentHeartbeatRoute";
 import { buildLinkAvailabilitySummaryIndex, cachedLatencyQuery, clientRequestIdSchema, missingPortForwardToolMessage, pageInputShape, portForwardToolPreflight, publicLinkAvailabilitySummary, pushTunnelEndpointRefresh, reorderInputShape, withApiIdempotency } from "./helpers";
 import { defaultTunnelHostAddress, isRealmTunnelMode, realmTunnelSupportsUdp, requireTunnelProtocolEnabled, sanitizeRealmTunnelDomain, selectTunnelDialAddress } from "../forwardProtocols";
 import { groupByNum, posInt, rowBool as dbBool, uniquePositiveIds } from "../repositories/repositoryUtils";
@@ -332,6 +332,7 @@ export const tunnelsRouter = router({
     const allExitEndpoints = [{ hostId: Number(tunnel.exitHostId), listenPort: targetPort, connectHost: tunnel.connectHost ?? null, isEnabled: true, primary: true }, ...enabledExtras.map((n) => ({ ...n, hostId: Number(n.hostId), listenPort: Number(n.listenPort || 0), connectHost: n.connectHost ?? null, primary: false }))];
     let probeEntryIds = entryHostIds.filter((hid) => !hostTrafficExcluded(hostMap.get(hid))), probeExits = allExitEndpoints.filter((ep) => !hostTrafficExcluded(hostMap.get(ep.hostId)));
     if (input.entryHostId) { if (!entryHostIds.includes(input.entryHostId)) throw new Error("所选入口主机不属于当前隧道"); if (hostTrafficExcluded(hostMap.get(input.entryHostId))) throw new Error("所选入口主机月流量已达限，已在隧道中自动禁用"); probeEntryIds = [input.entryHostId]; }
+    else if (probeEntryIds.length > 1) { const onlineEntries = probeEntryIds.filter((hid) => isHostAvailableForTunnelRouting(hostMap.get(hid))); if (onlineEntries.length) probeEntryIds = onlineEntries; }
     if (input.exitHostId) { const picked = allExitEndpoints.find((ep) => ep.hostId === input.exitHostId); if (!picked) throw new Error("所选出口主机不属于当前隧道"); if (hostTrafficExcluded(hostMap.get(input.exitHostId))) throw new Error("所选出口主机月流量已达限，已在隧道中自动禁用"); probeExits = [picked]; }
     if (!probeEntryIds.length || !probeExits.length) return failTest("隧道入口或出口主机月流量已达限，已在隧道中自动禁用");
     const pExit = probeExits[0], probes = planManualTunnelProbes({ tunnel: { ...tunnel, entryHostId: probeEntryIds[0], exitHostId: pExit.hostId, listenPort: pExit.listenPort, connectHost: pExit.connectHost, loadBalanceEnabled: probeExits.length > 1 ? tunnel.loadBalanceEnabled : false }, hops: tunnelHops as any[], exits: probeExits.slice(1), entryHostIds: probeEntryIds, hosts: hostMap });

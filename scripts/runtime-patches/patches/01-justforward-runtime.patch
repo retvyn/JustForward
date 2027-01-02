@@ -72,6 +72,30 @@
 +	ctx.JSON(http.StatusOK, struct{ Services []serviceStatsEntry `json:"services"` }{Services: entries})
 +}
 +
+@@ -208 +264,11 @@ func updateService(ctx *gin.Context) {
+-	old.Close()
++	var oldCfg *config.ServiceConfig
++	config.OnRead(func(c *config.Config) {
++		for _, s := range c.Services {
++			if s != nil && s.Name == name {
++				cp := *s
++				oldCfg = &cp
++				break
++			}
++		}
++	})
++	old.Close()
+@@ -213,0 +280,10 @@ func updateService(ctx *gin.Context) {
++		registry.ServiceRegistry().Unregister(name)
++		if oldCfg != nil {
++			if restored, rerr := parser.ParseService(oldCfg); rerr == nil {
++				if registry.ServiceRegistry().Register(name, restored) == nil {
++					go restored.Serve()
++				} else {
++					restored.Close()
++				}
++			}
++		}
 --- a/api/service/service.go
 +++ b/api/service/service.go
 @@ -6,0 +7,2 @@ import (
@@ -223,15 +247,18 @@
 +		return conn, nil
 +	}
 +	cc, err := lastNode.Options().Transport.Connect(ctx, conn, network, address)
-@@ -173,0 +180,5 @@ func (r *chainRoute) Dial(ctx context.Context, network, address string, opts ...
+@@ -173,0 +180,8 @@ func (r *chainRoute) Dial(ctx context.Context, network, address string, opts ...
 +		if isDownstreamUnreachable(err) {
 +			r.resetChainSuccess(lastNode)
 +		} else {
++			if !errors.Is(err, context.Canceled) {
++				invalidateConnSession(conn)
++			}
 +			r.markChainFailure(lastNode)
 +		}
-@@ -175,0 +187 @@ func (r *chainRoute) Dial(ctx context.Context, network, address string, opts ...
+@@ -175,0 +190 @@ func (r *chainRoute) Dial(ctx context.Context, network, address string, opts ...
 +	r.resetChainSuccess(lastNode)
-@@ -196 +208,8 @@ func (r *chainRoute) Bind(ctx context.Context, network, address string, opts ...
+@@ -196 +211,8 @@ func (r *chainRoute) Bind(ctx context.Context, network, address string, opts ...
 -	ln, err := r.getNode(len(r.Nodes())-1).Options().Transport.Bind(ctx,
 +	lastNode := r.getNode(len(r.Nodes()) - 1)
 +	if lastNode == nil || lastNode.Options() == nil || lastNode.Options().Transport == nil {
@@ -241,15 +268,24 @@
 +		return nil, fmt.Errorf("chain bind transport unavailable")
 +	}
 +	ln, err := lastNode.Options().Transport.Bind(ctx,
-@@ -205 +224,4 @@ func (r *chainRoute) Bind(ctx context.Context, network, address string, opts ...
+@@ -205 +227,7 @@ func (r *chainRoute) Bind(ctx context.Context, network, address string, opts ...
 -		conn.Close()
 +		if conn != nil {
 +			conn.Close()
 +		}
++		if !errors.Is(err, context.Canceled) {
++			invalidateConnSession(conn)
++		}
 +		r.markChainFailure(lastNode)
-@@ -207,0 +230 @@ func (r *chainRoute) Bind(ctx context.Context, network, address string, opts ...
+@@ -207,0 +236 @@ func (r *chainRoute) Bind(ctx context.Context, network, address string, opts ...
 +	r.resetChainSuccess(lastNode)
-@@ -211,0 +235,51 @@ func (r *chainRoute) Bind(ctx context.Context, network, address string, opts ...
+@@ -211,0 +241,57 @@ func (r *chainRoute) Bind(ctx context.Context, network, address string, opts ...
++func invalidateConnSession(conn net.Conn) {
++	if inv, ok := conn.(interface{ InvalidateSession() }); ok && inv != nil {
++		inv.InvalidateSession()
++	}
++}
++
 +func isDownstreamUnreachable(err error) bool {
 +	if err == nil {
 +		return false
@@ -351,7 +387,7 @@
 +		addr, err = xnet.Resolve(ctx, network, nextNode.Addr, nextNode.Options().Resolver, nextNode.Options().HostMapper, logger)
 @@ -324,0 +393 @@ func (r *chainRoute) connect(ctx context.Context, logger logger.Logger) (conn ne
 +			failedNode = nextNode
-@@ -336,2 +405,13 @@ func (r *chainRoute) connect(ctx context.Context, logger logger.Logger) (conn ne
+@@ -336,2 +417,16 @@ func (r *chainRoute) connect(ctx context.Context, logger logger.Logger) (conn ne
 -			if marker != nil {
 -				marker.Mark()
 +			if isDownstreamUnreachable(err) {
@@ -363,6 +399,9 @@
 +					marker.Mark()
 +				}
 +			} else {
++				if !errors.Is(err, context.Canceled) {
++					invalidateConnSession(cn)
++				}
 +				failedNode = preNode
 +				if pm := preNode.Marker(); pm != nil {
 +					pm.Mark()
@@ -2266,11 +2305,9 @@
 +func (p *chainHop) selectFromNodes(ctx context.Context, options *hop.SelectOptions, tried map[*chain.Node]struct{}) *chain.Node {
 +	log := p.logger
 +
-@@ -214,0 +234,5 @@ func (p *chainHop) Select(ctx context.Context, opts ...hop.SelectOption) *chain.
-+		if len(tried) > 0 {
-+			if _, skipped := tried[node]; skipped {
-+				continue
-+			}
+@@ -214,0 +234,3 @@ func (p *chainHop) Select(ctx context.Context, opts ...hop.SelectOption) *chain.
++		if ictx.IsNodeTried(tried, node) {
++			continue
 +		}
 @@ -224 +248 @@ func (p *chainHop) Select(ctx context.Context, opts ...hop.SelectOption) *chain.
 -		if !p.nodeMatches(ctx, node, &options) {
@@ -2287,7 +2324,7 @@
 +			// selectors like JustForwardFailoverNodeSelector when they return a
 +			// candidate) so retries can discover whichever node recovers first.
 +			var failedNodes []*chain.Node
-@@ -255,5 +278,23 @@ func (p *chainHop) Select(ctx context.Context, opts ...hop.SelectOption) *chain.
+@@ -255,5 +276,21 @@ func (p *chainHop) Select(ctx context.Context, opts ...hop.SelectOption) *chain.
 -				if node != nil &&
 -					xs.IsFailed(node, p.options.failMaxFails, p.options.failTimeout) &&
 -					p.nodeMatches(ctx, node, &options) {
@@ -2296,10 +2333,8 @@
 +				if node == nil {
 +					continue
 +				}
-+				if len(tried) > 0 {
-+					if _, skipped := tried[node]; skipped {
-+						continue
-+					}
++				if ictx.IsNodeTried(tried, node) {
++					continue
 +				}
 +				if xs.IsFailed(node, p.options.failMaxFails, p.options.failTimeout) &&
 +					p.nodeMatches(ctx, node, options) {
@@ -3831,34 +3866,40 @@
 +	}
 --- a/listener/mws/listener.go
 +++ b/listener/mws/listener.go
-@@ -7,0 +8 @@ import (
+@@ -4,0 +5 @@ import (
++	"errors"
+@@ -7,0 +9 @@ import (
 +	"sync"
-@@ -40,0 +42,2 @@ type mwsListener struct {
+@@ -38,0 +41 @@ type mwsListener struct {
++	ln         net.Listener
+@@ -40,0 +44,2 @@ type mwsListener struct {
 +	closed     chan struct{}
 +	closeOnce  sync.Once
-@@ -52,0 +56 @@ func NewListener(opts ...listener.Option) listener.Listener {
+@@ -52,0 +58 @@ func NewListener(opts ...listener.Option) listener.Listener {
 +		closed:  make(chan struct{}),
-@@ -64,0 +69 @@ func NewTLSListener(opts ...listener.Option) listener.Listener {
+@@ -64,0 +71 @@ func NewTLSListener(opts ...listener.Option) listener.Listener {
 +		closed:     make(chan struct{}),
-@@ -74,0 +80,2 @@ func (l *mwsListener) Init(md md.Metadata) (err error) {
+@@ -74,0 +82,2 @@ func (l *mwsListener) Init(md md.Metadata) (err error) {
 +	readBufSize := ws_util.BufferSize(l.md.readBufferSize, ws_util.DefaultReadBufferSize)
 +	writeBufSize := ws_util.BufferSize(l.md.writeBufferSize, ws_util.DefaultWriteBufferSize)
-@@ -77,2 +84,3 @@ func (l *mwsListener) Init(md md.Metadata) (err error) {
+@@ -77,2 +86,3 @@ func (l *mwsListener) Init(md md.Metadata) (err error) {
 -		ReadBufferSize:    l.md.readBufferSize,
 -		WriteBufferSize:   l.md.writeBufferSize,
 +		ReadBufferSize:    readBufSize,
 +		WriteBufferSize:   writeBufSize,
 +		WriteBufferPool:   ws_util.WriteBufferPool(writeBufSize),
-@@ -92,0 +101,2 @@ func (l *mwsListener) Init(md md.Metadata) (err error) {
+@@ -92,0 +103,2 @@ func (l *mwsListener) Init(md md.Metadata) (err error) {
 +		IdleTimeout:       defaultIdleTimeout,
 +		MaxHeaderBytes:    defaultMaxHeaderBytes,
-@@ -131 +141 @@ func (l *mwsListener) Init(md md.Metadata) (err error) {
+@@ -131 +143 @@ func (l *mwsListener) Init(md md.Metadata) (err error) {
 -		ln = xtls.NewListener(ln, l.options.TLSConfig)
 +		ln = xtls.NewListenerWithTimeout(ln, l.options.TLSConfig, l.md.handshakeTimeout)
-@@ -160,0 +171,2 @@ func (l *mwsListener) Accept() (conn net.Conn, err error) {
+@@ -134,0 +147 @@ func (l *mwsListener) Init(md md.Metadata) (err error) {
++	l.ln = ln
+@@ -160,0 +174,2 @@ func (l *mwsListener) Accept() (conn net.Conn, err error) {
 +	case <-l.closed:
 +		err = listener.ErrClosed
-@@ -170 +182,11 @@ func (l *mwsListener) Close() error {
+@@ -170 +185,18 @@ func (l *mwsListener) Close() error {
 -	return l.srv.Close()
 +	l.closeOnce.Do(func() {
 +		if l.closed != nil {
@@ -3866,8 +3907,15 @@
 +		}
 +	})
 +	var err error
++	if l.ln != nil {
++		if lnErr := l.ln.Close(); lnErr != nil && !errors.Is(lnErr, net.ErrClosed) {
++			err = lnErr
++		}
++	}
 +	if l.srv != nil {
-+		err = l.srv.Close()
++		if srvErr := l.srv.Close(); srvErr != nil && err == nil {
++			err = srvErr
++		}
 +	}
 +	xnet.DrainConnQueue(l.cqueue)
 +	return err
@@ -3950,34 +3998,40 @@
 +	}
 --- a/listener/ws/listener.go
 +++ b/listener/ws/listener.go
-@@ -9,0 +10 @@ import (
+@@ -4,0 +5 @@ import (
++	"errors"
+@@ -9,0 +11 @@ import (
 +	"sync"
-@@ -42,0 +44,2 @@ type wsListener struct {
+@@ -39,0 +42 @@ type wsListener struct {
++	ln         net.Listener
+@@ -42,0 +46,2 @@ type wsListener struct {
 +	closed     chan struct{}
 +	closeOnce  sync.Once
-@@ -53,0 +57 @@ func NewListener(opts ...listener.Option) listener.Listener {
+@@ -53,0 +59 @@ func NewListener(opts ...listener.Option) listener.Listener {
 +		closed:  make(chan struct{}),
-@@ -65,0 +70 @@ func NewTLSListener(opts ...listener.Option) listener.Listener {
+@@ -65,0 +72 @@ func NewTLSListener(opts ...listener.Option) listener.Listener {
 +		closed:     make(chan struct{}),
-@@ -75,0 +81,2 @@ func (l *wsListener) Init(md md.Metadata) (err error) {
+@@ -75,0 +83,2 @@ func (l *wsListener) Init(md md.Metadata) (err error) {
 +	readBufSize := ws_util.BufferSize(l.md.readBufferSize, ws_util.DefaultReadBufferSize)
 +	writeBufSize := ws_util.BufferSize(l.md.writeBufferSize, ws_util.DefaultWriteBufferSize)
-@@ -78,2 +85,3 @@ func (l *wsListener) Init(md md.Metadata) (err error) {
+@@ -78,2 +87,3 @@ func (l *wsListener) Init(md md.Metadata) (err error) {
 -		ReadBufferSize:    l.md.readBufferSize,
 -		WriteBufferSize:   l.md.writeBufferSize,
 +		ReadBufferSize:    readBufSize,
 +		WriteBufferSize:   writeBufSize,
 +		WriteBufferPool:   ws_util.WriteBufferPool(writeBufSize),
-@@ -89,0 +98,2 @@ func (l *wsListener) Init(md md.Metadata) (err error) {
+@@ -89,0 +100,2 @@ func (l *wsListener) Init(md md.Metadata) (err error) {
 +		IdleTimeout:       defaultIdleTimeout,
 +		MaxHeaderBytes:    defaultMaxHeaderBytes,
-@@ -135 +145 @@ func (l *wsListener) Init(md md.Metadata) (err error) {
+@@ -135 +147 @@ func (l *wsListener) Init(md md.Metadata) (err error) {
 -		ln = xtls.NewListener(ln, l.options.TLSConfig)
 +		ln = xtls.NewListenerWithTimeout(ln, l.options.TLSConfig, l.md.handshakeTimeout)
-@@ -164,0 +175,2 @@ func (l *wsListener) Accept() (conn net.Conn, err error) {
+@@ -138,0 +151 @@ func (l *wsListener) Init(md md.Metadata) (err error) {
++	l.ln = ln
+@@ -164,0 +178,2 @@ func (l *wsListener) Accept() (conn net.Conn, err error) {
 +	case <-l.closed:
 +		err = listener.ErrClosed
-@@ -174 +186,11 @@ func (l *wsListener) Close() error {
+@@ -174 +189,18 @@ func (l *wsListener) Close() error {
 -	return l.srv.Close()
 +	l.closeOnce.Do(func() {
 +		if l.closed != nil {
@@ -3985,8 +4039,15 @@
 +		}
 +	})
 +	var err error
++	if l.ln != nil {
++		if lnErr := l.ln.Close(); lnErr != nil && !errors.Is(lnErr, net.ErrClosed) {
++			err = lnErr
++		}
++	}
 +	if l.srv != nil {
-+		err = l.srv.Close()
++		if srvErr := l.srv.Close(); srvErr != nil && err == nil {
++			err = srvErr
++		}
 +	}
 +	xnet.DrainConnQueue(l.cqueue)
 +	return err

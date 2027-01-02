@@ -2015,3 +2015,141 @@ use_udp = false
 		"F7: readyPorts must include only ports matching desired protocols (expected [20001], excluding rolled-back tcp-only 30001 and missing 30002), got %v",
 		readyAfterRollback)
 }
+
+func TestProtocolSwitchAndFailoverRegressionsAgent(t *testing.T) {
+	// 1. Multi-tunnel exit GOST <-> Realm port handoff ordering (unidirectional AND simultaneous bidirectional swap).
+	origGostPath, origRealmPath, origRealmAPIDir := tunnelRuntimeConfigPath, realmTunnelExitConfigPath, realmAPIDir
+	t.Cleanup(func() {
+		tunnelRuntimeConfigPath, realmTunnelExitConfigPath, realmAPIDir = origGostPath, origRealmPath, origRealmAPIDir
+	})
+	tmpDir, err := os.MkdirTemp("/tmp", "jf-handoff-*")
+	tMust(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(tmpDir) })
+	tunnelRuntimeConfigPath = filepath.Join(tmpDir, "tunnel-gost.json")
+	realmTunnelExitConfigPath = filepath.Join(tmpDir, "tunnel-exit.toml")
+	realmAPIDir = tmpDir
+
+	mkGostCfg := func(ports ...int) string {
+		svcs := make([]map[string]any, 0, len(ports))
+		for _, p := range ports {
+			svcs = append(svcs, map[string]any{"name": fmt.Sprintf("jf-tunnel-exit-%d", p), "addr": fmt.Sprintf(":%d", p)})
+		}
+		raw, _ := json.Marshal(map[string]any{"services": svcs})
+		return string(raw)
+	}
+	mkRealmCfg := func(ports ...int) string {
+		var b strings.Builder
+		b.WriteString("[network]\nno_tcp = false\nuse_udp = false\n\n")
+		for _, p := range ports {
+			fmt.Fprintf(&b, "[[endpoints]]\nid = \"jf-exit-%d\"\nlisten = \"[::0]:%d\"\nremote = \"127.0.0.1:9\"\nnetwork = { use_udp = false }\nlisten_transport = \"tls;servername=edge.example.com\"\n\n", p, p)
+		}
+		return b.String()
+	}
+	mkSyncJob := func(ft, path, svc, format, body string) actionJob {
+		return actionJob{
+			action: action{
+				Op: "apply", StatusType: "runtime", ForwardType: ft,
+				ManagedConfigs: []managedConfigSpec{{Path: path, ServiceName: svc, Format: format, ContentBase64: base64.StdEncoding.EncodeToString([]byte(body))}},
+			},
+			done:   make(chan struct{}),
+			result: newActionJobResult(),
+		}
+	}
+
+	// Case A: Tunnel 1 stays GOST (:20001), Tunnel 2 switches GOST -> Realm (:20002). Both remain active, yet GOST must run before Realm!
+	tMust(t, os.WriteFile(tunnelRuntimeConfigPath, []byte(mkGostCfg(20001, 20002)), 0600))
+	tMust(t, os.WriteFile(realmTunnelExitConfigPath, []byte(mkRealmCfg()), 0600))
+	jobsA := []actionJob{
+		mkSyncJob("gost-runtime-sync", tunnelRuntimeConfigPath, tunnelRuntimeServiceName, "json", mkGostCfg(20001)),
+		mkSyncJob("realm-tunnel-sync", realmTunnelExitConfigPath, realmTunnelExitServiceName, "toml", mkRealmCfg(20002)),
+	}
+	linkSharedRuntimeTransitions(jobsA, map[string]map[string]bool{})
+	tAssert(t, slices.Contains(jobsA[1].prerequisites, jobsA[0].done), "Case A: realm-tunnel-sync must wait for gost-runtime-sync to release :20002")
+	tAssert(t, len(jobsA[0].prerequisites) == 0, "Case A: gost-runtime-sync must have no circular prerequisite")
+
+	// Case B: Tunnel 1 stays Realm (:20001), Tunnel 2 switches Realm -> GOST (:20002). Realm must run before GOST!
+	tMust(t, os.WriteFile(tunnelRuntimeConfigPath, []byte(mkGostCfg()), 0600))
+	tMust(t, os.WriteFile(realmTunnelExitConfigPath, []byte(mkRealmCfg(20001, 20002)), 0600))
+	jobsB := []actionJob{
+		mkSyncJob("gost-runtime-sync", tunnelRuntimeConfigPath, tunnelRuntimeServiceName, "json", mkGostCfg(20002)),
+		mkSyncJob("realm-tunnel-sync", realmTunnelExitConfigPath, realmTunnelExitServiceName, "toml", mkRealmCfg(20001)),
+	}
+	linkSharedRuntimeTransitions(jobsB, map[string]map[string]bool{})
+	tAssert(t, slices.Contains(jobsB[0].prerequisites, jobsB[1].done), "Case B: gost-runtime-sync must wait for realm-tunnel-sync to release :20002")
+
+	// Case C: Simultaneous bidirectional swap (:20001 GOST->Realm AND :20002 Realm->GOST) attaches preRun releasing :20002 from Realm Unix API before GOST -> Realm!
+	var deletedIDs []string
+	uln, err := net.Listen("unix", realmTunnelExitSocketPath())
+	tMust(t, err)
+	apiSrv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "DELETE" && strings.HasPrefix(r.URL.Path, "/endpoints/") {
+			deletedIDs = append(deletedIDs, strings.TrimPrefix(r.URL.Path, "/endpoints/"))
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"code":0}`))
+	})}
+	go func() { _ = apiSrv.Serve(uln) }()
+	t.Cleanup(func() { _ = apiSrv.Close(); _ = uln.Close() })
+
+	tMust(t, os.WriteFile(tunnelRuntimeConfigPath, []byte(mkGostCfg(20001)), 0600))
+	tMust(t, os.WriteFile(realmTunnelExitConfigPath, []byte(mkRealmCfg(20002)), 0600))
+	jobsC := []actionJob{
+		mkSyncJob("gost-runtime-sync", tunnelRuntimeConfigPath, tunnelRuntimeServiceName, "json", mkGostCfg(20002)),
+		mkSyncJob("realm-tunnel-sync", realmTunnelExitConfigPath, realmTunnelExitServiceName, "toml", mkRealmCfg(20001)),
+	}
+	linkSharedRuntimeTransitions(jobsC, map[string]map[string]bool{})
+	tAssert(t, jobsC[0].preRun != nil, "Case C: bidirectional swap must install preRun on gost-runtime-sync to release Realm->GOST ports")
+	tAssert(t, slices.Contains(jobsC[1].prerequisites, jobsC[0].done), "Case C: realm-tunnel-sync must wait for gost-runtime-sync")
+	jobsC[0].preRun()
+	tAssert(t, slices.Equal(deletedIDs, []string{"jf-exit-20002"}), "Case C: preRun must DELETE jf-exit-20002 from live Realm API, got %v", deletedIDs)
+
+	// 2. Realm tunnel exit snapshot matching catches stale listen_transport, extra_remotes, balance, and proxy flags.
+	desiredTLS := parseRealmTunnelExitDesiredEndpoints(
+		"[network]\nno_tcp = false\nuse_udp = false\n\n[[endpoints]]\nid = \"jf-exit-24443\"\nlisten = \"[::0]:24443\"\nremote = \"198.51.100.10:443\"\nnetwork = { use_udp = false, accept_proxy = true, send_proxy = true, send_proxy_version = 2 }\nextra_remotes = [\"198.51.100.11:443\"]\nbalance = \"ha: 1, 1\"\nlisten_transport = \"ws;host=edge.example.com;path=/ws;tls;servername=edge.example.com\"\n",
+	)
+	tAssert(t, len(desiredTLS) == 1, "expected 1 parsed endpoint")
+	tr, fl, v2 := true, false, 2
+	staleTransport := []realmEndpointSnapshot{{
+		ID: "jf-exit-24443", Listen: "[::]:24443", Remote: "198.51.100.10:443", TCPListening: true, UDPListening: false,
+		Config: &realmEndpointConfigSnapshot{
+			ListenTransport: "tls;servername=edge.example.com",
+			ExtraRemotes:    []string{"198.51.100.11:443"},
+			Balance:         "ha: 1, 1",
+			Network:         &realmEndpointConfigNetworkSnapshot{AcceptProxy: &tr, SendProxy: &tr, SendProxyVersion: &v2},
+		},
+	}}
+	tAssert(t, len(missingRealmTunnelExitEndpoints(desiredTLS, staleTransport)) == 1, "stale listen_transport (tls vs wss) must NOT match desired endpoint")
+	staleProxy := []realmEndpointSnapshot{{
+		ID: "jf-exit-24443", Listen: "[::]:24443", Remote: "198.51.100.10:443", TCPListening: true, UDPListening: false,
+		Config: &realmEndpointConfigSnapshot{
+			ListenTransport: "ws;host=edge.example.com;path=/ws;tls;servername=edge.example.com",
+			ExtraRemotes:    []string{"198.51.100.11:443"},
+			Balance:         "ha: 1, 1",
+			Network:         &realmEndpointConfigNetworkSnapshot{AcceptProxy: &fl, SendProxy: &tr, SendProxyVersion: &v2},
+		},
+	}}
+	tAssert(t, len(missingRealmTunnelExitEndpoints(desiredTLS, staleProxy)) == 1, "stale accept_proxy flag must NOT match desired endpoint")
+	exactMatch := []realmEndpointSnapshot{{
+		ID: "jf-exit-24443", Listen: "[::]:24443", Remote: "198.51.100.10:443", TCPListening: true, UDPListening: false,
+		Config: &realmEndpointConfigSnapshot{
+			ListenTransport: "ws;host=edge.example.com;path=/ws;tls;servername=edge.example.com",
+			ExtraRemotes:    []string{"198.51.100.11:443"},
+			Balance:         "ha: 1, 1",
+			Network:         &realmEndpointConfigNetworkSnapshot{AcceptProxy: &tr, SendProxy: &tr, SendProxyVersion: &v2},
+		},
+	}}
+	tAssert(t, len(missingRealmTunnelExitEndpoints(desiredTLS, exactMatch)) == 0, "matching listen_transport, extra_remotes, balance, and proxy flags must pass")
+
+	// 3. Realm API payload fast failover tuning (tcp_timeout=3, max_fails=1, fail_timeout=30000 for ha: failover; tcp_timeout=10 for single remote).
+	haPayload := buildRealmAPIEndpointPayload("jf-port-25000-tcp", PortForwardSpec{
+		Tool: "realm", Protocol: "tcp", ListenPort: 25000, TargetHost: "198.51.100.1", TargetPort: 443,
+		ExtraRemotes: []string{"198.51.100.2:443"}, Balance: "ha: 1, 1",
+	})
+	haNet := haPayload["network"].(map[string]any)
+	tAssert(t, haNet["tcp_timeout"] == 3 && haNet["max_fails"] == 1 && haNet["fail_timeout"] == 30000, "HA Realm endpoint must use fast failover timeouts, got %+v", haNet)
+	singlePayload := buildRealmAPIEndpointPayload("jf-port-25001-tcp", PortForwardSpec{
+		Tool: "realm", Protocol: "tcp", ListenPort: 25001, TargetHost: "198.51.100.1", TargetPort: 443,
+	})
+	singleNet := singlePayload["network"].(map[string]any)
+	tAssert(t, singleNet["tcp_timeout"] == 10, "single-target Realm endpoint must retain tcp_timeout=10, got %+v", singleNet)
+}

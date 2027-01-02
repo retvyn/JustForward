@@ -93,7 +93,7 @@ export function planExitGroupTunnelEndpoints(members: ExitGroupTunnelMember[], e
 export const shouldUseFastTunnelFailover = (count: number, relayFailover = false) => relayFailover || Number(count) > 1;
 export function gostExitSelector(v: unknown) {
   const raw = String(v ?? "").trim().toLowerCase(), s = raw || "round_robin";
-  if (s === "fallback" || s === "fifo") return { strategy: "fifo" as const, maxFails: 2, failTimeout: "5s" };
+  if (s === "fallback" || s === "fifo") return { strategy: "fifo" as const, maxFails: 2, failTimeout: "30s" };
   if (s === "round_robin" || s === "round") return { strategy: "round" as const, maxFails: 3, failTimeout: "15s" };
   if (s === "random" || s === "rand") return { strategy: "random" as const, maxFails: 3, failTimeout: "15s" };
   if (s === "ip_hash" || s === "hash" || s === "iphash") return { strategy: "hash" as const, maxFails: 3, failTimeout: "15s" };

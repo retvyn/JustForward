@@ -13,7 +13,7 @@ import { clearHostTcpingRequest, hasHostTcpingRequest, isHostMetricsWatching, re
 import { AGENT_PRESENCE_PERSIST_INTERVAL_MS, agentHeartbeatGate, agentStableHeartbeatPlanCache, buildBusyAgentHeartbeatResponse, buildPresenceAgentHeartbeatResponse, bumpTopologyEpoch, getHostTopologyEpoch, selectAgentHeartbeatInterval, selectAgentTrafficReportInterval, shouldPersistAgentPresence, type AgentStableHeartbeatMatch, type AgentStableHeartbeatPlan } from "./agentHeartbeatGate";
 import { evaluateAgentHeartbeatPanelUrl } from "./agentPanelUrlRollout";
 import { agentHeartbeatBodySchema, agentPresenceBodySchema, claimPendingSelfTestsForAgent, effectiveGithubAcceleratorFromRecord, getAgentHostFromRequest, getAgentPresenceHostFromRequest, getResolvedAgentToken, hasAgentVersionChanged, isHostUpgradeSatisfied, NULL_GEO_PATCH, parseAgentBody, tunnelSecretSeed } from "./agentRoutes";
-import { getHostExternallyOccupiedPorts, handleHostAddressChanged, hostNetworkLive, mergeAgentReportedAddress, normalizeAgentText, normalizeNetworkInterface, observePresenceCapableHostActivity, pruneAuthenticatedAgentActivity, pruneHostOccupiedPorts, recordAgentConnectionStats, recordAuthenticatedAgentActivity, refreshAgentsAffectedByHostAddress, registerPresenceCapableHost, runAgentRuntimeRecovery, updateAgentToolInventory, updateHostOccupiedPorts } from "./agentRuntimeState";
+import { getHostExternallyOccupiedPorts, handleHostAddressChanged, hostNetworkLive, isPresenceCapableHostConfirmedOffline, mergeAgentReportedAddress, normalizeAgentText, normalizeNetworkInterface, observePresenceCapableHostActivity, pruneAuthenticatedAgentActivity, pruneHostOccupiedPorts, recordAgentConnectionStats, recordAuthenticatedAgentActivity, refreshAgentsAffectedByHostAddress, registerDesiredStateInvalidator, registerPresenceCapableHost, runAgentRuntimeRecovery, updateAgentToolInventory, updateHostOccupiedPorts } from "./agentRuntimeState";
 import { agentStatusOrderGuard, agentStatusOrderingKey } from "./agentStatusOrdering";
 import { isAgentUpgradeRequestExpired, parseUpgradeRequestedAtMs } from "./agentUpgradeRollout";
 import { createLogThrottle, mapWithConcurrency, pruneMapEntries, setBoundedMapValue } from "./boundedCache";
@@ -129,6 +129,7 @@ export function invalidateAgentDesiredStateCache(hostId: number, _options: { pre
   for (const [k, e] of presenceHostAuthCache) if (e.hostId === id) presenceHostAuthCache.delete(k);
   setBoundedMapValue(configRevisionByHost, id, (configRevisionByHost.get(id) || 0) + 1, HOST_CACHE_MAX);
 }
+registerDesiredStateInvalidator(invalidateAgentDesiredStateCache);
 setInterval(() => {
   const now = Date.now();
   pruneMapEntries(desiredStateSendCache, (e) => now - e.sentAt > 3_600_000); pruneMapEntries(agentDnsCache, (e) => now - e.resolvedAt > 600_000);
@@ -203,6 +204,20 @@ const pickRateLimits = (rule: any, tunnel: any, group: any, user: any) => { cons
 export function allocateGuardBackendPort(ruleId: number, reserved: Set<number>): number { const s = ((Math.max(1, Math.floor(ruleId)) * 2_654_435_761) >>> 0) % 20_000; for (let i = 0; i < 20_000; i++) { const c = 40_000 + ((s + i) % 20_000); if (!reserved.has(c)) { reserved.add(c); return c; } } throw new Error(`No available local guard backend port in 40000-59999 for rule ${ruleId}`); }
 const fgHealthSpec = (rule: any, group: any) => { if (!rule || !group || String(group.groupMode || "") !== "failover" || !runtimeBool(group.isEnabled) || runtimeBool(group.chinaHealthCheckEnabled)) return undefined; const gid = Number(group.id || rule.forwardGroupId || 0), mid = Number(rule.forwardGroupMemberId || 0); return gid > 0 && mid > 0 ? { groupId: gid, memberId: mid, failoverSeconds: Math.max(10, Math.floor(Number(group.failoverSeconds || 60))), recoverSeconds: Math.max(10, Math.floor(Number(group.recoverSeconds || 120))) } : undefined; };
 const activeExitsFor = <T extends { hostId: number; primary: boolean }>(t: any, all: T[]) => (runtimeBool(t?.loadBalanceEnabled) && exitGroupUsesMultipleExits(t?.loadBalanceStrategy) ? all : all.slice(0, 1));
+export const isHostAvailableForTunnelRouting = (host: any): boolean =>
+  !!host && !hostTrafficExcluded(host) && runtimeBool(host.isOnline) && db.isFreshHostHeartbeat(host.lastHeartbeat) && !isPresenceCapableHostConfirmedOffline(Number(host.id || 0));
+export function selectRoutingExitsForTunnel<T extends { hostId: number; primary: boolean }>(exits: readonly T[], hostById: ReadonlyMap<number, any>, loadBalanceStrategy: unknown): T[] {
+  if (exits.length <= 1) return [...exits];
+  const online: T[] = [], offline: T[] = [];
+  for (const ep of exits) {
+    if (isHostAvailableForTunnelRouting(hostById.get(ep.hostId))) online.push(ep);
+    else offline.push(ep);
+  }
+  if (!online.length || !offline.length) return [...exits];
+  const strat = String(loadBalanceStrategy ?? "").trim().toLowerCase();
+  const isFallback = strat === "fallback" || strat === "fifo" || strat === "ha" || strat === "failover";
+  return isFallback ? [...online, ...offline] : online;
+}
 function buildGuardPayload(i: { ruleId: number; tunnelId: number; sourcePort: number; targetIp: string; targetPort: number; backendPort: number; backendForwardType: string; protocol: string; blockHttp: boolean; blockSocks: boolean; blockTls: boolean; proxyProtocolReceive?: boolean; proxyProtocolSend?: boolean; proxyProtocolVersion?: number; limits: { inMbps: number; outMbps: number }; engineMode?: string; backupTargets?: Array<{ targetIp: string; targetPort: number }>; interfaceName?: string; balance?: string; udpExpectReply?: boolean }) {
   const apply = i.backendForwardType !== "gost" && i.engineMode !== "justforward_sockmap", limitIn = apply && i.limits.inMbps > 0 ? mbpsToBps(i.limits.inMbps) : 0, limitOut = apply && i.limits.outMbps > 0 ? mbpsToBps(i.limits.outMbps) : 0;
   return { ruleId: i.ruleId, tunnelId: i.tunnelId, listenPort: i.sourcePort, sourcePort: i.sourcePort, bindAddress: "", targetIp: i.targetIp, targetPort: i.targetPort, backendPort: i.backendPort, backendForwardType: i.backendForwardType, protocol: i.protocol, policy: { blockHttp: i.blockHttp, blockSocks: i.blockSocks, blockTls: i.blockTls }, blockHttp: i.blockHttp, blockSocks: i.blockSocks, blockTls: i.blockTls, proxyProtocolReceive: !!i.proxyProtocolReceive, proxyProtocolSend: !!i.proxyProtocolSend, proxyProtocolVersion: Number(i.proxyProtocolVersion) === 2 ? 2 : 1, limitIn, limitOut, rateLimitScope: limitIn > 0 || limitOut > 0 ? `rule:${i.ruleId}` : "", ...(i.engineMode ? { engineMode: i.engineMode } : {}), ...(i.backupTargets?.length ? { backupTargets: i.backupTargets } : {}), ...(i.interfaceName ? { interfaceName: i.interfaceName } : {}), ...(i.balance ? { balance: i.balance } : {}), ...(i.udpExpectReply ? { udpExpectReply: true } : {}) };
@@ -254,7 +269,7 @@ export function registerAgentHeartbeatRoute(agentRouter: Router) {
       if (fastHit) { recordAuthenticatedAgentActivity(fastHit.hostId); registerPresenceCapableHost(fastHit.hostId); hostNetworkLive.record(fastHit.hostId, req.body?.networkSample, normalizeAgentText(req.body?.agentBootId, 128)); sendPreSerializedJson(res, fastHit.json); return; }
       const host = await getAgentPresenceHostFromRequest(req);
       if (!host) { const tomb = resolveAgentUninstallTombstoneByToken(token); if (tomb) { res.json({ success: true, presence: false, presenceSupported: false, agentUninstall: { requested: true, reason: tomb.reason } }); return; } res.status(401).json({ error: "Invalid token" }); return; }
-      const hostId = Number(host.id), wasOnline = !!host.isOnline && db.isFreshHostHeartbeat((host as any).lastHeartbeat);
+      const hostId = Number(host.id), wasOnline = !!host.isOnline && db.isFreshHostHeartbeat((host as any).lastHeartbeat) && !isPresenceCapableHostConfirmedOffline(hostId);
       recordAuthenticatedAgentActivity(hostId); registerPresenceCapableHost(hostId); hostNetworkLive.record(hostId, req.body?.networkSample, normalizeAgentText(req.body?.agentBootId, 128));
       const persisted = shouldPersistAgentPresence({ wasOnline, lastHeartbeat: (host as any).lastHeartbeat, nowMs: now });
       if (persisted) await db.touchHostHeartbeat(hostId);
@@ -274,7 +289,7 @@ export function registerAgentHeartbeatRoute(agentRouter: Router) {
       if (!host) { const tomb = resolveAgentUninstallTombstoneByToken(token); if (tomb) { res.json({ success: true, actions: [], selfTests: [], nextInterval: 300, requestLocalState: false, compactReports: true, presenceSupported: false, agentUninstall: { requested: true, reason: tomb.reason } }); return; } res.status(401).json({ error: "Invalid token" }); return; }
       logHostId = Number(host.id);
       if (Array.isArray(req.body?.ackedTaskIds) && req.body.ackedTaskIds.length) { ackLookingGlassAgentTasks(logHostId, req.body.ackedTaskIds); ackIperf3AgentTasks(logHostId, req.body.ackedTaskIds); ackLinkSpeedTasks(logHostId, req.body.ackedTaskIds); }
-      const wasOnline = authCacheValid ? true : (!!host.isOnline && db.isFreshHostHeartbeat((host as any).lastHeartbeat));
+      const wasOnline = (authCacheValid ? true : (!!host.isOnline && db.isFreshHostHeartbeat((host as any).lastHeartbeat))) && !isPresenceCapableHostConfirmedOffline(logHostId);
       recordAuthenticatedAgentActivity(logHostId); observePresenceCapableHostActivity(logHostId);
       updateAgentToolInventory(logHostId, req.body?.forwardTools, req.body?.forwardToolsCheckedAt, now, req.body?.forwardToolReasons);
       recordAgentConnectionStats(logHostId, req.body?.connectionStats);
@@ -408,6 +423,7 @@ export function registerAgentHeartbeatRoute(agentRouter: Router) {
         if (tunnelId > 0) {
           const isRealm = !!tunnel && isRealmTunnelMode(tunnel.mode), isJfTunnel = !!tunnel && isJustForwardTunnelProtocol(tunnel.mode), isGost = !!tunnel && isGostMode(tunnel);
           const entryIds = entryIdsByTid.get(tunnelId) || (tunnel ? [Number(tunnel.entryHostId || 0)] : []), exits = (tunnel ? activeExitsFor(tunnel, exitsByTid.get(tunnelId) || []) : []).filter((ep) => !hostTrafficExcluded(hostById.get(ep.hostId)));
+          const routingExits = selectRoutingExitsForTunnel(exits, hostById, tunnel?.loadBalanceStrategy);
           const protoAllowed = !!tunnel && isTunnelProtocolEnabled(protoSettings, tunnel);
           if (isRuleEnabled && tunnel && !isReverseTunnel(tunnel) && runtimeBool(tunnel.isEnabled) && !isGost && !isRealm && !isJfTunnel) {
             throw new Error(`Unsupported tunnel mode "${String(tunnel.mode ?? "")}" for tunnel ${tunnelId}`);
@@ -439,7 +455,7 @@ export function registerAgentHeartbeatRoute(agentRouter: Router) {
             emitTunnelProbe(rule, tunnel, group, exits.map((e) => e.hostId), rawTip || resTip);
           };
           if (isJfTunnel) {
-            const rawDials = collectExitDials(ruleId, rule, tunnelId, tunnel, exits); if (!rawDials.length) continue;
+            const rawDials = collectExitDials(ruleId, rule, tunnelId, tunnel, routingExits); if (!rawDials.length) continue;
             if (exits.length > JUSTFORWARD_MAX_BACKENDS_PER_RULE || rawDials.length > JUSTFORWARD_MAX_BACKENDS_PER_RULE || targets.length > JUSTFORWARD_MAX_BACKENDS_PER_RULE) {
               if (quarantineLogs.allowValue(`jf-tunnel-entry:${logHostId}:${tunnelId}:${ruleId}`, `${exits.length}:${rawDials.length}:${targets.length}`, true)) {
                 appendPanelLog("warn", `[AgentHeartbeat] quarantined over-limit JustForward tunnel rule=${ruleId} tunnel=${tunnelId} host=${logHostId} exits=${exits.length} dials=${rawDials.length} targets=${targets.length} max=${JUSTFORWARD_MAX_BACKENDS_PER_RULE}`);
@@ -460,7 +476,7 @@ export function registerAgentHeartbeatRoute(agentRouter: Router) {
             commitTunnelRule("justforward", "justforward", protocol, dials[0].resolvedIp, dials[0].port, jfPlan.portForward, jfEntryIface, jfPlan.guardRule); continue;
           }
           if (isRealm) {
-            const dials = collectExitDials(ruleId, rule, tunnelId, tunnel, exits); if (!dials.length) continue;
+            const dials = collectExitDials(ruleId, rule, tunnelId, tunnel, routingExits); if (!dials.length) continue;
             const tp = getRealmTp(tunnel), effProto = realmTunnelSupportsUdp(tunnel.mode) ? protocol : "tcp";
             const badTunStrat = dials.length > 1 && !isLoadBalanceStrategySupported("realm", tunnel.loadBalanceStrategy || "round_robin");
             const badRuleStrat = targets.length > 1 && !isLoadBalanceStrategySupported("realm", rule.failoverStrategy || "fallback");
@@ -486,7 +502,7 @@ export function registerAgentHeartbeatRoute(agentRouter: Router) {
             const pf = buildPortForwardSpec({ ruleId, tool: "realm", protocol: effProto, listenPort: useGuard ? gPort : sourcePort, bindIp: useGuard ? "127.0.0.1" : "", targetHost: dials[0].rawAddr, targetPort: dials[0].port, ...(extraRemotes.length ? { extraRemotes, balance: formatRealmBalance(tunnel.loadBalanceStrategy, dials.length) } : {}), interfaceName: ruleIface, proxyProtocolReceive: gp.backendReceive, proxyProtocolSend: gp.backendSend || needInternalRealm, proxyProtocolVersion: gp.version, rateLimitMbps: scalarMbps(limits), remoteTransport: tp.entryRemoteTransport });
             commitTunnelRule("realm", useGuard ? "guard" : "realm", effProto, dials[0].rawAddr, dials[0].port, pf, ruleIface, useGuard ? buildGuardPayload({ ruleId, tunnelId, sourcePort, targetIp: "127.0.0.1", targetPort: gPort, backendPort: gPort, backendForwardType: "realm", protocol: effProto, blockHttp: effProto !== "udp" && rHttp, blockSocks: effProto !== "udp" && rSocks, blockTls: effProto !== "udp" && rTls, proxyProtocolReceive: gp.guardReceive, proxyProtocolSend: gp.guardSend, proxyProtocolVersion: gp.version, limits }) : null); continue;
           }
-          const gPlan = getGostPlan(tunnel, exits), exitNodes = gPlan.dialTargets.map((dt, idx) => ({ name: `exit-${ruleId}-${idx}`, addr: dt.addr, connector: gPlan.relay, dialer: { type: gPlan.mode, ...(gPlan.mux ? { metadata: gPlan.mux } : {}) } }));
+          const gPlan = getGostPlan(tunnel, routingExits), exitNodes = gPlan.dialTargets.map((dt, idx) => ({ name: `exit-${ruleId}-${idx}`, addr: dt.addr, connector: gPlan.relay, dialer: { type: gPlan.mode, ...(gPlan.mux ? { metadata: gPlan.mux } : {}) } }));
           if (!exitNodes.length) continue;
           const badGostTunStrat = exitNodes.length > 1 && !isLoadBalanceStrategySupported("gost", tunnel.loadBalanceStrategy || "round_robin");
           const badGostRuleStrat = targets.length > 1 && !isLoadBalanceStrategySupported("gost", rule.failoverStrategy || "fallback");
@@ -509,7 +525,7 @@ export function registerAgentHeartbeatRoute(agentRouter: Router) {
             // When ip_hash is active on GOST dual-protocol rules, Protocol Guard only inspects TCP while GOST binds UDP directly on :sourcePort so UDP ip_hash sees the real client IP.
             const svcAddr = useGuard && (!gostSplitUdp || proto === "tcp") ? `127.0.0.1:${gPort}` : `:${sourcePort}`;
             const hBase = { ...(proto === "tcp" && tp.entryHandler ? tp.entryHandler : {}), ...(targets.length > 1 ? { maxTries: targets.length } : {}) };
-            gostServices.push({ name: `jf-${ruleId}-${proto}`, addr: svcAddr, handler: { type: proto, chain: chainName, ...(retries > 0 ? { retries } : {}), metadata: gostTunnelHandlerMetadata(Object.keys(hBase).length ? hBase : undefined) }, listener: buildGostRuleListener(proto), forwarder: buildGostForwarder(ruleId, proto, targets, rule.failoverStrategy), metadata: { ...(proto === "tcp" && tp.entryListener ? tp.entryListener : {}), ...(fastFail ? { dialTimeout: "10s" } : {}), ...(limName ? { "limiter.scope": "service" } : {}), enableStats: true, "observer.resetTraffic": false }, ...(limName ? { limiter: limName } : {}) });
+            gostServices.push({ name: `jf-${ruleId}-${proto}`, addr: svcAddr, handler: { type: proto, chain: chainName, ...(retries > 0 ? { retries } : {}), metadata: gostTunnelHandlerMetadata(Object.keys(hBase).length ? hBase : undefined) }, listener: buildGostRuleListener(proto), forwarder: buildGostForwarder(ruleId, proto, targets, rule.failoverStrategy), metadata: { ...(proto === "tcp" && tp.entryListener ? tp.entryListener : {}), ...(fastFail ? { dialTimeout: exitNodes.length > 1 ? "4s" : "8s" } : {}), ...(limName ? { "limiter.scope": "service" } : {}), enableStats: true, "observer.resetTraffic": false }, ...(limName ? { limiter: limName } : {}) });
           }
           const pf = buildPortForwardSpec({ ruleId, tool: "gost", protocol, listenPort: useGuard ? gPort : sourcePort, bindIp: useGuard ? "127.0.0.1" : "", targetHost: effTip, targetPort, interfaceName: ruleIface, proxyProtocolReceive: gp.backendReceive, proxyProtocolSend: gp.backendSend, proxyProtocolVersion: gp.version, rateLimitMbps: scalarMbps(limits) });
           commitTunnelRule("gost", useGuard && !gostSplitUdp ? "guard" : "gost", protocol, effTip, targetPort, pf, ruleIface, useGuard ? buildGuardPayload({ ruleId, tunnelId, sourcePort, targetIp: "127.0.0.1", targetPort: gPort, backendPort: gPort, backendForwardType: "gost", protocol: gostSplitUdp ? "tcp" : protocol, blockHttp: rHttp, blockSocks: rSocks, blockTls: rTls, proxyProtocolReceive: gp.guardReceive, proxyProtocolSend: gp.guardSend, proxyProtocolVersion: gp.version, limits }) : null); continue;
@@ -578,7 +594,7 @@ export function registerAgentHeartbeatRoute(agentRouter: Router) {
         else if (useGuard) guardRules.push(buildGuardPayload({ ruleId, tunnelId: 0, sourcePort, targetIp: gPort > 0 ? "127.0.0.1" : effTip, targetPort: gPort > 0 ? gPort : targetPort, backendPort: gPort, backendForwardType: gPort > 0 ? fType : "", protocol: gostSplitGuard ? "tcp" : protocol, blockHttp: protocol !== "udp" && blockHttp, blockSocks: protocol !== "udp" && blockSocks, blockTls: protocol !== "udp" && blockTls, proxyProtocolReceive: gp.guardReceive, proxyProtocolSend: gp.guardSend, proxyProtocolVersion: gp.version, limits, ...(realmDirectUdpGuard ? { backupTargets: targets.slice(1).map((t) => ({ targetIp: t.resolvedIp, targetPort: t.port })), interfaceName: ruleIface, balance: "ip_hash" } : {}) }));
       }
       const realmExitEps: RealmTunnelExitEndpoint[] = [];
-      const electProbeExit = (exits: Array<{ hostId: number; primary: boolean }>) => { const avail = (hid: number) => { const h = hostById.get(hid); return !!h && !hostTrafficExcluded(h) && runtimeBool(h.isOnline) && db.isFreshHostHeartbeat(h.lastHeartbeat); }; const prim = exits.find((e) => e.primary); return prim && avail(prim.hostId) ? prim.hostId : exits.find((e) => avail(e.hostId))?.hostId ?? exits[0]?.hostId ?? 0; };
+      const electProbeExit = (exits: Array<{ hostId: number; primary: boolean }>) => { const avail = (hid: number) => isHostAvailableForTunnelRouting(hostById.get(hid)); const prim = exits.find((e) => e.primary); return prim && avail(prim.hostId) ? prim.hostId : exits.find((e) => avail(e.hostId))?.hostId ?? exits[0]?.hostId ?? 0; };
       const emitExitRuleProbes = (tunnel: any, exits: Array<{ hostId: number; primary: boolean }>, gatedExitRules: any[]) => { if (!exits.length || electProbeExit(exits) !== logHostId) return; const allowed = exits.map((e) => e.hostId); for (const r of gatedExitRules) if (!r.isForwardGroupTemplate && runtimeBool(r.isEnabled) && !runtimeBool(r.pendingDelete)) emitTunnelProbe(r, tunnel, Number(r.forwardGroupId || 0) > 0 ? groupsById.get(Number(r.forwardGroupId)) : null, allowed); };
       const activeHostTunnels: Array<{ tunnel: any; tid: number; exits: Array<{ hostId: number; listenPort: number; connectHost: string | null; primary: boolean; exitNodeId: number; origIdx: number }>; localExits: Array<{ hostId: number; listenPort: number; connectHost: string | null; primary: boolean; exitNodeId: number; origIdx: number }>; isEntry: boolean; isMultiExit: boolean; topoKey: string; isGost: boolean; isRealm: boolean; isJfTunnel: boolean; needExitRules: boolean }> = [];
       for (const tunnel of hostTunnels as any[]) {

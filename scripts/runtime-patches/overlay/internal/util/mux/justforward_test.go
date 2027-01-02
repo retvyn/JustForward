@@ -213,3 +213,112 @@ func TestMuxStallHalfCloseAndPoolLifecycle(t *testing.T) {
 		t.Fatalf("pool invariants failed: inits=%d evicted=%d kept=%v err=%v", inits.Load(), len(evicted), kept, postErr)
 	}
 }
+
+func TestDialerPoolSingleflightNoSynStormAndInvalidateSession(t *testing.T) {
+	pool := NewDialerPool(xlogger.Nop())
+	defer pool.Close()
+
+	// 1. Concurrent dials to a failing target coalesce into a SINGLE underlying dial (no SYN storm).
+	var failDials atomic.Int32
+	failDialer := funcNetDialer(func(ctx context.Context, n, a string) (net.Conn, error) {
+		failDials.Add(1)
+		time.Sleep(40 * time.Millisecond)
+		return nil, errors.New("connection refused")
+	})
+	var wg sync.WaitGroup
+	var failErrs atomic.Int32
+	for range 16 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := pool.Dial(context.Background(), "198.51.100.1:443", DialConfig{Protocol: "mtls"}, dialer.NetDialerDialOption(failDialer)); err != nil {
+				failErrs.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	if failDials.Load() != 1 || failErrs.Load() != 16 {
+		t.Fatalf("singleflight failure coalescing broken: dials=%d errs=%d", failDials.Load(), failErrs.Load())
+	}
+
+	// 2. Concurrent dials to a live slow-handshake target open ONLY 1 TCP socket and share 1 mux session.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	closedCh, cqueue := make(chan struct{}), make(chan net.Conn, 32)
+	defer close(closedCh)
+	go func() {
+		for {
+			c, e := ln.Accept()
+			if e != nil {
+				return
+			}
+			go func(conn net.Conn) { defer conn.Close(); ServeServerConn(conn, &Config{Version: 2}, cqueue, closedCh, nil) }(c)
+		}
+	}()
+	go func() {
+		for s := range cqueue {
+			go func(c net.Conn) { defer c.Close(); _, _ = io.Copy(c, c) }(s)
+		}
+	}()
+	addr := ln.Addr().String()
+	var liveDials, liveInits atomic.Int32
+	liveDialer := funcNetDialer(func(ctx context.Context, n, a string) (net.Conn, error) {
+		liveDials.Add(1)
+		time.Sleep(30 * time.Millisecond)
+		return (&net.Dialer{}).DialContext(ctx, n, a)
+	})
+	liveInit := func(_ context.Context, c net.Conn, _ *dialer.HandshakeOptions) (net.Conn, Session, error) {
+		liveInits.Add(1)
+		time.Sleep(30 * time.Millisecond)
+		s, err := ClientSession(c, &Config{Version: 2})
+		return c, s, err
+	}
+	var sampleStream net.Conn
+	var sampleMu sync.Mutex
+	for range 12 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			raw, err := pool.Dial(context.Background(), addr, DialConfig{Protocol: "mtls"}, dialer.NetDialerDialOption(liveDialer))
+			if err != nil {
+				t.Errorf("Dial failed: %v", err)
+				return
+			}
+			s, err := pool.Handshake(context.Background(), raw, "mtls", 2*time.Second, liveInit, dialer.AddrHandshakeOption(addr))
+			if err != nil {
+				t.Errorf("Handshake failed: %v", err)
+				return
+			}
+			sampleMu.Lock()
+			if sampleStream == nil {
+				sampleStream = s
+			} else {
+				_ = s.Close()
+			}
+			sampleMu.Unlock()
+		}()
+	}
+	wg.Wait()
+	if liveDials.Load() != 1 || liveInits.Load() != 1 {
+		t.Fatalf("live singleflight broken: tcpDials=%d inits=%d", liveDials.Load(), liveInits.Load())
+	}
+	if sampleStream == nil {
+		t.Fatal("expected stream")
+	}
+	// 3. InvalidateSession immediately evicts the mux session from the pool (eliminating dead-mux hold).
+	inv, ok := sampleStream.(interface{ InvalidateSession() })
+	if !ok {
+		t.Fatal("stream must implement InvalidateSession()")
+	}
+	inv.InvalidateSession()
+	_ = sampleStream.Close()
+	pool.mu.Lock()
+	_, stillCached := pool.sessions[addr]
+	pool.mu.Unlock()
+	if stillCached {
+		t.Fatal("InvalidateSession failed to evict session from pool")
+	}
+}

@@ -115,6 +115,14 @@ export async function deleteHost(id: number) {
 }
 export async function updateHostHeartbeat(id: number, metrics?: Partial<InsertHost>) { const db = await getDb(); if (db) { const now = nowDate(); await db.update(hosts).set({ isOnline: true, lastHeartbeat: now, updatedAt: now, ...(metrics ?? {}) }).where(eq(hosts.id, id)); } }
 export const touchHostHeartbeat = (id: number) => updateHostHeartbeat(id);
+export async function markStaleHostsOffline(): Promise<number[]> {
+  const db = await getDb(); if (!db) return [];
+  const rows = await db.select({ id: hosts.id, isOnline: hosts.isOnline, lastHeartbeat: hosts.lastHeartbeat }).from(hosts).where(eq(hosts.isOnline, true));
+  const staleIds = rows.filter((r) => !isFreshHostHeartbeat(r.lastHeartbeat) || isPresenceCapableHostConfirmedOffline(r.id)).map((r) => Number(r.id)).filter((id) => id > 0);
+  if (!staleIds.length) return [];
+  await db.update(hosts).set({ isOnline: false, updatedAt: nowDate() }).where(inArray(hosts.id, staleIds));
+  return staleIds;
+}
 const setHostUpgradePatch = async (hostId: number, patch: Record<string, unknown>) => { const db = await getDb(); if (db) { await db.update(hosts).set({ ...patch, updatedAt: nowDate() } as any).where(eq(hosts.id, hostId)); touchTopology(hostId); } };
 export const requestHostAgentUpgrade = (hostId: number, targetVersion: string | null, releaseVersion?: string | null, requestedAt?: Date | null) => setHostUpgradePatch(hostId, { agentUpgradeRequested: true, agentUpgradeTargetVersion: targetVersion, agentUpgradeReleaseVersion: releaseVersion || null, agentUpgradeRequestedAt: requestedAt || nowDate() });
 export const clearHostAgentUpgradeRequest = (hostId: number) => setHostUpgradePatch(hostId, { agentUpgradeRequested: false, agentUpgradeTargetVersion: null, agentUpgradeReleaseVersion: null });

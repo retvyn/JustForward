@@ -19,8 +19,8 @@ RELEASE_VERSION="${JUSTFORWARD_AGENT_RELEASE_VERSION:-}"
 FALLBACK_RELEASE_VERSION="${FALLBACK_RELEASE_VERSION:-}"
 GITHUB_ACCELERATOR_DEFAULT_ENABLED="${GITHUB_ACCELERATOR_DEFAULT_ENABLED:-false}"
 GITHUB_ACCELERATOR_DEFAULT_URL="${GITHUB_ACCELERATOR_DEFAULT_URL:-}"
-RUNTIME_VERSION="${JUSTFORWARD_RUNTIME_VERSION:-3.3.3-justforward.7}"
-REALM_VERSION="${JUSTFORWARD_REALM_VERSION:-2.9.6-justforward.4}"
+RUNTIME_VERSION="${JUSTFORWARD_RUNTIME_VERSION:-3.3.3-justforward.8}"
+REALM_VERSION="${JUSTFORWARD_REALM_VERSION:-2.9.6-justforward.5}"
 # --- END JUSTFORWARD PANEL DEFAULTS ---
 
 PANEL_URL_ENV_EXPLICIT="false"; [ "${PANEL_URL+x}" = "x" ] && [ -n "${PANEL_URL:-}" ] && PANEL_URL_ENV_EXPLICIT="true"
@@ -29,7 +29,7 @@ PANEL_URL="${PANEL_URL:-${PANEL_URL_DEFAULT:-}}"; AGENT_TOKEN="${AGENT_TOKEN:-${
 DEFAULT_GITHUB_REPO="https://github.com/retvyn/JustForward"; GITHUB_REPO="${JUSTFORWARD_GITHUB_REPO:-$DEFAULT_GITHUB_REPO}"
 GITHUB_ACCELERATOR_ENABLED="${GITHUB_ACCELERATOR_ENABLED:-${GITHUB_ACCELERATOR_DEFAULT_ENABLED:-false}}"
 GITHUB_ACCELERATOR_URL="${GITHUB_ACCELERATOR_URL:-${GITHUB_ACCELERATOR_DEFAULT_URL:-}}"
-JUSTFORWARD_REALM_VERSION="${JUSTFORWARD_REALM_VERSION:-${REALM_VERSION:-2.9.6-justforward.4}}"; JUSTFORWARD_REALM_SHA256="${JUSTFORWARD_REALM_SHA256:-}"
+JUSTFORWARD_REALM_VERSION="${JUSTFORWARD_REALM_VERSION:-${REALM_VERSION:-2.9.6-justforward.5}}"; JUSTFORWARD_REALM_SHA256="${JUSTFORWARD_REALM_SHA256:-}"
 JUSTFORWARD_AGENT_PROXY="${JUSTFORWARD_AGENT_PROXY:-}"
 PRIMARY_SERVICE_NAME="${SERVICE_NAME:-justforward-agent}"; PRIMARY_GO_AGENT_BIN="${GO_AGENT_BIN:-/usr/local/bin/justforward-agent}"
 PRIMARY_RUNTIME_BIN="${RUNTIME_BIN:-/usr/local/bin/justforward-runtime}"; PRIMARY_DATAPLANE_BIN="${DATAPLANE_BIN:-/usr/local/bin/justforward-dataplane}"
@@ -334,8 +334,8 @@ download_release_binary() {
 }
 
 bin_self_check() { [ -x "$1" ] || return 1; _bc_o="$("$1" "$2" 2>&1 || "$1" --version 2>&1 || true)"; _bc_h="$("$1" -h 2>&1 || true)"; printf '%s\n' "$_bc_h" | grep -Fi -- "$3" >/dev/null && { [ -z "${4:-}" ] || printf '%s\n' "$_bc_h" | grep -Fi -- "$4" >/dev/null; } && printf '%s\n' "$_bc_o" | grep -F "$5" >/dev/null; }
-runtime_self_check() { bin_self_check "$1" -V "-l" "-f" "justforward-runtime ${RUNTIME_VERSION:-3.3.3-justforward.7} ("; }
-realm_self_check() { bin_self_check "$1" -v "-c" "--api-unix" "justforward-realm ${REALM_VERSION:-2.9.6-justforward.4} "; }
+runtime_self_check() { bin_self_check "$1" -V "-l" "-f" "justforward-runtime ${RUNTIME_VERSION:-3.3.3-justforward.8} ("; }
+realm_self_check() { bin_self_check "$1" -v "-c" "--api-unix" "justforward-realm ${REALM_VERSION:-2.9.6-justforward.5} "; }
 dataplane_self_check() { bin_self_check "$1" --version "--stdio" "" "justforward-dataplane "; }
 install_verified_binary() {
   _iv_px="$1"; _iv_d="$2"; _iv_l="$3"; _iv_c="$4"; _iv_h64="$5"; _iv_ha="$6"; _iv_pr="$7"; _iv_m="$8"; _iv_arch="$(detect_arch)" || { echo "[错误] 不支持的 CPU 架构: $(uname -m 2>/dev/null || true)" >&2; return 1; }

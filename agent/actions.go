@@ -926,6 +926,9 @@ func runActionWorkerJob(workerID int, job actionJob) {
 	if isOlderAction(job.action, false) || agentShuttingDown.Load() || agentSuperseded.Load() {
 		return
 	}
+	if job.preRun != nil {
+		job.preRun()
+	}
 	started := time.Now()
 	ok := handleActionJobWithRuntimeSnapshot(job.cfg, job.action, releaseGate, &job.previousRuntime, job.result)
 	job.resultOK, job.resultReady = ok, true
@@ -1014,6 +1017,42 @@ func prepareDesiredActionJobsWithOwnerResolver(jobs []actionJob, resolveOwner fu
 	return slices.Concat(handoffJobs, sharedJobs, remJobs)
 }
 
+func extractGostTunnelPorts(raw []byte) map[int]string {
+	var doc struct {
+		Services []struct {
+			Name string `json:"name"`
+			Addr string `json:"addr"`
+		} `json:"services"`
+	}
+	if len(raw) == 0 || json.Unmarshal(raw, &doc) != nil {
+		return nil
+	}
+	out := make(map[int]string, len(doc.Services))
+	for _, s := range doc.Services {
+		if p := addrPort(s.Addr); validActionPort(p) {
+			out[p] = strings.TrimSpace(s.Name)
+		}
+	}
+	return out
+}
+
+func extractRealmTunnelPorts(raw []byte) map[int]string {
+	if len(raw) == 0 {
+		return nil
+	}
+	eps := parseRealmTunnelExitDesiredEndpoints(string(raw))
+	if len(eps) == 0 {
+		return nil
+	}
+	out := make(map[int]string, len(eps))
+	for _, ep := range eps {
+		if validActionPort(ep.Port) {
+			out[ep.Port] = ep.ID
+		}
+	}
+	return out
+}
+
 func linkSharedRuntimeTransitions(rtJobs []actionJob, transitions map[string]map[string]bool) {
 	idx := make(map[string]int, len(rtJobs))
 	for i := range rtJobs {
@@ -1028,24 +1067,65 @@ func linkSharedRuntimeTransitions(rtJobs []actionJob, transitions map[string]map
 		}
 		return nil, false
 	}
+	addEdge := func(before, after string) {
+		if !transitions[after][before] {
+			if transitions[before] == nil {
+				transitions[before] = map[string]bool{}
+			}
+			transitions[before][after] = true
+		}
+	}
 	if gi, gOK := idx["gost-runtime-sync"]; gOK {
 		if ri, rOK := idx["realm-tunnel-sync"]; rOK {
-			gRaw, ok1 := decodeCfg(rtJobs[gi].action, "justforward-tunnel-runtime", "/tunnel-gost.json")
-			rRaw, ok2 := decodeCfg(rtJobs[ri].action, "justforward-realm-tunnel-exit", "/tunnel-exit.toml")
-			var gDoc struct {
-				Services []json.RawMessage `json:"services"`
-			}
-			if ok1 && ok2 && json.Unmarshal(gRaw, &gDoc) == nil {
-				if gAct, rAct := len(gDoc.Services) > 0, strings.Contains(string(rRaw), "[[endpoints]]"); gAct != rAct {
-					stopO, startO := "gost-runtime-sync", "realm-tunnel-sync"
-					if gAct {
-						stopO, startO = "realm-tunnel-sync", "gost-runtime-sync"
-					}
-					if !transitions[startO][stopO] {
-						if transitions[stopO] == nil {
-							transitions[stopO] = map[string]bool{}
+			gRaw, ok1 := decodeCfg(rtJobs[gi].action, tunnelRuntimeServiceName, "/tunnel-gost.json")
+			rRaw, ok2 := decodeCfg(rtJobs[ri].action, realmTunnelExitServiceName, "/tunnel-exit.toml")
+			if ok1 && ok2 {
+				gNew, rNew := extractGostTunnelPorts(gRaw), extractRealmTunnelPorts(rRaw)
+				gOld, rOld := extractGostTunnelPorts(readBytes(tunnelRuntimeConfigPath)), extractRealmTunnelPorts(readBytes(realmTunnelExitConfigPath))
+				var gostToRealm []int
+				var realmToGostIDs []string
+				for p := range gOld {
+					if _, stillGost := gNew[p]; !stillGost {
+						if _, wantRealm := rNew[p]; wantRealm {
+							gostToRealm = append(gostToRealm, p)
 						}
-						transitions[stopO][startO] = true
+					}
+				}
+				for p, id := range rOld {
+					if _, stillRealm := rNew[p]; !stillRealm {
+						if _, wantGost := gNew[p]; wantGost {
+							if id != "" {
+								realmToGostIDs = append(realmToGostIDs, id)
+							} else {
+								realmToGostIDs = append(realmToGostIDs, fmt.Sprintf("jf-exit-%d", p))
+							}
+						}
+					}
+				}
+				switch {
+				case len(gostToRealm) > 0 && len(realmToGostIDs) > 0:
+					// Bidirectional port swap across multiple tunnels on the same exit host:
+					// release Realm->GOST ports via live Unix API first, then run GOST -> Realm.
+					ids := slices.Clone(realmToGostIDs)
+					prevPre := rtJobs[gi].preRun
+					rtJobs[gi].preRun = func() {
+						if prevPre != nil {
+							prevPre()
+						}
+						releaseRealmTunnelEndpointsViaAPI(ids)
+					}
+					addEdge("gost-runtime-sync", "realm-tunnel-sync")
+				case len(gostToRealm) > 0:
+					addEdge("gost-runtime-sync", "realm-tunnel-sync")
+				case len(realmToGostIDs) > 0:
+					addEdge("realm-tunnel-sync", "gost-runtime-sync")
+				default:
+					if gAct, rAct := len(gNew) > 0, len(rNew) > 0; gAct != rAct {
+						if gAct {
+							addEdge("realm-tunnel-sync", "gost-runtime-sync")
+						} else {
+							addEdge("gost-runtime-sync", "realm-tunnel-sync")
+						}
 					}
 				}
 			}
@@ -1569,7 +1649,12 @@ func (tx *managedConfigTransaction) rollbackLocked() bool {
 		delete(actionRt.cfgCurGen, b.spec.Path)
 		_ = os.Remove(b.spec.Path + ".sha256")
 		if b.restoreRuntime != nil {
-			ok = b.restoreRuntime() && ok
+			if !b.restoreRuntime() {
+				ok = false
+				if svc := normalizedGostManagedServiceName(b.spec.ServiceName, b.spec.Path); svc != "" {
+					svcs[svc] = svcs[svc] || b.hadPrevious
+				}
+			}
 		} else if svc := normalizedGostManagedServiceName(b.spec.ServiceName, b.spec.Path); svc != "" {
 			svcs[svc] = svcs[svc] || b.hadPrevious
 		}

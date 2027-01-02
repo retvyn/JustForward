@@ -831,6 +831,9 @@ func removeOtherBackends(keep string, id, port int, proto string) {
 	if keep != "nftables" {
 		removeNftablesForwardForPortWithOptions(id, port, proto, preserve)
 	}
+	if keep != "justforward" {
+		removeJustForwardForwardForPort(id, port, proto)
+	}
 	if keep != "realm" {
 		removeRealmForward(port, proto, true)
 	}
@@ -1735,10 +1738,17 @@ func applyRealmForward(s PortForwardSpec) error {
 			listenHost = "0.0.0.0"
 		}
 	}
-	var b strings.Builder
-	fmt.Fprintf(&b, "[log]\nlevel = \"warn\"\n\n[network]\nuse_udp = %t\nno_tcp = %t\ntcp_timeout = 10\nudp_timeout = 60\ntcp_keepalive = 30\ntcp_keepalive_probe = 5\nipv6_only = false\nsend_proxy = %t\nsend_proxy_version = %d\naccept_proxy = %t\naccept_proxy_timeout = 5\n", (s.Protocol == "udp" || s.Protocol == "both") && noTrans, s.Protocol == "udp" && noTrans, s.ProxyProtocolSend, s.ProxyProtocolVersion, s.ProxyProtocolReceive)
+	tcpTimeout := 10
 	if len(s.ExtraRemotes) > 0 {
-		b.WriteString("failover = true\n")
+		tcpTimeout = 3
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "[log]\nlevel = \"warn\"\n\n[network]\nuse_udp = %t\nno_tcp = %t\ntcp_timeout = %d\nudp_timeout = 60\ntcp_keepalive = 30\ntcp_keepalive_probe = 5\nipv6_only = false\nsend_proxy = %t\nsend_proxy_version = %d\naccept_proxy = %t\naccept_proxy_timeout = 5\n", (s.Protocol == "udp" || s.Protocol == "both") && noTrans, s.Protocol == "udp" && noTrans, tcpTimeout, s.ProxyProtocolSend, s.ProxyProtocolVersion, s.ProxyProtocolReceive)
+	if len(s.ExtraRemotes) > 0 {
+		b.WriteString("failover = true\nfail_timeout = 30000\n")
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(s.Balance)), "ha:") {
+			b.WriteString("max_fails = 1\n")
+		}
 		if s.AutoFailback != nil && !*s.AutoFailback {
 			b.WriteString("auto_failback = false\n")
 		}

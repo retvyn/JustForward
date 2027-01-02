@@ -82,6 +82,29 @@ func TestSelectorHopChainAndForwardFailover(t *testing.T) {
 	if second := hHop.Select(ictx.ContextWithTriedNodes(hCtx, map[*chain.Node]struct{}{first: {}})); second == nil || second == first {
 		t.Fatal("TriedNodes failed to skip tried node")
 	}
+	// Multiplexed transports (mtcp/mtls/mws) return node.Copy() during Chain.Route; TriedNodes must match the copy too.
+	if secondCopy := hHop.Select(ictx.ContextWithTriedNodes(hCtx, map[*chain.Node]struct{}{first.Copy(): {}})); secondCopy == nil || secondCopy == first {
+		t.Fatal("TriedNodes failed to skip copied Multiplex() node")
+	}
+
+	// JustForwardFailoverNodeSelector single-probe passive recovery without thundering herd.
+	fp, fb := chain.NewNode("primary", "10.0.3.1:443"), chain.NewNode("backup", "10.0.3.2:443")
+	fsel := xselector.JustForwardFailoverNodeSelector(1, 30*time.Millisecond)
+	fp.Marker().Mark()
+	if got := fsel.Select(context.Background(), fp, fb); got != fb {
+		t.Fatalf("expected backup while primary in cooldown, got %v", got)
+	}
+	time.Sleep(40 * time.Millisecond)
+	if got := fsel.Select(context.Background(), fp, fb); got != fp {
+		t.Fatalf("expected single recovery probe on primary after failTimeout, got %v", got)
+	}
+	if got := fsel.Select(context.Background(), fp, fb); got != fb {
+		t.Fatalf("concurrent request while probe armed must stay on backup, got %v", got)
+	}
+	fp.Marker().Reset()
+	if got := fsel.Select(context.Background(), fp, fb); got != fp {
+		t.Fatalf("recovered primary must become active again, got %v", got)
+	}
 
 	mkNode := func(name, addr string) *chain.Node {
 		return chain.NewNode(name, addr, chain.TransportNodeOption(xchain.NewTransport(tcp_dialer.NewDialer(dialer.LoggerOption(nopLog)), passthroughConn{})))

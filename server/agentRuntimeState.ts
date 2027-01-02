@@ -220,11 +220,16 @@ export class HostNetworkLive {
   }
 }
 export const hostNetworkLive = new HostNetworkLive();
+var desiredStateInvalidator: ((hostId: number) => void) | undefined;
+export function registerDesiredStateInvalidator(fn: (hostId: number) => void) { desiredStateInvalidator = fn; }
 registerDatabaseCloseHook(() => { seenAtMap.clear(); inventories.clear(); loggedInventories.clear(); connSnapshots.clear(); pruneTimers.tool = pruneTimers.conn = 0; agentFastLivenessTracker.clear(); agentRuntimeRecoveryCoordinator.clearAll(); hostNetworkLive.clear(); });
 export async function refreshAgentsAffectedByHostAddress(hostId: number, reason: string) {
   const affected = new Set<number>([posInt(hostId)].filter(Boolean));
   for (const ids of await Promise.all(((await db.getTunnelsByHost(Number(hostId))) as any[]).map((t) => db.resolveTunnelAffectedHostIds(t)))) for (const hid of ids) affected.add(hid);
-  for (const hid of affected) pushAgentRefresh(hid, reason, { urgent: true });
+  for (const hid of affected) {
+    desiredStateInvalidator?.(hid);
+    pushAgentRefresh(hid, reason, { urgent: true });
+  }
 }
 export async function refreshHostAddressRuntime(hostId: number, previousHost: any, reason: string) { await db.syncForwardChainsForHost(hostId, previousHost); await db.syncTunnelsForHostAddress(hostId, previousHost); await db.resetAgentRuntimeStateForHost(hostId); clearTunnelRuntimeStatusForHost(hostId); await refreshAgentsAffectedByHostAddress(hostId, reason); }
 export async function handleHostAddressChanged(hostId: number, _cur: any, prev: any, reason: string, opts: { forceRuntimeRefresh?: boolean; retryDdnsFailures?: boolean } = {}) { if (opts.forceRuntimeRefresh || !String(prev?.entryIp || "").trim()) await refreshHostAddressRuntime(hostId, prev, reason); }

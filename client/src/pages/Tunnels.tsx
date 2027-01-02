@@ -192,8 +192,10 @@ export default function Tunnels() {
     const eSet = new Set(entryHostIds); if (exitHostIds.some((n) => eSet.has(n))) return void toast.error(t("入口主机和出口主机不能重叠"));
     const pr = validatePortRangeInputs(form.portRangeStart, form.portRangeEnd); if (!pr.ok) return void toast.error(pr.error);
     const rm = validateRateAndMultiplier(form.rateLimitMbps, form.trafficMultiplier); if (!rm.ok) return void toast.error(rm.error);
-    const payload = { name, mode: form.mode, certDomain: isRealmTunnelProtocol(form.mode) && form.mode !== "realm_tcp" ? (form.certDomain.trim() || null) : null, entryHostId: entryHostIds[0], exitHostId: exitHostIds[0], entryHostIds, exitHostIds, networkType: form.networkType, loadBalanceStrategy: form.loadBalanceStrategy, udpExpectReply: isJustForwardTunnelProtocol(form.mode) && exitHostIds.length > 1 && form.loadBalanceStrategy === "fallback" && !!form.udpExpectReply, hopHostIds: [entryHostIds[0], exitHostIds[0]], entryGroupId: null, exitGroupId: null, portRangeStart: pr.start, portRangeEnd: pr.end, rateLimitMbps: rm.rateLimitMbps, trafficMultiplier: trafficMultiplierFromInput(rm.multInput), proxyProtocolReceive: false, proxyProtocolSend: false, proxyProtocolExitReceive: false, proxyProtocolExitSend: false, proxyProtocolVersion: 2 as const, blockHttp: false, blockSocks: false, blockTls: false };
-    editingId ? updateMut.mutate({ id: editingId, ...payload }) : createMut.mutate(payload);
+    const basePayload = { name, mode: form.mode, certDomain: isRealmTunnelProtocol(form.mode) && form.mode !== "realm_tcp" ? (form.certDomain.trim() || null) : null, entryHostId: entryHostIds[0], exitHostId: exitHostIds[0], entryHostIds, exitHostIds, networkType: form.networkType, loadBalanceStrategy: form.loadBalanceStrategy, udpExpectReply: isJustForwardTunnelProtocol(form.mode) && exitHostIds.length > 1 && form.loadBalanceStrategy === "fallback" && !!form.udpExpectReply, hopHostIds: [entryHostIds[0], exitHostIds[0]], entryGroupId: null, exitGroupId: null, portRangeStart: pr.start, portRangeEnd: pr.end, rateLimitMbps: rm.rateLimitMbps, trafficMultiplier: trafficMultiplierFromInput(rm.multInput) };
+    editingId
+      ? updateMut.mutate({ id: editingId, ...basePayload })
+      : createMut.mutate({ ...basePayload, proxyProtocolReceive: false, proxyProtocolSend: false, proxyProtocolExitReceive: false, proxyProtocolExitSend: false, proxyProtocolVersion: 2 as const, blockHttp: false, blockSocks: false, blockTls: false });
   };
   const confirmDelete = () => {
     if (!deletingTunnel) return;

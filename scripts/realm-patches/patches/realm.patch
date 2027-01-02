@@ -22,14 +22,16 @@
 +#[derive(Debug, Default, Clone, PartialEq, Eq)]
 --- a/realm_core/src/tcp/middle.rs
 +++ b/realm_core/src/tcp/middle.rs
-@@ -1,0 +2,2 @@ use std::io::Result;
+@@ -1,0 +2,4 @@
 +use std::net::SocketAddr;
 +use std::sync::Arc;
-@@ -5,0 +8 @@ use super::plain;
++#[cfg(feature = "transport")]
++use std::time::Duration;
+@@ -5,0 +10 @@
 +use super::TcpEndpointTarget;
-@@ -16 +18,0 @@ use super::transport;
+@@ -16 +20,0 @@
 -use crate::trick::Ref;
-@@ -18,13 +19,0 @@ use crate::endpoint::{RemoteAddr, ConnectOpts};
+@@ -18,10 +21,0 @@
 -#[allow(unused)]
 -pub async fn connect_and_relay(
 -    mut local: TcpStream,
@@ -40,21 +42,66 @@
 -    let ConnectOpts {
 -        #[cfg(feature = "proxy")]
 -        proxy_opts,
--
+@@ -29,2 +23,7 @@
 -        #[cfg(feature = "transport")]
 -        transport,
-@@ -32,2 +21,7 @@ pub async fn connect_and_relay(
--        #[cfg(feature = "balance")]
--        balancer,
 +#[inline]
-+fn log_conn(peer: SocketAddr, cand: &RemoteAddr, s: &TcpStream) {
-+    match s.peer_addr().ok() {
++fn log_conn(peer: SocketAddr, cand: &RemoteAddr, remote_peer: Option<SocketAddr>) {
++    match remote_peer {
 +        Some(rp) => log::info!("[tcp]{peer} => {cand} as {rp}"),
 +        None => log::info!("[tcp]{peer} => {cand}"),
 +    }
 +}
-@@ -35 +29,7 @@ pub async fn connect_and_relay(
+@@ -32,2 +31,4 @@
+-        #[cfg(feature = "balance")]
+-        balancer,
++#[cfg(feature = "transport")]
++type ConnectedRemote = transport::ConnectedOutbound;
++#[cfg(not(feature = "transport"))]
++type ConnectedRemote = TcpStream;
+@@ -35 +36,48 @@
 -        tcp_keepalive,
++#[allow(clippy::too_many_arguments)]
++async fn connect_candidate(
++    local: &TcpStream,
++    peer_addr: SocketAddr,
++    cand: &RemoteAddr,
++    conn_opts: &ConnectOpts,
++    #[cfg(feature = "proxy")] proxy_info: Option<proxy::ProxyInfo>,
++    #[cfg(feature = "transport")] hs_timeout: Duration,
++) -> Result<(ConnectedRemote, Option<SocketAddr>)> {
++    let mut remote = socket::connect(cand, conn_opts).await?;
++    let remote_peer = remote.peer_addr().ok();
++
++    #[cfg(feature = "proxy")]
++    if conn_opts.proxy_opts.send_proxy {
++        let to = if conn_opts.connect_timeout > 0 { conn_opts.connect_timeout } else { 10 };
++        crate::time::timeoutfut(
++            proxy::handle_send_proxy(local, Some(peer_addr), &mut remote, proxy_info, conn_opts.proxy_opts.send_proxy_version),
++            to,
++        )
++        .await
++        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "proxy header write timed out"))??;
++    }
++
++    #[cfg(feature = "transport")]
++    {
++        if let Some((ac, cc)) = &conn_opts.transport {
++            if transport::has_outbound_transport(cc) {
++                let connected = transport::connect_outbound(remote, ac, cc, hs_timeout).await?;
++                return Ok((connected, remote_peer));
++            }
++        }
++        Ok((transport::ConnectedOutbound::Plain(remote), remote_peer))
++    }
++
++    #[cfg(not(feature = "transport"))]
++    {
++        let _ = (local, peer_addr);
++        Ok((remote, remote_peer))
++    }
++}
++
 +#[allow(unused)]
 +pub(super) async fn connect_and_relay(mut local: TcpStream, peer_addr: SocketAddr, target: Arc<TcpEndpointTarget>) -> Result<()> {
 +    let TcpEndpointTarget { raddr, conn_opts, extra_raddrs } = target.as_ref();
@@ -62,10 +109,10 @@
 +        #[cfg(feature = "proxy")] proxy_opts,
 +        #[cfg(feature = "transport")] transport,
 +        #[cfg(feature = "balance")] balancer,
-@@ -37 +37 @@ pub async fn connect_and_relay(
+@@ -37 +85 @@
 -    } = conn_opts.as_ref();
 +    } = conn_opts;
-@@ -39,8 +39,11 @@ pub async fn connect_and_relay(
+@@ -39,8 +87,15 @@
 -    // before connect:
 -    // - pre-connect hook
 -    // - load balance
@@ -77,15 +124,19 @@
 +    #[cfg(feature = "proxy")]
 +    let proxy_info = if proxy_opts.accept_proxy { proxy::handle_accept_proxy(&mut local, proxy_opts.accept_proxy_timeout).await? } else { None };
 +
-+    let mut remote = {
++    let remote = {
 +        #[cfg(feature = "hook")] let hook_sel = hook::pre_connect_hook(&mut local, raddr, extra_raddrs).await?;
 +        #[cfg(not(feature = "hook"))] let hook_sel: Option<&RemoteAddr> = None;
 +        if let Some(sel) = hook_sel {
-+            let s = socket::connect(sel, conn_opts).await?;
-+            log_conn(peer_addr, sel, &s);
-+            s
++            let (conn, rp) = connect_candidate(
++                &local, peer_addr, sel, conn_opts,
++                #[cfg(feature = "proxy")] proxy_info,
++                #[cfg(feature = "transport")] Duration::from_secs(30),
++            ).await?;
++            log_conn(peer_addr, sel, rp);
++            conn
 +        } else {
-@@ -49 +52,26 @@ pub async fn connect_and_relay(
+@@ -49 +104,38 @@
 -                hook::pre_connect_hook(&mut local, raddr.as_ref(), extra_raddrs.as_ref()).await?;
 +                if extra_raddrs.len() >= u8::MAX as usize {
 +                    return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "too many extra remotes"));
@@ -95,7 +146,15 @@
 +                #[cfg(feature = "proxy")] let cip = proxy_info.map(|p| p.client_addr.ip().to_canonical()).unwrap_or_else(|| eff_peer.ip().to_canonical());
 +                #[cfg(not(feature = "proxy"))] let cip = eff_peer.ip().to_canonical();
 +                let total = 1 + extra_raddrs.len();
-+                let max = if balancer.has_failover() && total > 1 { total } else { 1 };
++                let failover_active = balancer.has_failover() && total > 1;
++                let max = if failover_active { total } else { 1 };
++                #[cfg(feature = "transport")]
++                let hs_timeout = if failover_active {
++                    let secs = if conn_opts.connect_timeout > 0 { conn_opts.connect_timeout as u64 } else { 5 };
++                    Duration::from_secs(secs.clamp(2, 10))
++                } else {
++                    Duration::from_secs(30)
++                };
 +                let (mut tried, mut connected, mut last_err) = ([0u64; 4], None, None);
 +                let is_tried = |t: &[u64; 4], i: usize| (t[i >> 6] & (1u64 << (i & 63))) != 0;
 +                for attempt in 0..max {
@@ -107,20 +166,29 @@
 +                    }
 +                    tried[(tok.0 as usize) >> 6] |= 1u64 << ((tok.0 as usize) & 63);
 +                    let cand = if tok.0 == 0 { raddr } else { extra_raddrs.get(tok.0 as usize - 1).unwrap_or(raddr) };
-+                    match socket::connect(cand, conn_opts).await {
-+                        Ok(s) => { balancer.on_success(tok); log_conn(eff_peer, cand, &s); connected = Some(s); break; }
++                    match connect_candidate(
++                        &local, peer_addr, cand, conn_opts,
++                        #[cfg(feature = "proxy")] proxy_info,
++                        #[cfg(feature = "transport")] hs_timeout,
++                    ).await {
++                        Ok((conn, rp)) => { balancer.on_success(tok); log_conn(eff_peer, cand, rp); connected = Some(conn); break; }
 +                        Err(e) => { balancer.on_failure(tok); log::warn!("[tcp]connect attempt {} to {cand} failed: {e}", attempt + 1); last_err = Some(e); }
 +                    }
 +                }
 +                connected.ok_or_else(|| last_err.unwrap_or_else(|| std::io::Error::other("all backends failed")))?
-@@ -51,2 +78,0 @@ pub async fn connect_and_relay(
+@@ -51,2 +142,0 @@
 -
 -            // accept or deny connection, or select a remote peer.
-@@ -54,16 +80 @@ pub async fn connect_and_relay(
--            {
+@@ -55 +145,7 @@
 -                hook::pre_connect_hook(&mut local, raddr.as_ref(), extra_raddrs.as_ref()).await?
--            }
--        }
++                let (conn, rp) = connect_candidate(
++                    &local, peer_addr, raddr, conn_opts,
++                    #[cfg(feature = "proxy")] proxy_info,
++                    #[cfg(feature = "transport")] Duration::from_secs(30),
++                ).await?;
++                log_conn(peer_addr, raddr, rp);
++                conn
+@@ -58,16 +153,0 @@
 -
 -        #[cfg(feature = "balance")]
 -        {
@@ -133,26 +201,32 @@
 -                None | Some(Token(0)) => raddr.as_ref(),
 -                Some(Token(idx)) => &extra_raddrs.as_ref()[idx as usize - 1],
 -            }
-+            { let s = socket::connect(raddr, conn_opts).await?; log_conn(peer_addr, raddr, &s); s }
-@@ -71,3 +81,0 @@ pub async fn connect_and_relay(
+-        }
 -
 -        #[cfg(not(any(feature = "hook", feature = "balance")))]
 -        raddr.as_ref()
-@@ -76,6 +83,0 @@ pub async fn connect_and_relay(
+@@ -76,11 +155,0 @@
 -    // connect!
 -    let mut remote = socket::connect(raddr, conn_opts.as_ref()).await?;
 -    log::info!("[tcp]{} => {} as {}", local.peer_addr()?, raddr, remote.peer_addr()?);
 -
 -    // after connected
 -    // ..
-@@ -83,2 +85,4 @@ pub async fn connect_and_relay(
+-    #[cfg(feature = "proxy")]
 -    if proxy_opts.enabled() {
 -        proxy::handle_proxy(&mut local, &mut remote, *proxy_opts).await?;
-+    if proxy_opts.send_proxy {
-+        let to = if conn_opts.connect_timeout > 0 { conn_opts.connect_timeout } else { 10 };
-+        crate::time::timeoutfut(proxy::handle_send_proxy(&local, Some(peer_addr), &mut remote, proxy_info, proxy_opts.send_proxy_version), to)
-+            .await.map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "proxy header write timed out"))??;
-@@ -109,0 +114,20 @@ pub async fn connect_and_relay(
+-    }
+-
+@@ -92 +161 @@
+-                transport::run_relay(local, remote, ac, cc).await
++                transport::accept_and_relay(local, remote, ac, cc).await
+@@ -94 +163,4 @@
+-                plain::run_relay(local, remote).await
++                match remote {
++                    transport::ConnectedOutbound::Plain(s) => plain::run_relay(local, s).await,
++                    _ => unreachable!("non-plain outbound without transport"),
++                }
+@@ -109,0 +182,87 @@
 +
 +#[cfg(all(test, feature = "balance"))]
 +mod tests {
@@ -171,6 +245,73 @@
 +        let rt = tokio::spawn(async move { let (s, p) = fl.accept().await.unwrap(); connect_and_relay(s, p, target).await });
 +        let mut c = TcpStream::connect(fa).await.unwrap(); let mut b = [0u8; 2]; c.read_exact(&mut b).await.unwrap();
 +        assert_eq!(&b, b"OK"); c.shutdown().await.unwrap(); bt.await.unwrap(); rt.await.unwrap().unwrap();
++    }
++
++    #[cfg(feature = "transport")]
++    #[tokio::test]
++    async fn tcp_ha_failover_on_tls_handshake_failure() {
++        use kaminari::{mix::{MixAccept, MixConnect}, nop::{NopAccept, NopConnect}, tls::{TlsAccept, TlsConnect}};
++        use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::TcpListener};
++        // Primary accepts TCP but sends garbage / closes (broken TLS peer after protocol switch or crash).
++        let bad_tls = TcpListener::bind("127.0.0.1:0").await.unwrap(); let bad_a = bad_tls.local_addr().unwrap();
++        let bad_task = tokio::spawn(async move {
++            while let Ok((mut s, _)) = bad_tls.accept().await {
++                let _ = s.write_all(b"NOT-TLS\r\n").await;
++                let _ = s.shutdown().await;
++            }
++        });
++        // Backup is a real TLS server forwarding to echo backend.
++        let echo_lis = TcpListener::bind("127.0.0.1:0").await.unwrap(); let echo_a = echo_lis.local_addr().unwrap();
++        let echo_task = tokio::spawn(async move {
++            while let Ok((mut s, _)) = echo_lis.accept().await {
++                tokio::spawn(async move {
++                    let mut b = [0u8; 4];
++                    if s.read_exact(&mut b).await.is_ok() { let _ = s.write_all(b"TLS2").await; let _ = s.shutdown().await; }
++                });
++            }
++        });
++        let srv_tls = kaminari::opt::get_tls_server_conf("tls;servername=failover.ex").unwrap();
++        let cli_tls = kaminari::opt::get_tls_client_conf("tls;sni=failover.ex;insecure").unwrap();
++        let good_tls = TcpListener::bind("127.0.0.1:0").await.unwrap(); let good_a = good_tls.local_addr().unwrap();
++        let good_ac = MixAccept::Tls(TlsAccept::new(NopAccept {}, srv_tls));
++        let good_task = tokio::spawn(async move {
++            while let Ok((s, _)) = good_tls.accept().await {
++                let ac = good_ac.clone();
++                tokio::spawn(async move {
++                    if let Ok(r) = TcpStream::connect(echo_a).await {
++                        let _ = transport::run_relay(s, r, &ac, &MixConnect::Plain(NopConnect {})).await;
++                    }
++                });
++            }
++        });
++        let fl = TcpListener::bind("127.0.0.1:0").await.unwrap(); let fa = fl.local_addr().unwrap();
++        let target = Arc::new(TcpEndpointTarget {
++            raddr: RemoteAddr::SocketAddr(bad_a), extra_raddrs: vec![RemoteAddr::SocketAddr(good_a)],
++            conn_opts: ConnectOpts {
++                connect_timeout: 2,
++                transport: Some((MixAccept::Plain(NopAccept {}), MixConnect::Tls(TlsConnect::new(NopConnect {}, cli_tls)))),
++                balancer: realm_lb::Balancer::new(realm_lb::Strategy::Ha, &[1, 1], Some(realm_lb::HealthCheckConfig { max_fails: 1, fail_timeout_ms: 60_000, auto_failback: true })),
++                ..Default::default()
++            },
++        });
++        let t_loop = target.clone();
++        let relay_task = tokio::spawn(async move {
++            for _ in 0..2 {
++                let (s, p) = fl.accept().await.unwrap();
++                let t = t_loop.clone();
++                tokio::spawn(async move { let _ = connect_and_relay(s, p, t).await; });
++            }
++        });
++        for _ in 0..2 {
++            let mut c = TcpStream::connect(fa).await.unwrap();
++            c.write_all(b"PING").await.unwrap();
++            let mut b = [0u8; 4];
++            c.read_exact(&mut b).await.unwrap();
++            assert_eq!(&b, b"TLS2");
++            let _ = c.shutdown().await;
++        }
++        relay_task.await.unwrap();
++        bad_task.abort(); good_task.abort(); echo_task.abort();
 +    }
 +}
 --- a/realm_core/src/tcp/mod.rs
@@ -724,11 +865,63 @@
 +use std::io::{Error, ErrorKind, Result};
 +use std::time::Duration;
 +use futures::future::try_join;
-@@ -5,0 +7 @@ use kaminari::mix::{MixAccept, MixConnect};
+@@ -5,0 +7 @@
 +use tokio::net::TcpStream;
-@@ -9 +11,14 @@ use realm_io::{CopyBuffer, bidi_copy_buf, buf_size};
+@@ -9 +11,66 @@
 -pub async fn run_relay<S: IOStream>(src: S, dst: S, ac: &MixAccept, cc: &MixConnect) -> Result<()> {
 +const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
++
++pub enum ConnectedOutbound {
++    Plain(TcpStream),
++    #[cfg(target_os = "linux")]
++    Ktls(super::ktls::MaybeKtlsStream),
++    Generic {
++        stream: <MixConnect as AsyncConnect<TcpStream>>::Stream,
++        buf: Vec<u8>,
++    },
++}
++
++#[inline]
++pub fn has_outbound_transport(cc: &MixConnect) -> bool {
++    !matches!(cc, MixConnect::Plain(_))
++}
++
++pub async fn connect_outbound(dst: TcpStream, ac: &MixAccept, cc: &MixConnect, hs_timeout: Duration) -> Result<ConnectedOutbound> {
++    if matches!(cc, MixConnect::Plain(_)) {
++        return Ok(ConnectedOutbound::Plain(dst));
++    }
++    #[cfg(target_os = "linux")]
++    if let (MixAccept::Plain(_) | MixAccept::Tls(_), MixConnect::Tls(t)) = (ac, cc) {
++        let m = tokio::time::timeout(hs_timeout, super::ktls::connect_tls_ktls(dst, t))
++            .await
++            .map_err(|_| Error::new(ErrorKind::TimedOut, "tls outbound handshake timed out"))??;
++        return Ok(ConnectedOutbound::Ktls(m));
++    }
++    #[cfg(not(target_os = "linux"))]
++    let _ = ac;
++    let mut buf = vec![0; buf_size()];
++    let stream = tokio::time::timeout(hs_timeout, cc.connect(dst, &mut buf))
++        .await
++        .map_err(|_| Error::new(ErrorKind::TimedOut, "transport outbound handshake timed out"))??;
++    Ok(ConnectedOutbound::Generic { stream, buf })
++}
++
++pub async fn accept_and_relay(src: TcpStream, dst: ConnectedOutbound, ac: &MixAccept, cc: &MixConnect) -> Result<()> {
++    match dst {
++        ConnectedOutbound::Plain(dst) => run_relay(src, dst, ac, cc).await,
++        #[cfg(target_os = "linux")]
++        ConnectedOutbound::Ktls(r) => relay_ktls_with_connected_remote(src, r, ac).await,
++        ConnectedOutbound::Generic { mut stream, buf } => {
++            let mut buf1 = vec![0; buf_size()];
++            let mut src = tokio::time::timeout(HANDSHAKE_TIMEOUT, ac.accept(src, &mut buf1))
++                .await
++                .map_err(|_| Error::new(ErrorKind::TimedOut, "transport accept handshake timed out"))??;
++            let buf1 = CopyBuffer::new(buf1);
++            let buf2 = CopyBuffer::new(buf);
++            bidi_copy_buf(&mut src, &mut stream, buf1, buf2).await.map(|_| ())
++        }
++    }
++}
 +
 +pub async fn run_relay(src: TcpStream, dst: TcpStream, ac: &MixAccept, cc: &MixConnect) -> Result<()> {
 +    if matches!((ac, cc), (MixAccept::Plain(_), MixConnect::Plain(_))) {
@@ -742,21 +935,21 @@
 +}
 +
 +async fn run_relay_generic<S: IOStream>(src: S, dst: S, ac: &MixAccept, cc: &MixConnect) -> Result<()> {
-@@ -45,0 +61,9 @@ async fn handshake_and_relay<S, AC, CC>(src: S, dst: S, ac: &AC, cc: &CC) -> Res
+@@ -50,0 +118,9 @@
++    handshake_and_relay_with_timeout(src, dst, ac, cc, HANDSHAKE_TIMEOUT).await
++}
++
++async fn handshake_and_relay_with_timeout<S, AC, CC>(src: S, dst: S, ac: &AC, cc: &CC, hs_timeout: Duration) -> Result<()>
 +where
 +    S: IOStream,
 +    AC: AsyncAccept<S>,
 +    CC: AsyncConnect<S>,
 +{
-+    handshake_and_relay_with_timeout(src, dst, ac, cc, HANDSHAKE_TIMEOUT).await
-+}
-+
-+async fn handshake_and_relay_with_timeout<S, AC, CC>(src: S, dst: S, ac: &AC, cc: &CC, hs_timeout: Duration) -> Result<()>
-@@ -54 +78,2 @@ where
+@@ -54 +130,2 @@
 -    let (mut src, mut dst) = try_join!(ac.accept(src, &mut buf1), cc.connect(dst, &mut buf2))?;
 +    let (mut src, mut dst) = tokio::time::timeout(hs_timeout, try_join(ac.accept(src, &mut buf1), cc.connect(dst, &mut buf2)))
 +        .await.map_err(|_| Error::new(ErrorKind::TimedOut, "transport handshake timed out"))??;
-@@ -60,0 +86,275 @@ where
+@@ -60,0 +138,289 @@
 +
 +#[cfg(target_os = "linux")]
 +mod hybrid_copy {
@@ -950,10 +1143,10 @@
 +}
 +
 +#[cfg(target_os = "linux")]
-+async fn run_relay_ktls_tcp(src: TcpStream, dst: TcpStream, ac: &MixAccept, cc: &MixConnect) -> Result<()> {
++async fn finish_ktls_relay(l: super::ktls::MaybeKtlsStream, r: super::ktls::MaybeKtlsStream) -> Result<()> {
 +    use std::{pin::Pin, task::{Context, Poll}};
 +    use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
-+    use super::ktls::{CorkStream, KtlsStream, MaybeKtlsStream, accept_tls_ktls, connect_tls_ktls};
++    use super::ktls::{CorkStream, KtlsStream, MaybeKtlsStream};
 +
 +    async fn flush_drained<A: AsyncWrite + Unpin, B: AsyncWrite + Unpin>(a: &mut A, b: &mut B, ad: &[u8], bd: &[u8]) -> Result<()> {
 +        let fa = async { if !bd.is_empty() { a.write_all(bd).await?; a.flush().await?; } Ok::<_, Error>(()) };
@@ -986,11 +1179,6 @@
 +        MaybeKtlsStream::UserspaceServer(s) => (AnyIo::UsS(s), Vec::new()),
 +    };
 +
-+    let lf = async { match ac { MixAccept::Plain(_) => Ok(MaybeKtlsStream::Plain(src)), MixAccept::Tls(t) => accept_tls_ktls(src, t).await, _ => Err(Error::new(ErrorKind::Unsupported, "unsupported kTLS accept")) } };
-+    let rf = async { match cc { MixConnect::Plain(_) => Ok(MaybeKtlsStream::Plain(dst)), MixConnect::Tls(t) => connect_tls_ktls(dst, t).await, _ => Err(Error::new(ErrorKind::Unsupported, "unsupported kTLS connect")) } };
-+    let (l, r) = tokio::time::timeout(HANDSHAKE_TIMEOUT, try_join(lf, rf)).await
-+        .map_err(|_| Error::new(ErrorKind::TimedOut, "tls handshake timed out"))??;
-+
 +    match (l, r) {
 +        (MaybeKtlsStream::Plain(a), MaybeKtlsStream::Ktls { stream: b, drained: bd }) => zc(a, b, &[], &bd).await,
 +        (MaybeKtlsStream::Ktls { stream: a, drained: ad }, MaybeKtlsStream::Plain(b)) => zc(a, b, &ad, &[]).await,
@@ -1002,6 +1190,25 @@
 +            bidi_copy_buf(&mut a, &mut b, CopyBuffer::new(vec![0; buf_size()]), CopyBuffer::new(vec![0; buf_size()])).await.map(|_| ())
 +        }
 +    }
++}
++
++#[cfg(target_os = "linux")]
++async fn relay_ktls_with_connected_remote(src: TcpStream, r: super::ktls::MaybeKtlsStream, ac: &MixAccept) -> Result<()> {
++    use super::ktls::{MaybeKtlsStream, accept_tls_ktls};
++    let lf = async { match ac { MixAccept::Plain(_) => Ok(MaybeKtlsStream::Plain(src)), MixAccept::Tls(t) => accept_tls_ktls(src, t).await, _ => Err(Error::new(ErrorKind::Unsupported, "unsupported kTLS accept")) } };
++    let l = tokio::time::timeout(HANDSHAKE_TIMEOUT, lf).await
++        .map_err(|_| Error::new(ErrorKind::TimedOut, "tls accept handshake timed out"))??;
++    finish_ktls_relay(l, r).await
++}
++
++#[cfg(target_os = "linux")]
++async fn run_relay_ktls_tcp(src: TcpStream, dst: TcpStream, ac: &MixAccept, cc: &MixConnect) -> Result<()> {
++    use super::ktls::{MaybeKtlsStream, accept_tls_ktls, connect_tls_ktls};
++    let lf = async { match ac { MixAccept::Plain(_) => Ok(MaybeKtlsStream::Plain(src)), MixAccept::Tls(t) => accept_tls_ktls(src, t).await, _ => Err(Error::new(ErrorKind::Unsupported, "unsupported kTLS accept")) } };
++    let rf = async { match cc { MixConnect::Plain(_) => Ok(MaybeKtlsStream::Plain(dst)), MixConnect::Tls(t) => connect_tls_ktls(dst, t).await, _ => Err(Error::new(ErrorKind::Unsupported, "unsupported kTLS connect")) } };
++    let (l, r) = tokio::time::timeout(HANDSHAKE_TIMEOUT, try_join(lf, rf)).await
++        .map_err(|_| Error::new(ErrorKind::TimedOut, "tls handshake timed out"))??;
++    finish_ktls_relay(l, r).await
 +}
 +
 +#[cfg(test)]

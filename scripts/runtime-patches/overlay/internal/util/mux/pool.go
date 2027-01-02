@@ -11,6 +11,7 @@ import (
 	"github.com/go-gost/core/logger"
 	xctx "github.com/go-gost/x/ctx"
 	ictx "github.com/go-gost/x/internal/ctx"
+	xio "github.com/go-gost/x/internal/io"
 	xnet "github.com/go-gost/x/internal/net"
 	"github.com/go-gost/x/internal/net/proxyproto"
 	"github.com/go-gost/x/internal/util/sessionretire"
@@ -40,11 +41,111 @@ func unwrapSharedConn(conn net.Conn) (net.Conn, bool) {
 	return conn, false
 }
 
+type dialFlight struct {
+	done chan struct{}
+	once sync.Once
+	conn net.Conn
+	err  error
+}
+
+func (f *dialFlight) finish(conn net.Conn, err error) {
+	if f == nil {
+		return
+	}
+	f.once.Do(func() {
+		f.conn = conn
+		f.err = err
+		close(f.done)
+	})
+}
+
+// pendingConn wraps the raw TCP conn handed back by Dial so that if the caller
+// aborts and calls Close() before reaching Handshake(), the pending pooledSession
+// placeholder is promptly invalidated instead of staying stuck in p.sessions.
+type pendingConn struct {
+	net.Conn
+	pool      *DialerPool
+	key       string
+	ps        *pooledSession
+	mu        sync.Mutex
+	handedOff bool
+}
+
+func (c *pendingConn) take() net.Conn {
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	c.handedOff = true
+	raw := c.Conn
+	c.mu.Unlock()
+	return raw
+}
+
+func (c *pendingConn) Close() error {
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	handed := c.handedOff
+	raw := c.Conn
+	c.mu.Unlock()
+	if handed {
+		return nil
+	}
+	if c.pool != nil && c.ps != nil {
+		c.pool.abortPending(c.key, c.ps, net.ErrClosed)
+	}
+	if raw != nil {
+		return raw.Close()
+	}
+	return nil
+}
+
+// pooledStreamConn wraps a mux stream with a callback allowing route.go to
+// immediately evict a dead mux session when relay Connect fails or times out,
+// avoiding waiting for the 45s smux keepalive timeout on host poweroff.
+type pooledStreamConn struct {
+	net.Conn
+	pool    *DialerPool
+	addr    string
+	session *pooledSession
+}
+
+func (c *pooledStreamConn) InvalidateSession() {
+	if c == nil || c.pool == nil || c.session == nil {
+		return
+	}
+	c.pool.dropSession(c.addr, c.session, false)
+}
+
+func (c *pooledStreamConn) CloseRead() error {
+	if c == nil || c.Conn == nil {
+		return xio.ErrUnsupported
+	}
+	if cr, ok := c.Conn.(xio.CloseRead); ok {
+		return cr.CloseRead()
+	}
+	return xio.ErrUnsupported
+}
+
+func (c *pooledStreamConn) CloseWrite() error {
+	if c == nil || c.Conn == nil {
+		return xio.ErrUnsupported
+	}
+	if cw, ok := c.Conn.(xio.CloseWrite); ok {
+		return cw.CloseWrite()
+	}
+	return xio.ErrUnsupported
+}
+
 type pooledSession struct {
-	mu      sync.Mutex
-	closed  bool
-	conn    net.Conn
-	session Session
+	mu       sync.Mutex
+	closed   bool
+	initErr  error
+	conn     net.Conn
+	baseConn net.Conn
+	session  Session
 }
 
 func (s *pooledSession) GetConn() (net.Conn, error) {
@@ -64,6 +165,37 @@ func (s *pooledSession) Accept() (net.Conn, error) {
 		return nil, net.ErrClosed
 	}
 	return s.session.Accept()
+}
+func (s *pooledSession) isPending() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	pending := !s.closed && s.session == nil && s.conn != nil
+	s.mu.Unlock()
+	return pending
+}
+func (s *pooledSession) isAborted() (bool, error) {
+	if s == nil {
+		return true, net.ErrClosed
+	}
+	s.mu.Lock()
+	closed, err := s.closed, s.initErr
+	s.mu.Unlock()
+	return closed, err
+}
+func (s *pooledSession) markAborted(err error) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	if !s.closed {
+		s.closed = true
+		if err != nil {
+			s.initErr = err
+		}
+	}
+	s.mu.Unlock()
 }
 func (s *pooledSession) IsClosed() bool { return s == nil || s.session == nil || s.session.IsClosed() }
 func (s *pooledSession) NumStreams() int {
@@ -101,13 +233,19 @@ type sessionBuilder struct {
 type DialerPool struct {
 	sessions map[string]*pooledSession
 	builders map[string]*sessionBuilder
+	dialing  map[string]*dialFlight
 	mu       sync.Mutex
 	retired  bool
 	logger   logger.Logger
 }
 
 func NewDialerPool(log logger.Logger) *DialerPool {
-	return &DialerPool{sessions: make(map[string]*pooledSession), builders: make(map[string]*sessionBuilder), logger: log}
+	return &DialerPool{
+		sessions: make(map[string]*pooledSession),
+		builders: make(map[string]*sessionBuilder),
+		dialing:  make(map[string]*dialFlight),
+		logger:   log,
+	}
 }
 
 func closeConnPair(s *pooledSession) {
@@ -118,6 +256,30 @@ func closeConnPair(s *pooledSession) {
 	if s.conn != nil {
 		_ = s.conn.Close()
 	}
+}
+
+func (p *DialerPool) finishDial(key string, f *dialFlight, conn net.Conn, err error) {
+	if p == nil || f == nil {
+		return
+	}
+	p.mu.Lock()
+	if p.dialing[key] == f {
+		delete(p.dialing, key)
+	}
+	p.mu.Unlock()
+	f.finish(conn, err)
+}
+
+func (p *DialerPool) abortPending(key string, ps *pooledSession, err error) {
+	if p == nil || ps == nil {
+		return
+	}
+	ps.markAborted(err)
+	p.mu.Lock()
+	if p.sessions[key] == ps && ps.session == nil {
+		delete(p.sessions, key)
+	}
+	p.mu.Unlock()
 }
 
 func (p *DialerPool) Dial(ctx context.Context, addr string, cfg DialConfig, opts ...dialer.DialOption) (net.Conn, error) {
@@ -134,14 +296,79 @@ func (p *DialerPool) Dial(ctx context.Context, addr string, cfg DialConfig, opts
 	if key == "" {
 		key = addr
 	}
-	if conn, err := p.sessionConn(key); err != nil || conn != nil {
-		return conn, err
+
+	var f *dialFlight
+	for {
+		p.mu.Lock()
+		if p.retired {
+			p.mu.Unlock()
+			return nil, net.ErrClosed
+		}
+		var dead *pooledSession
+		if session, ok := p.sessions[key]; ok {
+			if session == nil {
+				delete(p.sessions, key)
+			} else if session.session != nil {
+				if !session.IsClosed() {
+					shared := SharedConn{Conn: session.conn}
+					p.mu.Unlock()
+					return shared, nil
+				}
+				delete(p.sessions, key)
+				dead = session
+			} else if session.isPending() {
+				// Reuse the pending TCP connection instead of dialing a duplicate socket;
+				// Handshake serializes session initialization via builderFor(addr).
+				shared := SharedConn{Conn: session.conn}
+				p.mu.Unlock()
+				return shared, nil
+			} else {
+				delete(p.sessions, key)
+			}
+		}
+		if existing := p.dialing[key]; existing != nil {
+			p.mu.Unlock()
+			if dead != nil {
+				closeConnPair(dead)
+			}
+			select {
+			case <-existing.done:
+				if existing.err == nil && existing.conn != nil {
+					if conn, err := p.sessionConn(key); err != nil || conn != nil {
+						return conn, err
+					}
+					return SharedConn{Conn: existing.conn}, nil
+				}
+				if existing.err != nil && (!errors.Is(existing.err, context.Canceled) || ctx.Err() != nil) {
+					return nil, existing.err
+				}
+				continue
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		if options.Dialer == nil {
+			p.mu.Unlock()
+			if dead != nil {
+				closeConnPair(dead)
+			}
+			return nil, errors.New(cfg.Protocol + ": missing dialer")
+		}
+		if p.dialing == nil {
+			p.dialing = make(map[string]*dialFlight)
+		}
+		f = &dialFlight{done: make(chan struct{})}
+		p.dialing[key] = f
+		p.mu.Unlock()
+		if dead != nil {
+			closeConnPair(dead)
+		}
+		break
 	}
-	if options.Dialer == nil {
-		return nil, errors.New(cfg.Protocol + ": missing dialer")
-	}
+
 	conn, err := options.Dialer.Dial(ictx.ContextWithMPTCP(ctx, cfg.MPTCP), "tcp", addr)
 	if err != nil {
+		p.finishDial(key, f, nil, err)
 		return nil, err
 	}
 	xnet.ApplyNoDelay(conn)
@@ -152,21 +379,34 @@ func (p *DialerPool) Dial(ctx context.Context, addr string, cfg DialConfig, opts
 
 	p.mu.Lock()
 	if p.retired {
+		if p.dialing[key] == f {
+			delete(p.dialing, key)
+		}
 		p.mu.Unlock()
+		f.finish(nil, net.ErrClosed)
 		_ = conn.Close()
 		return nil, net.ErrClosed
 	}
-	if session, ok := p.sessions[key]; ok && !session.IsClosed() {
+	if session, ok := p.sessions[key]; ok && session != nil && ((session.session != nil && !session.IsClosed()) || session.isPending()) {
 		shared := SharedConn{Conn: session.conn}
+		if p.dialing[key] == f {
+			delete(p.dialing, key)
+		}
 		p.mu.Unlock()
+		f.finish(session.conn, nil)
 		_ = conn.Close()
 		return shared, nil
 	}
 	evicted := p.pruneSessionsLocked(key)
-	p.sessions[key] = &pooledSession{conn: conn}
+	ps := &pooledSession{conn: conn}
+	p.sessions[key] = ps
+	if p.dialing[key] == f {
+		delete(p.dialing, key)
+	}
 	p.mu.Unlock()
+	f.finish(conn, nil)
 	closePooledSessions(evicted)
-	return conn, nil
+	return &pendingConn{Conn: conn, pool: p, key: key, ps: ps}, nil
 }
 
 func (p *DialerPool) sessionConn(addr string) (net.Conn, error) {
@@ -176,20 +416,21 @@ func (p *DialerPool) sessionConn(addr string) (net.Conn, error) {
 		return nil, net.ErrClosed
 	}
 	session, ok := p.sessions[addr]
-	if ok && session.IsClosed() {
+	var dead *pooledSession
+	if ok && (session == nil || (session.session != nil && session.IsClosed()) || (session.session == nil && !session.isPending())) {
 		delete(p.sessions, addr)
+		dead = session
+		ok = false
+	}
+	var shared net.Conn
+	if ok && session != nil && ((session.session != nil && !session.IsClosed()) || session.isPending()) {
+		shared = SharedConn{Conn: session.conn}
 	}
 	p.mu.Unlock()
-	if !ok {
-		return nil, nil
+	if dead != nil && dead.session != nil {
+		closeConnPair(dead)
 	}
-	if session.IsClosed() {
-		if session.session != nil {
-			closeConnPair(session)
-		}
-		return nil, nil
-	}
-	return SharedConn{Conn: session.conn}, nil
+	return shared, nil
 }
 
 type SessionInitFunc func(ctx context.Context, baseConn net.Conn, opts *dialer.HandshakeOptions) (net.Conn, Session, error)
@@ -203,6 +444,12 @@ func (p *DialerPool) Handshake(ctx context.Context, conn net.Conn, protocol stri
 		if o != nil {
 			o(opts)
 		}
+	}
+	if pc, ok := conn.(*pendingConn); ok {
+		if opts.Addr == "" {
+			opts.Addr = pc.key
+		}
+		conn = pc.take()
 	}
 	baseConn, isShared := unwrapSharedConn(conn)
 	if !isShared && baseConn == nil {
@@ -233,7 +480,7 @@ func (p *DialerPool) Handshake(ctx context.Context, conn net.Conn, protocol stri
 		}
 		return nil, err
 	}
-	return cc, nil
+	return &pooledStreamConn{Conn: cc, pool: p, addr: opts.Addr, session: session}, nil
 }
 
 func (p *DialerPool) sessionForHandshake(ctx context.Context, opts *dialer.HandshakeOptions, baseConn net.Conn, isShared bool, connDeadline time.Duration, initFn SessionInitFunc) (*pooledSession, bool, error) {
@@ -243,10 +490,49 @@ func (p *DialerPool) sessionForHandshake(ctx context.Context, opts *dialer.Hands
 		session, ok := p.sessions[addr]
 		retired := p.retired
 		p.mu.Unlock()
-		if retired || !ok || session == nil || session.session == nil || session.IsClosed() {
+		if retired || !ok || session == nil {
 			return nil, false, net.ErrClosed
 		}
-		return session, false, nil
+		if session.session != nil && !session.IsClosed() {
+			return session, false, nil
+		}
+		if !session.isPending() {
+			if _, err := session.isAborted(); err != nil {
+				return nil, false, err
+			}
+			return nil, false, net.ErrClosed
+		}
+		// Pending handshake on shared placeholder: serialize via builderFor(addr) so
+		// whichever goroutine arrives first initializes the session and waiters reuse it.
+		b, err := p.builderFor(addr)
+		if err != nil {
+			return nil, false, err
+		}
+		b.mu.Lock()
+		defer p.releaseBuilder(addr, b)
+		if err := ctx.Err(); err != nil {
+			return nil, false, err
+		}
+		p.mu.Lock()
+		retired = p.retired
+		cur, ok := p.sessions[addr]
+		p.mu.Unlock()
+		if retired || !ok || cur == nil {
+			if _, err := session.isAborted(); err != nil {
+				return nil, false, err
+			}
+			return nil, false, net.ErrClosed
+		}
+		if cur.session != nil && !cur.IsClosed() {
+			return cur, false, nil
+		}
+		if !cur.isPending() {
+			if _, err := cur.isAborted(); err != nil {
+				return nil, false, err
+			}
+			return nil, false, net.ErrClosed
+		}
+		return p.initPendingLocked(ctx, addr, cur, cur.conn, opts, connDeadline, initFn)
 	}
 	b, err := p.builderFor(addr)
 	if err != nil {
@@ -270,47 +556,70 @@ func (p *DialerPool) sessionForHandshake(ctx context.Context, opts *dialer.Hands
 		_ = baseConn.Close()
 		return nil, false, net.ErrClosed
 	}
-	if session != nil && session.conn != baseConn {
-		if session.IsClosed() {
-			ok = false
-		} else {
+	if session != nil && session.conn != baseConn && session.baseConn != baseConn {
+		if session.session != nil && !session.IsClosed() {
 			_ = baseConn.Close()
+			return session, false, nil
 		}
+		if session.isPending() {
+			_ = baseConn.Close()
+			return p.initPendingLocked(ctx, addr, session, session.conn, opts, connDeadline, initFn)
+		}
+		ok = false
 	}
-	if !ok || session.session == nil {
-		if connDeadline > 0 {
-			_ = baseConn.SetDeadline(time.Now().Add(connDeadline))
-			defer baseConn.SetDeadline(time.Time{})
-		}
-		sessConn, sess, err := initFn(ctx, baseConn, opts)
-		if err != nil {
-			if p.logger != nil {
-				p.logger.Error(err)
-			}
-			_ = baseConn.Close()
-			p.forgetSession(addr, session)
-			return nil, false, err
-		}
-		s := &pooledSession{conn: sessConn, session: sess}
-		if err := ctx.Err(); err != nil {
-			closeConnPair(s)
-			_ = baseConn.Close()
-			p.forgetPlaceholder(addr, baseConn)
-			return nil, false, err
-		}
-		p.mu.Lock()
-		if p.retired {
-			p.mu.Unlock()
-			closeConnPair(s)
-			return nil, false, net.ErrClosed
-		}
-		evicted := p.pruneSessionsLocked(addr)
-		p.sessions[addr] = s
-		p.mu.Unlock()
-		closePooledSessions(evicted)
-		return s, true, nil
+	if !ok || session == nil || session.session == nil {
+		return p.initPendingLocked(ctx, addr, session, baseConn, opts, connDeadline, initFn)
+	}
+	if session.IsClosed() {
+		return p.initPendingLocked(ctx, addr, session, baseConn, opts, connDeadline, initFn)
 	}
 	return session, false, nil
+}
+
+func (p *DialerPool) initPendingLocked(ctx context.Context, addr string, placeholder *pooledSession, baseConn net.Conn, opts *dialer.HandshakeOptions, connDeadline time.Duration, initFn SessionInitFunc) (*pooledSession, bool, error) {
+	if baseConn == nil {
+		return nil, false, net.ErrClosed
+	}
+	if connDeadline > 0 {
+		_ = baseConn.SetDeadline(time.Now().Add(connDeadline))
+		defer baseConn.SetDeadline(time.Time{})
+	}
+	sessConn, sess, err := initFn(ctx, baseConn, opts)
+	if err != nil {
+		if p.logger != nil {
+			p.logger.Error(err)
+		}
+		if placeholder != nil {
+			placeholder.markAborted(err)
+		}
+		_ = baseConn.Close()
+		p.forgetSession(addr, placeholder)
+		return nil, false, err
+	}
+	s := &pooledSession{conn: sessConn, baseConn: baseConn, session: sess}
+	if err := ctx.Err(); err != nil {
+		if placeholder != nil {
+			placeholder.markAborted(err)
+		}
+		closeConnPair(s)
+		_ = baseConn.Close()
+		p.forgetPlaceholder(addr, baseConn)
+		return nil, false, err
+	}
+	p.mu.Lock()
+	if p.retired {
+		p.mu.Unlock()
+		if placeholder != nil {
+			placeholder.markAborted(net.ErrClosed)
+		}
+		closeConnPair(s)
+		return nil, false, net.ErrClosed
+	}
+	evicted := p.pruneSessionsLocked(addr)
+	p.sessions[addr] = s
+	p.mu.Unlock()
+	closePooledSessions(evicted)
+	return s, true, nil
 }
 
 func (p *DialerPool) pruneSessionsLocked(excludeAddr string) []*pooledSession {
@@ -386,6 +695,7 @@ func (p *DialerPool) forgetSession(addr string, session *pooledSession) {
 func (p *DialerPool) forgetPlaceholder(addr string, baseConn net.Conn) {
 	p.mu.Lock()
 	if cur := p.sessions[addr]; cur != nil && cur.session == nil && cur.conn == baseConn {
+		cur.markAborted(net.ErrClosed)
 		delete(p.sessions, addr)
 	}
 	p.mu.Unlock()
@@ -445,11 +755,22 @@ func (p *DialerPool) detachSessions() []*pooledSession {
 	sessions := make([]*pooledSession, 0, len(p.sessions))
 	for _, s := range p.sessions {
 		if s != nil {
+			s.markAborted(net.ErrClosed)
 			sessions = append(sessions, s)
 		}
 	}
+	flights := make([]*dialFlight, 0, len(p.dialing))
+	for _, f := range p.dialing {
+		if f != nil {
+			flights = append(flights, f)
+		}
+	}
 	p.sessions = make(map[string]*pooledSession)
+	p.dialing = make(map[string]*dialFlight)
 	p.mu.Unlock()
+	for _, f := range flights {
+		f.finish(nil, net.ErrClosed)
+	}
 	return sessions
 }
 
@@ -458,7 +779,12 @@ func ServeServerConn(conn net.Conn, cfg *Config, cqueue chan net.Conn, closed <-
 		if closed == nil {
 			return false
 		}
-		select { case <-closed: return true; default: return false }
+		select {
+		case <-closed:
+			return true
+		default:
+			return false
+		}
 	}
 	if isClosed() {
 		return

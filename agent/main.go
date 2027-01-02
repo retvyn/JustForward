@@ -228,6 +228,7 @@ type actionJob struct {
 	enqueuedAt                                  time.Time
 	prerequisites                               []<-chan struct{}
 	resultPrereqs                               []*actionJobResult
+	preRun                                      func()
 }
 
 type localActionRuntimeSnapshot struct {

@@ -1247,14 +1247,15 @@ func cleanupStaleRuntimeBeforeApply(a action, msg *actionMessage, prev *localAct
 	} else if lrid > 0 {
 		stopFailoverProxyRuntime(lrid, sp)
 	}
-	if gb && strings.TrimSpace(a.ForwardType) == "gost" && normalizeRuntimeProtocol(a.Protocol) == "both" && !isPortOwnedByAnotherActiveRule(a.RuleID, sp) {
-		// Split GOST dual-protocol rules run TCP behind Guard and UDP directly in GOST on SourcePort;
-		// clear any non-GOST UDP listener on SourcePort before gost-runtime-sync binds :SourcePort/udp.
-		cleanupAllPortForwardBackends(lrid, sp, "udp")
-		reclaimOrphanedPortProcesses(sp, "udp", "stale-runtime-cleanup")
-		udpCheck := a
-		udpCheck.Protocol, udpCheck.PortForward = "udp", nil
-		waitForActionListenPortFree(udpCheck, 2*time.Second)
+	if gb && sp != tp && !isPortOwnedByAnotherActiveRule(a.RuleID, sp) {
+		// Guarded rules move the backend onto internal port ep while Protocol Guard owns public SourcePort.
+		// Always clear any previous non-guard backend (including JustForward eBPF TC-L4, Realm, Socat, or
+		// kernel NAT) still attached to public SourcePort so traffic is never blackholed by stale rules.
+		cleanupAllPortForwardBackends(lrid, sp, "both")
+		reclaimOrphanedPortProcesses(sp, "both", "stale-runtime-cleanup")
+		pubCheck := a
+		pubCheck.PortForward = nil
+		waitForActionListenPortFree(pubCheck, 2*time.Second)
 	}
 	if !gb || !isPortOwnedByAnotherActiveRule(a.RuleID, tp) {
 		cleanupAllPortForwardBackends(lrid, tp, "both")

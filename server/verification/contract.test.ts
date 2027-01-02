@@ -41,7 +41,7 @@ test("golden config snapshots: Realm exit TOML & GOST exit selector", () => {
   ]);
   assert.equal(toml, `[log]\nlevel = "warn"\n\n[network]\nno_tcp = false\nuse_udp = false\nipv6_only = false\ntcp_timeout = 10\nudp_timeout = 60\ntcp_keepalive = 30\ntcp_keepalive_probe = 5\n\n[[endpoints]]\nid = "jf-exit-20443"\nlisten = "[::0]:20443"\nremote = "127.0.0.1:443"\nnetwork = { use_udp = false, accept_proxy = true, accept_proxy_timeout = 5, send_proxy = true, send_proxy_version = 2 }\nlisten_transport = "tls;servername=edge.example.com"\n\n[[endpoints]]\nid = "jf-exit-20444"\nlisten = "[::0]:20444"\nremote = "127.0.0.1:444"\nnetwork = { use_udp = true, failover = true }\nextra_remotes = ["127.0.0.1:445"]\nbalance = "roundrobin: 1, 1"\nlisten_transport = "ws;host=edge.example.com;path=/ws"\n`);
   assert.equal(GOST_MUX_KEEPALIVE_METADATA["mux.version"], 2); assert.ok(Number(GOST_MUX_KEEPALIVE_METADATA["mux.maxReceiveBuffer"]) >= 16_777_216 && Number(GOST_MUX_KEEPALIVE_METADATA["mux.maxStreamBuffer"]) >= 1_048_576);
-  assert.deepEqual(gostExitSelector("fallback"), { strategy: "fifo", maxFails: 2, failTimeout: "5s" });
+  assert.deepEqual(gostExitSelector("fallback"), { strategy: "fifo", maxFails: 2, failTimeout: "30s" });
   assert.deepEqual(gostExitSelector("round_robin"), { strategy: "round", maxFails: 3, failTimeout: "15s" });
   assert.deepEqual(gostExitSelector("ip_hash"), { strategy: "hash", maxFails: 3, failTimeout: "15s" });
 });

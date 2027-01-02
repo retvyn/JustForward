@@ -13,7 +13,8 @@ import { appRouter } from "../routers";
 import { createBackendExpressApp } from "../backendListener";
 import { encryptPayload, resetAgentCryptoCaches } from "../agentCrypto";
 import { resetAgentAuthChallengesForTests } from "../agentAuthChallenge";
-import { allocateGuardBackendPort, buildPortForwardSpec, compileJustForwardDataplanePlan, getHeartbeatFastPathStats, getSteadyHostAuthCachePersistedAt, resetHeartbeatFastPathStats, stableDesiredStateHash, stableStateSignature } from "../agentHeartbeatRoute";
+import { allocateGuardBackendPort, buildPortForwardSpec, compileJustForwardDataplanePlan, getHeartbeatFastPathStats, getSteadyHostAuthCachePersistedAt, resetHeartbeatFastPathStats, selectRoutingExitsForTunnel, stableDesiredStateHash, stableStateSignature } from "../agentHeartbeatRoute";
+import { runHostOfflineFailoverSweep } from "../scheduler";
 import { getAgentEventHeartbeatTimerCount, getAgentEventQueueStats, markHostMetricsWatching, registerAgentEventClient } from "../agentEvents";
 import { createBackgroundSummaryCache, dashboardSummaries, operationsSummaries } from "../backgroundSummaryCache";
 import { isDashboardSummaryRefreshTimerArmed, startDashboardSummaryRefresh } from "../dashboardSummaryRefresh";
@@ -1408,5 +1409,103 @@ test("audit3 regressions [F1-F7, F9]: udpExpectReply wiring, JF 25-target tunnel
     await adminCaller.rules.delete({ id: f9DirectBad.id });
     await adminCaller.rules.delete({ id: f9DirectGood.id });
     await adminCaller.tunnels.delete({ id: f9RealmTun.id, confirmRules: true });
+  });
+});
+
+test("primary/backup offline-host failover, liveness sweep, protocol-switch & multi-entry test resilience", async () => {
+  // 1. Pure routing exit selection: fallback promotes online backup ahead of offline primary; active-active excludes offline exits; all-offline fails open.
+  const nowDateFresh = new Date();
+  const staleDate = new Date(Date.now() - 10 * 60_000);
+  const hostMap = new Map<number, any>([
+    [1, { id: 1, isOnline: false, lastHeartbeat: staleDate }],
+    [2, { id: 2, isOnline: true, lastHeartbeat: nowDateFresh }],
+    [3, { id: 3, isOnline: true, lastHeartbeat: nowDateFresh }],
+  ]);
+  const eps = [
+    { hostId: 1, primary: true },
+    { hostId: 2, primary: false },
+    { hostId: 3, primary: false },
+  ];
+  assert.deepEqual(selectRoutingExitsForTunnel(eps, hostMap, "fallback").map((e) => e.hostId), [2, 3, 1], "fallback must promote online backups ahead of offline primary while keeping primary as last resort");
+  assert.deepEqual(selectRoutingExitsForTunnel(eps, hostMap, "round_robin").map((e) => e.hostId), [2, 3], "round_robin must exclude confirmed-offline exits when online exits exist");
+  assert.deepEqual(selectRoutingExitsForTunnel(eps, hostMap, "ip_hash").map((e) => e.hostId), [2, 3], "ip_hash must exclude confirmed-offline exits when online exits exist");
+  const allOffline = new Map<number, any>([
+    [1, { id: 1, isOnline: false, lastHeartbeat: staleDate }],
+    [2, { id: 2, isOnline: false, lastHeartbeat: staleDate }],
+  ]);
+  assert.deepEqual(selectRoutingExitsForTunnel(eps.slice(0, 2), allOffline, "fallback").map((e) => e.hostId), [1, 2], "all-offline must fail open to data-plane ordering");
+
+  // 2. Full end-to-end DB + heartbeat + scheduler sweep for GOST (mtls), Realm (realm_tls), and JustForward (jf_tc_l4).
+  await withAdminEnv("jf-failover-offline-", { withAgentServer: true }, async ({ adminCaller, sendAgent }) => {
+    const entry1 = await adminCaller.hosts.create({ name: "FO-Entry-1", ip: "198.51.100.11", portRangeStart: 10000, portRangeEnd: 50000 });
+    const entry2 = await adminCaller.hosts.create({ name: "FO-Entry-2", ip: "198.51.100.12", portRangeStart: 10000, portRangeEnd: 50000 });
+    const exitA = await adminCaller.hosts.create({ name: "FO-Exit-Primary", ip: "198.51.100.21", portRangeStart: 10000, portRangeEnd: 50000 });
+    const exitB = await adminCaller.hosts.create({ name: "FO-Exit-Backup", ip: "198.51.100.22", portRangeStart: 10000, portRangeEnd: 50000 });
+    const now = Date.now(), instE1 = "1".repeat(64), instE2 = "2".repeat(64), instA = "3".repeat(64), instB = "4".repeat(64);
+    await registerAgent(sendAgent, entry1, instE1);
+    await registerAgent(sendAgent, entry2, instE2);
+    await registerAgent(sendAgent, exitA, instA);
+    await registerAgent(sendAgent, exitB, instB);
+    for (const hid of [entry1.id, entry2.id, exitA.id, exitB.id]) updateAgentToolInventory(hid, { justforward: true, gost: true, realm: true }, now, now);
+
+    const gostTun = await adminCaller.tunnels.create({ name: "FO-GOST-MTLS", mode: "mtls", entryHostIds: [entry1.id, entry2.id], exitHostIds: [exitA.id, exitB.id], loadBalanceStrategy: "fallback", proxyProtocolReceive: true, blockHttp: true });
+    const realmTun = await adminCaller.tunnels.create({ name: "FO-Realm-TLS", mode: "realm_tls", entryHostIds: [entry1.id], exitHostIds: [exitA.id, exitB.id], loadBalanceStrategy: "fallback" });
+    const jfTun = await adminCaller.tunnels.create({ name: "FO-JF-TCL4", mode: "jf_tc_l4", entryHostIds: [entry1.id], exitHostIds: [exitA.id, exitB.id], loadBalanceStrategy: "fallback" });
+
+    // Updating tunnel mode/name without sending proxyProtocol/block flags preserves existing settings (Tunnels.tsx edit fix).
+    await adminCaller.tunnels.update({ id: gostTun.id, name: "FO-GOST-MTLS-Renamed", mode: "mtls" });
+    const updatedGostTun = await db.getTunnelById(gostTun.id);
+    assert.equal(Boolean(updatedGostTun?.proxyProtocolReceive), true, "tunnel edit without proxyProtocolReceive must preserve existing flag");
+    assert.equal(Boolean(updatedGostTun?.blockHttp), true, "tunnel edit without blockHttp must preserve existing flag");
+
+    const rGost = await adminCaller.rules.create({ name: "FO-Rule-GOST", tunnelId: gostTun.id, forwardType: "gost", protocol: "tcp", sourcePort: 25101, targetIp: "203.0.113.10", targetPort: 443 });
+    const rRealm = await adminCaller.rules.create({ name: "FO-Rule-Realm", tunnelId: realmTun.id, forwardType: "gost", protocol: "tcp", sourcePort: 25102, targetIp: "203.0.113.11", targetPort: 443 });
+    const rJf = await adminCaller.rules.create({ name: "FO-Rule-JF", tunnelId: jfTun.id, forwardType: "gost", protocol: "both", sourcePort: 25103, targetIp: "203.0.113.12", targetPort: 443 });
+
+    // Baseline: both exits online -> primary exitA (198.51.100.21) is node 0 for all three engines; GOST multi-exit uses fast 4s dialTimeout.
+    const hbBothOnline = await sendAgent(entry1.agentToken, "/api/agent/heartbeat", { agentVersion: "2.2.210", agentBootId: "boot-fo-1", installationId: instE1, forceReconcile: true });
+    const gostCfgOnline = parseGostCfg(hbBothOnline);
+    const chainOnline = (gostCfgOnline.chains || []).find((c: any) => c.name === `chain-tunnel-${rGost.id}`);
+    assert.ok(String(chainOnline.hops[0].nodes[0].addr).startsWith("198.51.100.21:"), `expected primary exitA first when online, got ${chainOnline.hops[0].nodes[0].addr}`);
+    const svcOnline = (gostCfgOnline.services || []).find((s: any) => s.name === `jf-${rGost.id}-tcp`);
+    assert.equal(svcOnline?.metadata?.dialTimeout, "4s", "multi-exit GOST tunnel must use fast 4s dialTimeout");
+
+    // Simulate exitA & entry2 going offline (stale heartbeat) -> scheduler sweep marks them offline and invalidates affected entry desiredState cache!
+    const staleEpoch = Math.floor((Date.now() - 10 * 60_000) / 1000);
+    await executeRaw(`UPDATE "hosts" SET "lastHeartbeat" = ? WHERE "id" IN (?, ?)`, [staleEpoch, exitA.id, entry2.id]);
+    const markedOffline = await runHostOfflineFailoverSweep();
+    assert.ok(markedOffline.includes(exitA.id) && markedOffline.includes(entry2.id), `sweep must detect offline exitA and entry2, got ${JSON.stringify(markedOffline)}`);
+
+    // Entry1 heartbeat immediately receives Backup exitB (198.51.100.22) as Primary #0 across GOST, Realm, AND JustForward, while keeping exitA in tunnelProbes!
+    const hbExitAOffline = await sendAgent(entry1.agentToken, "/api/agent/heartbeat", { agentVersion: "2.2.210", agentBootId: "boot-fo-1", installationId: instE1 });
+    const gostCfgFailover = parseGostCfg(hbExitAOffline);
+    const chainFailover = (gostCfgFailover.chains || []).find((c: any) => c.name === `chain-tunnel-${rGost.id}`);
+    assert.ok(String(chainFailover.hops[0].nodes[0].addr).startsWith("198.51.100.22:"), `GOST must promote online backup exitB to #0, got ${chainFailover.hops[0].nodes[0].addr}`);
+    assert.ok(String(chainFailover.hops[0].nodes[1].addr).startsWith("198.51.100.21:"), `GOST fallback must retain exitA at #1, got ${chainFailover.hops[0].nodes[1].addr}`);
+
+    const realmActFailover = (hbExitAOffline.desiredState?.actions || []).find((a: any) => a.op === "apply" && Number(a.ruleId) === rRealm.id);
+    assert.equal(realmActFailover?.portForward?.targetHost, "198.51.100.22", "Realm fallback must promote online backup exitB to primary targetHost");
+    assert.ok(String(realmActFailover?.portForward?.extraRemotes?.[0] || "").startsWith("198.51.100.21:"), "Realm fallback must keep offline exitA as backup extraRemote");
+
+    const jfActFailover = (hbExitAOffline.desiredState?.actions || []).find((a: any) => a.op === "apply" && Number(a.ruleId) === rJf.id);
+    assert.equal(jfActFailover?.portForward?.targetHost, "198.51.100.22", "JustForward fallback must promote online backup exitB to primary targetHost");
+    const jfGuardFailover = (hbExitAOffline.guardRules || []).find((g: any) => Number(g.ruleId) === rJf.id);
+    assert.equal(jfGuardFailover?.targetIp, "198.51.100.22", "JustForward UDP userspace guard must also promote online backup exitB to primary targetIp");
+
+    const gostProbes = (hbExitAOffline.tunnelProbes || []).filter((p: any) => Number(p.tunnelId) === gostTun.id);
+    assert.equal(gostProbes.length, 2, "tunnelProbes must continue probing both primary and backup exits for UI visibility");
+
+    // Multi-entry tunnels.test skips offline entry2 when entry1 is online (prevents 45s manual test hang).
+    await adminCaller.tunnels.test({ id: gostTun.id });
+    const pendingEntry1 = await db.getPendingForwardTestsByHost(entry1.id);
+    const pendingEntry2 = await db.getPendingForwardTestsByHost(entry2.id);
+    assert.ok(pendingEntry1.length > 0, "online entry1 must receive manual tunnel test probes");
+    assert.equal(pendingEntry2.length, 0, "offline entry2 must be skipped when an online entry host is available");
+
+    // When exitA reconnects, entry1 desiredState cache is invalidated and exitA is restored to Primary #0!
+    await sendAgent(exitA.agentToken, "/api/agent/heartbeat", { agentVersion: "2.2.210", agentBootId: "boot-fo-a-2", installationId: instA });
+    const hbRecovered = await sendAgent(entry1.agentToken, "/api/agent/heartbeat", { agentVersion: "2.2.210", agentBootId: "boot-fo-1", installationId: instE1 });
+    const chainRecovered = (parseGostCfg(hbRecovered).chains || []).find((c: any) => c.name === `chain-tunnel-${rGost.id}`);
+    assert.ok(String(chainRecovered.hops[0].nodes[0].addr).startsWith("198.51.100.21:"), `GOST must restore recovered primary exitA to #0, got ${chainRecovered.hops[0].nodes[0].addr}`);
   });
 });

@@ -4,8 +4,9 @@ import { appendPanelLog } from "./_core/panelLogger";
 import { parseSelfTestMeta } from "./agentRoutes";
 import { pushAgentRefresh } from "./agentEvents";
 import { invalidateAgentDesiredStateCache } from "./agentHeartbeatRoute";
+import { refreshAgentsAffectedByHostAddress } from "./agentRuntimeState";
 import { afterDatabaseCommit } from "./dbRuntime";
-import { clearRuleLatencyQueryCaches, clearTunnelRuntimeStatus, recoverForwardChainProbeBatches, recoverManualTunnelProbeBatches, recoverRuleTunnelProbeBatches, settleForwardChainProbeBatch, settleManualTunnelProbeBatch, settleRuleTunnelProbeBatch } from "./linkLatencyState";
+import { clearRuleLatencyQueryCaches, clearTunnelRuntimeStatus, clearTunnelRuntimeStatusForHost, recoverForwardChainProbeBatches, recoverManualTunnelProbeBatches, recoverRuleTunnelProbeBatches, settleForwardChainProbeBatch, settleManualTunnelProbeBatch, settleRuleTunnelProbeBatch } from "./linkLatencyState";
 import { cleanOldAddressGeoCache } from "./hostGeo";
 import { cleanOldAuthSessions } from "./repositories/sessionRepository";
 import { uniquePositiveIds } from "./repositories/repositoryUtils";
@@ -96,6 +97,16 @@ async function runSelfTestTimeoutSweep() {
     await recoverAllProbeBatches();
   } catch (e) { console.error("[Scheduler] Self-test timeout sweep error:", e); }
 }
+export async function runHostOfflineFailoverSweep() {
+  const staleHostIds = await db.markStaleHostsOffline();
+  for (const hostId of staleHostIds) {
+    clearTunnelRuntimeStatusForHost(hostId);
+    invalidateAgentDesiredStateCache(hostId);
+    await refreshAgentsAffectedByHostAddress(hostId, "host-offline-failover");
+    appendPanelLog("warn", `[HostLiveness] host=${hostId} marked offline; refreshed affected tunnel agents`);
+  }
+  return staleHostIds;
+}
 async function runTcpingCleanup() {
   const jobs: ReadonlyArray<readonly [string, () => Promise<unknown>]> = [["host-metrics", () => db.cleanOldHostMetrics(72)], ["traffic-stats", () => db.cleanOldTrafficStats(72)], ["traffic-buckets", () => db.cleanOldTrafficStatBuckets(72)], ["tcping", () => db.cleanOldTcpingStats(LATENCY_HISTORY_HOURS)], ["tunnel-latency", () => db.cleanOldTunnelLatencyStats(LATENCY_HISTORY_HOURS)], ["forward-tests", () => db.cleanOldForwardTests(72)], ["forward-group-events", () => db.cleanOldForwardGroupEvents(72)], ["address-geo", cleanOldAddressGeoCache], ["operations", db.cleanOperationsHistory], ["auth-sessions", () => cleanOldAuthSessions()], ["api-idempotency-keys", () => cleanExpiredApiIdempotencyKeys()], ["reminder-markers", () => db.cleanOldReminderMarkers()]];
   for (const [name, run] of jobs) {
@@ -115,6 +126,7 @@ export function startScheduler() {
   const monthlyReset = sched("monthly traffic reset", runMonthlyTrafficReset), selfTestSweep = sched("self-test timeout sweep", runSelfTestTimeoutSweep);
   const runAtMidnight = () => { if (!stopped) trackTo(() => { void (async () => { try { if (!stopped) await monthlyReset(); } finally { runAtMidnight(); } })(); }, computeNextMidnightDelayMs()); };
   repeat(sched("rule quota and expiration", db.reconcileRuleLimits), 30_000, 7_000);
+  repeat(sched("host offline failover", runHostOfflineFailoverSweep), 15_000, 5_000);
   cleanups.push(db.startSelfTestSweepTimer(async () => { await selfTestSweep(); }));
   void (async () => { try { if (stopped) return; await recoverAllProbeBatches(); if (!stopped && await db.hasActiveForwardTests()) db.selfTestSweepActivity.markActive(); } catch (e) { if (!stopped) { console.error("[Scheduler] Self-test recovery check error:", e); db.selfTestSweepActivity.markActive(); } } })();
   repeat(sched("account expiration", runExpirationCheck), 3_600_000, 16_000);

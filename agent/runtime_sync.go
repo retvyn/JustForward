@@ -74,10 +74,25 @@ type gostOp struct {
 	obj, prev         map[string]any
 }
 
+type realmEndpointConfigNetworkSnapshot struct {
+	AcceptProxy      *bool `json:"accept_proxy,omitempty"`
+	SendProxy        *bool `json:"send_proxy,omitempty"`
+	SendProxyVersion *int  `json:"send_proxy_version,omitempty"`
+}
+
+type realmEndpointConfigSnapshot struct {
+	ListenTransport string                              `json:"listen_transport,omitempty"`
+	RemoteTransport string                              `json:"remote_transport,omitempty"`
+	ExtraRemotes    []string                            `json:"extra_remotes,omitempty"`
+	Balance         string                              `json:"balance,omitempty"`
+	Network         *realmEndpointConfigNetworkSnapshot `json:"network,omitempty"`
+}
+
 type realmEndpointSnapshot struct {
 	ID, Listen, Remote string
-	TCPListening       bool `json:"tcp_listening"`
-	UDPListening       bool `json:"udp_listening"`
+	TCPListening       bool                         `json:"tcp_listening"`
+	UDPListening       bool                         `json:"udp_listening"`
+	Config             *realmEndpointConfigSnapshot `json:"config,omitempty"`
 }
 
 type realmEndpointsResp struct {
@@ -738,7 +753,11 @@ func buildRealmAPIEndpointPayload(id string, s PortForwardSpec) map[string]any {
 		lh = "[" + lh + "]"
 	}
 	noT := s.ListenTransport == "" && s.RemoteTransport == ""
-	netCfg := map[string]any{"no_tcp": s.Protocol == "udp" && noT, "use_udp": (s.Protocol == "udp" || s.Protocol == "both") && noT, "ipv6_only": false, "tcp_timeout": 10, "udp_timeout": 60, "tcp_keepalive": 30, "tcp_keepalive_probe": 5, "send_proxy": s.ProxyProtocolSend, "send_proxy_version": normalizeProxyProtocolVersion(s.ProxyProtocolVersion), "accept_proxy": s.ProxyProtocolReceive, "accept_proxy_timeout": 5}
+	tcpTimeout := 10
+	if len(s.ExtraRemotes) > 0 {
+		tcpTimeout = 3
+	}
+	netCfg := map[string]any{"no_tcp": s.Protocol == "udp" && noT, "use_udp": (s.Protocol == "udp" || s.Protocol == "both") && noT, "ipv6_only": false, "tcp_timeout": tcpTimeout, "udp_timeout": 60, "tcp_keepalive": 30, "tcp_keepalive_probe": 5, "send_proxy": s.ProxyProtocolSend, "send_proxy_version": normalizeProxyProtocolVersion(s.ProxyProtocolVersion), "accept_proxy": s.ProxyProtocolReceive, "accept_proxy_timeout": 5}
 	p := map[string]any{"id": id, "listen": fmt.Sprintf("%s:%d", lh, s.ListenPort), "remote": net.JoinHostPort(s.TargetHost, itoa(s.TargetPort)), "network": netCfg}
 	if !isLoopbackBindHost(s.BindIP) && s.InterfaceName != "" {
 		p["listen_interface"] = s.InterfaceName
@@ -754,7 +773,10 @@ func buildRealmAPIEndpointPayload(id string, s PortForwardSpec) map[string]any {
 		if bal == "" {
 			bal = "roundrobin: 1" + strings.Repeat(", 1", len(s.ExtraRemotes))
 		}
-		p["extra_remotes"], p["balance"], p["failover"], netCfg["failover"] = slices.Clone(s.ExtraRemotes), bal, true, true
+		p["extra_remotes"], p["balance"], p["failover"], netCfg["failover"], netCfg["fail_timeout"] = slices.Clone(s.ExtraRemotes), bal, true, true, 30000
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(bal)), "ha:") {
+			netCfg["max_fails"] = 1
+		}
 		if s.AutoFailback != nil && !*s.AutoFailback {
 			netCfg["auto_failback"] = false
 		}
@@ -762,15 +784,46 @@ func buildRealmAPIEndpointPayload(id string, s PortForwardSpec) map[string]any {
 	return p
 }
 
+func releaseRealmTunnelEndpointsViaAPI(ids []string) {
+	if len(ids) == 0 {
+		return
+	}
+	sock := realmTunnelExitSocketPath()
+	if info, err := os.Stat(sock); err != nil || info.IsDir() {
+		return
+	}
+	_ = unixDo(sock, false, 5*time.Second, func(ctx context.Context, api unixAPIClient) error {
+		for _, id := range ids {
+			if id = strings.TrimSpace(id); id != "" {
+				_, _ = api.request(ctx, "DELETE", "/endpoints/"+url.PathEscape(id), nil)
+			}
+		}
+		return nil
+	})
+}
+
 type realmDesiredEndpoint struct {
-	ID, Remote string
-	Port       int
-	WantTCP    bool
-	WantUDP    bool
+	ID, Remote       string
+	Port             int
+	WantTCP          bool
+	WantUDP          bool
+	ListenTransport  string
+	ExtraRemotesKey  string
+	Balance          string
+	AcceptProxy      bool
+	SendProxy        bool
+	SendProxyVersion int
 }
 
 var realmTomlRemotePattern = regexp.MustCompile(`(?m)^\s*remote\s*=\s*"([^"]+)"`)
 var realmTomlIDPattern = regexp.MustCompile(`(?m)^\s*id\s*=\s*"([^"]+)"`)
+var realmTomlListenTransportPattern = regexp.MustCompile(`(?m)^\s*listen_transport\s*=\s*"([^"]*)"`)
+var realmTomlBalancePattern = regexp.MustCompile(`(?m)^\s*balance\s*=\s*"([^"]*)"`)
+var realmTomlExtraRemotesPattern = regexp.MustCompile(`(?m)^\s*extra_remotes\s*=\s*\[([^\]]*)\]`)
+var realmTomlQuotedItemPattern = regexp.MustCompile(`"([^"]*)"`)
+var realmTomlAcceptProxyPattern = regexp.MustCompile(`\baccept_proxy\s*=\s*(true|false)`)
+var realmTomlSendProxyPattern = regexp.MustCompile(`\bsend_proxy\s*=\s*(true|false)`)
+var realmTomlSendProxyVerPattern = regexp.MustCompile(`\bsend_proxy_version\s*=\s*(\d+)`)
 
 func parseRealmTunnelExitDesiredEndpoints(data string) []realmDesiredEndpoint {
 	secs := strings.Split(data, "[[endpoints]]")
@@ -800,14 +853,80 @@ func parseRealmTunnelExitDesiredEndpoints(data string) []realmDesiredEndpoint {
 		if len(remote) != 2 {
 			continue
 		}
-		out = append(out, realmDesiredEndpoint{ID: id, Remote: remote[1], Port: port, WantTCP: !nt, WantUDP: u})
+		var listenTransport, balance, extraKey string
+		if m := realmTomlListenTransportPattern.FindStringSubmatch(sec); len(m) >= 2 {
+			listenTransport = strings.TrimSpace(m[1])
+		}
+		if m := realmTomlBalancePattern.FindStringSubmatch(sec); len(m) >= 2 {
+			balance = strings.TrimSpace(m[1])
+		}
+		if m := realmTomlExtraRemotesPattern.FindStringSubmatch(sec); len(m) >= 2 {
+			items := realmTomlQuotedItemPattern.FindAllStringSubmatch(m[1], -1)
+			vals := make([]string, 0, len(items))
+			for _, it := range items {
+				if len(it) >= 2 && strings.TrimSpace(it[1]) != "" {
+					vals = append(vals, strings.TrimSpace(it[1]))
+				}
+			}
+			extraKey = strings.Join(vals, "\x00")
+		}
+		acceptProxy := false
+		if m := realmTomlAcceptProxyPattern.FindStringSubmatch(sec); len(m) >= 2 {
+			acceptProxy = m[1] == "true"
+		}
+		sendProxy, sendProxyVer := false, 0
+		if m := realmTomlSendProxyPattern.FindStringSubmatch(sec); len(m) >= 2 {
+			sendProxy = m[1] == "true"
+		}
+		if sendProxy {
+			sendProxyVer = 1
+			if m := realmTomlSendProxyVerPattern.FindStringSubmatch(sec); len(m) >= 2 {
+				if v := atoi(m[1]); v == 1 || v == 2 {
+					sendProxyVer = v
+				}
+			}
+		}
+		out = append(out, realmDesiredEndpoint{
+			ID: id, Remote: remote[1], Port: port, WantTCP: !nt, WantUDP: u,
+			ListenTransport: listenTransport, ExtraRemotesKey: extraKey, Balance: balance,
+			AcceptProxy: acceptProxy, SendProxy: sendProxy, SendProxyVersion: sendProxyVer,
+		})
 	}
 	return out
 }
 
 func (want realmDesiredEndpoint) matches(ep realmEndpointSnapshot) bool {
-	return want.ID == ep.ID && addrPort(ep.Listen) == want.Port && ep.Remote == want.Remote &&
-		ep.TCPListening == want.WantTCP && ep.UDPListening == want.WantUDP
+	if want.ID != ep.ID || addrPort(ep.Listen) != want.Port || ep.Remote != want.Remote ||
+		ep.TCPListening != want.WantTCP || ep.UDPListening != want.WantUDP {
+		return false
+	}
+	if ep.Config == nil {
+		return want.ListenTransport == "" && want.ExtraRemotesKey == "" && want.Balance == "" && !want.AcceptProxy && !want.SendProxy
+	}
+	if strings.TrimSpace(ep.Config.ListenTransport) != want.ListenTransport {
+		return false
+	}
+	if strings.Join(ep.Config.ExtraRemotes, "\x00") != want.ExtraRemotesKey {
+		return false
+	}
+	if want.Balance != "" && strings.TrimSpace(ep.Config.Balance) != want.Balance {
+		return false
+	}
+	epAccept := ep.Config.Network != nil && ep.Config.Network.AcceptProxy != nil && *ep.Config.Network.AcceptProxy
+	epSend := ep.Config.Network != nil && ep.Config.Network.SendProxy != nil && *ep.Config.Network.SendProxy
+	if epAccept != want.AcceptProxy || epSend != want.SendProxy {
+		return false
+	}
+	if want.SendProxy {
+		epVer := 1
+		if ep.Config.Network != nil && ep.Config.Network.SendProxyVersion != nil && *ep.Config.Network.SendProxyVersion == 2 {
+			epVer = 2
+		}
+		if epVer != want.SendProxyVersion {
+			return false
+		}
+	}
+	return true
 }
 
 func missingRealmTunnelExitEndpoints(desired []realmDesiredEndpoint, live []realmEndpointSnapshot) []string {
